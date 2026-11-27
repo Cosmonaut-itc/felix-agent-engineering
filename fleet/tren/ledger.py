@@ -228,6 +228,12 @@ class Ledger:
                 if efecto.tipo == "avisar-conflicto-en-cadena":
                     self.evento(estado.repo, "conflicto-en-cadena-aplazado", ahora,
                                 json.loads(efecto.datos[2]))
+                if efecto.tipo == "registrar-relanzamiento-automatico":
+                    tren_id, numero, limite, detalle, evidencia = efecto.datos
+                    self.evento(estado.repo, "relanzamiento-automatico", ahora, {
+                        "tren": tren_id, "numero": int(numero), "limite": int(limite),
+                        "detalle": detalle, "evidencia": evidencia})
+                    continue
                 if efecto.tipo == "resolver-juicio":
                     identificador, resultado, motivo = efecto.datos
                     actualizado = self.db.execute(
