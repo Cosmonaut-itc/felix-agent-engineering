@@ -30,9 +30,10 @@ REMOTE_RUN = Path(__file__).with_name('client_remote_run.py')
 # CC3-P1: each daemon read of the CC1 turn uses half of CC2's .4 s batch.
 READ_SECONDS = .2
 SEAL_SECONDS = 1.0  # Bounds only the seal wait, never the whole turn.
-# A host read (`control.py rack`) holds control.lock briefly; a scoped
-# capabilities waits that long, as rack does, before answering unsupported.
-CAPABILITY_LOCK_SECONDS = 1.0
+# A host read (`control.py rack`) holds control.lock for one Pueue read with
+# its 3 s deadline; a scoped capabilities waits that long before answering
+# unsupported, still inside the 5 s a launcher gives the client.
+CAPABILITY_LOCK_SECONDS = 3.0
 STATUS = {'hold': 'held', 'cancel-no-payload': 'started', 'signal': 'signalled',
           'signal-manual': 'signalled', 'retire-held': 'retired', 'retire-interrupted': 'retired'}
 _RPC = None

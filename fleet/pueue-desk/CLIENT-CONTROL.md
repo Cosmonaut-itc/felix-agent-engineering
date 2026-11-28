@@ -413,9 +413,11 @@ CC3-P1»).
 
 Con `control.lock` ocupado, una fase sin recibo responde `deferred` y
 `lock_busy` sin RPC; si la acción ya tiene una reserva abierta, la respuesta
-la declara `held`. Una capabilities con `ref` espera el candado hasta 1 s
-(`CAPABILITY_LOCK_SECONDS`), como la lectura `rack`, y observa bajo él; sólo si
-no lo obtiene responde identity null con `unsupported`. Así una lectura breve
+la declara `held`. Una capabilities con `ref` espera el candado hasta 3 s
+(`CAPABILITY_LOCK_SECONDS`), lo que una lectura `rack` puede retenerlo con el
+plazo de 3 s de su lectura de Pueue, y observa bajo él. La espera cabe en los
+5 s que el lanzador da al cliente. Sólo si no obtiene el candado responde
+identity null con `unsupported`. Así una lectura breve
 del host no se confunde con una corrida sin evidencia acreditada.
 
 Antes de crear el hijo se confirma intención `unknown` y reserva. El hijo
