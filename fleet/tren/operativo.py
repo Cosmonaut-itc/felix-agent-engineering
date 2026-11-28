@@ -274,7 +274,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     if isinstance(espera, (EsperaPrevia, BloqueoPrevia)) and espera.ci is not None:
                         ci_antes_del_cas = replace(observacion, tren_id=tren.id,
                             ci_recibo=recibo_ci(tren), ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
-                        if not recuperacion:
+                        if not recuperacion and espera.ci.estado in ("verde", "pendiente", "ilegible", "infraestructura"):
                             previo_al_verde = estado
                             if espera.ci.estado != "verde" and activo and activo.id == tren.id and decision is None:
                                 # La observación verde que acaba de autorizar el
