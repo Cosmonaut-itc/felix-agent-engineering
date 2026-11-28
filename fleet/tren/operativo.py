@@ -71,7 +71,8 @@ def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, observa
     clases = getattr(adaptador, "clases_boat", ())
     if not clases:
         return
-    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal) and certificado_de(t.fase) is None
+    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)
+                   and certificado_de(t.fase) is None
                    and not plazo_progreso_vencido(estado, t, observacion)), None)
     acciones = []
     if anterior is not None and (estado.pausa or activo is None or activo.id != anterior.id):
@@ -274,7 +275,15 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                         ci_antes_del_cas = replace(observacion, tren_id=tren.id,
                             ci_recibo=recibo_ci(tren), ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
                         if not recuperacion and espera.ci.estado in ("pendiente", "ilegible"):
-                            actualizado, _, _ = avanzar_ci_promocion(estado, tren, ci_antes_del_cas)
+                            previo_al_verde = estado
+                            if activo and activo.id == tren.id and decision is None:
+                                # La observación verde que acaba de autorizar el
+                                # intento es provisional hasta esta segunda lectura.
+                                anterior = certificado_de(activo.fase)
+                                if anterior and anterior.ci_pendiente_desde is not None:
+                                    tren = replace(tren, fase=replace(tren.fase, certificado=anterior))
+                                    previo_al_verde = actualizar_tren(estado, tren)
+                            actualizado, _, _ = avanzar_ci_promocion(previo_al_verde, tren, ci_antes_del_cas)
                             if actualizado != estado:
                                 ledger.guardar_paso(actualizado, (), ahora)
                                 estado = actualizado

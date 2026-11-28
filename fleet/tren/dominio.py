@@ -643,9 +643,8 @@ def aterrizaje_entre_atascos(trenes, entrada):
 LECTURA_INCIERTA = "plazo-progreso:lectura-incierta"
 
 
-def atasco_atribuible(motivo):
-    return (motivo in ("ci-sin-resultado", "pre-aterrizaje:ci-sin-resultado")
-            or motivo in {"plazo-progreso:" + fase.__name__ for fase in FASES_CON_PLAZO_DE_PROGRESO})
+ATASCOS_ATRIBUIBLES = {"ci-sin-resultado", "pre-aterrizaje:ci-sin-resultado"} | {
+    "plazo-progreso:" + fase.__name__ for fase in FASES_CON_PLAZO_DE_PROGRESO}
 
 
 def relegar(estado, tren, motivo, archivos=()):
@@ -659,9 +658,9 @@ def relegar(estado, tren, motivo, archivos=()):
                 and not isinstance(e.admision, Rechazado)]
     # Un snapshot anterior puede haber contado el fallo de un host como atasco.
     miembros = [replace(e, ultimo_atasco=None, relegaciones=0, solo_por_atasco=False)
-                if e.ultimo_atasco and not atasco_atribuible(e.ultimo_atasco.motivo) else e
+                if e.ultimo_atasco and e.ultimo_atasco.motivo not in ATASCOS_ATRIBUIBLES else e
                 for e in miembros]
-    atribuible = atasco_atribuible(motivo)
+    atribuible = motivo in ATASCOS_ATRIBUIBLES
     reincidentes = {e.entrega.recibo for e in miembros if atribuible and e.ultimo_atasco is not None
                     and aterrizaje_entre_atascos(estado.trenes, e)}
     lotes_reincidentes = {e.ultimo_atasco.lote for e in miembros
@@ -1481,6 +1480,8 @@ def reducir(estado, observacion):
                     fase.candidato, observacion.suite, observacion.ci_recibo))
             if isinstance(para_certificar.fase, (Corriendo, Diagnosticando)):
                 probado, avisos = avanzar_suite(estado, para_certificar, observacion, despachar=False)
+                if probado.pausa and probado.pausa.motivo == "infraestructura":
+                    return probado, tuple(efectos) + avisos
                 if any(t.id == tren.id and isinstance(t.fase, Certificado) for t in probado.trenes):
                     return probado, tuple(efectos) + avisos
                 siguiente = next(t for t in probado.trenes if t.id == tren.id)

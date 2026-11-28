@@ -26,28 +26,6 @@ from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
 class SnapshotTests(unittest.TestCase):
-    def test_pendiente_antes_del_cas_acumula_hasta_la_pausa(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
-        cert = self.hasta_fase(Certificado).trenes[0].fase
-        ci = self.contexto.observador.ci
-
-        def consultar(repo, commit, ref=None):
-            nonlocal lecturas
-            if commit != cert.C:
-                return ci(repo, commit, ref)
-            lecturas += 1
-            return ResultadoCI("verde" if lecturas == 1 else "pendiente")
-
-        with patch.object(self.contexto.observador, "ci", side_effect=consultar):
-            for demora in (0, PLAZO_CI - 1, PLAZO_CI):
-                lecturas = 0
-                self.contexto.tick(2000 + demora)
-                self.assertEqual(lecturas, 2)
-                self.assertEqual(self.pushes_a_main(), 0)
-                if demora < PLAZO_CI:
-                    self.assertIsNone(self.estado().pausa)
-        self.assertEqual(self.estado().pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
-
     def test_recibo_de_diagnostico_al_vencer_renueva_el_plazo(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         _, segundo = self.repeticion_serie_con_segundo_vivo()

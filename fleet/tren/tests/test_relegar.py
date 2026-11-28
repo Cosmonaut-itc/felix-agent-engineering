@@ -100,11 +100,26 @@ class RelegarTests(Aislado):
             efectos = self.suite(recibo)
             self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
             self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
-            self.assertEqual(self.estado.entradas[0].relegaciones, 0)
-            self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
             if intento == 0:
                 self.tick()
                 self.aterrizar()
+        self.assertEqual(self.estado.entradas[0].relegaciones, 0)
+        self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+
+    def test_atasco_de_host_guardado_antes_de_la_correccion_no_es_reincidencia(self):
+        self.preparar(2, solos=(1,))
+        self.tick()
+        self.atascar()
+        entrada, otra = self.estado.entradas
+        viejo = replace(entrada.ultimo_atasco, motivo="corrida-interrumpida")
+        self.estado = replace(self.estado, entradas=(replace(entrada, ultimo_atasco=viejo), otra))
+        self.tick()
+        self.aterrizar()
+        self.tick()
+        self.atascar()
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertEqual(self.estado.entradas[0].relegaciones, 1)
+        self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
 
     def test_plazo_de_promocion_solo_acumula_pendiente_legible(self):
         for promover in (False, True):
@@ -131,6 +146,7 @@ class RelegarTests(Aislado):
                     self.tick(ahora=fin, ci_candidato="pendiente", **ci)
                     motivo = "pre-aterrizaje:ci-sin-resultado"
                     if promover:
+                        self.assertIsNotNone(self.estado.pausa)
                         self.assertEqual(self.estado.pausa.detalle, motivo)
                     else:
                         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))

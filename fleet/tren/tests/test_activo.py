@@ -22,7 +22,7 @@ import test_aterrizaje as fixtures
 from test_hasito import F, repeticion_fixture, suite_fixture
 from dominio import (Armado, Candidato, Certificado, Congelado,
                      Corriendo, Efecto, Entrada, EsperandoCI, PLAZO_CI, Promoviendo, Retenido,
-                     Terminal, clave, datos, desde_datos)
+                     ResultadoCI, Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
 from git_ops import GitTren
 from feedback import EscritorGitHub
@@ -209,6 +209,30 @@ class Contexto:
 
 
 class ActivoTests(unittest.TestCase):
+    def test_pendiente_antes_del_cas_acumula_hasta_la_pausa(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+
+        def consultar(repo, commit, ref=None):
+            nonlocal lecturas
+            if commit != cert.C:
+                return ci(repo, commit, ref)
+            lecturas += 1
+            return ResultadoCI("verde" if lecturas == 1 else "pendiente")
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consultar):
+            for demora in (0, PLAZO_CI - 1, PLAZO_CI):
+                lecturas = 0
+                self.contexto.tick(2000 + demora)
+                self.assertEqual(lecturas, 2)
+                self.assertEqual(self.remoto(), cert.B)
+                self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+                if demora < PLAZO_CI:
+                    self.assertIsNone(self.estado().pausa)
+        self.assertIsNotNone(self.estado().pausa)
+        self.assertEqual(self.estado().pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
+
     def test_timeout_previo_al_push_espera_hasta_el_verde(self):
         self.verificar_timeout_previo(alternar=False)
 
