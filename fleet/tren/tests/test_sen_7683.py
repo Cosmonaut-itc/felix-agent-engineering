@@ -18,7 +18,7 @@ from test_tren import Aislado, BASE, HEAD, REPO, cli, entrega, observacion
 from adaptadores import seleccionar
 from adaptadores.jale import Jale
 from coordinadores import ejecutar_tick
-from dominio import (Admitido, Aterrizado, Candidato, Certificado, Corriendo, Entrada,
+from dominio import (Admitido, Aterrizado, Candidato, Certificado, Corriendo, EnBase, Entrada,
                      EscritorExterno, EsperandoCI, Estado, Incierto, Pausa, Promoviendo,
                      Terminal, Tren, datos, recibo_ci, separar_devueltos)
 from observador import Falso
@@ -89,6 +89,11 @@ with open({str(self.log)!r}, 'a') as log:
         candidato = replace(CANDIDATO, eslabones=CANDIDATO.eslabones + ((2, HEAD, 'f' * 40),))
         self.observador.observacion = observacion(2)
         return self.guardar(EsperandoCI(candidato, 1), entregas=(self.entrega, segunda))
+
+    def guardar_promocion(self):
+        B, C, arbol = CANDIDATO.B, CANDIDATO.C, CANDIDATO.arbol
+        self.git.reconciliar = Mock(return_value=EnBase(B, C))
+        return self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
 
     def estado(self):
         return self.registro.estado(REPO, operativo=True)
@@ -189,13 +194,12 @@ with open({str(self.log)!r}, 'a') as log:
     def test_aterrizado_acorta_la_reserva_y_boat_la_vence(self):
         pool, inicio = self.preparar_pool()
         B, C, arbol = CANDIDATO.B, CANDIDATO.C, CANDIDATO.arbol
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         proceso = self.proceso_pool(pool)
         with patch('operativo.subprocess', proceso):
             self.tick(100)
         pool.api.now = inicio + 120
-        self.observador.observacion = observacion(
-            main=Aterrizado(B, C, arbol), tren_id=tren.id, intento_promocion=1)
+        self.git.reconciliar.return_value = Aterrizado(B, C, arbol)
         ejecutar_pool = proceso.run
 
         def demorar_respuesta(argv, **opciones):
@@ -360,7 +364,7 @@ with open({str(self.log)!r}, 'a') as log:
         if codigo == 75:
             self.assertIn('reserva del tren', error)
 
-    def test_partido_protege_el_relevo_frente_a_una_corrida_en_espera(self):
+    def test_rearme_protege_el_relevo_frente_a_una_corrida_en_espera(self):
         pool, inicio = self.preparar_pool()
         entorno_tren = {clave: os.environ[clave] for clave in pool.env}
 
@@ -368,7 +372,7 @@ with open({str(self.log)!r}, 'a') as log:
             with patch.dict(os.environ, entorno_tren):
                 self.ver_ci(tren, 'rojo', n=2)
                 self.tick(220)
-            self.assertEqual([t.fase for t in self.estado().trenes], [Terminal('PARTIDO')])
+            self.assertEqual([t.fase for t in self.estado().trenes], [Terminal('REARMAR')])
             # En main la prueba suelta los arriendos que SEN-7709 liberará al cancelar.
             for arriendo in arriendos:
                 self.assertEqual(self.comando_pool(pool, 'soltar', arriendo)[0], 0)
@@ -431,7 +435,7 @@ with open({str(self.log)!r}, 'a') as log:
             return self.intento_tick(220)
 
     def assert_vencimiento_cierre_lento(self, pool, inicio, lote):
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('PARTIDO'))
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
         self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.reservas_pool(pool), {lote})
         self.observador.observacion = replace(observacion(2), prs=())
@@ -503,7 +507,7 @@ with open({str(self.log)!r}, 'a') as log:
             with patch.object(clase_ledger, 'evento', autospec=True, side_effect=ocupar_al_guardar):
                 codigo, resultado = self.cerrar_lento(pool, proceso)
         self.assertEqual(codigo, 0, resultado)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('PARTIDO'))
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
         self.assertEqual(self.registro.relevos_boat(REPO), {})
         proceso.run.assert_called_once()
         self.assertEqual(proceso.run.call_args.args[0][1:], self.recorte(lote, 220, inicio + 510)[0])
@@ -526,16 +530,14 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_reanudar_no_recrea_un_relevo_ya_liberado(self):
         pool, inicio = self.preparar_pool()
-        C, arbol, B = CANDIDATO.C, CANDIDATO.arbol, CANDIDATO.B
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         main_ajeno = 'f' * 40
         self.reloj.monotonic.return_value = 0
         with patch('operativo.subprocess', self.proceso_pool(pool)):
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), {tren.id})
             pool.api.now = inicio + 120
-            self.observador.observacion = observacion(
-                main=EscritorExterno(B, C, main_ajeno), tren_id=tren.id, intento_promocion=1)
+            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
 
             clase_ledger = type(self.registro)
             evento = clase_ledger.evento
@@ -670,7 +672,7 @@ with open({str(self.log)!r}, 'a') as log:
             pool.api.now = inicio + 120
             self.ver_ci(anterior, 'rojo', n=2)
             self.tick(220)
-            self.assertEqual(self.estado().trenes[0].fase, Terminal('PARTIDO'))
+            self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
             self.observador.observacion = replace(observacion(2), base='')
             for ahora in (340, 460):
                 pool.api.now = inicio + ahora - 100
@@ -711,15 +713,13 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_pool_viejo_libera_en_la_pausa_por_escritor_externo(self):
         pool, inicio = self.preparar_pool()
-        C, arbol, B = CANDIDATO.C, CANDIDATO.arbol, CANDIDATO.B
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         main_ajeno = 'f' * 40
         with patch('operativo.subprocess', self.proceso_pool_viejo(pool)):
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), {tren.id})
             pool.api.now = inicio + 120
-            self.observador.observacion = observacion(
-                main=EscritorExterno(B, C, main_ajeno), tren_id=tren.id, intento_promocion=1)
+            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
             self.tick(220)
 
         self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
