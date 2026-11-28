@@ -61,9 +61,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(self.remoto(), self.B)
         return estado
 
-    def aterrizar_ultimo(self):
+    def aterrizar_ultimo(self, inicio=10000):
         for n in range(30):
-            self.contexto.tick(10000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             estado = self.estado()
             self.assertIsNone(estado.pausa, datos(estado.pausa))
             if estado.trenes[-1].fase == Terminal("ATERRIZADO"):
@@ -385,7 +385,9 @@ class JuicioTests(unittest.TestCase):
         for texto in ("#1", "archivo", "reintentará en otro lote"):
             self.assertIn(texto, comentario["payload"]["body"])
         self.contexto.tick(6000)
-        self.aterrizar_ultimo()
+        # El superviviente nació al aplicar el conflicto en 5000. Debe pedir
+        # su CI dentro de su propio plazo para que el caso compruebe su aterrizaje.
+        self.aterrizar_ultimo(inicio=6120)
         # Tras aterrizar #1, #2 pasa a ser el primero de un lote sobre otra base.
         self.contexto.tick(15000)
         self.contexto.tick(15120)
