@@ -822,8 +822,6 @@ def avanzar_ci_promocion(estado, tren, observacion):
         nuevo, efectos = esperar_lectura(estado, tren, observacion)
         return nuevo, efectos, False
     if lectura == "verde":
-        if tren.ancla_margen_ci is not None:
-            estado = actualizar_tren(estado, replace(tren, ancla_margen_ci=None))
         if cert.ci_pendiente_desde is not None:
             estado = cambiar_plazo_ci_promocion(estado, tren, None)
         return estado, (), True
@@ -844,8 +842,6 @@ def avanzar_ci(estado, tren, observacion):
     lectura = lectura_ci(tren, observacion)
     if lectura == "ilegible":
         return esperar_lectura(estado, tren, observacion)
-    if lectura == "verde" and tren.ancla_margen_ci is not None:
-        estado = actualizar_tren(estado, replace(tren, ancla_margen_ci=None))
     if fase.desde is None:
         fase = replace(fase, desde=observacion.ahora)
         estado = cambiar_fase(estado, tren, fase)
@@ -1318,6 +1314,14 @@ def progreso_de_suite(anterior, fase, observacion):
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
     nuevo, efectos = reducir(estado, observacion)
+    # El verde también puede certificar desde el corte por plazo de progreso.
+    # El reloj sólo pertenece a la solicitud activa que quedó sin acreditar.
+    observado = next((t for t in nuevo.trenes if t.id == observacion.tren_id
+                      and t.ancla_margen_ci is not None), None)
+    if observado and ((estado.pausa and not nuevo.pausa)
+                      or not isinstance(observado.fase, (EsperandoCI, Certificado, Promoviendo))
+                      or lectura_ci(observado, observacion) == "verde"):
+        nuevo = actualizar_tren(nuevo, replace(observado, ancla_margen_ci=None))
     if nuevo.pausa:
         if observacion.decision is not None:
             return nuevo, efectos
@@ -1341,8 +1345,7 @@ def paso(estado, observacion):
     elif (desde is None or any(e.tipo == "solicitar-ci" for e in efectos)
           or progreso_de_suite(anterior.fase, fase, observacion)):
         desde = observacion.ahora
-    actualizado = replace(tren, fase=fase, fase_desde=desde,
-                          ancla_margen_ci=None if estado.pausa else tren.ancla_margen_ci)
+    actualizado = replace(tren, fase=fase, fase_desde=desde)
     if actualizado != tren:
         nuevo = actualizar_tren(nuevo, actualizado)
     return nuevo, efectos

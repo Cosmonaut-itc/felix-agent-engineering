@@ -604,6 +604,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         estado = self.estado()
         self.assertIsInstance(estado.trenes[-1].fase, Certificado)
         self.assertEqual(estado.trenes[-1].fase.C, tren.fase.candidato.C)
+        if fallo_lectura:
+            self.assertIsNone(estado.trenes[-1].ancla_margen_ci)
         self.assertIsNone(next(e.terminal for e in estado.entradas if e.entrega.pr == pr))
         self.assertFalse(self.filas_suite())
         if fila_esperada != 'ejecutando':
