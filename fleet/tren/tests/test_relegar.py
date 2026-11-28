@@ -222,6 +222,25 @@ class RelegarTests(Aislado):
         self.tick()
         self.assertEqual(self.prs_lote(), (2,))
 
+    def test_levantar_pausa_despues_del_vencimiento_da_el_plazo_completo(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        self.estado = replace(self.estado, pausa=Pausa("manual"))
+        self.ahora += 12 * 3600
+        self.tick(decision=Decision("levantar", REPO, None, "levantar", None,
+                                    "listo", self.ahora, "pausa", self.estado.pausa),
+                  pausa_id="pausa")
+        levantada = self.ahora
+        self.assertEqual(self.lote().fase_desde, levantada)
+        self.ahora += PLAZO_CI + 599
+        verde = dict(tren_id=tren.id, ci_candidato="verde", ci_recibo=recibo_ci(tren),
+                     costo_suite_sana_s=300)
+        self.assertEqual([e.tipo for e in self.tick(**verde)], ["iniciar-suite"])
+        self.tick(**verde)
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+
     def test_progreso_esperando_ci_verde_y_promocion_fuera_de_plazo(self):
         self.preparar(1)
         self.tick()

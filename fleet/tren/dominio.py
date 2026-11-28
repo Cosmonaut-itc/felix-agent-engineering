@@ -400,6 +400,7 @@ class Tren:
     recibos: Tuple[str, ...]
     fase: Fase
     relanzamientos_automaticos: int = 0
+    # Ancla del progreso del lote. Conserva el nombre del snapshot de esquema 1.
     fase_desde: Optional[float] = None
 
 
@@ -1216,12 +1217,16 @@ def conservar_fifo_relegado(anterior, nuevo):
         and e.admitida is None and e.entrega.recibo in fechas else e for e in nuevo.entradas))
 
 
+def inicio_plazo_progreso(tren):
+    if tren.fase_desde is None and isinstance(tren.fase, EsperandoCI):
+        return tren.fase.desde
+    return tren.fase_desde
+
+
 def plazo_progreso_vencido(estado, tren, observacion):
     if not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
         return False
-    desde = tren.fase.desde if isinstance(tren.fase, EsperandoCI) else None
-    if desde is None:
-        desde = tren.fase_desde
+    desde = inicio_plazo_progreso(tren)
     costo = observacion.costo_suite_sana_s or estado.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
     return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI
 
@@ -1243,25 +1248,15 @@ def paso(estado, observacion):
         return nuevo, efectos
     anterior = next((t for t in estado.trenes if t.id == tren.id), None)
     fase = tren.fase
-    # Una solicitud de CI nueva abre su propio plazo, incluso si repite C.
-    desde = fase.desde if isinstance(fase, EsperandoCI) else None
+    desde = inicio_plazo_progreso(anterior) if anterior else None
     if estado.pausa:
         # Al levantar o resolver una pausa empieza un plazo completo.
         desde = observacion.ahora
         if isinstance(fase, EsperandoCI):
             fase = replace(fase, desde=desde)
-    elif desde is None and anterior is not None and type(anterior.fase) is type(fase):
-        desde = anterior.fase_desde
-    if desde is None:
+    elif desde is None or any(e.tipo == "solicitar-ci" for e in efectos):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde)
-    if observacion.decision is None and plazo_progreso_vencido(nuevo, actualizado, observacion):
-        resuelto, automaticos = relegar(nuevo, actualizado, "plazo-progreso:" + type(fase).__name__)
-        if automaticos:
-            # El lote que vence no debe emitir trabajo ni un reenganche nuevo.
-            if any(e.tipo == "lote-relegado" for e in automaticos):
-                resuelto = conservar_fifo_relegado(estado, resuelto)
-            return resuelto, tuple(e for e in efectos if e.datos[0] != tren.id) + automaticos
     if actualizado != tren:
         nuevo = replace(nuevo, trenes=tuple(actualizado if t.id == tren.id else t
                                             for t in nuevo.trenes))
@@ -1297,6 +1292,7 @@ def reducir(estado, observacion):
                     observacion.intento_promocion != fase.intentos or
                     (lectura.B, lectura.C) != (cert.B, cert.C)):
                 return estado, efectos
+    anterior = estado
     efectos = []
     entradas = []
     rechazadas = []
@@ -1373,6 +1369,20 @@ def reducir(estado, observacion):
         # Un merge por fuera deja a C sin poder aterrizar: no gastar CI ni suite.
         if tren.id == cert_vencido or base_vieja(fase, observacion):
             return rearmar(estado, tren, temprano=True), tuple(efectos)
+        if plazo_progreso_vencido(estado, tren, observacion):
+            # Conserva las mismas comprobaciones de identidad, intento y veredicto
+            # que una suite a tiempo. Sólo una certificación culmina este trabajo.
+            para_certificar = tren
+            if (isinstance(fase, EsperandoCI) and lectura_ci(tren, observacion) == "verde"
+                    and observacion.suite):
+                para_certificar = replace(tren, fase=Corriendo(
+                    fase.candidato, observacion.suite, observacion.ci_recibo))
+            if isinstance(para_certificar.fase, (Corriendo, Diagnosticando)):
+                probado, avisos = avanzar_suite(estado, para_certificar, observacion, despachar=False)
+                if any(t.id == tren.id and isinstance(t.fase, Certificado) for t in probado.trenes):
+                    return probado, tuple(efectos) + avisos
+            resuelto, avisos = relegar(estado, tren, "plazo-progreso:" + type(fase).__name__)
+            return conservar_fifo_relegado(anterior, resuelto), tuple(efectos) + avisos
         ocupada = observacion.rama_ocupada
         if (isinstance(fase, (Armado, EsperandoCI)) and ocupada and
                 observacion.tren_id == tren.id and

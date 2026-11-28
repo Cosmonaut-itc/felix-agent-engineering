@@ -546,12 +546,11 @@ class Jale:
         sin_confirmar = especulativa(registro)
         if (registro / CANCELAR).exists():
             return
-        if sin_confirmar and not permitir_lanzar:
+        if sin_confirmar and not permitir_lanzar and not solo_recibos:
             return False
         codigo = registro / 'codigo.json'
         if solo_recibos and not codigo.exists():
             return False
-        registro.mkdir(parents=True, exist_ok=True, mode=0o700)
         log = registro / 'corrida.log'
         host = self.host_de(modo)
         argv = ['bash', self.lanzador, host, str(log), modo, commit, *filtros]
@@ -568,6 +567,7 @@ class Jale:
         elif not permitir_lanzar:
             return False
         else:
+            registro.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.operador is not None and self.operador.checkout is not None:
                 argv[1] = self.operador.lanzador(self.lanzador_configurado, tren_id, codigo)
             variables = {}
@@ -589,12 +589,12 @@ class Jale:
                 guardar(registro / 'prelanzada.json', True)
             guardado = argv
             guardar(solicitud, argv)
-        if sin_confirmar and not prelanzamiento:
-            guardar(registro / 'confirmada.json', True)
         # codigo.json se publica de forma atómica al terminar. La lectura
         # también sirve si el coordinador aún está soltando su candado.
         if solo_recibos:
             return None if codigo.exists() else False
+        if sin_confirmar and not prelanzamiento:
+            guardar(registro / 'confirmada.json', True)
         reenganchar = reenganche and reenganche[1] == str(registro / 'coordinador.log')
         if codigo.exists() and (prelanzamiento or not reenganchar):
             return

@@ -862,15 +862,14 @@ siguiente lote. Si sólo quedan relegados elegibles, entran en orden FIFO.
 Un aterrizaje o un merge por fuera del tren mueve `main` y los devuelve al
 frente. La marca de relegación se limpia al entrar en otro lote. Se vuelven
 a exigir CI y suite sobre el candidato de ese lote. El tren
-también relega si permanece más de dos veces el costo de la última suite
-sana más una hora en `Congelado`, `Armado`, `EsperandoCI`, `Corriendo` o
-`Diagnosticando`. Si falta la medición, usa cinco minutos como costo.
-El plazo vuelve a empezar al levantar o resolver una pausa. Una solicitud
-nueva de CI también abre su propio plazo en `EsperandoCI`.
-El reloj y la relegación automática se evalúan en el tick operativo, donde
-se ejecutan los efectos del lote.
-Al cruzar el plazo, el tick recoge primero los recibos durables de trabajo
-ya iniciado. Una suite verde válida puede certificar el lote en ese tick.
+también relega si pasan más de dos veces el costo de la última suite sana
+más una hora desde la formación del lote, la última solicitud nueva de CI
+o la resolución de una pausa. Si falta la medición, usa cinco minutos como
+costo. El plazo abarca `Congelado`, `Armado`, `EsperandoCI`, `Corriendo`
+y `Diagnosticando`. El lote conserva su reloj al recibir resultados de suite
+o diagnóstico. Al vencer, el tick consulta los recibos durables, incluidos
+los de suites prelanzadas antes de registrar su efecto. Un verde válido
+certifica el candidato. En los demás casos el lote sale sin gastar otra corrida.
 
 El ledger registra `lote-relegado` con su motivo para `pao-tren latencia`, el
 panel muestra el lote en `recientes` y el PR recibe un aviso informativo sin

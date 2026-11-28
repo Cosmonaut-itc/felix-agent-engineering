@@ -415,8 +415,17 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertFalse(self.filas_suite())
         self.assertEqual(self.pushes_a_main(), 0)
 
+    def test_suite_verde_durable_despues_del_plazo_certifica_sin_devolver(self):
+        self.verificar_verde_tardio('ejecutando')
+
+    def test_verde_prelanzado_sin_fila_certifica_el_mismo_c(self):
+        self.verificar_verde_tardio('ausente')
+
+    def test_verde_prelanzado_con_fila_pendiente_certifica_el_mismo_c(self):
+        self.verificar_verde_tardio('pendiente')
+
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
-    def test_suite_verde_durable_despues_del_plazo_certifica_sin_devolver(self, _gancho):
+    def verificar_verde_tardio(self, fila_esperada, _gancho):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.addCleanup((self.raiz / 'seguir').touch)
         self.gancho()
@@ -454,19 +463,34 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertNotEqual(aterrizado.recibos, relegado.recibos)
 
         habilitar(pr)
+        if fila_esperada != 'ejecutando':
+            self.prelanzar()
         tren = hasta_fase(EsperandoCI, 1000)
         self.assertEqual(tren.recibos, relegado.recibos)
-        self.contexto.tick(1200)
+        if fila_esperada == 'ejecutando':
+            self.contexto.tick(1200)
+        self.esperar(self.raiz / 'listo')
         registro, = (p.parent for p in self.solicitudes() if p.parent not in (anterior, intermedio))
         self.coordinador_vivo(registro=registro)
         vence = tren.fase.desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
-        self.contexto.tick(vence - 1)
+        if fila_esperada == 'ejecutando':
+            self.contexto.tick(vence - 1)
+        elif fila_esperada == 'pendiente':
+            class Muerte(Exception):
+                pass
+
+            def morir(punto, efecto):
+                if punto == 'paso-guardado':
+                    raise Muerte
+
+            with self.assertRaises(Muerte):
+                self.contexto.tick(vence - 1, morir)
         self.coordinador_vivo(registro=registro)
         (self.raiz / 'seguir').touch()
         self.esperar(registro / 'codigo.json')
-        (fila, _), = self.filas_suite()
-        self.assertEqual((fila['estado'], json.loads((registro / 'codigo.json').read_text())),
-                         ('ejecutando', 0))
+        self.assertEqual([fila['estado'] for fila, _ in self.filas_suite()],
+                         [] if fila_esperada == 'ausente' else [fila_esperada])
+        self.assertEqual(json.loads((registro / 'codigo.json').read_text()), 0)
         self.assertIn('RECIBO jale-recibo@1', (registro / 'corrida.log').read_text())
         invocaciones = self.lineas('invocaciones.jsonl')
 
@@ -476,9 +500,47 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(estado.trenes[-1].fase.C, tren.fase.candidato.C)
         self.assertIsNone(next(e.terminal for e in estado.entradas if e.entrega.pr == pr))
         self.assertFalse(self.filas_suite())
+        if fila_esperada != 'ejecutando':
+            self.assertTrue((registro / 'prelanzada.json').exists())
+            self.assertFalse((registro / 'confirmada.json').exists())
         self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
         self.assertFalse(any(p['payload']['state'] == 'failure'
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def verificar_salida_tardia(self, plan, codigo):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.config['costo_suite_sana_s'] = 300
+        self.plan([plan])
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        self.contexto.tick(400)
+        registro = self.solicitudes()[0].parent
+        self.esperar(registro / 'codigo.json')
+        self.assertEqual(json.loads((registro / 'codigo.json').read_text()), codigo)
+        if codigo == 127:
+            self.assertNotIn('RECIBO', (registro / 'corrida.log').read_text())
+        invocaciones = self.lineas('invocaciones.jsonl')
+        self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.assertEqual(self.solicitudes(), [registro / 'solicitud.json'])
+        self.assertFalse(list(registro.glob('codigo-reenganche-*.json')))
+
+    def test_127_tardio_no_reengancha(self):
+        self.verificar_salida_tardia({'transportes': 30, 'codigo_transporte': 127}, 127)
+
+    def test_75_tardio_no_reanuda(self):
+        self.verificar_salida_tardia({'consultas_75': 1}, 75)
+
+    def test_rojo_tardio_no_repite(self):
+        self.verificar_salida_tardia({'estados': ['falla']}, 1)
+
+    def test_vencimiento_sin_fila_ni_recibo_relega_sin_lanzar(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertFalse(self.solicitudes())
+        self.assertFalse(self.lineas('invocaciones.jsonl'))
 
     def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
