@@ -14,7 +14,7 @@ import time
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, cambiar_fase, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     margen_lectura_agotado, plazo_ci_vencido, recibo_ci)
+                     margen_lectura_agotado, plazo_ci_vencido, rama_ci, recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -148,10 +148,15 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         solicitud = activo.fase.solicitud
         publicacion = clave("ci", activo.id, solicitud) if solicitud else clave("ci", activo.id)
         if any(f["clave"] == publicacion and f["estado"] != "resultado" for f in ledger.outbox(repo)):
-            # La publicación todavía no tiene ACK. Para el observador C está
-            # armado: leer las admisiones antes de recuperar el push con lease.
-            # GitHub no puede informar el CI de un commit que aún no conoce.
-            para_observar = cambiar_fase(estado, activo, Armado(activo.fase.candidato))
+            # Una caída puede perder el ACK de un push exitoso. Si la ref ya
+            # existe, observar su CI antes de cualquier prelanzamiento.
+            try:
+                publicada = git.leer_ref("refs/heads/tren/" + rama_ci(activo))
+            except FalloGit:
+                publicada = None
+            if publicada == "":
+                # Sin ref todavía, observar las admisiones del candidato armado.
+                para_observar = cambiar_fase(estado, activo, Armado(activo.fase.candidato))
     observacion = observador.observar(para_observar, ahora)
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
