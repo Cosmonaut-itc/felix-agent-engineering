@@ -11,7 +11,7 @@ from test_hasito import GitFalso
 from test_tren import Aislado, BASE, HEAD, REPO, cli, entrega, observacion
 from adaptadores import seleccionar
 from adaptadores.jale import Jale
-from dominio import (Admitido, Aterrizado, Candidato, Certificado, Corriendo, Entrada, EsperandoCI,
+from dominio import (Admitido, Aterrizado, Candidato, Certificado, Corriendo, EnBase, Entrada, EsperandoCI,
                      Estado, Incierto, Pausa, Promoviendo, Terminal, Tren, datos, recibo_ci)
 from observador import Falso
 from operador import FalloSnapshot
@@ -155,6 +155,21 @@ with open({str(self.log)!r}, 'a') as log:
         self.assert_ultimo_estado_guardado()
         self.tick(220)
         self.assert_llamadas(self.liberacion(tren.id, 100))
+
+    def test_certificado_y_promoviendo_liberan_mientras_esperan_ci(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.addCleanup(self.registro.close)
+        cert = Certificado(CANDIDATO.C, CANDIDATO.arbol, "suite", "ci", CANDIDATO.B)
+        for fase in (cert, Promoviendo(cert)):
+            with self.subTest(fase=type(fase).__name__):
+                tren = self.guardar(fase)
+                self.ver_ci(tren, "ilegible")
+                with patch.object(self.git, "reconciliar", create=True,
+                                  return_value=EnBase(cert.B, cert.C)):
+                    self.tick(100)
+                    self.tick(10000)
+                self.assertEqual(self.estado().trenes[0].fase, fase)
+                self.assertEqual(self.llamadas()[-1][0], self.liberacion(tren.id, 10000)[0])
 
     def test_devuelto_por_ci_rojo_libera_y_no_reserva(self):
         tren = self.guardar(EsperandoCI(CANDIDATO, 1))

@@ -874,8 +874,11 @@ los de suites prelanzadas antes de registrar su efecto. Un verde válido
 certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
 siguiente tick. Un CI ilegible detiene la suite y el push, pero permite recuperar
 la publicación de la rama y rearmar un lote cuya base ya cambió. El plazo de CI
-pendiente vuelve a empezar con la primera lectura legible. En `Certificado` y `Promoviendo` el lote espera hasta poder leer el CI.
-La última consulta antes del push exige verde. En las fases con plazo de
+pendiente de `EsperandoCI` vuelve a empezar con la primera lectura legible.
+En `Certificado` y `Promoviendo`, el reloj de CI pendiente se suspende al
+primer fallo de lectura y continúa cuando vuelve un pendiente legible. La
+consulta final antes del push también cuenta y exige verde para publicar.
+En las fases con plazo de
 progreso, si la incertidumbre persiste más de
 una hora desde el vencimiento, relega por `plazo-progreso:lectura-incierta`
 sin contar un atasco al PR. Si la lectura confirma que falta el resultado,
@@ -888,6 +891,18 @@ una para aislar la causa. La devolución por `atasco-reincidente` exige dos
 atascos consecutivos del PR en lotes individuales y un aterrizaje de otro
 lote entre ambos. Los atascos sin un aterrizaje intermedio siguen relegándose
 y registran `atasco-sin-aterrizaje`.
+
+Sólo cuentan los vencimientos de progreso de una fase y los de CI legible
+pendiente (`ci-sin-resultado` y `pre-aterrizaje:ci-sin-resultado`).
+Quedan fuera `plazo-progreso:lectura-incierta` (lectura sin confirmar),
+`corrida-interrumpida` (host interrumpido), `salida-sin-recibo` y
+`recibo-malformado` (el lanzador no acreditó la salida), `lanzador-rechazo`
+(no se admitió la corrida), `cobertura-parcial-boat` (faltaron pruebas del
+pool) y `tres-reanudaciones-agotadas` (se agotó la recuperación).
+Las pausas de `checkout-operador:*`, del gancho `pre-aterrizaje:*` y de
+`cancelacion-pre-aterrizaje` requieren intervención sobre la preparación o
+limpieza del checkout. El único detalle atribuible con ese prefijo es el
+vencimiento de CI legible indicado arriba.
 
 Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
@@ -1493,7 +1508,8 @@ inscribe ni activa repositorios.
 configurados y sólo puede tener claves `contract` y `e2e`.
 Tras confirmar el estado del tick activo y antes de drenar sus efectos,
 `"boat_pool"` (por omisión `~/.local/bin/boat-pool`) reserva por 30 min los
-modos Boat del lote vivo y libera la reserva al cerrar el lote o pausar el
+modos Boat del lote que aún necesita pruebas y libera la reserva al
+certificar, promover, cerrar el lote o pausar el
 carril. Si el drenado produce otra pausa, libera la reserva al guardarla.
 `"boat_esperar_s": 180` fija cuánto espera Boat un lugar con prioridad
 `tren` antes de enviar al desk en la misma invocación. Acepta enteros entre

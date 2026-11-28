@@ -26,6 +26,42 @@ from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_pendiente_antes_del_cas_acumula_hasta_la_pausa(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+
+        def consultar(repo, commit, ref=None):
+            nonlocal lecturas
+            if commit != cert.C:
+                return ci(repo, commit, ref)
+            lecturas += 1
+            return ResultadoCI("verde" if lecturas == 1 else "pendiente")
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consultar):
+            for demora in (0, PLAZO_CI - 1, PLAZO_CI):
+                lecturas = 0
+                self.contexto.tick(2000 + demora)
+                self.assertEqual(lecturas, 2)
+                self.assertEqual(self.pushes_a_main(), 0)
+                if demora < PLAZO_CI:
+                    self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
+
+    def test_recibo_de_diagnostico_al_vencer_renueva_el_plazo(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        _, segundo = self.repeticion_serie_con_segundo_vivo()
+        tren = self.estado().trenes[0]
+        (self.raiz / "seguir-2").touch()
+        self.esperar(segundo / "codigo.json")
+        ahora = tren.fase_desde + PLAZO_CI + 2 * self.config["costo_suite_sana_s"] + 1
+        self.contexto.tick(ahora)
+        nuevo = self.estado().trenes[0]
+        self.assertIsInstance(nuevo.fase, Diagnosticando)
+        self.assertEqual(len(nuevo.fase.evidencias), 1)
+        self.assertEqual(nuevo.fase.pendiente.objetivo, "B")
+        self.assertEqual(nuevo.fase_desde, ahora)
+
     def test_primer_pendiente_legible_tras_timeouts_no_devuelve(self):
         self.verificar_verde_tardio('ejecutando')
         tren = self.estado().trenes[-1]
@@ -575,10 +611,11 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
         with patch.object(self.contexto.observador, 'ci', side_effect=timeout):
             self.contexto.tick(inicio + PLAZO_CI)
-            self.assertEqual(self.estado().trenes[-1].fase, replace(cert, ci_pendiente_desde=None))
+            suspendido = replace(cert, ci_ilegible_desde=inicio + PLAZO_CI)
+            self.assertEqual(self.estado().trenes[-1].fase, suspendido)
             if not recupera:
                 self.contexto.tick(inicio + 2 * PLAZO_CI + 1)
-                self.assertEqual(self.estado().trenes[-1].fase, replace(cert, ci_pendiente_desde=None))
+                self.assertEqual(self.estado().trenes[-1].fase, suspendido)
                 despues = next(e for e in self.estado().entradas if e.entrega == entrada.entrega)
                 self.assertEqual((despues.ultimo_atasco, despues.relegaciones),
                                  (entrada.ultimo_atasco, entrada.relegaciones))
@@ -610,7 +647,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.addCleanup((self.raiz / 'seguir').touch)
         self.gancho()
         # Un atasco individual, un aterrizaje ajeno y otro intento del primer PR.
-        self.plan([{'codigo': 64, 'sin_linea': True}, {}, {'esperar': True, 'plazo': 8}])
+        self.plan([{}, {'esperar': True, 'plazo': 8}])
         aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
         guardados = {pr: ruta.read_text() for pr, ruta in aptos.items()}
 
@@ -628,29 +665,30 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
         pr, otro = sorted(aptos)[:2]
         habilitar(pr)
-        hasta_fase(EsperandoCI, 100)
-        self.contexto.tick(400)
-        anterior = self.solicitudes()[0].parent
-        self.esperar(anterior / 'codigo.json')
-        relegado = hasta_fase(Terminal, 405, Terminal('RELEGADO'))
+        primero = hasta_fase(EsperandoCI, 100)
+        ci = self.contexto.observador.ci
+        def pendiente(repo, commit, ref=None):
+            return ResultadoCI('pendiente') if commit == primero.fase.candidato.C else ci(repo, commit, ref)
+        with patch.object(self.contexto.observador, 'ci', side_effect=pendiente):
+            relegado = hasta_fase(Terminal, primero.fase.desde + PLAZO_CI, Terminal('RELEGADO'))
 
         habilitar(otro)
-        hasta_fase(EsperandoCI, 600)
-        self.contexto.tick(800)
-        intermedio, = (p.parent for p in self.solicitudes() if p.parent != anterior)
+        hasta_fase(EsperandoCI, 4000)
+        self.contexto.tick(4200)
+        intermedio, = (p.parent for p in self.solicitudes())
         self.esperar(intermedio / 'codigo.json')
-        aterrizado = hasta_fase(Terminal, 805, Terminal('ATERRIZADO'))
+        aterrizado = hasta_fase(Terminal, 4205, Terminal('ATERRIZADO'))
         self.assertNotEqual(aterrizado.recibos, relegado.recibos)
 
         habilitar(pr)
         if fila_esperada != 'ejecutando':
             self.prelanzar()
-        tren = hasta_fase(EsperandoCI, 1000)
+        tren = hasta_fase(EsperandoCI, 4400)
         self.assertEqual(tren.recibos, relegado.recibos)
         if fila_esperada == 'ejecutando':
-            self.contexto.tick(1200)
+            self.contexto.tick(4600)
         self.esperar(self.raiz / 'listo')
-        registro, = (p.parent for p in self.solicitudes() if p.parent not in (anterior, intermedio))
+        registro, = (p.parent for p in self.solicitudes() if p.parent != intermedio)
         self.coordinador_vivo(registro=registro)
         vence = tren.fase.desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
         if plazo_ci:

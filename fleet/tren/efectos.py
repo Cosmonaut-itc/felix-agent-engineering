@@ -10,7 +10,7 @@ from typing import Optional
 from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      Corriendo, Diagnosticando, Efecto, EnBase, EsperandoCI, Incierto,
                      BloqueoPrevia, EsperaPrevia,
-                     Observacion, Promoviendo, RamaOcupada, admision_entrada,
+                     Observacion, Promoviendo, RamaOcupada, ResultadoCI, admision_entrada,
                      clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
                      intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
@@ -248,7 +248,9 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     if requiere_previa:
                         # El próximo verde abre otro plazo para el gancho.
                         previo.resolver(estado, tren, None)
-                    return EsperaPrevia(cert.B, cert.C)
+                    ci = (candidato_ci[1] if candidato_ci and candidato_ci[0] == tren
+                          else ResultadoCI("ilegible"))
+                    return EsperaPrevia(cert.B, cert.C, ci)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)

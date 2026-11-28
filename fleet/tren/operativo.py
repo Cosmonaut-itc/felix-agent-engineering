@@ -11,8 +11,8 @@ import os
 import subprocess
 import time
 
-from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
+from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
+                     Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
@@ -71,7 +71,7 @@ def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, observa
     clases = getattr(adaptador, "clases_boat", ())
     if not clases:
         return
-    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)
+    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal) and certificado_de(t.fase) is None
                    and not plazo_progreso_vencido(estado, t, observacion)), None)
     acciones = []
     if anterior is not None and (estado.pausa or activo is None or activo.id != anterior.id):
@@ -192,7 +192,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                         vistos.add(registro)
                         yield registro, aviso
 
+    ci_antes_del_cas = None
+
     def drenar(estado, observacion, recuperacion=False):
+        nonlocal ci_antes_del_cas
         completados = set()
         fallo_operador = None
         for fila, efecto, espera in outbox_en_orden(ledger, repo, estado, completados):
@@ -204,8 +207,13 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 continue
             # Los fallos de suite pueden tener una salida durable del lanzador.
             # Incorporarla antes del paso permite recuperar instalaciones viejas.
+            # Con el reloj abierto, la lectura final decide este tick antes de
+            # que un verde preliminar pueda borrar el pendiente del CAS.
+            verificar_ci = (activo and isinstance(activo.fase, Promoviendo)
+                            and activo.fase.certificado.ci_pendiente_desde is not None
+                            and efecto.tipo == "promover" and lectura_ci(activo, observacion) == "verde")
             if recuperacion and fila["estado"] != "ejecutando" and not (
-                    fila["estado"] == "fallido" and efecto.tipo in EFECTOS_SUITE):
+                    fila["estado"] == "fallido" and (efecto.tipo in EFECTOS_SUITE or verificar_ci)):
                 continue
             if efecto.tipo not in EJECUTABLES:
                 continue
@@ -261,6 +269,15 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     if ejecucion.en_curso or (solo_recibos and not ejecucion.completo):
                         frontera("efecto-ejecutado", efecto)
                         continue
+                    espera = ejecucion.observacion.main
+                    if isinstance(espera, EsperaPrevia) and espera.ci is not None:
+                        ci_antes_del_cas = replace(observacion, tren_id=tren.id,
+                            ci_recibo=recibo_ci(tren), ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
+                        if not recuperacion and espera.ci.estado in ("pendiente", "ilegible"):
+                            actualizado, _, _ = avanzar_ci_promocion(estado, tren, ci_antes_del_cas)
+                            if actualizado != estado:
+                                ledger.guardar_paso(actualizado, (), ahora)
+                                estado = actualizado
                     ci_numerado = isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud > 0
                     resultado = {"observacion": resultado_observacion(
                         efecto, ejecucion.observacion, conserva_ci=not ci_numerado)}
@@ -423,7 +440,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     (llegada.lectura_incierta or lectura_ci(tren, observacion) == "ilegible")):
                 # Un resultado del outbox puede ser la única copia. Releer la
                 # tanda entera antes de confirmar cualquier ACK del diagnóstico.
-                estado, consumido = antes_de_leer, None
+                if tren.fase_desde != ahora:
+                    estado, consumido = antes_de_leer, None
                 if not llegada.lectura_incierta:
                     llegada = replace(observacion, suite_de_ci_vigente=(
                         observacion.suite_de_ci_vigente and llegada.resultado_suite is None))
@@ -439,6 +457,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     or siguiente.fase == tren.fase or siguiente.fase.pendiente is None):
                 break
             estado, tren = avance, siguiente
+            if len(siguiente.fase.evidencias) > len(activo.fase.evidencias):
+                tren = replace(siguiente, fase_desde=ahora)
+                estado = actualizar_tren(estado, tren)
         nuevo, efectos = paso(estado, llegada)
         nuevo = limpiar(nuevo)
         guardar_paso(nuevo, efectos, consumido)
@@ -449,6 +470,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     fallo_previo = observacion.suite_de_ci_vigente and any(
         f["clave"] == clave_suite and f["estado"] == "fallido" for f in ledger.outbox(repo))
     estado, fallo = drenar(estado, observacion, recuperacion=True)
+    if ci_antes_del_cas is not None:
+        observacion = ci_antes_del_cas
     filas = ledger.outbox(repo)
     if fallo_previo and any(f["clave"] == clave_suite and f["estado"] == "fallido" for f in filas):
         # Tras reintentar la fila fallida, un recibo aún ilegible deja correr el plazo.

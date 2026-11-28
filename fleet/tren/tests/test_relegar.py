@@ -11,6 +11,7 @@ from dominio import (Armado, Aterrizado, Candidato, Certificado, Completo, Conge
                      Decision, Diagnosticando, EnBase, EsperandoCI, Incompleto, Observacion, Pausa, PLAZO_CI, Promoviendo,
                      RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
 from feedback import EscritorGitHub
+from adaptadores.jale import leer_recibo
 
 
 class RelegarTests(Aislado):
@@ -54,9 +55,11 @@ class RelegarTests(Aislado):
         return self.tick(tren_id=tren.id, ci_candidato="verde", ci_recibo=recibo_ci(tren),
                          suite="suite.json", resultado_suite=resultado, costo_suite_sana_s=1000)
 
-    def atascar(self, detalle="corrida-interrumpida"):
+    def atascar(self):
         self.candidato()
-        return self.suite(RechazoLanzador("coordinador.log", detalle))
+        tren = self.lote()
+        return self.tick(ahora=tren.fase.desde + PLAZO_CI, tren_id=tren.id,
+                         ci_recibo=recibo_ci(tren), ci_candidato="pendiente")
 
     def aterrizar(self):
         candidato = self.candidato()
@@ -86,6 +89,53 @@ class RelegarTests(Aislado):
         self.tick()
         self.assertEqual(self.prs_lote(), (1,))
 
+    def test_interrupciones_del_host_con_aterrizaje_intermedio_solo_avisan(self):
+        self.preparar(2, solos=(1,))
+        for intento in range(2):
+            self.tick()
+            self.assertEqual(self.prs_lote(), (1,))
+            c = self.candidato()
+            recibo = leer_recibo("corrida.log", 125, c.C, "contract", (),
+                                 host="desktop", lineas=["PUEUE_INTERRUPTED=1"])
+            efectos = self.suite(recibo)
+            self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+            self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
+            self.assertEqual(self.estado.entradas[0].relegaciones, 0)
+            self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+            if intento == 0:
+                self.tick()
+                self.aterrizar()
+
+    def test_plazo_de_promocion_solo_acumula_pendiente_legible(self):
+        for promover in (False, True):
+            for hueco in (0, 3 * PLAZO_CI):
+                with self.subTest(promover=promover, hueco=hueco):
+                    self.preparar(1)
+                    self.tick()
+                    self.candidato()
+                    self.suite(Completo("verde"))
+                    tren = self.lote()
+                    ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren))
+                    if promover:
+                        self.tick(ci_candidato="verde", **ci)
+                    inicio = self.ahora + 1
+                    self.tick(ci_candidato="pendiente", **ci)
+                    if hueco:
+                        mitad = inicio + PLAZO_CI // 2
+                        self.tick(ahora=mitad, ci_candidato="ilegible", **ci)
+                        self.tick(ahora=mitad + hueco, ci_candidato="pendiente", **ci)
+                    fin = inicio + PLAZO_CI + hueco
+                    self.tick(ahora=fin - 1, ci_candidato="pendiente", **ci)
+                    self.assertIsNone(self.estado.pausa)
+                    self.assertIsInstance(self.lote().fase, Promoviendo if promover else Certificado)
+                    self.tick(ahora=fin, ci_candidato="pendiente", **ci)
+                    motivo = "pre-aterrizaje:ci-sin-resultado"
+                    if promover:
+                        self.assertEqual(self.estado.pausa.detalle, motivo)
+                    else:
+                        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+                        self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, motivo)
+
     def test_cadena_usa_fifo_de_emergencia_y_recupera_fifo_al_aterrizar_otro(self):
         self.preparar(3, solos=(1, 2, 3), admitidos=2)
         for pr in (1, 2):
@@ -110,7 +160,7 @@ class RelegarTests(Aislado):
         self.preparar(1)
         for i in range(4):
             self.tick()
-            efectos = self.atascar("lanzador-rechazo")
+            efectos = self.atascar()
             with self.subTest(attempt=i):
                 self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
                 self.assertEqual(self.estado.entradas[0].relegada_en_base, self.base)
@@ -128,7 +178,7 @@ class RelegarTests(Aislado):
         self.aterrizar()
         self.tick()
         nuevo = self.lote().id
-        efectos = self.atascar("recibo-malformado")
+        efectos = self.atascar()
         self.assertEqual(self.lote().fase, Terminal("DEVUELTO"))
         self.assertEqual(self.estado.entradas[0].terminal, Terminal("DEVUELTO"))
         efecto, = efectos
@@ -138,9 +188,9 @@ class RelegarTests(Aislado):
         self.assertEqual(payload["pr"], 1)
         anterior, actual = payload["atascos"]
         self.assertEqual((anterior["lote"], anterior["B"], anterior["motivo"], anterior["archivos"]),
-                         (previo, BASE, "corrida-interrumpida", ["coordinador.log"]))
+                         (previo, BASE, "ci-sin-resultado", []))
         self.assertEqual((actual["lote"], actual["B"], actual["motivo"], actual["archivos"]),
-                         (nuevo, self.base, "recibo-malformado", ["coordinador.log"]))
+                         (nuevo, self.base, "ci-sin-resultado", []))
         self.assertTrue(anterior["C"] and actual["C"] and anterior["C"] != actual["C"])
 
     def test_grupo_reincidente_se_aisla_y_solo_devuelve_al_pr_que_vuelve_a_atorarse(self):
@@ -591,7 +641,7 @@ class RelegarTests(Aislado):
         for comentario, in escritor.comentarios.values():
             texto = comentario["body"]
             self.assertIn("No hace falta hacer nada", texto)
-            self.assertIn("corrida-interrumpida", texto)
+            self.assertIn("ci-sin-resultado", texto)
             self.assertIn(BASE, texto)
             self.assertIn('"referencia"', texto)
             self.assertNotIn("coordinador.log", texto)
