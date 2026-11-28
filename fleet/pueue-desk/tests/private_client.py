@@ -656,10 +656,24 @@ class Sandbox:
             if found is None and caller is not None and caller.poll() is not None:
                 found = next(iter(sorted(self.hook.glob(kind + '-*'))), None)
                 if found is None:
-                    raise retention(f'{kind}: H1 answered before the emitter', self.h1_result(caller))
+                    response = self.h1_result(caller)
+                    if self.unclaimed(response):
+                        raise NotReached(f'{kind}: the emitter died before its claim ' +
+                                         json.dumps(dict(response=response), sort_keys=True, default=str))
+                    raise retention(f'{kind}: H1 answered before the emitter', response)
             return found
         path = until(seen, kind + ' mark', seconds)
         return int(path.name.split('-')[1]), path.read_text()
+
+    def unclaimed(self, response):
+        """CC1's second passed before the emitter published its claim and the
+        emitter is gone: the contract retains `evidence_missing` with the
+        reservation held. Only the missing claim of that phase's dispatch proves it."""
+        if not isinstance(response, dict) or (response.get('status'), response.get('reason'),
+                                              response.get('reservation')) != ('unknown', 'evidence_missing', 'held'):
+            return False
+        record = self.phase_record(response.get('action_id'), response.get('phase'))
+        return bool(record and record.get('process')) and not (self.folder(record) / 'claim.json').exists()
 
     def open(self, name):
         (self.hook / name).touch()
@@ -983,7 +997,7 @@ def case_lost(sb):
     run, ident = sb.enqueue()
     sb.mode(hold_reply=True)
     proc = sb.phase(run, 'hold', action, asynchronous=True)
-    pid, born = sb.mark('sent')
+    pid, born = sb.mark('sent', caller=proc)
     response = sb.h1_result(proc)
     expect(isinstance(response, dict) and (response.get('status'), response.get('reservation')) == ('unknown', 'held'),
            'R1: H1 did not keep the lost response unknown', response=response)
@@ -1024,10 +1038,10 @@ def crash_start(sb, closed):
     sb.mode(hold_send=closed, hold_reply=True)
     proc = sb.phase(run, 'cancel-no-payload', action, asynchronous=True)
     if closed:
-        sb.mark('hello')
+        sb.mark('hello', caller=proc)
         sb.stop()  # Frame 3 waits in the kernel buffer; the daemon never reads it.
         sb.open('send-open')
-    pid, born = sb.mark('sent')
+    pid, born = sb.mark('sent', caller=proc)
     sb.kill_daemon()
     if not closed:
         sb.kill_emitter(pid, born)
@@ -1246,9 +1260,20 @@ def stop_story(sb, kill_runner, retained=False):
 
     def raised(trace):
         return [(entry['raised'], entry['message']) for entry in trace if 'raised' in entry]
+    def answer(trace):
+        """The stop's first answer, in the terms not_reached() reads."""
+        entry = next((e for e in trace if e.get('phase') == 'hold' or 'raised' in e), None)
+        if entry is not None and 'raised' in entry:
+            return dict(h1_error=entry['raised'], h1_message=entry['message'], phase=entry.get('phase'))
+        return entry
     first = None
     if retained:
-        sb.mark('sent', caller=stopper)
+        until(lambda: any(sb.hook.glob('sent-*')) or stopper.poll() is not None, 'sent mark', 30)
+        if not any(sb.hook.glob('sent-*')):
+            # The stop exited before its hold reached the emitter: its trace says why.
+            stopped, trace = ended()
+            raise retention('stop-retained: exit before the hold was sent', answer(trace),
+                            stopped=stopped, trace=trace)
         until(lambda: stopper.poll() is not None, 'retained stop exit', 60, assertion=True)
         stopped, trace = ended()
         hold = first_phase(trace, 'hold')
@@ -1274,7 +1299,7 @@ def stop_story(sb, kill_runner, retained=False):
         raise AssertionError('stop: no acceptance ' + json.dumps(sb.summary())) from None
     if not (run / 'pueue.cancel').exists():
         stopped, trace = ended()
-        raise retention('stop: exit before the acceptance', first_phase(trace, 'hold'), stopped=stopped, trace=trace)
+        raise retention('stop: exit before the acceptance', answer(trace), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
     sb.cli('start', '-g', 'suites')

@@ -1215,8 +1215,12 @@ directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Sólo
 cuentan como `not-reached` estas retenciones: `deferred` o `lock_busy`,
 `unknown` con `rpc_unresolved` y la reserva `held`, o un `ControlUnconfirmed`
 de H1 con uno de sus mensajes de retención. Una respuesta de H1 que llega antes
-de la marca del emisor se clasifica igual, y cualquier otra respuesta temprana
-es una aserción. El log guarda la respuesta completa de cada `not-reached`. Un
+de la marca del emisor se clasifica igual. Además, cuenta como `not-reached`
+la respuesta temprana `unknown` con `evidence_missing` y la reserva `held`,
+siempre que el despacho de esa fase no tenga claim: el emisor murió antes de
+publicarlo. Cualquier otra respuesta temprana es una aserción. Un stop que sale
+antes de su hold o de la aceptación se clasifica por la primera respuesta de su
+traza. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
 como muerte.
 
