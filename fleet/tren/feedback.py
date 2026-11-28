@@ -17,7 +17,8 @@ from observador import sha
 STATUS_SOLO = {"avisar-en-tren": ("pending", "En el tren; lote {}"),
                "avisar-aterrizaje": ("success", "Aterrizado; lote {}")}
 AVISOS_CONFLICTO = frozenset(("avisar-conflicto-en-cadena", "avisar-conflicto-main"))
-FEEDBACK = (frozenset(("devolver", "avisar-caducidad", "avisar-relegacion")) |
+FEEDBACK = (frozenset(("devolver", "avisar-caducidad", "avisar-relegacion",
+                       "avisar-head-cambiado")) |
             frozenset(STATUS_SOLO) | AVISOS_CONFLICTO)
 CONTEXTO = "pao-tren/resultado"
 
@@ -100,6 +101,20 @@ class EscritorGitHub:
                        "hasta que se emita un juicio." if aviso.get("requiere_juicio") else
                        "El tren relegó esta entrega y volverá a intentarla. No hace falta hacer nada.")
             texto = mensaje + "\n\n" + "\n".join("    " + linea for linea in detalle.splitlines())
+            url = self.comentario(estado.repo, entrega.pr, efecto.clave, texto)
+            frontera("comentario-publicado", efecto)
+            return {"comentario_url": url, "status_sha": None}
+        if efecto.tipo == "avisar-head-cambiado":
+            _, recibo, payload = efecto.datos
+            entrega = next(e.entrega for e in estado.entradas if e.entrega.recibo == recibo)
+            aviso = json.loads(payload)
+            detalle = json.dumps({k: aviso[k] for k in ("lote", "B", "C", "head") if aviso[k]},
+                                 sort_keys=True, indent=2)
+            texto = ("El head de esta entrega cambió mientras estaba en un lote del tren, así que "
+                     "el tren la sacó del lote sin contarlo como fallo del PR. Si el lote tenía "
+                     "otras entregas, siguió sin ella. Para volver a la fila hay que entregar "
+                     "el head nuevo.\n\n"
+                     + "\n".join("    " + linea for linea in detalle.splitlines()))
             url = self.comentario(estado.repo, entrega.pr, efecto.clave, texto)
             frontera("comentario-publicado", efecto)
             return {"comentario_url": url, "status_sha": None}

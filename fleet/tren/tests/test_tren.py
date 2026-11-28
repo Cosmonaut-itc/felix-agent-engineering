@@ -200,10 +200,14 @@ class DominioTests(Aislado):
         self.assertFalse(nuevo.trenes)
         self.assertFalse(efectos)
 
-    def test_caducidad_en_tren_pausa(self):
+    def test_caducidad_en_tren_sale_sin_pausa(self):
         nuevo, _ = paso(estado(3), observacion(3))
-        nuevo, _ = paso(nuevo, replace(observacion(3), prs=(vista(1, head="c" * 40), vista(2), vista(3))))
-        self.assertEqual(nuevo.pausa, Pausa("head-cambiado-en-tren"))
+        nuevo, efectos = paso(nuevo, replace(observacion(3), prs=(vista(1, head="c" * 40), vista(2), vista(3))))
+        self.assertIsNone(nuevo.pausa)
+        self.assertEqual(nuevo.trenes[0].fase, Terminal("DEVUELTO"))
+        self.assertEqual(nuevo.trenes[-1].recibos, (entrega(2).recibo, entrega(3).recibo))
+        self.assertEqual(nuevo.trenes[-1].fase, Congelado(BASE))
+        self.assertEqual([e.tipo for e in efectos][:2], ["avisar-head-cambiado", "armar-candidato"])
 
     def test_fases_hasta_corriendo_y_claves_estables(self):
         nuevo, _ = paso(estado(3), observacion(3))

@@ -593,30 +593,29 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual([a["decision"] for a in self.cli("estado", "--juicio")[1]["juicio"]["admitidas"]],
                          ["absolver", "abortar"])
 
-    def test_head_cambiado_se_expulsa_sin_usar_su_suite_para_sobrevivientes(self):
+    def test_head_cambiado_sale_sin_juicio_ni_usar_su_suite_para_sobrevivientes(self):
         self.hasta_fase(Armado)
         nuevo = self.commit({"comun": "base\n", "nuevo": "head\n"}, (self.miembros[0][1],))
         self.push(nuevo, "refs/pull/1/head")
         self.contexto.config["miembros"][0][1] = nuevo
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "head-cambiado-en-tren")
-        self.juicio("expulsar", 1)
-        self.contexto.tick(8000)
         self.aterrizar_ultimo()
         self.assertEqual(self.estado().entradas[0].terminal, Terminal("DEVUELTO"))
         self.assertNotEqual(self.comando(self.origen, "merge-base", nuevo, self.remoto()), nuevo)
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
+        self.assertEqual(self.decisiones(), [])
 
-    def test_expulsar_head_cambiado_despues_del_certificado_conserva_base(self):
+    def test_head_cambiado_despues_del_certificado_sale_sin_juicio_y_conserva_base(self):
         self.hasta_fase(Certificado)
         nuevo = self.commit({"comun": "base\n", "nuevo": "head\n"}, (self.miembros[0][1],))
         self.push(nuevo, "refs/pull/1/head")
         self.contexto.config["miembros"][0][1] = nuevo
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "head-cambiado-en-tren")
-        self.juicio("expulsar", 1)
         self.contexto.tick(8000)
+        self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.estado().trenes[-1].fase, Congelado(self.B))
+        self.assertEqual(self.remoto(), self.B)
         self.aterrizar_ultimo()
         self.assertEqual(len(self.lineas("trabajos.log")), 2)
+        self.assertEqual(self.decisiones(), [])
 
     def test_tabla_cierra_detalles_desconocidos_y_certificado_sin_base(self):
         self.hasta_fase(Certificado)

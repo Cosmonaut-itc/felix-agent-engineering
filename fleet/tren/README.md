@@ -509,7 +509,8 @@ resultado completado al confirmar el outbox.
 
 `Certificado` añade B con default vacío para leer eventos U1; uno antiguo sin
 base pausa `certificado-sin-base`. Antes de pasar a `Promoviendo` se revalida
-la admisión de cada miembro; un head cambiado caduca y pausa como en U1, y
+la admisión de cada miembro; un head cambiado sale del lote (ver «Head cambiado
+en vuelo»), y
 una evidencia que ya no admite retiene el certificado sin emitir promoción.
 Promover verifica árbol y ancestros antes
 de un único push a main con `--force-with-lease=refs/heads/main:<B40>`, sin
@@ -1056,7 +1057,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `rama-tren-ocupada` | vacío | `reanudar`: reintentar publicar el C guardado, sin forzar ni reemplazar la rama ajena; si sigue ocupada vuelve a pausar. `abortar`. |
 | `conflicto-en-cadena` | vacío; PR/archivos en la pausa | `expulsar`: sólo el PR en conflicto; sobrevivientes con suite completa. `abortar`. |
 | `candidato-no-corresponde` | vacío | `reanudar`: reintentar el armado sobre la B guardada, con clave nueva; no certificar el candidato rechazado. `abortar`. |
-| `head-cambiado-en-tren` | vacío | `expulsar`: un miembro del tren; los sobrevivientes pasan de nuevo por admisión y suite completa. `abortar`. |
+| `head-cambiado-en-tren` | vacío | Desde U9 sólo pausa en `Promoviendo`, con otro miembro rechazado por otro motivo, o en un snapshot que ya traía la pausa. En las demás fases el reductor expulsa solo (ver «Head cambiado en vuelo»). `expulsar`: un miembro del tren; los sobrevivientes pasan de nuevo por admisión y suite completa. `abortar`. |
 | `promocion-rechazada` | vacío | `reanudar`: un intento CAS adicional, con el certificado guardado y nueva readmisión/reconciliación; no vuelve a correr una suite ya verde. Otro rechazo vuelve a pausar. `abortar`. |
 | `necesita-juicio` | `incompleto-invalido`, `resultado-desconocido`, `verde-incoherente` | `absolver`: suite nueva sobre C. `expulsar`: devolver un miembro. `abortar`. |
 | `necesita-juicio` | `subconjunto-no-corresponde`, `conflicto-en-subconjunto`, `repeticion-no-corresponde`, `origen-distinto` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
@@ -1136,6 +1137,35 @@ actual. Se incluyen en `tests/remoto.sh`; no se ejecutan en la máquina
 que sólo edita código. No se activó ningún repo. Siguen pendientes D2/D8
 y el contrato del lanzador real. La salida de CI rojo sobre C queda cubierta
 por U16.
+
+### Head cambiado en vuelo (U9)
+
+Si el dueño empuja un head nuevo mientras su entrega está en un lote en
+`Congelado`, `Armado`, `EsperandoCI`, `Corriendo`, `Diagnosticando` o
+`Certificado`, el reductor aplica solo el `expulsar` de `head-cambiado-en-tren`
+(`expulsar_head_cambiado` en `dominio.py`, sobre `separar_devueltos`). No hay
+pausa global ni juicio. El eslabón viejo queda `DEVUELTO` y los sobrevivientes
+forman otro lote en `Congelado` sobre la misma B, al frente de la fila. El C
+anterior contenía el head viejo: nunca se promueve. Un lote de un solo
+miembro termina sin sobrevivientes. Un head nuevo que sólo rebasea sobre
+`main` se trata igual. Los resultados ya completados se incorporan antes de la
+salida, como antes del juicio.
+
+La salida no es un fallo del PR. No emite `devolver` ni `avisar-caducidad`, no
+publica `failure`, no toca `ultimo_atasco` ni `relegaciones` y no cuenta para
+`LIMITE_RELEGACIONES_SIN_ATRIBUCION`. En su lugar, al ver el head nuevo, emite
+`avisar-head-cambiado` `(lote, recibo, payload)`: un comentario sin status,
+como `avisar-relegacion`. Dice que el lote siguió sin la entrega y que para
+volver hay que entregar el head nuevo. El payload lleva lote, B, C, PR y head
+viejo, y queda en el ledger con el efecto. La entrega nueva del mismo PR pasa
+por la admisión de siempre: su APTO y, si es sensible o de alto riesgo, la
+autorización de *su* head. Sin entrega nueva, el PR queda fuera de la fila.
+
+En `Promoviendo` el push puede estar en curso o haber cerrado el PR, así que
+se conservan `avisar-caducidad`, la pausa `head-cambiado-en-tren` y su juicio.
+La pausa también se conserva si otro miembro del lote está rechazado por otro
+motivo (PR cerrado o base distinta). Un snapshot instalado que ya trae la pausa
+sigue esperando su juicio, con las mismas decisiones.
 
 
 ## CI sobre el candidato y salida del carril (U16)

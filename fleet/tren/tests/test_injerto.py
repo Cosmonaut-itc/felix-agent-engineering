@@ -21,14 +21,16 @@ class InjertoTests(fixtures.AterrizajeTests):
         cert = Certificado(candidato.C, candidato.arbol, "suite", "ci", candidato.B)
         return replace(estado, trenes=(replace(estado.trenes[0], fase=cert),)), obs
 
-    def test_certificado_head_cambiado_caduca_sin_promover(self):
+    def test_certificado_head_cambiado_sale_sin_promover(self):
         estado, obs = self.certificado()
         vistas = (replace(obs.prs[0], head="f" * 40),) + obs.prs[1:]
         final, efectos = paso(estado, replace(obs, prs=vistas))
-        self.assertEqual(final.pausa, Pausa("head-cambiado-en-tren"))
+        self.assertIsNone(final.pausa)
         self.assertEqual(final.entradas[0].admision, Rechazado(Motivo.HEAD))
-        self.assertEqual([e.tipo for e in efectos], ["avisar-caducidad"])
-        self.assertIsInstance(final.trenes[0].fase, Certificado)
+        self.assertEqual(efectos[0].tipo, "avisar-head-cambiado")
+        self.assertNotIn("promover", [e.tipo for e in efectos])
+        self.assertEqual(final.trenes[0].fase, Terminal("DEVUELTO"))
+        self.assertFalse(any(isinstance(t.fase, (Certificado, Promoviendo)) for t in final.trenes))
         self.assertEqual(self.remoto(), self.B)
 
     def test_certificado_evidencia_no_vigente_retiene_sin_promover(self):

@@ -1100,6 +1100,32 @@ def separar_devueltos(estado, tren, base, culpables, efectos):
     return liberar_particiones(estado, devueltos), tuple(efectos)
 
 
+def aviso_head_cambiado(tren, entrada):
+    """Aviso sin status: no es un fallo del PR. El efecto deja la salida en el ledger."""
+    evidencia = getattr(tren.fase, "candidato", tren.fase)
+    entrega = entrada.entrega
+    payload = json.dumps({"lote": tren.id, "B": getattr(evidencia, "B", ""),
+                          "C": getattr(evidencia, "C", ""), "pr": entrega.pr,
+                          "head": entrega.head, "motivo": "head-cambiado-en-vuelo"}, sort_keys=True)
+    tipo = "avisar-head-cambiado"
+    return Efecto(clave(tipo, tren.id, entrega.recibo), tipo, (tren.id, entrega.recibo, payload))
+
+
+def expulsar_head_cambiado(estado, tren, efectos):
+    """El `expulsar` de head-cambiado-en-tren sin pausa ni juicio.
+
+    En Promoviendo el push pudo empezar o cerrar el PR: ahí sigue la pausa.
+    """
+    rechazados = [e for e in estado.entradas if e.entrega.recibo in tren.recibos
+                  and isinstance(e.admision, Rechazado)]
+    base = getattr(getattr(tren.fase, "candidato", tren.fase), "B", "")
+    if (isinstance(tren.fase, Promoviendo) or not base or
+            any(e.admision != Rechazado(Motivo.HEAD) for e in rechazados)):
+        return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
+    return separar_devueltos(replace(estado, pausa=None), tren, base,
+                             {e.entrega.pr for e in rechazados}, efectos)
+
+
 def programar_armado(estado, tren, efectos):
     efectos.append(Efecto(clave("armar", tren.id), "armar-candidato", (tren.id,)))
     efectos.extend(efectos_status(tren, "avisar-en-tren"))
@@ -1498,6 +1524,7 @@ def reducir(estado, observacion):
     promociones_pausadas = {t.id for t in activos
                            if estado.pausa and isinstance(t.fase, Promoviendo)
                            and not t.fase.reintento_pendiente}
+    en_vuelo = {t.id: t for t in activos if not isinstance(t.fase, Promoviendo)}
     esperando_ci = {t.id for t in activos if isinstance(t.fase, EsperandoCI)}
     certificados = {t.id for t in activos if isinstance(t.fase, Certificado)}
     antes_de_ci = {t.id for t in activos if isinstance(t.fase, (Congelado, Armado))}
@@ -1522,7 +1549,9 @@ def reducir(estado, observacion):
         if decision == Rechazado(Motivo.HEAD):
             entrada = replace(entrada, admision=Rechazado(Motivo.HEAD), rearme_ci=None,
                               ci_ref_nueva=False)
-            efectos.append(Efecto(clave("caduca", entrega.recibo),
+            efectos.append(aviso_head_cambiado(en_vuelo[entrada.tren], entrada)
+                           if entrada.tren in en_vuelo else
+                           Efecto(clave("caduca", entrega.recibo),
                                   "avisar-caducidad", (entrega.recibo,)))
         else:
             if isinstance(decision, Rechazado) and entrada.tren is not None:
@@ -1575,7 +1604,7 @@ def reducir(estado, observacion):
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         if plazo_progreso_vencido(estado, tren, observacion):
             if any(isinstance(e.admision, Rechazado) for e in miembros):
-                return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
+                return expulsar_head_cambiado(estado, tren, efectos)
             if observacion.lectura_incierta or lectura_ci(tren, observacion) == "ilegible":
                 nuevo, avisos = esperar_lectura(estado, tren, observacion)
                 return conservar_fifo_relegado(anterior, nuevo), tuple(efectos) + avisos
@@ -1619,7 +1648,7 @@ def reducir(estado, observacion):
             nuevo, suite_efectos = avanzar_suite(estado, tren, observacion,
                 all(isinstance(e.admision, Admitido) for e in miembros))
             if any(isinstance(e.admision, Rechazado) for e in miembros):
-                nuevo = replace(nuevo, pausa=Pausa("head-cambiado-en-tren"))
+                return expulsar_head_cambiado(nuevo, tren, efectos + list(suite_efectos))
             return nuevo, tuple(efectos) + suite_efectos
         if (isinstance(fase, EsperandoCI) and
                 not any(isinstance(e.admision, Rechazado) for e in miembros)):
@@ -1641,11 +1670,11 @@ def reducir(estado, observacion):
             nuevo, suite_efectos = avanzar_suite(estado, replace(tren, fase=fase), observacion,
                 admitidos)
             if rechazados:
-                nuevo = replace(nuevo, pausa=Pausa("head-cambiado-en-tren"))
+                return expulsar_head_cambiado(nuevo, tren, efectos + list(suite_efectos))
             return nuevo, tuple(efectos) + suite_efectos
         # Los resultados completados quedan incorporados antes de esta puerta.
         if any(isinstance(e.admision, Rechazado) for e in miembros):
-            return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
+            return expulsar_head_cambiado(estado, tren, efectos)
         cert = certificado_de(fase)
         if cert is not None and cert.B:
             estado, ci_efectos, verde = avanzar_ci_promocion(estado, tren, observacion)
