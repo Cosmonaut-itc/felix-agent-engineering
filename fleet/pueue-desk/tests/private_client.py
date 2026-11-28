@@ -1143,9 +1143,13 @@ def stop_story(sb, kill_runner):
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
     expect(runner_code in (None, 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
-    # Without observers the stop may give up before the worker ends (75): it keeps the copy.
-    expect(code == 0 or kill_runner and code == 75, 'stop exit', code=code)
     expect(not ran and result in ({'Failed': 130}, None), 'stop ran the payload', result=result, ran=ran)
+    # 75 keeps the copy: without observers the stop gives up before the worker
+    # ends; with one, only a cancel RPC that CC1 could not resolve explains it.
+    unconfirmed = code == 75 and 'cancelación no confirmada' in (sb.command_log('stop') or '')
+    if unconfirmed and not kill_runner:
+        raise NotReached('stop kept the copy: a cancel RPC stayed unresolved')
+    expect(code == 0 or kill_runner and unconfirmed, 'stop exit', code=code, log=sb.command_log('stop'))
     return dict(stop=code, runner=runner_code, result=result, closer=closer)
 
 

@@ -1157,8 +1157,9 @@ workers y cualquier proceso cuya línea de órdenes nombre el directorio del
 caso; un superviviente hace fallar la corrida.
 
 Bajo carga, el segundo de CC1 puede vencer antes del sello en una fase de
-preparación, o el candado puede estar ocupado. Esa historia no llegó al
-instante que prueba: la batería la informa como `not-reached` y la repite en un
-directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Un
-caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
-como muerte.
+preparación, o el candado puede estar ocupado. En el camino feliz, una RPC de
+cancelación sin resolver hace que el stop salga con 75 y conserve la copia.
+Esa historia no llegó al instante que prueba: la batería la informa como
+`not-reached` y la repite en un directorio nuevo, hasta tres veces por caso y
+quince reemplazos en E10. Un caso que nunca llega cuenta como fallo, y un
+mutante que nunca llega no cuenta como muerte.
