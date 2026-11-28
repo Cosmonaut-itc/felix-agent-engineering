@@ -1370,6 +1370,8 @@ def reducir(estado, observacion):
         if tren.id == cert_vencido or base_vieja(fase, observacion):
             return rearmar(estado, tren, temprano=True), tuple(efectos)
         if plazo_progreso_vencido(estado, tren, observacion):
+            if any(isinstance(e.admision, Rechazado) for e in miembros):
+                return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
             # Conserva las mismas comprobaciones de identidad, intento y veredicto
             # que una suite a tiempo. Sólo una certificación culmina este trabajo.
             para_certificar = tren

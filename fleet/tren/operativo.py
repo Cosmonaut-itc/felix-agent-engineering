@@ -12,7 +12,7 @@ import subprocess
 import time
 
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, base_vieja, clave,
+                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
@@ -274,7 +274,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             frontera("resultado-guardado", efecto)
         return estado, fallo_operador
 
-    def recoger_al_vencer(tren, obs):
+    def recoger_al_vencer(estado, tren, obs):
         # La identidad del trabajo vigente sale del snapshot. La fila puede
         # faltar si se prelanzó al publicar CI, o seguir pendiente tras una caída.
         fase = tren.fase
@@ -284,15 +284,19 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             efecto = efecto_reanudar_suite(tren, fase)
         elif isinstance(fase, Diagnosticando) and fase.pendiente and fase.esperar_hasta is None:
             efecto = efecto_diagnostico(tren, fase)
-            if efecto.tipo != "repetir":
-                return obs, None
         else:
             return obs, None
 
         fila = next((f for f in ledger.outbox(repo) if f["clave"] == efecto.clave), None)
+        if (isinstance(fase, EsperandoCI) and (fila is None or fila["estado"] == "pendiente")
+                and consulta is not None and not consulta(tren.id)):
+            # Sin un coordinador previo tampoco hay salida especulativa en disco.
+            return obs, None
         if fila and fila["estado"] == "resultado":
             recibida = json.loads(fila["resultado"])["observacion"]
         else:
+            if efecto.tipo == "armar-subconjunto":
+                return obs, None
             try:
                 lectura = ejecutar(efecto, estado, obs, git, adaptador, solo_recibos=True)
             except (EfectoFallido, FalloSnapshot, FalloGit, OSError, ValueError,
@@ -301,13 +305,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if not lectura.completo:
                 return obs, None
             # Una prelanzada nunca acreditó el CI. Conserva la lectura fresca.
-            recibida = resultado_observacion(efecto, lectura.observacion, conserva_ci=False)
+            ci_acreditado = (isinstance(fase, EsperandoCI) and not fase.solicitud
+                             and obs.suite_de_ci_vigente)
+            recibida = resultado_observacion(efecto, lectura.observacion, conserva_ci=ci_acreditado)
             if fila:
                 ledger.registrar_efecto(repo, efecto, ahora, {"observacion": recibida}, True)
         if isinstance(fase, EsperandoCI) and fase.solicitud:
             recibida.pop("ci_candidato", None)
             recibida.pop("ci_recibo", None)
-        return replace(obs, **{k: desde_datos(v) for k, v in recibida.items()}), efecto.clave if fila else None
+        observada = replace(obs, **{k: desde_datos(v) for k, v in recibida.items()})
+        return observada, efecto.clave if fila else None
 
     def reintentar_prelanzamiento(nuevo):
         aplazado = getattr(adaptador, "prelanzamiento_aplazado", None)
@@ -381,8 +388,22 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         frontera("paso-guardado", None)
         return terminar(nuevo, efectos)
     if activo and not estado.pausa and plazo_progreso_vencido(estado, activo, observacion):
-        observacion, consumido = recoger_al_vencer(activo, observacion)
-        nuevo, efectos = paso(estado, observacion)
+        tren = activo
+        consumido = None
+        while True:
+            llegada, fila = recoger_al_vencer(estado, tren, observacion)
+            # Sólo la solicitud vigente puede tener fila. Las siguientes de
+            # una tanda paralela se adelantaron sin crear efectos en el outbox.
+            consumido = fila or consumido
+            if not isinstance(tren.fase, Diagnosticando) or not (llegada.repeticion or llegada.candidato):
+                break
+            avance, _ = avanzar_suite(estado, tren, llegada, despachar=False)
+            siguiente = next(t for t in avance.trenes if t.id == tren.id)
+            if (avance.pausa or not isinstance(siguiente.fase, Diagnosticando)
+                    or siguiente.fase == tren.fase or siguiente.fase.pendiente is None):
+                break
+            estado, tren = avance, siguiente
+        nuevo, efectos = paso(estado, llegada)
         nuevo = limpiar(nuevo)
         guardar_paso(nuevo, efectos, consumido)
         frontera("paso-guardado", None)

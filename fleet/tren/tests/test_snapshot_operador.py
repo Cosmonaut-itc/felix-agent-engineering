@@ -801,6 +801,23 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     def test_suite_libre_repeticion_en_paralelo(self):
         self.verificar_repeticion_lenta(2)
 
+    def test_repeticiones_de_c_y_base_durables_al_vencer_certifican(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.lanzar_repeticion_lenta(2)
+        tren = self.estado().trenes[0]
+        registros = [p.parent for p in self.solicitudes() if p.parent.parent.name in ('1', '2')]
+        self.assertEqual(len(registros), 4)
+        for n in ('1', '2'):
+            (self.raiz / ('seguir-' + n)).touch()
+        for registro in registros:
+            self.esperar(registro / 'codigo.json')
+        invocaciones = self.lineas('invocaciones.jsonl')
+        self.contexto.tick(tren.fase_desde + PLAZO_CI + 201)
+        certificado = self.estado().trenes[0].fase
+        self.assertIsInstance(certificado, Certificado)
+        self.assertEqual(certificado.C, tren.fase.candidato.C)
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+
     def repeticion_serie_con_segundo_vivo(self):
         primero, segundo = self.lanzar_repeticion_lenta(1)
         (self.raiz / 'seguir-1').touch()
