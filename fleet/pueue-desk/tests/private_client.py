@@ -8,12 +8,17 @@ archive` trees of exact commits:
 
 Every case boots its own pueued with its own --config, socket, secret and
 state under ./o/<case>. The user's queue, daemon and launchd are never read
-or touched. Every Pueue CLI of the run resolves the private configuration:
-the battery passes --config and the composed code runs with HOME set to the
-case's private home. Each case kills its daemon and workers, also on failure.
+or touched. Every Pueue CLI of the run carries the case's --config: the
+battery passes it, and the composed code reaches the real binary only through
+the case's `pueue` wrapper, which adds it and logs the call. Each case kills
+its daemon and workers, also on failure or on SIGTERM (exit 143).
 
-A mutant counts as killed only by an AssertionError of its case. A timeout
-or an infrastructure error leaves the mutant inconclusive and fails the run.
+A mutant counts as killed only by an AssertionError of its case; an R3
+contradiction is one. A wait that the story bounds as evidence (`until(...,
+assertion=True)`, `settle`, the runner's exit) fails as an AssertionError
+that carries the journal. A story that never reached its instant (NotReached)
+runs again in a fresh sandbox, three attempts in all. Any other timeout or
+exception is infrastructure: the mutant stays alive and the run fails.
 """
 import argparse
 import ctypes
@@ -24,6 +29,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -48,12 +54,35 @@ CLIENT_RPC_SECONDS = '10'
 LIBRARY = ('control.py', 'mini.py', 'client_actions.py', 'client_contract.py', 'client_rpc.py',
            'client_remote_run.py', 'editor_prioridad.py')
 FILTERED = ("CLIENT_EXCLUSION = 'coordinated'\n", "CLIENT_EXCLUSION = 'filtered'\n")
+# Every way the private PAO copy names a Pueue CLI, with its count. Each one is
+# redirected to the case's wrapper; a copy that still names a CLI fails setup.
+REAL_CLI = re.compile(r"""(['"])(?:/opt/homebrew/bin/pueue|[^'"]*\.local/bin/pueue)\1""")
+REDIRECT = {'control.py': (4, ('        self.binary = str(binary or Path.home() / ".local/bin/pueue")\n',
+                                "    pueue = pueue or home / '.local/bin/pueue'\n")),
+            'mini.py': (1, ())}
+WRAPPER = '''#!/bin/sh
+printf '%%s\\t%%s\\t%%s\\n' "$PPID" "$PWD" "$*" >> %s
+exec %s --config %s "$@"
+'''
+# H1 messages for the two answers the contract gives under load: CC1 could not
+# be reached, or an RPC of the client may still be in flight (Hasito pueue.py
+# client_exchange and client_reason). The busy lock is the H1 face of
+# deferred/lock_busy. Any other ControlUnconfirmed is evidence.
+UNCONFIRMED = ('Controlador coordinado no disponible; se conserva la corrida',
+               'Respuesta no confirmada del controlador coordinado',
+               'Controlador coordinado: una RPC del cliente puede seguir en curso',
+               'Controlador coordinado: controlador ocupado')
 STAMP = '2000-01-01T00:00:00.000000Z'
 
-# name: (case, file, production line, mutated line). Each line is unique.
+# name: (case, file, production text, mutated text, ...). Each production text
+# is unique in its file; a mutant may change more than one place of one file.
 MUTANTS = {
     'm1': ('lost', 'client_contract.py', '        return False, None, "rpc_unresolved"\n',
            '        return True, False, "rpc_unresolved"\n'),
+    # R1 with D alive: a dead emitter without seal settles and clears `uncertain`.
+    'm1b': ('lost', 'client_contract.py', '        return False, None, "rpc_unresolved"\n',
+            '        if not emitter_alive:\n            return True, None, "evidence_missing"\n'
+            '        return False, None, "rpc_unresolved"\n'),
     'm2a': ('crash-closed', 'client_contract.py',
             '        return True, None, "evidence_missing" if life_alive else "startup"\n',
             '        return True, False, "startup"\n'),
@@ -62,10 +91,22 @@ MUTANTS = {
     'm3': ('restart', 'client_actions.py',
            "            if (self.daemon_stamp(item['state'], None) != item['daemon_stamp']\n",
            "            if False and (self.daemon_stamp(item['state'], None) != item['daemon_stamp']\n"),
-    'm4': ('late-start', 'client_contract.py', '    if rpc_attributed(record, plan, seal, pre, post, exclusion):\n',
-           '    if False:\n'),
-    'm5': ('reuse', 'client_actions.py', "        if stock and record['response']['status'] == 'unknown':\n",
-           "        if stock and record['response']['status'] == 'unknown' and r['op'] not in ('retire-held', 'retire-interrupted'):\n"),
+    # R3: only the start, without seal, settles as not applied (deferred) and
+    # stops being retained; hold and acceptance still pass.
+    'm4': ('late-start', 'client_contract.py', '        return False, None, "rpc_unresolved"\n',
+           '        return (True, False, "rpc_unresolved") if record["request"]["op"] == "cancel-no-payload" '
+           'else (False, None, "rpc_unresolved")\n'),
+    # R6: a dead emitter without seal reads Q anyway, and the reused id, which
+    # the adapter projects as Absent of X for Q, credits the remove.
+    'm5': ('reuse', 'client_actions.py',
+           "            if (posterior is not None and seal is not None and seal['outcome'] == 'replied'\n",
+           "            if (posterior is not None and seal is None and claim is not None and not emitter_alive\n"
+           "                    and r['op'] in ('retire-held', 'retire-interrupted') or\n"
+           "                    posterior is not None and seal is not None and seal['outcome'] == 'replied'\n",
+           "                    post = posterior(seal['receipt'])\n", "                    post = posterior(seal and seal['receipt'])\n",
+           "        after = None\n",
+           "        after = None\n        if (seal is None and post is not None and r['op'] in ('retire-held', 'retire-interrupted')\n"
+           "                and post['identity']['state'] == 'Absent'):\n            verdict = (True, True, None)\n"),
     'm6': ('greeting', 'client_contract.py', '                frame[8:] == PUEUE_PROTOCOL.encode("ascii"), "rpc_greeting")\n',
            '                True, "rpc_greeting")\n'),
     'm7': ('coordinated', 'client_actions.py',
@@ -77,6 +118,9 @@ MUTANTS = {
             '                finish = None\n'),
     'm8c': ('relay', 'client_remote_run.py', '    def require_original_leg(self, task_id):\n',
             '    def require_original_leg(self, task_id):\n        return\n'),
+    # The retained stop still closes only through the verified acceptance.
+    'm8d': ('stop-retained', 'client_remote_run.py',
+            "            match(accepted == request['acceptance'] == reservation['acceptance'])\n", '            match(False)\n'),
 }
 
 SHIM = r'''# CC3-X observer: the installed emitter, unchanged, plus three file marks.
@@ -131,32 +175,41 @@ try:
     exec(compile(sys.argv[1], "<cc3-x>", "exec"), namespace)
     print("H1-RESULT " + json.dumps(dict(ok=True, value=namespace.get("result")), default=repr))
 except Exception as error:
-    print("H1-RESULT " + json.dumps(dict(ok=False, error=type(error).__name__)))
+    print("H1-RESULT " + json.dumps(dict(ok=False, error=type(error).__name__, message=str(error))))
 '''
 # `pueue.py stop` with every cancel() answer recorded. The exit codes are the
 # ones H1's __main__ gives to the same exceptions.
 TRACED_STOP = r'''
 import time
 module = stop.__globals__
-inner, trace, raised = module['cancel'], [], None
+inner, phase, trace, raised = module['cancel'], module['coordinated_mutation'], [], None
 def traced(*args, **kwargs):
     try:
         value = inner(*args, **kwargs)
     except BaseException as error:
-        trace.append(dict(at=time.time(), raised=type(error).__name__))
+        trace.append(dict(at=time.time(), raised=type(error).__name__, message=str(error)))
         raise
     trace.append(dict(at=time.time(), status=value.get('status'), error=value.get('error'),
                       result=value.get('result')))
     return value
-module['cancel'] = traced
+def coordinated(op, *args, **kwargs):
+    try:
+        value = phase(op, *args, **kwargs)
+    except BaseException as error:
+        trace.append(dict(at=time.time(), phase=op, raised=type(error).__name__, message=str(error)))
+        raise
+    trace.append(dict(at=time.time(), phase=op, status=value.get('status'), reason=value.get('reason'),
+                      reservation=value.get('reservation')))
+    return value
+module['cancel'], module['coordinated_mutation'] = traced, coordinated
 try:
     code = stop()
-except PayloadUnconfirmed:
-    code, raised = 75, 'PayloadUnconfirmed'
-except DaemonUnavailable:
-    code, raised = 255, 'DaemonUnavailable'
+except PayloadUnconfirmed as error:
+    code, raised = 75, dict(error=type(error).__name__, message=str(error))
+except DaemonUnavailable as error:
+    code, raised = 255, dict(error=type(error).__name__, message=str(error))
 except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-    code, raised = 125, type(error).__name__
+    code, raised = 125, dict(error=type(error).__name__, message=str(error))
 finally:
     Path(%r).write_text(json.dumps(trace))
 result = dict(code=code, raised=raised)
@@ -176,15 +229,25 @@ class NotReached(RuntimeError):
 
 
 def not_reached(response):
-    """A setup phase that a loaded host retained: CC1's second passed without a
-    seal, the lock was busy, or H1 could not confirm its own control. Any other
-    answer is evidence and stays an assertion."""
+    """Only the answers the contract gives a phase that a loaded host retained:
+    CC1's second passed without a seal and the reservation is held, the lock
+    was busy, or H1 could not reach CC1 or keeps an RPC that may be in flight.
+    Identity, attempt, Locked or acceptance answers are evidence: assertions."""
     if not isinstance(response, dict):
         return False
-    if response.get('h1_error') == 'ControlUnconfirmed':
-        return True
-    return ((response.get('status'), response.get('reason')) in
-            (('unknown', 'rpc_unresolved'), ('deferred', 'lock_busy')))
+    if 'h1_error' in response:
+        return response['h1_error'] == 'ControlUnconfirmed' and response.get('h1_message') in UNCONFIRMED
+    pair = (response.get('status'), response.get('reason'))
+    return pair == ('deferred', 'lock_busy') or (
+        pair == ('unknown', 'rpc_unresolved') and response.get('reservation') == 'held')
+
+
+def retention(story, response, **evidence):
+    """NotReached with the full answer, or AssertionError when the answer is evidence."""
+    text = json.dumps(dict(response=response, **evidence), sort_keys=True, default=str)
+    if not_reached(response):
+        return NotReached(f'{story}: retained by load {text}')
+    return AssertionError(f'{story}: {text}')
 
 
 def expect(condition, explanation, error=AssertionError, **evidence):
@@ -322,8 +385,15 @@ class Sandbox:
                         shared_secret_path=str(self.secret), alias_file=str(self.state_dir / 'aliases.yml'),
                         use_unix_socket=True)), indent=1) + '\n')
         (self.state_dir / 'aliases.yml').write_text('{}\n')
+        # The only Pueue CLI that H1 (PATH) and the PAO copy (redirected) reach.
+        self.wrapper, self.calls = self.root / 'b/pueue', self.hook / 'pueue-calls.log'
+        self.wrapper.parent.mkdir(mode=0o700)
+        self.wrapper.write_text(WRAPPER % (shlex.quote(str(self.calls)), PUEUE, shlex.quote(str(self.config))))
+        self.wrapper.chmod(0o700)
+        if REAL_CLI.search((hasito / 'pueue.py').read_text()):
+            raise RuntimeError('H1 names a Pueue CLI by path; the PATH wrapper would not see it')
         self.install(filtered, mutant)
-        self.env = dict(HOME=str(self.home), PATH=PATH, LANG='C', TMPDIR=str(self.tmp),
+        self.env = dict(HOME=str(self.home), PATH=f'{self.wrapper.parent}:{PATH}', LANG='C', TMPDIR=str(self.tmp),
                         REMOTE_RUN_TEST_CLIENT_RPC_SECONDS=CLIENT_RPC_SECONDS, **(extra_env or {}))
         self.procs, self.daemon, self.log = [], None, None
 
@@ -334,7 +404,18 @@ class Sandbox:
             if name == 'control.py' and filtered:
                 text = replace_once(text, *FILTERED)
             if mutant is not None and MUTANTS[mutant][1] == name:
-                text = replace_once(text, *MUTANTS[mutant][2:])
+                changes = MUTANTS[mutant][2:]
+                for old, new in zip(changes[::2], changes[1::2]):
+                    text = replace_once(text, old, new)
+            if name in REDIRECT:
+                count, anchors = REDIRECT[name]
+                for anchor in anchors:
+                    text = replace_once(text, anchor, anchor.split('=')[0] + '= ' + repr(str(self.wrapper)) + '\n')
+                text, found = REAL_CLI.subn(repr(str(self.wrapper)), text)
+                if found != count:
+                    raise RuntimeError(f'{name}: {found} Pueue CLI paths, expected {count}')
+            if REAL_CLI.search(text):
+                raise RuntimeError(f'{name}: a Pueue CLI escapes the wrapper')
             if name == 'client_rpc.py':
                 (self.library / 'client_rpc.real').write_text(text)
                 text = SHIM.replace('@HOOK@', repr(str(self.hook)))
@@ -348,6 +429,18 @@ class Sandbox:
         if check and result.returncode:
             raise RuntimeError(f'pueue {args[0]} rc={result.returncode}')
         return result.stdout
+
+    def cli_calls(self):
+        """The wrapper's log: H1 (cwd in a run) and PAO both reached Pueue through
+        it, and no caller brought a configuration of its own."""
+        calls = [line.split('\t', 2) for line in self.calls.read_text().splitlines()] if self.calls.exists() else []
+        if any(len(call) != 3 or '--config' in call[2].split() for call in calls):
+            raise RuntimeError('a Pueue call reached the wrapper with its own configuration')
+        h1 = sum(call[1].startswith(str(self.runs) + '/') for call in calls)
+        counts = dict(h1=h1, pao=len(calls) - h1)
+        if not (counts['h1'] and counts['pao']):
+            raise RuntimeError('a composed Pueue CLI did not go through the wrapper: ' + json.dumps(counts))
+        return counts
 
     def status(self):
         return json.loads(self.cli('status', '--json'))
@@ -376,9 +469,10 @@ class Sandbox:
         if self.pid_file.exists():
             self.pid_file.unlink()
         self.log = (self.root / 'daemon.log').open('ab')
+        # In the battery's process group: a killpg of the payload reaches it too.
         self.daemon = subprocess.Popen([PUEUED, '--config', str(self.config), '-vv'], cwd=str(self.home),
                                        env=dict(self.env, RUST_LOG='debug'), stdin=subprocess.DEVNULL,
-                                       stdout=self.log, stderr=self.log, start_new_session=True)
+                                       stdout=self.log, stderr=self.log)
 
         def ready():
             if self.daemon.poll() is not None:
@@ -507,7 +601,7 @@ class Sandbox:
         if not lines:
             raise RuntimeError(f'H1 helper rc={proc.returncode} without a result')
         value = json.loads(lines[-1][10:])
-        return value['value'] if value['ok'] else dict(h1_error=value['error'])
+        return value['value'] if value['ok'] else dict(h1_error=value['error'], h1_message=value['message'])
 
     def enqueue(self, carril='normal', payload_seconds=0, pause=True):
         if pause:
@@ -531,10 +625,8 @@ class Sandbox:
 
     def held(self, run, action, mode='own'):
         response = self.phase(run, 'hold', action, mode)
-        if not_reached(response):
-            raise NotReached('hold retained before the story: ' + json.dumps(response, sort_keys=True))
-        expect(isinstance(response, dict) and response.get('status') == 'held', 'hold was not held',
-               response=response)
+        if not (isinstance(response, dict) and response.get('status') == 'held'):
+            raise retention('hold before the story', response)
         return response
 
     def command(self, run, *args, **options):
@@ -557,11 +649,14 @@ class Sandbox:
         (self.hook / 'mode.json').write_text(json.dumps(fields))
 
     def mark(self, kind, seconds=30, caller=None):
-        """With `caller`, an H1 phase that answers before the mark means no delivery."""
+        """With `caller`, an H1 phase that answers before the mark was not
+        delivered: a load retention is NotReached, any other answer fails."""
         def seen():
             found = next(iter(sorted(self.hook.glob(kind + '-*'))), None)
             if found is None and caller is not None and caller.poll() is not None:
-                raise NotReached('%s: H1 answered before the emitter %s' % (kind, json.dumps(self.h1_result(caller))))
+                found = next(iter(sorted(self.hook.glob(kind + '-*'))), None)
+                if found is None:
+                    raise retention(f'{kind}: H1 answered before the emitter', self.h1_result(caller))
             return found
         path = until(seen, kind + ' mark', seconds)
         return int(path.name.split('-')[1]), path.read_text()
@@ -688,9 +783,11 @@ def drive_latency(root, samples):
         values = []
         for index in range(samples):
             group = 'suites' if status in ('Queued', 'Stashed') else 'default'
-            command = ['/bin/sleep', '120'] if status == 'Running' else ['/usr/bin/true']
+            # The case root in argv lets owned() and RESTOS see a sample that outlives its driver.
+            command = ([PYTHON, '-c', 'import time; time.sleep(120)', str(root)] if status == 'Running'
+                       else ['/usr/bin/true'])
             extra = ['--stashed'] if status == 'Stashed' else []
-            ident = int(cli('add', '-p', '-g', group, *extra, '--', *command).strip())
+            ident = int(cli('add', '-p', '-g', group, *extra, '--', shlex.join(command)).strip())
             until(lambda: current(ident) == status, f'{status} sample', 30)
             r = request(op, f'cc3x-lat-{op}-{index:03d}', identity(generation, ident, status), 'own', signal_name)
             record = dict(request=r, digest=client.digest(r), revision=0, process=None,
@@ -843,18 +940,27 @@ def late_start(sb, action='cc3x-late'):
         sb.resume()
         reply = rpc().reply_class(read_frame(second)[8:])
         at_reply = sb.state(ident)
-    ended = until(lambda: sb.state(ident) == 'Done' or (run / 'payload-ran').exists(), 'worker after late start', 60)
+    # The start reached the handler: a worker that never ends contradicts R3.
+    try:
+        until(lambda: sb.state(ident) == 'Done' or (run / 'payload-ran').exists(), 'worker after late start', 120)
+    except TimeoutError:
+        raise R3Contradiction('R3: the worker did not end after the late start ' + json.dumps(dict(
+            state=sb.state(ident), payload_ran=(run / 'payload-ran').exists(), summary=sb.summary()))) from None
     ran = (run / 'payload-ran').exists()
     result = sb.result(ident)
     with (sb.root / 'daemon.log').open('rb') as stream:
         stream.seek(offset)
         order = [m.group(1) + ':' + m.group(2) for m in ORDER.finditer(stream.read().decode('utf-8', 'replace'))]
+    # An order observation counts only with both daemon marks that credit it.
+    marks = [entry.split(':')[1] for entry in order if entry.split(':')[1] in ('Start', 'Pause')]
+    first = marks[0] if 'Start' in marks and 'Pause' in marks else None
+    ORDERS.append(first)
     group = sb.status()['groups']['suites']['status']
     emit('late-start', case=sb.name, pause_reply=reply, state_at_pause_reply=at_reply, result=result,
          payload_ran=ran, group=group, stopped_ms=round((resumed_at - stopped_at) / 1e6, 1),
          answered_stopped_ms=round((answered_at - stopped_at) / 1e6, 1),
-         order=order[:12], load=[round(x, 2) for x in os.getloadavg()])
-    observation = dict(payload_ran=ran, result=result, ended=bool(ended))
+         order=order[:12], order_credited=first is not None, first=first, load=[round(x, 2) for x in os.getloadavg()])
+    observation = dict(payload_ran=ran, result=result, ended=True)
     expect(reply == 'success', 'pause reply', reply=reply)
     expect(not ran, 'R3: the payload ran after a late start', R3Contradiction, **observation)
     expect(result == {'Failed': 130}, 'R3: worker exit is not 130', R3Contradiction, **observation)
@@ -891,8 +997,9 @@ def case_lost(sb):
     for _ in range(3):
         sb.tick()
         record, held = sb.phase_record(action, 'hold'), sb.reservation(action)
-        expect(held['open'] and record['response']['status'] == 'unknown' and
-               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing'),
+        # D is alive: the fence stays open and uncertain, with no attribution.
+        expect(held['open'] and held['uncertain'] and record['response']['status'] == 'unknown' and
+               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing') and 'attribution' not in record,
                'R1: a lost response stopped being retained', summary=sb.summary())
     task_state = sb.state(ident)
     sb.kill_daemon()
@@ -901,7 +1008,10 @@ def case_lost(sb):
     record, held = sb.phase_record(action, 'hold'), sb.reservation(action)
     expect(record['response']['status'] == 'unknown' and held['open'] and 'attribution' not in record,
            'R1: S4 attributed or closed the hold', summary=sb.summary())
-    return dict(task_state_before_crash=task_state)
+    final = sb.phase(run, 'hold', action)  # H1 can only query its sent phase.
+    expect(isinstance(final, dict) and (final.get('status'), final.get('reservation')) == ('unknown', 'held'),
+           'R1: H1 projects the lost hold as settled', response=final)
+    return dict(task_state_before_crash=task_state, h1_final=final)
 
 
 def crash_start(sb, closed):
@@ -948,6 +1058,8 @@ def case_restart(sb):
     sb.restart()
     after = dict(task=sb.state(ident), suites=sb.status()['groups']['suites']['status'])
     emit('restart', case=sb.name, **after)
+    # Pueue 4.0.4 restores a stashed task as Queued: the new life lost the stash.
+    expect(after == dict(task='Queued', suites='Paused'), 'R4: the restart did not lose the stash', **after)
     sb.settle(lambda: sb.reservation(action).get('reconcile_reason') == 'startup', 'R4: no startup after restart')
     expect(sb.phase_record(action, 'hold')['response']['status'] == 'held' and sb.reservation(action)['open'],
            'R4: restart released the hold', summary=sb.summary())
@@ -956,8 +1068,6 @@ def case_restart(sb):
     expect(sb.reservation(action)['open'] and sb.phase_record(action, 'finish') is None,
            'R4: H1 closed the reservation across the restart', summary=sb.summary())
     sb.cli('start', '-g', 'suites')
-    if sb.state(ident) == 'Stashed':
-        sb.cli('start', ident)
     until(lambda: sb.state(ident) == 'Done', 'worker after restart', 60)
     result, ran = sb.result(ident), (run / 'payload-ran').exists()
     expect(not ran and result == {'Failed': 130}, 'R4: worker did not exit 130 without payload',
@@ -975,30 +1085,41 @@ def case_reuse(sb):
     action = 'cc3x-reuse'
     run, ident = sb.enqueue()
     sb.held(run, action, 'own-legacy')
+    original = sb.task(ident)['created_at']
     sb.mode(hold_reply=True)
     proc = sb.phase(run, 'retire-held', action, 'own-legacy', asynchronous=True)
-    pid, born = sb.mark('sent')
+    pid, born = sb.mark('sent', caller=proc)
     until(lambda: sb.state(ident) == 'Absent', 'remove effect', 30)
     sb.kill_emitter(pid, born)
     response = sb.h1_result(proc)
     expect(isinstance(response, dict) and (response.get('status'), response.get('reservation')) == ('unknown', 'held'),
            'R6: H1 did not keep the remove unknown', response=response)
+    record = sb.phase_record(action, 'retire-held')
+    folder = sb.folder(record)
+    expect((folder / 'claim.json').exists() and not (folder / 'seal.json').exists(), 'R6: claim without seal',
+           summary=sb.summary())
     reused = int(sb.cli('add', '-p', '-g', 'suites', '--', '/usr/bin/true').strip())
     if reused != ident:
         raise RuntimeError(f'Pueue did not reuse id {ident}: {reused}')
+    created = sb.task(ident)['created_at']
+    expect(created != original, 'R6: the reused id kept the identity of X', created=created)
     for _ in range(4):
         sb.tick()
         record, held = sb.phase_record(action, 'retire-held'), sb.reservation(action)
-        expect(held['open'] and record['response']['status'] == 'unknown' and
-               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing'),
+        # The original life D is alive: nothing attributes, credits or frees the remove.
+        expect(held['open'] and held['uncertain'] and record['response']['status'] == 'unknown' and
+               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing') and 'attribution' not in record,
                'R6: a reused id settled the remove', summary=sb.summary())
     sb.kill_daemon()
     sb.settle(lambda: sb.phase_record(action, 'retire-held')['response']['reason'] == 'startup' and
               sb.reservation(action)['uncertain'] is False, 'R6: no S4 after the daemon ended')
     record, held = sb.phase_record(action, 'retire-held'), sb.reservation(action)
-    expect(record['response']['status'] == 'unknown' and held['open'], 'R6: S4 closed the remove',
-           summary=sb.summary())
-    return dict(reused=reused == ident)
+    expect(record['response']['status'] == 'unknown' and held['open'] and 'attribution' not in record,
+           'R6: S4 closed or attributed the remove', summary=sb.summary())
+    final = sb.phase(run, 'retire-held', action, 'own-legacy')  # H1 can only query its sent phase.
+    expect(isinstance(final, dict) and (final.get('status'), final.get('reservation')) == ('unknown', 'held'),
+           'R6: H1 projects the lost remove as retired', response=final)
+    return dict(reused=reused == ident, h1_final=final)
 
 
 def python_image():
@@ -1016,10 +1137,9 @@ def start_double(sb):
     for attempt in ('argv0', 'link'):
         if attempt == 'link':
             os.symlink(python_image(), str(folder / 'pueued'))
-            proc = subprocess.Popen(argv, env=sb.env, cwd=str(sb.home), start_new_session=True)
+            proc = subprocess.Popen(argv, env=sb.env, cwd=str(sb.home))
         else:
-            proc = subprocess.Popen(argv, executable=python_image(), env=sb.env, cwd=str(sb.home),
-                                    start_new_session=True)
+            proc = subprocess.Popen(argv, executable=python_image(), env=sb.env, cwd=str(sb.home))
         sb.procs.append(proc)
         until(lambda: (folder / 'pueue.pid').exists() or proc.poll() is not None, 'double startup', 20)
         command = subprocess.run(['/bin/ps', '-p', str(proc.pid), '-o', 'comm='], capture_output=True,
@@ -1095,37 +1215,50 @@ def case_coordinated(sb):
     return dict(replies=replies)
 
 
-def stop_story(sb, kill_runner):
-    """Happy path with `filtered`: own stop of a queued run.
+RETAINED = 'Controlador coordinado: una RPC del cliente puede seguir en curso'
 
-    With an observer, `observe()` plays `remote-run wait`. Without one, the
-    runner dies with the start in flight and only CC2 ticks remain."""
+
+def stop_story(sb, kill_runner, retained=False):
+    """Own stop of a queued run with `filtered`.
+
+    happy: the stop's first hold answer is `held` and the stop exits 0, while
+    `observe()` plays `remote-run wait`. no-observer: the same stop, but the
+    runner dies with the start in flight and only CC2 ticks remain.
+    stop-retained: the hold's reply is held back past CC1's second, so the
+    stop keeps the copy with 75 for exactly that cause and the runner resumes."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
     until(lambda: (run / 'pueue.client-add.json').exists() and (run / 'pueue.id').exists(), 'H1 binding', 60)
     ident = int((run / 'pueue.id').read_text())
-    stopper = sb.h1(run, TRACED_STOP % str(sb.root / 'stop-trace.json'), asynchronous=True)
+    trace_path = sb.root / 'stop-trace.json'
+    if retained:
+        sb.mode(hold_reply=True)
+    stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
 
-    # The journal shows the hold unresolved until H1 reconciles it; only the
-    # last answer before the deadline classifies the story.
-    last = {}
+    def ended():
+        stopped = sb.h1_result(stopper, 10)
+        return stopped, json.loads(trace_path.read_text()) if trace_path.exists() else []
 
-    def hold():
-        for (action, phase), record in sb.journal()[0].items():
-            if phase == 'hold':
-                last['response'] = record['response']
-                return record['response']['status'] == 'held' and action
-        return None
+    def first_hold(trace):
+        return next((entry for entry in trace if entry.get('phase') == 'hold'), None)
+    if retained:
+        sb.mark('sent', caller=stopper)
+        until(lambda: stopper.poll() is not None, 'retained stop exit', 60, assertion=True)
+        stopped, trace = ended()
+        sb.open('reply-open')
+    # Only file checks while the stop holds its turn: the battery reads neither
+    # the journal nor the queue until the acceptance exists.
     try:
-        action = until(hold, 'stop hold', 60)
+        until(lambda: (run / 'pueue.cancel').exists() or not retained and stopper.poll() is not None,
+              'acceptance', 90)
     except TimeoutError:
-        response = last.get('response')
-        if response is None or not_reached(response):
-            raise NotReached('stop hold never held: ' + json.dumps(response, sort_keys=True)) from None
-        raise AssertionError('stop hold was not held ' + json.dumps(response, sort_keys=True)) from None
+        raise AssertionError('stop: no acceptance ' + json.dumps(sb.summary())) from None
+    if not (run / 'pueue.cancel').exists():
+        stopped, trace = ended()
+        raise retention('stop: exit before the acceptance', first_hold(trace), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
-    until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
+    action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
     sb.cli('start', '-g', 'suites')
     if kill_runner:
         until(lambda: sb.phase_record(action, 'cancel-no-payload'), 'start in flight', 60, assertion=True)
@@ -1133,16 +1266,18 @@ def stop_story(sb, kill_runner):
         runner.wait(timeout=10)
         if sb.phase_record(action, 'finish') is not None:
             raise NotReached('the observer closed before it died')
-    end = time.monotonic() + 120
-    while stopper.poll() is None and time.monotonic() < end:
-        if kill_runner:
-            sb.tick()
-        time.sleep(.3)
-    expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
-    stopped = sb.h1_result(stopper, 10)
+    if not retained:
+        end = time.monotonic() + 120
+        while stopper.poll() is None and time.monotonic() < end:
+            if kill_runner:
+                sb.tick()
+            time.sleep(.3)
+        expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
+        stopped, trace = ended()
     code = stopped.get('code') if isinstance(stopped, dict) else None
-    trace_path = sb.root / 'stop-trace.json'
-    trace = json.loads(trace_path.read_text()) if trace_path.exists() else None
+    hold = first_hold(trace)
+    if not retained and (hold is None or hold.get('status') != 'held'):
+        raise retention('stop: first hold answer', hold, stopped=stopped, trace=trace)
     try:
         until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
     except AssertionError:
@@ -1151,6 +1286,9 @@ def stop_story(sb, kill_runner):
              files=sorted(p.name for p in run.iterdir()))
         raise
     result, ran = sb.result(ident), (run / 'payload-ran').exists()
+    completion = [json.loads(p.read_text()) for p in run.glob('pueue.client-completion-*.json')]
+    no_payload = any((v.get('kind'), v.get('no_payload'), v.get('exit')) == ('no-payload', True, 130)
+                     for v in completion)
 
     def closed():
         start, finish = sb.phase_record(action, 'cancel-no-payload'), sb.phase_record(action, 'finish')
@@ -1169,16 +1307,25 @@ def stop_story(sb, kill_runner):
         closer = 'cc2'
     if observed is None:
         observed = sb.h1(run, 'result = observe()')
-    emit('stop', case=sb.name, observer=not kill_runner, stop=code, raised=stopped.get('raised'), trace=trace,
-         runner=runner_code, result=result, payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
+    emit('stop', case=sb.name, observer=not kill_runner, retained=retained, stop=code, hold=hold,
+         raised=stopped.get('raised'), trace=trace, runner=runner_code, result=result, no_payload=no_payload,
+         payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-    expect(runner_code in (None, 130), 'runner exit is not 130', code=runner_code)
+    raises = [(entry['raised'], entry['message']) for entry in trace if 'raised' in entry]
+    if retained:
+        # The one 75 the battery accepts: the hold's RPC may still be in flight.
+        expect(code == 75 and hold is not None and
+               (hold.get('status'), hold.get('reason'), hold.get('reservation')) == ('unknown', 'rpc_unresolved', 'held')
+               and raises == [('ControlUnconfirmed', RETAINED)], 'stop-retained: 75 without its cause',
+               code=code, hold=hold, trace=trace)
+    else:
+        expect(code == 0 and not raises, 'stop exit', code=code, stopped=stopped, trace=trace)
+    expect(runner_code == (None if kill_runner else 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
-    expect(not ran and result in ({'Failed': 130}, None), 'stop ran the payload', result=result, ran=ran)
-    # 75 is H1 keeping the copy after the closure above was proven: the
-    # contract retains what the stop could not confirm. The trace goes to the
-    # report as an H1 finding; any other exit fails.
-    expect(code in (0, 75), 'stop exit', code=code, stopped=stopped, trace=trace)
+    # H1's 130 above is the run's; the worker's is Pueue's result, or its own
+    # no-payload completion record when the finish already removed the task.
+    expect(not ran and (result == {'Failed': 130} or result is None and no_payload),
+           'the worker did not exit 130 without payload', result=result, ran=ran, no_payload=no_payload)
     return dict(stop=code, runner=runner_code, result=result, closer=closer)
 
 
@@ -1243,11 +1390,14 @@ CASES = {
     'happy': (lambda sb: stop_story(sb, False), 'm8a'),
     'no-observer': (lambda sb: stop_story(sb, True), 'm8b'),
     'relay': (case_relay, 'm8c'),
+    'stop-retained': (lambda sb: stop_story(sb, False, True), 'm8d'),
 }
 SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
-         'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c'}
+         'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c',
+         'stop-retained': 'c8d'}
 SETUP_BY_CASE = {'greeting': False}
 CLEANUP_FAILURES = []  # A survivor fails the run, but never rewrites the case outcome.
+ORDERS = []  # First daemon mark of each late start, 'Start' or 'Pause'; None without both marks.
 ENV_BY_CASE = {'relay': dict(REMOTE_RUN_TEST_TOPE_SECONDS='2')}
 
 
@@ -1263,12 +1413,14 @@ def run_once(base, hasito, name, mutant=None, label=None):
         if SETUP_BY_CASE.get(name, True):
             sb.setup()
         detail = function(sb)
+        # A composed CLI call without the case's --config fails the case as infrastructure.
+        detail = dict(story=detail, cli=sb.cli_calls())
     except R3Contradiction as error:
         outcome, detail = 'r3', str(error)[:900]
     except AssertionError as error:
         outcome, detail = 'assertion', str(error)[:900]
     except NotReached as error:
-        outcome, detail = 'not-reached', str(error)[:900]
+        outcome, detail = 'not-reached', str(error)  # The whole answer that kept the story short.
     except Exception as error:
         outcome, detail = 'infrastructure', type(error).__name__ + ': ' + str(error)[:600]
         traceback.print_exc(limit=4)
@@ -1305,6 +1457,10 @@ def e10(base, hasito, samples, reps):
                                 env=sb.env, cwd=str(sb.home), timeout=1800)
         if result.returncode:
             raise RuntimeError(f'latency driver rc={result.returncode}')
+        calls = sb.calls.read_text().splitlines() if sb.calls.exists() else []
+        if not calls or any('--config' in line.split('\t', 2)[-1].split() for line in calls):
+            raise RuntimeError('E10: PAO did not reach Pueue through the wrapper alone')
+        emit('cli', label='lat', pao=len(calls))
     finally:
         try:
             sb.cleanup()
@@ -1331,33 +1487,43 @@ def main():
     parser.add_argument('--no-mutants', action='store_true')
     parser.add_argument('--samples', type=int, default=50)
     parser.add_argument('--reps', type=int, default=20)
+    parser.add_argument('--diagnostic', action='store_true',
+                        help='allows --samples < 50 or --reps < 20; the result is then diagnostic, exit 4')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         raise SystemExit('Darwin only')
     if Path('/etc/pueue/pueue.yml').exists():
         raise SystemExit('/etc/pueue/pueue.yml would precede the private configuration')
+    reduced = args.samples < 50 or args.reps < 20
+    if reduced and not args.diagnostic:
+        parser.error('--samples < 50 or --reps < 20 need --diagnostic')
+    # remote-run cuts a payload with killpg(TERM): unwind so every case cleans up.
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     hasito = args.hasito.resolve()
     verify_trees(PACKAGE, hasito, args.arboles)
     base = Path.cwd() / 'o'
     base.mkdir(mode=0o700)
     selected = set(args.only or ['e10', *CASES])
+    failures = []
+    # E10 is the precondition of X: it runs first, and a contradiction of R3 stops the run.
     if 'e10' in selected:
         selected.add('late-start')
-    failures = []
+        outcomes = e10(base, hasito, args.samples, args.reps)
+        reached = [o for o in outcomes if o != 'not-reached']
+        credited = [first for first in ORDERS if first is not None]
+        emit('E10', reps=len(reached), attempts=len(outcomes),
+             orders=dict(credited=len(credited), uncredited=len(ORDERS) - len(credited),
+                         start_first=credited.count('Start'), pause_first=credited.count('Pause')),
+             **{k: outcomes.count(k) for k in ('passed', 'assertion', 'r3', 'infrastructure', 'not-reached')})
+        if 'r3' in outcomes:
+            emit('RESULT', status='BLOCKED', reason='E10 contradicts R3')
+            return 3
+        if len(reached) != args.reps or reached.count('passed') != len(reached):
+            failures.append('e10')
     for name in CASES:
-        if name not in selected:
+        if name not in selected or name == 'late-start' and 'e10' in selected:
             continue
-        if name == 'late-start' and 'e10' in selected:
-            outcomes = e10(base, hasito, args.samples, args.reps)
-            reached = [o for o in outcomes if o != 'not-reached']
-            emit('E10', reps=len(reached), attempts=len(outcomes),
-                 **{k: outcomes.count(k) for k in ('passed', 'assertion', 'r3', 'infrastructure', 'not-reached')})
-            if 'r3' in outcomes:
-                emit('RESULT', status='BLOCKED', reason='E10 contradicts R3')
-                return 3
-            if len(reached) != args.reps or reached.count('passed') != len(reached):
-                failures.append('e10')
-        elif run_case(base, hasito, name) != 'passed':
+        if run_case(base, hasito, name) != 'passed':
             failures.append(name)
     if not args.no_mutants:
         for mutant, (name, *_rest) in MUTANTS.items():
@@ -1369,8 +1535,14 @@ def main():
             if not killed:
                 failures.append(mutant)
     failures += ['cleanup:' + label for label in CLEANUP_FAILURES]
-    emit('RESULT', status='passed' if not failures else 'failed', failures=failures)
-    return 1 if failures else 0
+    if failures:
+        emit('RESULT', status='failed', failures=failures)
+        return 1
+    if reduced:
+        emit('RESULT', status='diagnostic', samples=args.samples, reps=args.reps)
+        return 4
+    emit('RESULT', status='passed', failures=[])
+    return 0
 
 
 def replace_once(text, old, new):

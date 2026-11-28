@@ -20,9 +20,12 @@ remote-run start --carril normal --dir compuesta --no-git --script guion.sh
 El guion extrae `pao.tar` en `pao/` y `hasito.tar` en `hasito/`, y ejecuta
 `/usr/bin/python3 -I -B pao/tests/private_client.py --run-private --hasito
 hasito --arboles arboles.json`. Sale con 0 sólo si todos los casos pasan y
-todos los mutantes mueren por aserción. Sale con 3 (`BLOCKED`) si E10
-contradice R3. `--only CASO` y `--no-mutants` acotan una corrida de
-diagnóstico. Véase «Entrega CC3-X» en `CLIENT-CONTROL.md`.
+todos los mutantes mueren por aserción. Sale con 3 (`BLOCKED`) si E10, que
+corre primero, contradice R3, y con 143 ante SIGTERM tras limpiar. `--only
+CASO` y `--no-mutants` acotan una corrida de diagnóstico. `--samples` < 50 o
+`--reps` < 20 exigen `--diagnostic`, y esa corrida sale con 4. Que cada
+subárbol sea el de su commit se coteja fuera de la corrida contra
+`arboles.json`. Véase «Entrega CC3-X» en `CLIENT-CONTROL.md`.
 
 Servicio systemd **de usuario** para Pueue 4.0.4 en WSL, listo para instalar
 tras U10 (NVMe). No instala binarios. El [retiro de deskpolicy](../deskpolicy/)

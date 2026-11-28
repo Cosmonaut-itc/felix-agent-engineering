@@ -1123,33 +1123,68 @@ de `control.py` que instala la batería; los instaladores conservan
 `coordinated`.
 
 - **Composición.** La carpeta compuesta lleva los `git archive` de un commit
-  exacto de PAO y de Hasito. La batería imprime ambos commits y coteja el
-  hash de árbol de cada extracción con el del commit. El emisor instalado es el
-  de PAO sin cambios; un envoltorio sólo escribe marcas de tiempo y puede
-  retener la trama 3 o la respuesta, para fijar el orden de cada historia.
-- **E10.** Mide de la compuerta de CC1 al sello del emisor, con ≥50 RPC por
-  verbo (Stash, Start, Kill con señal explícita y Remove), y anota la carga en
-  cada muestra. Repite ≥20 veces el arranque tardío. Detiene el daemon con el
-  start en vuelo, deja vencer el segundo de CC1 y pausa el grupo desde otra
-  conexión antes de SIGCONT. Registra el orden real que imprime el daemon.
-  Exige que el worker sin carga verifique la aceptación y salga con 130 (R3).
-  Si alguna repetición contradice R3, la batería sale con `BLOCKED`.
+  exacto de PAO y de Hasito, y un `arboles.json` con commit, árbol del commit,
+  ruta y árbol del subárbol de cada uno. La batería sólo coteja el árbol de
+  cada extracción con el subárbol que declara `arboles.json` e imprime los
+  cinco valores. Que ese subárbol sea el del commit se coteja fuera de la
+  corrida, con `git rev-parse <commit>^{tree} <commit>:<ruta>` contra
+  `arboles.json`. El emisor instalado es el de PAO sin cambios; un envoltorio
+  sólo escribe marcas de tiempo y puede retener la trama 3 o la respuesta, para
+  fijar el orden de cada historia.
+- **Pueue de cada caso.** Cada caso tiene un envoltorio `pueue` propio, primero
+  en el `PATH` de H1, que añade la `--config` del caso y registra cada llamada.
+  La copia privada de PAO apunta a ese envoltorio en lugar de las rutas fijas
+  del CLI real; un CLI real que quede en la copia, o en el subárbol de H1, hace
+  fallar el caso como infraestructura. Al final de cada historia la batería
+  exige que H1 y PAO hayan llamado al envoltorio y que ninguna llamada traiga
+  su propia `--config`.
+- **Corte.** Ante SIGTERM la batería sale con 143 tras limpiar el caso en
+  curso. El daemon privado y los dobles comparten el grupo de procesos de la
+  batería, así que el `killpg` de `remote-run` también los alcanza.
+- **E10.** Corre antes que cualquier otro caso, porque es la precondición de
+  X. Mide de la compuerta de CC1 al sello del emisor, con ≥50 RPC por verbo
+  (Stash, Start, Kill con señal explícita y Remove), y anota la carga en cada
+  muestra. Repite ≥20 veces el arranque tardío. Detiene el daemon con el start
+  en vuelo, deja vencer el segundo de CC1 y pausa el grupo desde otra conexión
+  antes de SIGCONT. Exige que el worker sin carga verifique la aceptación y
+  salga con 130 (R3); un worker que no termina tras el start tardío también
+  contradice R3. Registra el orden real que imprime el daemon, y sólo cuenta
+  una observación del orden cuando trae las marcas `Start` y `Pause`. Si
+  alguna repetición contradice R3, la batería sale con `BLOCKED` (código 3)
+  sin correr los demás casos. `--samples` < 50 o `--reps` < 20 exigen
+  `--diagnostic`: la corrida termina con `RESULT diagnostic` y código 4, nunca
+  con 0.
 - **Pérdida y caída.** La respuesta perdida (R1), el daemon caído con el start
   en vuelo (R2, con sello `closed` y sin sello), el reinicio con la reserva
   `held` (R4) y el id reutilizado durante un remove (R6) quedan `unknown` y
-  retienen la reserva; S4 liquida con `startup` sin atribuir ni cerrar. La
-  intervención auditada sigue fuera de esta entrega.
+  retienen la reserva; S4 liquida con `startup` sin atribuir ni cerrar.
+  Mientras la vida original sigue viva, cada tick deja la reserva abierta e
+  incierta y sin atribución. Tras el reinicio la tarea vuelve `Queued` con
+  `suites` en pausa: el stash no sobrevive. Al final, H1 consulta su fase
+  enviada y la proyecta `unknown` con la reserva `held`. La intervención
+  auditada sigue fuera de esta entrega.
 - **Negociación.** Un doble que se llama `pueued` y saluda con otra versión
   recibe `not-sent`/`unsupported`, sin un byte después del saludo. Con
   `coordinated`, capabilities y las cinco fases mutadoras de `remote-run`
   responden `unsupported`, sin reserva ni plan.
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
-  recorre hold, aceptación, start, worker sin carga, 130 y `finish`. Sin
-  observador, el runner muere con el start en vuelo y CC2 cierra la reserva.
-  En ambos casos el stop de H1 sale con 0 o con 75, que conserva la copia aunque
-  el cierre ya esté probado; la batería registra cada respuesta de `cancel()`
-  de H1 para el informe. El relevo de rápidas publica `pueue.tramo-<id>.json`
-  y el tramo original responde `identity`.
+  recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
+  primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
+  excepciones. Sin observador, el runner muere con el start en vuelo y CC2
+  cierra la reserva. El 130 del worker se acredita con el resultado `Failed:
+  130` de Pueue o, si el `finish` ya retiró la tarea, con su registro de
+  finalización sin carga; el 130 de H1 se exige aparte. Mientras el stop tiene
+  su turno, la batería no lee el diario ni la fila. La batería registra cada
+  respuesta de `cancel()` y de la mutación coordinada de H1, con el mensaje de
+  cada excepción.
+- **Stop retenido.** Es la única historia con 75. El envoltorio retiene la
+  respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
+  `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con
+  «una RPC del cliente puede seguir en curso» y conserva la copia con 75.
+  Cualquier otra causa del 75 hace fallar la historia. Después, el runner
+  reanuda la intención y la corrida termina como en el camino feliz.
+- **Relevo.** El relevo de rápidas publica `pueue.tramo-<id>.json` y el tramo
+  original responde `identity`.
 
 Cada historia tiene al menos un mutante de producción, aplicado sólo a la
 copia privada, que la batería mata por aserción. Un caso que falla por
@@ -1160,6 +1195,16 @@ caso; un superviviente hace fallar la corrida.
 Bajo carga, el segundo de CC1 puede vencer antes del sello en una fase de
 preparación, o el candado puede estar ocupado. Esa historia no llegó al
 instante que prueba: la batería la informa como `not-reached` y la repite en un
-directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Un caso
-que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta como
-muerte.
+directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Sólo
+cuentan como `not-reached` estas retenciones: `deferred` o `lock_busy`,
+`unknown` con `rpc_unresolved` y la reserva `held`, o un `ControlUnconfirmed`
+de H1 con uno de sus mensajes de retención. Una respuesta de H1 que llega antes
+de la marca del emisor se clasifica igual, y cualquier otra respuesta temprana
+es una aserción. El log guarda la respuesta completa de cada `not-reached`. Un
+caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
+como muerte.
+
+Cada historia tiene su mutante: `m1b` acredita la respuesta perdida cuando el
+emisor ya murió, `m4` acredita el start tardío, `m5` lee la cola sin sello y
+acredita el remove sobre el id reutilizado, y `m8d` rompe el cotejo de la
+aceptación en el stop retenido.
