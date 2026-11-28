@@ -1,5 +1,6 @@
 """SEN-7032: Git real, lanzadores de prueba y tick activo."""
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import test_activo as activo
 from test_jale import FALLO, PRODUCTOR, esperar_resultado
 import test_juicio as juicio_fixtures
 from adaptadores import seleccionar
-from adaptadores.jale import EN_CURSO
+from adaptadores.jale import EN_CURSO, guardar
 from dominio import (PLAZO_CI, Certificado, Congelado, Corriendo, Diagnosticando, Efecto, EsperandoCI,
                      Motivo, Pausa, Promoviendo, Reproduccion, ResultadoCI, Retenido, Terminal,
                      clave, desde_datos, recibo_ci)
@@ -424,8 +425,25 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     def test_verde_prelanzado_con_fila_pendiente_certifica_el_mismo_c(self):
         self.verificar_verde_tardio('pendiente')
 
+    def test_espacio_insuficiente_al_materializar_suite_reintenta_la_lectura(self):
+        def escribir(ruta, valor):
+            if ruta.name == 'suite.json':
+                raise OSError(errno.ENOSPC, 'sin espacio')
+            return guardar(ruta, valor)
+        self.verificar_verde_tardio('ausente', fallo_lectura=patch(
+            'adaptadores.jale.guardar', side_effect=escribir))
+
+    def test_timeout_del_ci_numerado_reintenta_la_lectura(self):
+        ci = self.contexto.observador.ci
+        def leer(repo, commit, ref=None):
+            if ref:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, commit, ref)
+        self.verificar_verde_tardio('ausente', fallo_lectura=patch.object(
+            self.contexto.observador, 'ci', side_effect=leer))
+
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
-    def verificar_verde_tardio(self, fila_esperada, _gancho):
+    def verificar_verde_tardio(self, fila_esperada, _gancho, *, fallo_lectura=None):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.addCleanup((self.raiz / 'seguir').touch)
         self.gancho()
@@ -494,7 +512,13 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertIn('RECIBO jale-recibo@1', (registro / 'corrida.log').read_text())
         invocaciones = self.lineas('invocaciones.jsonl')
 
-        self.contexto.tick(vence + 1)
+        vence = self.estado().trenes[-1].fase_desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        if fallo_lectura:
+            with fallo_lectura:
+                self.contexto.tick(vence + 1)
+            self.assertEqual(self.estado().trenes[-1].fase, tren.fase)
+            self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.contexto.tick(vence + 2)
         estado = self.estado()
         self.assertIsInstance(estado.trenes[-1].fase, Certificado)
         self.assertEqual(estado.trenes[-1].fase.C, tren.fase.candidato.C)
@@ -541,6 +565,59 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
         self.assertFalse(self.solicitudes())
         self.assertFalse(self.lineas('invocaciones.jsonl'))
+
+    @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    def test_dos_lecturas_inciertas_agotadas_con_aterrizaje_no_devuelven(self, _gancho):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.gancho()
+        self.config['costo_suite_sana_s'] = 300
+        aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
+        guardados = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+        pr, otro = sorted(aptos)[:2]
+        ahora = 100
+        for numero in (pr, otro, pr):
+            for miembro, ruta in aptos.items():
+                ruta.write_text(guardados[miembro] if miembro == numero else '{}')
+            for _ in range(10):
+                self.contexto.tick(ahora)
+                ahora += 5
+                tren = self.estado().trenes[-1]
+                if isinstance(tren.fase, EsperandoCI):
+                    break
+            self.assertIsInstance(tren.fase, EsperandoCI)
+            if numero == otro:
+                self.contexto.tick(ahora)
+                self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+                for _ in range(10):
+                    ahora += 5
+                    self.contexto.tick(ahora)
+                    if self.estado().trenes[-1].fase == Terminal('ATERRIZADO'):
+                        break
+                self.assertEqual(self.estado().trenes[-1].fase, Terminal('ATERRIZADO'))
+                ahora += 5
+                continue
+            vence = tren.fase_desde + PLAZO_CI + 600
+            ci = self.contexto.observador.ci
+            def leer(repo, commit, ref=None):
+                if commit == tren.fase.candidato.C:
+                    raise subprocess.TimeoutExpired('gh', 1)
+                return ci(repo, commit, ref)
+            invocaciones = self.lineas('invocaciones.jsonl')
+            with patch.object(self.contexto.observador, 'ci', side_effect=leer):
+                self.contexto.tick(vence + 1)
+                self.assertEqual(self.estado().trenes[-1], tren)
+                ahora = vence + PLAZO_CI + 1
+                self.contexto.tick(ahora)
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+            self.assertEqual(self.eventos_suite('lote-relegado')[-1]['motivo'],
+                             'plazo-progreso:lectura-incierta')
+            entrada = next(e for e in self.estado().entradas if e.entrega.pr == pr)
+            self.assertEqual(entrada.relegaciones, 0)
+            self.assertIsNone(entrada.ultimo_atasco)
+            self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+            ahora += 5
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
 
     def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)

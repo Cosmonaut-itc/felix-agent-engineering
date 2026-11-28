@@ -5,9 +5,10 @@ import shutil
 
 from test_tren import Aislado, BASE, HEAD, REPO, estado, vista
 from test_jale import FALLO
+from test_sen_7120 import evidencia
 
 from dominio import (Armado, Aterrizado, Candidato, Certificado, Completo, Congelado, Corriendo,
-                     Decision, Diagnosticando, EsperandoCI, Observacion, Pausa, PLAZO_CI, Promoviendo,
+                     Decision, Diagnosticando, EsperandoCI, Incompleto, Observacion, Pausa, PLAZO_CI, Promoviendo,
                      RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
 from feedback import EscritorGitHub
 
@@ -221,6 +222,57 @@ class RelegarTests(Aislado):
         self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
         self.tick()
         self.assertEqual(self.prs_lote(), (2,))
+
+    def test_suite_roja_a_6225_con_repeticion_en_curso_a_8099(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        self.tick(ahora=tren.fase_desde + 6225, tren_id=tren.id, ci_candidato="verde",
+                  ci_recibo=recibo_ci(tren), suite="suite.json",
+                  resultado_suite=Completo("rojo", (FALLO,)), costo_suite_sana_s=2249)
+        efectos = self.tick(ahora=tren.fase_desde + 8099, tren_id=tren.id, costo_suite_sana_s=2249)
+        self.assertIsInstance(self.lote().fase, Diagnosticando)
+        self.assertNotIn("lote-relegado", [e.tipo for e in efectos])
+
+    def test_el_diagnostico_que_progresa_certifica_el_mismo_c(self):
+        self.preparar(2)
+        self.tick()
+        candidato = self.candidato()
+        tren = self.lote()
+        reloj = dict(tren_id=tren.id, costo_suite_sana_s=3600, repeticiones_en_paralelo=True)
+        verde = dict(ci_candidato="verde", ci_recibo=recibo_ci(tren))
+        inicio = tren.fase_desde
+        self.tick(ahora=inicio + 3500, **verde, **reloj)
+        self.assertEqual(self.lote().fase_desde, inicio + 3500)
+        fallo = replace(FALLO, duracion_s=700)
+        self.tick(ahora=inicio + 9372, suite="origen.json", resultado_suite=Completo("rojo", (fallo,)),
+                  **verde, **reloj)
+        for objetivo, sha, instante in (("C", candidato.C, 10572), ("B", candidato.B, 10900)):
+            pedido = self.lote().fase.pendiente
+            self.assertEqual(pedido.objetivo, objetivo)
+            resultado = replace(evidencia(pedido, falla=True, duracion=700).resultado,
+                                sha=sha, origen_sha=candidato.C, base=candidato.B)
+            self.tick(ahora=inicio + instante, reproduccion_id=pedido.id, repeticion=resultado, **reloj)
+            if objetivo == "C":
+                self.assertEqual(self.lote().fase_desde, inicio + instante)
+                self.tick(ahora=inicio + 10801, **reloj)
+                self.assertIsInstance(self.lote().fase, Diagnosticando)
+        self.assertIsInstance(self.lote().fase, Certificado)
+        self.assertEqual(self.lote().fase.C, candidato.C)
+
+    def test_el_75_a_tiempo_no_mueve_el_vencimiento(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        self.tick(ahora=tren.fase_desde + 4000, tren_id=tren.id, ci_candidato="verde",
+                  ci_recibo=recibo_ci(tren), suite="suite.json",
+                  resultado_suite=Incompleto(75, "registro"), costo_suite_sana_s=300)
+        self.assertIsInstance(self.lote().fase, Corriendo)
+        self.assertEqual(self.lote().fase_desde, tren.fase_desde)
+        self.tick(ahora=tren.fase_desde + 4201, tren_id=tren.id, costo_suite_sana_s=300)
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
 
     def test_levantar_pausa_despues_del_vencimiento_da_el_plazo_completo(self):
         self.preparar(1)
