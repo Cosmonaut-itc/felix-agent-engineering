@@ -223,6 +223,33 @@ class RelegarTests(Aislado):
         self.tick()
         self.assertEqual(self.prs_lote(), (2,))
 
+    def test_ci_ilegible_agota_el_margen_sin_atribuir_ninguno_de_los_dos_atascos(self):
+        for certificado in (False, True):
+            with self.subTest(certificado=certificado):
+                self.preparar(2, solos=(1,))
+                for intento in (1, 2):
+                    self.tick()
+                    self.assertEqual(self.prs_lote(), (1,))
+                    self.candidato()
+                    if certificado:
+                        self.suite(Completo("verde"))
+                    tren = self.lote()
+                    ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="ilegible")
+                    self.assertEqual(self.tick(**ci), ())
+                    inicio = (self.lote().fase.ci_pendiente_desde if certificado else tren.fase.desde)
+                    self.ahora = inicio + 2 * PLAZO_CI
+                    efectos = self.tick(**ci)
+                    self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+                    self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
+                    self.assertEqual(json.loads(efectos[-1].datos[1])["motivo"],
+                                     "plazo-progreso:lectura-incierta")
+                    entrada = self.estado.entradas[0]
+                    self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
+                    if intento == 1:
+                        self.tick()
+                        self.assertEqual(self.prs_lote(), (2,))
+                        self.aterrizar()
+
     def test_suite_roja_a_6225_con_repeticion_en_curso_a_8099(self):
         self.preparar(1)
         self.tick()

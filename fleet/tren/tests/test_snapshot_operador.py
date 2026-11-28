@@ -439,7 +439,37 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     def test_timeout_con_fila_conserva_su_resultado_sin_consumir(self):
         self.verificar_timeout_ci('ejecutando')
 
-    def verificar_timeout_ci(self, fila):
+    def test_timeout_al_vencer_ci_con_suite_durable_recupera_el_mismo_c(self):
+        self.verificar_timeout_ci('ejecutando', plazo_ci=True)
+
+    def test_timeout_al_vencer_ci_de_promocion_espera_el_verde_vigente(self):
+        self.verificar_verde_tardio('ejecutando')
+        tren = self.estado().trenes[-1]
+        ci = self.contexto.observador.ci
+        def pendiente(repo, commit, ref=None):
+            return ResultadoCI('pendiente') if commit == tren.fase.C else ci(repo, commit, ref)
+
+        inicio = 10000
+        with patch.object(self.contexto.observador, 'ci', side_effect=pendiente):
+            self.contexto.tick(inicio)
+        cert = self.estado().trenes[-1].fase
+        self.assertEqual(cert.ci_pendiente_desde, inicio)
+        pushes = self.pushes_a_main()
+        def timeout(repo, commit, ref=None):
+            if commit == cert.C:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, commit, ref)
+
+        with patch.object(self.contexto.observador, 'ci', side_effect=timeout):
+            self.contexto.tick(inicio + PLAZO_CI)
+        self.assertEqual(self.estado().trenes[-1].fase, cert)
+        self.assertEqual(self.pushes_a_main(), pushes)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+        self.contexto.tick(inicio + PLAZO_CI + 1)
+        self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
+
+    def verificar_timeout_ci(self, fila, *, plazo_ci=False):
         ci = self.contexto.observador.ci
 
         def leer(repo, commit, ref=None):
@@ -447,10 +477,10 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
                 raise subprocess.TimeoutExpired('gh', 1)
             return ci(repo, commit, ref)
         self.verificar_verde_tardio(fila, fallo_lectura=patch.object(
-            self.contexto.observador, 'ci', side_effect=leer))
+            self.contexto.observador, 'ci', side_effect=leer), plazo_ci=plazo_ci)
 
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
-    def verificar_verde_tardio(self, fila_esperada, _gancho, *, fallo_lectura=None):
+    def verificar_verde_tardio(self, fila_esperada, _gancho, *, fallo_lectura=None, plazo_ci=False):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.addCleanup((self.raiz / 'seguir').touch)
         self.gancho()
@@ -498,6 +528,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         registro, = (p.parent for p in self.solicitudes() if p.parent not in (anterior, intermedio))
         self.coordinador_vivo(registro=registro)
         vence = tren.fase.desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        if plazo_ci:
+            vence = tren.fase.desde + PLAZO_CI
         if fila_esperada == 'ejecutando':
             self.contexto.tick(vence - 1)
         elif fila_esperada == 'pendiente':
@@ -519,7 +551,11 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertIn('RECIBO jale-recibo@1', (registro / 'corrida.log').read_text())
         invocaciones = self.lineas('invocaciones.jsonl')
 
-        vence = self.estado().trenes[-1].fase_desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        progreso = self.estado().trenes[-1].fase_desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        if plazo_ci:
+            self.assertLess(vence + 2, progreso)
+        else:
+            vence = progreso
         if fallo_lectura:
             with fallo_lectura:
                 self.contexto.tick(vence + 1)
