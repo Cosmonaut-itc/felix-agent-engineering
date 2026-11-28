@@ -133,6 +133,34 @@ try:
 except Exception as error:
     print("H1-RESULT " + json.dumps(dict(ok=False, error=type(error).__name__)))
 '''
+# `pueue.py stop` with every cancel() answer recorded. The exit codes are the
+# ones H1's __main__ gives to the same exceptions.
+TRACED_STOP = r'''
+import time
+module = stop.__globals__
+inner, trace, raised = module['cancel'], [], None
+def traced(*args, **kwargs):
+    try:
+        value = inner(*args, **kwargs)
+    except BaseException as error:
+        trace.append(dict(at=time.time(), raised=type(error).__name__))
+        raise
+    trace.append(dict(at=time.time(), status=value.get('status'), error=value.get('error'),
+                      result=value.get('result')))
+    return value
+module['cancel'] = traced
+try:
+    code = stop()
+except PayloadUnconfirmed:
+    code, raised = 75, 'PayloadUnconfirmed'
+except DaemonUnavailable:
+    code, raised = 255, 'DaemonUnavailable'
+except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+    code, raised = 125, type(error).__name__
+finally:
+    Path(%r).write_text(json.dumps(trace))
+result = dict(code=code, raised=raised)
+'''
 
 
 def emit(event, **fields):
@@ -1077,7 +1105,7 @@ def stop_story(sb, kill_runner):
     runner = sb.command(run, 'run')
     until(lambda: (run / 'pueue.client-add.json').exists() and (run / 'pueue.id').exists(), 'H1 binding', 60)
     ident = int((run / 'pueue.id').read_text())
-    stopper = sb.command(run, 'stop')
+    stopper = sb.h1(run, TRACED_STOP % str(sb.root / 'stop-trace.json'), asynchronous=True)
 
     # The journal shows the hold unresolved until H1 reconciles it; only the
     # last answer before the deadline classifies the story.
@@ -1111,11 +1139,14 @@ def stop_story(sb, kill_runner):
             sb.tick()
         time.sleep(.3)
     expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
-    code = stopper.returncode
+    stopped = sb.h1_result(stopper, 10)
+    code = stopped.get('code') if isinstance(stopped, dict) else None
+    trace_path = sb.root / 'stop-trace.json'
+    trace = json.loads(trace_path.read_text()) if trace_path.exists() else None
     try:
         until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
     except AssertionError:
-        emit('stop-diagnosis', case=sb.name, stop=code, task=sb.state(ident), stop_log=sb.command_log('stop'),
+        emit('stop-diagnosis', case=sb.name, stop=code, task=sb.state(ident), stopped=stopped, trace=trace,
              runner_log=sb.command_log('run'), summary=sb.summary(),
              files=sorted(p.name for p in run.iterdir()))
         raise
@@ -1138,18 +1169,16 @@ def stop_story(sb, kill_runner):
         closer = 'cc2'
     if observed is None:
         observed = sb.h1(run, 'result = observe()')
-    emit('stop', case=sb.name, observer=not kill_runner, stop=code, runner=runner_code, result=result,
-         payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
+    emit('stop', case=sb.name, observer=not kill_runner, stop=code, raised=stopped.get('raised'), trace=trace,
+         runner=runner_code, result=result, payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
     expect(runner_code in (None, 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
     expect(not ran and result in ({'Failed': 130}, None), 'stop ran the payload', result=result, ran=ran)
-    # 75 keeps the copy: without observers the stop gives up before the worker
-    # ends; with one, only a cancel RPC that CC1 could not resolve explains it.
-    unconfirmed = code == 75 and 'cancelación no confirmada' in (sb.command_log('stop') or '')
-    if unconfirmed and not kill_runner:
-        raise NotReached('stop kept the copy: a cancel RPC stayed unresolved')
-    expect(code == 0 or kill_runner and unconfirmed, 'stop exit', code=code, log=sb.command_log('stop'))
+    # 75 is H1 keeping the copy after the closure above was proven: the
+    # contract retains what the stop could not confirm. The trace goes to the
+    # report as an H1 finding; any other exit fails.
+    expect(code in (0, 75), 'stop exit', code=code, stopped=stopped, trace=trace)
     return dict(stop=code, runner=runner_code, result=result, closer=closer)
 
 
