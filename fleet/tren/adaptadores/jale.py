@@ -72,8 +72,6 @@ def leer_log_corrida(log, *, errores):
             return archivo.read().splitlines(), mtime
     except FileNotFoundError:
         return [], None
-    except UnicodeError:
-        raise ResultadoInvalido('recibo-malformado') from None
 
 
 def leer_evidencia_75(log):
@@ -160,7 +158,10 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     if lineas is None:
         # Boat y un 75 del desk pueden traer salida de pruebas con bytes no UTF-8.
         errores = 'replace' if host == 'boat' or codigo == 75 else 'strict'
-        lineas, _ = leer_log_corrida(log, errores=errores)
+        try:
+            lineas, _ = leer_log_corrida(log, errores=errores)
+        except UnicodeError:
+            return RechazoLanzador(str(log), 'recibo-malformado')
     if any(re.fullmatch(r'PARTIAL: boat omitted=0*[1-9][0-9]*', linea) for linea in lineas):
         return RechazoLanzador(str(log), 'cobertura-parcial-boat')
     recibos = [linea for linea in lineas if linea.startswith('RECIBO')]
@@ -177,12 +178,13 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(len(recibos) == 1, 'salida-sin-recibo')
     exigir(0 <= codigo <= 255, 'salida-no-utilizable')
     match = re.fullmatch(r'RECIBO jale-recibo@1 ([A-Za-z0-9+/]+={0,2})', recibos[0])
-    exigir(match is not None, 'recibo-malformado')
+    if match is None:
+        return RechazoLanzador(str(log), 'recibo-malformado')
     try:
         r = json.loads(base64.b64decode(match[1], validate=True).decode('utf-8'),
                        object_pairs_hook=objeto)
     except (ValueError, UnicodeError, binascii.Error):
-        raise ResultadoInvalido('recibo-malformado') from None
+        return RechazoLanzador(str(log), 'recibo-malformado')
     exigir(isinstance(r, dict) and r.get('esquema') == 'jale-recibo@1', 'esquema-desconocido')
     exigir(sha(commit) and r.get('sha') == commit, 'sha-no-corresponde')
     exigir(r.get('modo') == modo, 'modo-no-corresponde')
@@ -745,10 +747,11 @@ class Jale:
             return None
         if rechazos:
             # Prioriza el envío incierto: con reanudar conserva su identidad.
-            elegido = next((r for r in rechazos if r.detalle == 'salida-sin-recibo'), rechazos[0])
+            prioridad = {'salida-sin-recibo': 0, 'recibo-malformado': 2}
+            elegido = min(rechazos, key=lambda r: prioridad.get(r.detalle, 1))
             # El reenganche puede abrir otra clave para los demás modos.
             admisibles = (RECHAZOS_RELANZABLES if elegido.detalle == 'salida-sin-recibo'
-                          else RECHAZOS_RELEGABLES)
+                          else (*RECHAZOS_RELEGABLES, 'recibo-malformado'))
             if any(not r.relanzable or r.detalle not in admisibles for r in rechazos if r is not elegido):
                 elegido = replace(elegido, relanzable=False)
             return str(raiz), elegido

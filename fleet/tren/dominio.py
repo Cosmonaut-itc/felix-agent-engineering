@@ -966,7 +966,8 @@ def puede_reenganchar(tren, resultado):
 def resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar, al_vencer):
     if al_vencer or not puede_reenganchar(tren, resultado):
         estado, efectos = pausar_lanzador(estado, resultado)
-        if not resultado.relanzable or resultado.detalle not in RECHAZOS_RELEGABLES:
+        if resultado.detalle != "recibo-malformado" and (
+                not resultado.relanzable or resultado.detalle not in RECHAZOS_RELEGABLES):
             estado = replace(estado, pausa=replace(estado.pausa, relegable=False))
         return estado, efectos
     if not despachar:

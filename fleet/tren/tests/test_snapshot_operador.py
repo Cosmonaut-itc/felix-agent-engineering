@@ -69,6 +69,13 @@ class SnapshotTests(unittest.TestCase):
             hora = tren.fase_desde + PLAZO_CI + 601
             estado = tick(hora)
 
+            if plan.get("malformado"):
+                self.assertEqual(estado.pausa.detalle, "recibo-malformado")
+                self.assertEqual(tick(hora + PLAZO_CI).pausa, estado.pausa)
+                entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+                self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
+                self.assertEqual(set(self.solicitudes()), registros)
+                return
             if not isinstance(estado.trenes[-1].fase, Terminal):
                 estado = tick(hora + 120)
             entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
