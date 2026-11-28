@@ -25,6 +25,7 @@ class Motivo(str, Enum):
     VERIFICADO = "falta-verificado"
     PILOTO = "alto-riesgo-excluido-del-piloto"
     MERGE_READY = "merge-ready"
+    INFRAESTRUCTURA = "infraestructura-reincidente"
 
 
 @dataclass(frozen=True)
@@ -419,6 +420,7 @@ class Estado:
     trenes: Tuple[Tren, ...] = ()
     pausa: Optional[Pausa] = None
     costo_suite_sana_s: float = 0
+    relegaciones_sin_atribucion: Tuple[Tuple[int, int], ...] = ()
 
 
 def inicial(repo):
@@ -580,6 +582,9 @@ def aterrizaje(estado, tren, observacion):
             fase = Terminal("ATERRIZADO")
             efectos = efectos_status(tren, "avisar-aterrizaje")
             miembros = tuple(e for e in estado.entradas if e.entrega.recibo in tren.recibos)
+            aterrizados = {e.entrega.pr for e in miembros}
+            estado = replace(estado, relegaciones_sin_atribucion=tuple(
+                par for par in estado.relegaciones_sin_atribucion if par[0] not in aterrizados))
             estado = replace(estado, entradas=tuple(
                 replace(e, rearme_ci=None, ci_ref_nueva=False) if e in miembros
                 else e for e in estado.entradas))
@@ -647,6 +652,7 @@ def aterrizaje_entre_atascos(trenes, entrada):
 
 
 LECTURA_INCIERTA = "plazo-progreso:lectura-incierta"
+LIMITE_RELEGACIONES_SIN_ATRIBUCION = 2
 
 
 ATASCOS_ATRIBUIBLES = {"ci-sin-resultado", "pre-aterrizaje:ci-sin-resultado"} | {
@@ -703,6 +709,11 @@ def relegar(estado, tren, motivo, archivos=()):
     efectos = []
     actualizadas = {}
     sin_aterrizaje = []
+    cuentas = dict(estado.relegaciones_sin_atribucion)
+    if not atribuible:
+        for pr in {e.entrega.pr for e in miembros}:
+            cuentas[pr] = cuentas.get(pr, 0) + 1
+        estado = replace(estado, relegaciones_sin_atribucion=tuple(sorted(cuentas.items())))
     for entrada in miembros:
         recibo = entrada.entrega.recibo
         cuenta = atribuible and (entrada.ultimo_atasco is None or recibo in reincidentes)
@@ -713,8 +724,12 @@ def relegar(estado, tren, motivo, archivos=()):
             relegaciones=entrada.relegaciones + cuenta,
             ultimo_atasco=atasco if atribuible else entrada.ultimo_atasco,
             solo_por_atasco=entrada.solo_por_atasco or recibo in reincidentes)
+        aviso = datos(atasco)
+        if cuentas.get(entrada.entrega.pr, 0) >= LIMITE_RELEGACIONES_SIN_ATRIBUCION:
+            actualizadas[recibo] = replace(actualizadas[recibo], admision=Retenido(Motivo.INFRAESTRUCTURA))
+            aviso["requiere_juicio"] = True
         efectos.append(Efecto(clave("avisar-relegacion", tren.id, recibo), "avisar-relegacion",
-                              (tren.id, recibo, json.dumps(datos(atasco), sort_keys=True))))
+                              (tren.id, recibo, json.dumps(aviso, sort_keys=True))))
     actualizadas.update((e.entrega.recibo, replace(e, tren=None)) for e in estado.entradas
                          if e.entrega.recibo in tren.recibos and isinstance(e.admision, Rechazado))
     entradas = tuple(actualizadas.get(e.entrega.recibo, e) for e in estado.entradas)
@@ -929,7 +944,7 @@ def pausar_lanzador(estado, resultado):
 
 LIMITE_RELANZAMIENTOS_AUTOMATICOS = 2
 RECHAZOS_RELANZABLES = ("salida-sin-recibo", "corrida-interrumpida", "cobertura-parcial-boat")
-RECHAZOS_RELEGABLES = (*RECHAZOS_RELANZABLES, "recibo-malformado", "lanzador-rechazo")
+RECHAZOS_RELEGABLES = (*RECHAZOS_RELANZABLES, "lanzador-rechazo")
 
 
 def nuevo_intento_lanzador(fase, registro_absuelto=""):
@@ -1434,6 +1449,7 @@ def reducir(estado, observacion):
     con_conflicto = {t.id for t in activos if isinstance(t.fase, Congelado)
                     and observacion.conflicto_cadena and not base_vieja(t.fase, observacion)
                     and observacion.tren_id in ("", t.id)}
+    cuentas = dict(estado.relegaciones_sin_atribucion)
     for entrada in estado.entradas:
         entrega = entrada.entrega
         vista = vistas.get(entrega.recibo, vistas.get(str(entrega.pr)))
@@ -1442,6 +1458,9 @@ def reducir(estado, observacion):
             entradas.append(entrada)
             continue
         decision = admision_entrada(entrada, vistas, observacion)
+        if (not isinstance(decision, Rechazado) and
+                cuentas.get(entrega.pr, 0) >= LIMITE_RELEGACIONES_SIN_ATRIBUCION):
+            decision = Retenido(Motivo.INFRAESTRUCTURA)
         if (entrada.aplazada_en_base and decision == Retenido(Motivo.CONFLICTO)
                 and decision != entrada.admision):
             efectos.append(aviso_conflicto_main(entrega))
@@ -1656,6 +1675,8 @@ def datos(valor):
                                    "relegada_en_base", "relegaciones", "ultimo_atasco", "solo_por_atasco")
                                and not getattr(valor, f.name))
                        and not (isinstance(valor, Pausa) and f.name == "relegable" and valor.relegable)
+                       and not (isinstance(valor, Estado) and f.name == "relegaciones_sin_atribucion"
+                                and not valor.relegaciones_sin_atribucion)
                        and not (isinstance(valor, Tren) and f.name == "relanzamientos_automaticos"
                                 and not valor.relanzamientos_automaticos)
                        and not (isinstance(valor, Tren) and f.name == "fase_desde" and valor.fase_desde is None)

@@ -3,7 +3,7 @@ from dataclasses import replace
 import json
 import shlex
 
-from dominio import (Armado, Congelado, Corriendo, Diagnosticando,
+from dominio import (LIMITE_RELEGACIONES_SIN_ATRIBUCION, Armado, Congelado, Corriendo, Diagnosticando,
                      Efecto, EsperandoCI, Pausa, Promoviendo, Rechazado, Terminal, Tren,
                      argv_reproduccion, cambiar_fase, cambiar_plazo_ci_promocion, certificado_de,
                      clave, datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
@@ -22,7 +22,7 @@ POLITICA = {
         {"reanudar": "infraestructura", "absolver": "suite-nueva", "abortar": "abortar",
          "automatica": "relegar"},
     ("infraestructura", "recibo-malformado"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
     ("infraestructura", "lanzador-rechazo"):
         {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "corrida-interrumpida"):
@@ -102,12 +102,20 @@ def base_y_commit(tren):
     return getattr(evidencia, "B", ""), getattr(evidencia, "C", "")
 
 
+def juicio_de_retencion(estado, decision):
+    return (decision.tren is None and decision.pr is not None and
+            dict(estado.relegaciones_sin_atribucion).get(decision.pr, 0)
+            >= LIMITE_RELEGACIONES_SIN_ATRIBUCION)
+
+
 def error_decision(estado, decision, pausa_id):
     """También valida el CLI; el reductor repite la validación al consumir."""
     if decision.repo != estado.repo or not decision.motivo.strip():
         return "repo-o-motivo-invalido"
     if decision.pausa_id != pausa_id or decision.pausa != estado.pausa:
         return "pausa-no-vigente"
+    if juicio_de_retencion(estado, decision):
+        return "" if decision.decision in ("reanudar", "absolver", "expulsar") else "decision-no-admitida"
     if decision.decision == "pausar":
         return "carril-ya-pausado" if estado.pausa else (
             "alcance-invalido" if decision.tren is not None or decision.pr is not None else "")
@@ -176,6 +184,28 @@ def resolver(estado, observacion):
         (decision.id, "rechazada" if error else "aplicada", error))
     if error:
         return estado, (resultado,)
+    if juicio_de_retencion(estado, decision):
+        cuentas = tuple(par for par in estado.relegaciones_sin_atribucion if par[0] != decision.pr)
+        estado = replace(estado, relegaciones_sin_atribucion=cuentas)
+        if decision.decision != "expulsar":
+            return estado, (resultado,)
+        entradas = []
+        efectos = [resultado]
+        for entrada in estado.entradas:
+            entrega = entrada.entrega
+            if entrega.pr == decision.pr and entrada.tren is None and not isinstance(entrada.admision, Rechazado):
+                lote = next(t for t in reversed(estado.trenes) if t.fase == Terminal("RELEGADO")
+                            and any(e.entrega.pr == entrega.pr and e.entrega.recibo in t.recibos
+                                    for e in estado.entradas))
+                payload = {"lote": lote.id, "B": entrada.relegada_en_base, "C": "",
+                           "pr": entrega.pr, "head": entrega.head, "fallos": [],
+                           "juicio": {"motivo": decision.motivo, "pausa": None}}
+                efectos.append(Efecto(clave("devolver", lote.id, entrega.recibo), "devolver",
+                               (lote.id, entrega.recibo, json.dumps(payload, sort_keys=True))))
+                entrada = replace(entrada, tren=lote.id, terminal=Terminal("DEVUELTO"),
+                                  rearme_ci=None, ci_ref_nueva=False)
+            entradas.append(entrada)
+        return replace(estado, entradas=tuple(entradas)), tuple(efectos)
     if decision.decision == "pausar":
         return replace(estado, pausa=Pausa("manual", detalle=decision.motivo)), (resultado,)
     tren = tren_pausado(estado)

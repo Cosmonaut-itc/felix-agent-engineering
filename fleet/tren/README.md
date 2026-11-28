@@ -900,6 +900,10 @@ pendiente legible. Si Actions falla al preparar el runner, el workflow no
 llegó a ejecutarse. Esa señal impide atribuir la espera al PR. En Certificado
 y Promoviendo suspende el reloj igual que una lectura ilegible.
 Cada relegación sin atribución libera el carril y emite un aviso informativo.
+Tras dos relegaciones sin atribución del mismo PR desde su último aterrizaje
+o juicio, la admisión queda retenida por `infraestructura-reincidente`.
+Los demás PRs siguen en la fila. Con `juicio --pr N`, las decisiones
+`reanudar` y `absolver` habilitan otra admisión, y `expulsar` devuelve la entrega.
 
 Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
@@ -927,7 +931,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `certificado-sin-base` | vacío | `abortar`: no se puede promover sin B conocido. |
 | `escritor-externo` | vacío | Main avanzó por fuera y el tren lo vio en la promoción. Antes de CI y suite rearma sin esta pausa. `reanudar`: levantar la pausa del tren `REARMAR`; sus entregas ya liberadas se readmiten sobre el main observado de nuevo, en otro tren. Nunca sobrescribe main ni marca el C anterior aterrizado. |
 | `infraestructura` | `lanzador-rechazo` / `corrida-interrumpida` | El lanzador salió 64 o Jale confirmó la interrupción con 125 y `PUEUE_INTERRUPTED=1` sin recibo. La pausa conserva la ruta del log y cierra el efecto. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
-| `infraestructura` | `recibo-malformado` | Un rechazo relanzable por recibo malformado relega el lote. Para una pausa histórica quedan `reanudar` y `abortar`. |
+| `infraestructura` | `recibo-malformado` | Ante un rechazo del lanzador, el lote conserva su fase y espera `reanudar` o `abortar`. La pausa no cuenta contra el PR. |
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA o verificar su snapshot. `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |

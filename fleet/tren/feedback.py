@@ -95,9 +95,12 @@ class EscritorGitHub:
         if efecto.tipo == "avisar-relegacion":
             _, recibo, payload = efecto.datos
             entrega = next(e.entrega for e in estado.entradas if e.entrega.recibo == recibo)
-            detalle = json.dumps(atasco_publico(json.loads(payload)), sort_keys=True, indent=2)
-            texto = ("El tren relegó esta entrega y volverá a intentarla. No hace falta hacer nada.\n\n" +
-                     "\n".join("    " + linea for linea in detalle.splitlines()))
+            aviso = json.loads(payload)
+            detalle = json.dumps(atasco_publico(aviso), sort_keys=True, indent=2)
+            mensaje = ("El tren relegó esta entrega. La infraestructura falló dos veces con este PR. Queda retenida "
+                       "hasta que se emita un juicio." if aviso.get("requiere_juicio") else
+                       "El tren relegó esta entrega y volverá a intentarla. No hace falta hacer nada.")
+            texto = mensaje + "\n\n" + "\n".join("    " + linea for linea in detalle.splitlines())
             url = self.comentario(estado.repo, entrega.pr, efecto.clave, texto)
             frontera("comentario-publicado", efecto)
             return {"comentario_url": url, "status_sha": None}

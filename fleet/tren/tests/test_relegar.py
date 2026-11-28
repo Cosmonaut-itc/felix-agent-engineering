@@ -10,7 +10,7 @@ from test_sen_7120 import evidencia
 
 from dominio import (Armado, Aterrizado, Candidato, Certificado, Completo, Congelado, Corriendo,
                      Decision, Diagnosticando, EnBase, EsperandoCI, Incompleto, Observacion, Pausa, PLAZO_CI, Promoviendo,
-                     RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
+                     Motivo, Retenido, RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
 from feedback import EscritorGitHub
 from adaptadores.jale import leer_recibo
 
@@ -125,7 +125,7 @@ class RelegarTests(Aislado):
         self.assertEqual(self.prs_lote(), (1,))
 
     def test_interrupciones_del_host_con_aterrizaje_intermedio_solo_avisan(self):
-        self.preparar(2, solos=(1,))
+        self.preparar(3, solos=(1,), admitidos=2)
         for intento in range(2):
             self.tick()
             self.assertEqual(self.prs_lote(), (1,))
@@ -140,6 +140,26 @@ class RelegarTests(Aislado):
                 self.aterrizar()
         self.assertEqual(self.estado.entradas[0].relegaciones, 0)
         self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+        self.assertEqual(self.estado.entradas[0].admision, Retenido(Motivo.INFRAESTRUCTURA))
+        self.assertTrue(json.loads(efectos[0].datos[2])["requiere_juicio"])
+        self.estado = desde_datos(datos(self.estado))
+        self.vistas += (vista(3),)
+        self.tick()
+        self.assertEqual(self.prs_lote(), (3,))
+        self.aterrizar()
+        retenido = self.estado
+        for accion in ("reanudar", "absolver", "expulsar"):
+            with self.subTest(accion=accion):
+                self.estado = retenido
+                decision = Decision("juicio", REPO, None, accion, 1, "revisado", self.ahora, "", None)
+                efectos = self.tick(decision=decision, pausa_id="")
+                self.assertEqual(efectos[0].datos[1], "aplicada")
+                self.tick()
+                if accion == "expulsar":
+                    self.assertEqual(self.estado.entradas[0].terminal, Terminal("DEVUELTO"))
+                    self.assertEqual(efectos[1].tipo, "devolver")
+                else:
+                    self.assertEqual(self.prs_lote(), (1,))
 
     def test_atasco_de_host_guardado_antes_de_la_correccion_no_es_reincidencia(self):
         self.preparar(2, solos=(1,))
