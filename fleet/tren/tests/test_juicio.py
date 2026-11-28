@@ -18,21 +18,6 @@ REPO = activo.REPO
 
 
 class JuicioTests(unittest.TestCase):
-    def test_armado_que_no_se_ejecuta_hasta_vencer_no_atribuye(self):
-        from dominio import PLAZO_CI
-        with patch.object(self.contexto.git, "armar", side_effect=OSError("sin disco")):
-            self.contexto.tick(100)
-            tren = self.estado().trenes[0]
-            self.assertIsInstance(tren.fase, Congelado)
-            vence = tren.fase_desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
-            for instante in (vence + 120, vence + 240):
-                self.contexto.tick(instante)
-        estado = self.estado()
-        vencido = next(t for t in estado.trenes if t.id == tren.id)
-        self.assertEqual(vencido.fase, Terminal("RELEGADO"))
-        self.assertEqual({(e.ultimo_atasco, e.relegaciones) for e in estado.entradas}, {(None, 0)})
-        self.assertFalse(any(p["payload"]["state"] == "failure" for p in self.posts("/statuses/")))
-
     def test_ventana_vence_despues_del_verde(self):
         for pr in (2, 3):
             (self.raiz / f"apto-{pr}.json").write_text("{}")

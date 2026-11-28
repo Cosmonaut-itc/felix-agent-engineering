@@ -393,12 +393,6 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     StopIteration, subprocess.SubprocessError) as exc:
                 # Nada de argv, stderr, tokens ni rutas privadas en los errores.
                 resultado, completo = {"error": {"clase": type(exc).__name__}}, False
-                # Un efecto del lote que no se pudo ejecutar no es evidencia contra el PR.
-                vivo = None if feedback else next(
-                    (t for t in estado.trenes if t.id == tren.id), None)
-                if vivo and not vivo.infraestructura_en_fase:
-                    estado = actualizar_tren(estado, replace(vivo, infraestructura_en_fase=True))
-                    ledger.guardar_paso(estado, (), ahora)
             frontera("antes-registrar", efecto)
             ledger.registrar_efecto(repo, efecto, ahora, resultado, completo,
                                     sin_consumo=feedback)
