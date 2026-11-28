@@ -1079,17 +1079,23 @@ def stop_story(sb, kill_runner):
     ident = int((run / 'pueue.id').read_text())
     stopper = sb.command(run, 'stop')
 
+    # The journal shows the hold unresolved until H1 reconciles it; only the
+    # last answer before the deadline classifies the story.
+    last = {}
+
     def hold():
         for (action, phase), record in sb.journal()[0].items():
             if phase == 'hold':
-                if not_reached(record['response']):
-                    raise NotReached('stop hold retained: ' + json.dumps(record['response'], sort_keys=True))
+                last['response'] = record['response']
                 return record['response']['status'] == 'held' and action
         return None
     try:
         action = until(hold, 'stop hold', 60)
     except TimeoutError:
-        raise NotReached('stop hold never answered ' + json.dumps(sb.summary())) from None
+        response = last.get('response')
+        if response is None or not_reached(response):
+            raise NotReached('stop hold never held: ' + json.dumps(response, sort_keys=True)) from None
+        raise AssertionError('stop hold was not held ' + json.dumps(response, sort_keys=True)) from None
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
     sb.cli('start', '-g', 'suites')
