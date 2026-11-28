@@ -770,13 +770,15 @@ def liberar_particiones(estado, resueltas):
         for e in estado.entradas))
 
 
-SALIDAS_CI = {"verde": "suite", "rojo": "separar-o-devolver", "pendiente": "esperar"}
+SALIDAS_CI = {"verde": "suite", "rojo": "separar-o-devolver", "pendiente": "esperar",
+              "ilegible": "releer"}
 PLAZO_CI = 3600
 COSTO_SUITE_SIN_MEDICION_S = 300
 
 
 def lectura_ci(tren, observacion):
-    if observacion.tren_id != tren.id or observacion.ci_recibo != recibo_ci(tren):
+    if (not isinstance(tren.fase, (EsperandoCI, Certificado, Promoviendo)) or
+            observacion.tren_id != tren.id or observacion.ci_recibo != recibo_ci(tren)):
         return "pendiente"
     if observacion.ci_candidato == "rojo" and not (
             isinstance(observacion.ci_rojos, (tuple, list)) and observacion.ci_rojos and
@@ -1231,12 +1233,46 @@ def inicio_plazo_progreso(tren):
     return tren.fase_desde
 
 
-def plazo_progreso_vencido(estado, tren, observacion, margen=0):
+def vencimiento_progreso(estado, tren, observacion):
     if not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
-        return False
+        return None
     desde = inicio_plazo_progreso(tren)
     costo = observacion.costo_suite_sana_s or estado.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
-    return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI + margen
+    return desde + 2 * costo + PLAZO_CI if desde is not None else None
+
+
+def plazo_progreso_vencido(estado, tren, observacion):
+    vence = vencimiento_progreso(estado, tren, observacion)
+    return vence is not None and observacion.ahora > vence
+
+
+def margen_lectura_agotado(estado, tren, observacion):
+    """Una hora desde el primero de los plazos que exige la lectura."""
+    vence = vencimiento_progreso(estado, tren, observacion)
+    if lectura_ci(tren, observacion) == "ilegible":
+        cert = certificado_de(tren.fase)
+        desde = cert.ci_pendiente_desde if cert else tren.fase.desde
+        if desde is not None:
+            vence_ci = desde + PLAZO_CI
+            vence = min(vence, vence_ci) if vence is not None else vence_ci
+    return vence is not None and observacion.ahora > vence + PLAZO_CI
+
+
+def esperar_lectura(estado, tren, observacion):
+    fase = tren.fase
+    cert = certificado_de(fase)
+    if cert and cert.ci_pendiente_desde is None:
+        estado = cambiar_plazo_ci_promocion(estado, tren, observacion.ahora)
+    elif isinstance(fase, EsperandoCI) and fase.desde is None:
+        estado = cambiar_fase(estado, tren, replace(fase, desde=observacion.ahora))
+    if margen_lectura_agotado(estado, tren, observacion):
+        if isinstance(fase, Promoviendo):
+            # Sólo EnBase confirmado permite abandonar un push con ACK pendiente.
+            if not fase.reintento_pendiente:
+                return estado, ()
+            tren = replace(tren, fase=cert)
+        return relegar(estado, tren, LECTURA_INCIERTA)
+    return estado, ()
 
 
 def progreso_de_suite(anterior, fase, observacion):
@@ -1292,6 +1328,13 @@ def reducir(estado, observacion):
     cert_vencido = None
     if not estado.pausa and activos:
         tren = activos[0]
+        if (lectura_ci(tren, observacion) == "ilegible" or observacion.lectura_incierta):
+            if isinstance(tren.fase, Promoviendo) and observacion.main is not None:
+                estado, efectos = aterrizaje(estado, tren, observacion)
+                if not isinstance(observacion.main, EnBase):
+                    return estado, efectos
+                tren = next(t for t in estado.trenes if t.id == tren.id)
+            return esperar_lectura(estado, tren, observacion)
         if (isinstance(tren.fase, Certificado) and tren.fase.B and observacion.base and
                 observacion.base != tren.fase.B and lectura_ci(tren, observacion) != "verde"):
             cert_vencido = tren.id
@@ -1399,11 +1442,6 @@ def reducir(estado, observacion):
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         if plazo_progreso_vencido(estado, tren, observacion):
-            if observacion.lectura_incierta:
-                if not plazo_progreso_vencido(estado, tren, observacion, margen=PLAZO_CI):
-                    return estado, tuple(efectos)
-                resuelto, avisos = relegar(estado, tren, LECTURA_INCIERTA)
-                return conservar_fifo_relegado(anterior, resuelto), tuple(efectos) + avisos
             if any(isinstance(e.admision, Rechazado) for e in miembros):
                 return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
             # Conserva las mismas comprobaciones de identidad, intento y veredicto

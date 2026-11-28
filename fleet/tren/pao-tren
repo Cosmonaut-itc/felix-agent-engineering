@@ -390,7 +390,7 @@ def esperar_ci(repo, limite, leer, sondear, vigente, dormir, reloj):
             resultado = sondear(estado)
         except ERRORES_LECTURA:
             continue
-        if resultado is not None and resultado[1].estado != "pendiente":
+        if resultado is not None and resultado[1].estado in ("verde", "rojo"):
             # El sondeo tarda: una pausa o una decisión pudo llegar mientras tanto.
             return lectura()[1] == candidato and reloj() < limite
     return False

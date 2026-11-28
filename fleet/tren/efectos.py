@@ -61,7 +61,7 @@ def prelanzar_ci(adaptador, tren, observacion):
     # El rojo de una solicitud anterior no cuenta al publicar otra.
     rojo = (isinstance(fase, EsperandoCI) and observacion.ci_candidato == "rojo" and
             observacion.tren_id == tren.id and observacion.ci_recibo == recibo_ci(tren))
-    if prelanzar is not None and not rojo:
+    if prelanzar is not None and not rojo and lectura_ci(tren, observacion) != "ilegible":
         try:
             prelanzar(fase.candidato, tren.id)
         except (ResultadoInvalido, FalloSnapshot, OSError, subprocess.SubprocessError) as exc:

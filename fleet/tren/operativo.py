@@ -14,7 +14,7 @@ import time
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     recibo_ci)
+                     margen_lectura_agotado, recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -214,6 +214,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 continue
             if not feedback and plazo_progreso_vencido(estado, tren, observacion):
                 continue
+            ci_ilegible = not feedback and lectura_ci(tren, observacion) == "ilegible"
+            if (ci_ilegible and
+                    not (efecto.tipo == "iniciar-suite" and fila["estado"] == "ejecutando")):
+                continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
             if efecto.tipo == "promover" and previo.bloqueado(repo):
@@ -247,10 +251,11 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     completo = True
                 else:
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
-                                         leer_ci=getattr(observador, "ci_candidato", None))
+                                         leer_ci=getattr(observador, "ci_candidato", None),
+                                         solo_recibos=ci_ilegible)
                     if ejecucion.aviso is not None:
                         ledger.evento(repo, "prelanzamiento-fallido", ahora, ejecucion.aviso)
-                    if ejecucion.en_curso:
+                    if ejecucion.en_curso or (ci_ilegible and not ejecucion.completo):
                         frontera("efecto-ejecutado", efecto)
                         continue
                     ci_numerado = isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud > 0
@@ -411,10 +416,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 llegada, fila = recoger_al_vencer(estado, tren, observacion)
             except (FalloGit, OSError, subprocess.SubprocessError):
                 llegada, fila = replace(observacion, lectura_incierta=True), None
-            if llegada.lectura_incierta:
+            if llegada.lectura_incierta or lectura_ci(tren, observacion) == "ilegible":
                 # Un resultado del outbox puede ser la única copia. Releer la
                 # tanda entera antes de confirmar cualquier ACK del diagnóstico.
                 estado, consumido = antes_de_leer, None
+                if not llegada.lectura_incierta:
+                    llegada = observacion
                 break
             # Sólo la solicitud vigente puede tener fila. Las siguientes de
             # una tanda paralela se adelantaron sin crear efectos en el outbox.
@@ -447,6 +454,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if fila["estado"] == "resultado":
                 recibida = json.loads(fila["resultado"])["observacion"]
                 efecto = desde_datos(json.loads(fila["payload"]))
+                if (activo and efecto.tipo != "promover" and
+                        lectura_ci(activo, observacion) == "ilegible"):
+                    continue
                 if efecto.tipo == "iniciar-suite":
                     tren = next((t for t in estado.trenes if t.id == efecto.datos[0]), None)
                     if tren is None:
@@ -492,7 +502,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         heads = tuple(e.entrega.head for e in estado.entradas
                       if e.entrega.recibo in activo.recibos)
         lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
-        if isinstance(lectura, (Aterrizado, EscritorExterno, Incierto)):
+        if (isinstance(lectura, (Aterrizado, EscritorExterno, Incierto)) or
+                (isinstance(lectura, EnBase) and lectura_ci(activo, observacion) == "ilegible"
+                 and margen_lectura_agotado(estado, activo, observacion))):
             observacion = replace(observacion, main=lectura, tren_id=activo.id,
                                   intento_promocion=activo.fase.intentos)
     nuevo, efectos = paso(estado, observacion)

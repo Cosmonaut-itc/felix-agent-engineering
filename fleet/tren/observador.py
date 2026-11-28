@@ -499,7 +499,9 @@ class GitHubGit:
         try:
             ci = self.ci(estado.repo, commit, "tren/" + rama if rama else None)
         except ERRORES_LECTURA:
-            ci = ResultadoCI("pendiente", ilegible=True)
+            ci = ResultadoCI("ilegible")
+        if ci.ilegible:
+            ci = ResultadoCI("ilegible")
         return tren, ci
 
     def observar(self, estado, ahora):
@@ -550,8 +552,7 @@ class GitHubGit:
             if candidato is not None:
                 tren, ci = candidato
                 observacion = replace(observacion, tren_id=tren.id, ci_candidato=ci.estado,
-                                      ci_rojos=ci.rojos, lectura_incierta=ci.ilegible,
-                                      ci_recibo=recibo_ci(tren))
+                                      ci_rojos=ci.rojos, ci_recibo=recibo_ci(tren))
             if self.almacen is not None and not estado.pausa:
                 diagnostico = next((t.fase for t in estado.trenes
                                     if isinstance(t.fase, Diagnosticando)), None)

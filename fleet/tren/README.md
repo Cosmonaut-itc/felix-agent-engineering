@@ -1107,10 +1107,15 @@ La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
   `ci-sin-resultado`, sin rojo al dueño. El plazo
   usa `observacion.ahora` desde la transición a `EsperandoCI`, aunque falten
   checks o la admisión esté retenida, y se evalúa cuando el tick puede
-  observar. Un fallo al leer el CI cuenta como pendiente. Una caída que
+  observar. Una caída que
   impide leer `main` hace fallar el tick hasta que vuelva GitHub; el primer
   tick que pueda observar evalúa el plazo vencido. Un snapshot anterior sin
   `desde` comienza a contar en el primer tick de U16.
+- **Ilegible:** el tick conserva el resultado de suite y vuelve a consultar el CI.
+  Si pasa una hora más desde el primer vencimiento de CI o de progreso aplicable,
+  relega por `plazo-progreso:lectura-incierta`, sin sumar un atasco. La misma
+  regla rige antes de promover. Si ya hubo un intento de push, primero se
+  reconcilia su resultado en main.
   Un verde observado sin suite confirmada **no detiene el plazo**: si el CI
   vuelve a pendiente se cuenta desde la entrada original. Levantar una pausa
   reinicia el plazo. La solicitud 0 puede recuperar una suite con el
