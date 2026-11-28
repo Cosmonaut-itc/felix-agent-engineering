@@ -1110,3 +1110,47 @@ el cierre autónomo y las lecturas de evidencia ausente o sustituida.
 python -I -m unittest discover -s fleet/pueue-desk/tests -p "test_client_remote_run.py" -v
 (cd fleet/pueue-desk/tests && python -B mutate_client_remote_run.py)
 ```
+
+## Entrega CC3-X
+
+X no cambia el cable, el contrato ni los instaladores. Añade la batería
+`tests/private_client.py --run-private`, que compone en la Mini P0, el emisor
+de P1, el adaptador de P2 y el subárbol `scripts/mini` de Hasito contra un
+daemon Pueue 4.0.4 stock y privado. El daemon usa su propia `--config`, su
+socket, su PID y su secreto bajo el directorio de la corrida. Nunca toca la
+fila real ni el daemon del usuario. `filtered` sólo existe en la copia privada
+de `control.py` que instala la batería; los instaladores conservan
+`coordinated`.
+
+- **Composición.** La carpeta compuesta lleva los `git archive` de un commit
+  exacto de PAO y de Hasito. La batería imprime ambos commits y coteja el
+  hash de árbol de cada extracción con el del commit. El emisor instalado es el
+  de PAO sin cambios; un envoltorio sólo escribe marcas de tiempo y puede
+  retener la trama 3 o la respuesta, para fijar el orden de cada historia.
+- **E10.** Mide de la compuerta de CC1 al sello del emisor, con ≥50 RPC por
+  verbo (Stash, Start, Kill con señal explícita y Remove), y anota la carga en
+  cada muestra. Repite ≥20 veces el arranque tardío. Detiene el daemon con el
+  start en vuelo, deja vencer el segundo de CC1 y pausa el grupo desde otra
+  conexión antes de SIGCONT. Registra el orden real que imprime el daemon.
+  Exige que el worker sin carga verifique la aceptación y salga con 130 (R3).
+  Si alguna repetición contradice R3, la batería sale con `BLOCKED`.
+- **Pérdida y caída.** La respuesta perdida (R1), el daemon caído con el start
+  en vuelo (R2, con sello `closed` y sin sello), el reinicio con la reserva
+  `held` (R4) y el id reutilizado durante un remove (R6) quedan `unknown` y
+  retienen la reserva; S4 liquida con `startup` sin atribuir ni cerrar. La
+  intervención auditada sigue fuera de esta entrega.
+- **Negociación.** Un doble que se llama `pueued` y saluda con otra versión
+  recibe `not-sent`/`unsupported`, sin un byte después del saludo. Con
+  `coordinated`, capabilities y las cinco fases mutadoras de `remote-run`
+  responden `unsupported`, sin reserva ni plan.
+- **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
+  recorre hold, aceptación, start, worker sin carga, 130 y `finish`. Sin
+  observador, el runner muere tras la aceptación y CC2 cierra la reserva. El
+  relevo de rápidas publica `pueue.tramo-<id>.json` y el tramo original
+  responde `identity`.
+
+Cada historia tiene al menos un mutante de producción, aplicado sólo a la
+copia privada, que la batería mata por aserción. Un caso que falla por
+infraestructura no cuenta como muerte. La limpieza mata el daemon privado, los
+workers y cualquier proceso cuya línea de órdenes nombre el directorio del
+caso; un superviviente hace fallar la corrida.
