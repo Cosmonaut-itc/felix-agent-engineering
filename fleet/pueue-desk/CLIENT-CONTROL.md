@@ -1175,8 +1175,9 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
   recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
   primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
-  excepciones. Sin observador, el runner muere con el start en vuelo y CC2
-  cierra la reserva. Ahí el stop sale con 0 o, si todavía era dueño de ese
+  excepciones. Sin observador, el runner muere con el start en vuelo, ya
+  publicado el claim de su emisor, y CC2 cierra la reserva. Antes del claim,
+  CC1 todavía verifica el start, y la muerte del runner lo rechaza sin RPC. Ahí el stop sale con 0 o, si todavía era dueño de ese
   start, con 75 sólo por esa causa: el start queda `unknown` con
   `rpc_unresolved` y la reserva `held`, y H1 lanza `ControlUnconfirmed` con
   «una RPC del cliente puede seguir en curso». El 130 del worker se acredita con el resultado `Failed:

@@ -1304,7 +1304,12 @@ def stop_story(sb, kill_runner, retained=False):
     action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
     sb.cli('start', '-g', 'suites')
     if kill_runner:
-        until(lambda: sb.phase_record(action, 'cancel-no-payload'), 'start in flight', 60, assertion=True)
+        def start_sent():
+            # The emitter claims after CC1 verified and saved the intent: from
+            # then on a dead runner can no longer turn the start into a rejection.
+            record = sb.phase_record(action, 'cancel-no-payload')
+            return bool(record and record.get('process')) and (sb.folder(record) / 'claim.json').exists()
+        until(start_sent, 'start in flight', 60, assertion=True)
         runner.kill()
         runner.wait(timeout=10)
         if sb.phase_record(action, 'finish') is not None:
