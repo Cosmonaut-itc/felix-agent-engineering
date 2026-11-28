@@ -126,7 +126,8 @@ HANDLE_HOOK = '''    def handle(self, request):
         if sync and request.get('op') == 'cancel-no-payload' and response.get('status') == 'started':
             self._cc3x_until_done()
         if trace:
-            mark.with_suffix('.sent').write_text(json.dumps(dict(at=time.time(), reason=response.get('reason'))))
+            mark.with_suffix('.sent').write_text(json.dumps(dict(at=time.time(), reason=response.get('reason'),
+                                                                 seen=_CC3X_SEEN)))
         return response
 
     def _cc3x_until_done(self):
@@ -141,6 +142,25 @@ HANDLE_HOOK = '''    def handle(self, request):
 
     def _cc3x_handle(self, request):
         c.validate_request(request)
+'''
+# Appended to the same copy: what a capabilities met before its answer. CC1
+# answers `unsupported` when it never gets control.lock within its wait, but
+# also when the observation fails; `seen` tells the two apart.
+SEEN_HOOK = '''
+_CC3X_SEEN = []
+_cc3x_lock_within = lock_within
+def lock_within(stream, seconds):
+    got = _cc3x_lock_within(stream, seconds)
+    _CC3X_SEEN.append(['lock', got])
+    return got
+_cc3x_observe = ClientActions.observe
+def _cc3x_traced_observe(self, r, *args, **kwargs):
+    try:
+        return _cc3x_observe(self, r, *args, **kwargs)
+    except Exception as error:
+        _CC3X_SEEN.append(['observe', type(error).__name__, getattr(error, 'reason', None)])
+        raise
+ClientActions.observe = _cc3x_traced_observe
 '''
 # Every way the private PAO copy names a Pueue CLI, with its count. Each one is
 # redirected to the case's wrapper; a copy that still names a CLI fails setup.
@@ -568,7 +588,7 @@ class Sandbox:
             if name == 'client_remote_run.py':
                 text = replace_once(text, OBSERVE_ANCHOR, OBSERVE_HOOK)
             if name == 'client_actions.py':
-                text = replace_once(text, HANDLE_ANCHOR, HANDLE_HOOK)
+                text = replace_once(text, HANDLE_ANCHOR, HANDLE_HOOK) + SEEN_HOOK
             if mutant is not None and MUTANTS[mutant][1] == name:
                 changes = MUTANTS[mutant][2:]
                 for old, new in zip(changes[::2], changes[1::2]):
@@ -1523,13 +1543,41 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
     if kill_runner:
         # Only the start's emitter waits at its gate; the hold goes through.
         sb.mode(hold_send='cancel-no-payload')
+    stops = []  # One capabilities trace folder per stop process.
+
     def stop_code(**hooks):
-        """Every stop records what CC1 observed for its scoped capabilities."""
-        hooks = dict(CC3X_OBSERVE=str(sb.hook), **hooks)
+        """Every stop records what CC1 observed for its scoped capabilities,
+        and how CC1 answered each capabilities, in its own folder."""
+        stops.append(sb.hook / f'caps-{len(stops) + 1}')
+        stops[-1].mkdir()
+        hooks = dict(CC3X_OBSERVE=str(sb.hook), CC3X_CAP_TRACE=str(stops[-1]), **hooks)
         if sync:
             hooks['CC3X_DONE_BEFORE_VERIFY'] = '1'
         return (''.join("__import__('os').environ[%r] = %r\n" % item for item in hooks.items())
                 + TRACED_STOP % str(trace_path))
+
+    def capabilities():
+        """The current stop's capabilities, in arrival order, with CC1's answer if any."""
+        caps = []
+        for recv in stops[-1].glob('cap-*.recv'):
+            sent = recv.with_suffix('.sent')
+            caps.append(dict(scope=recv.stem.rsplit('-', 1)[1], at=float(recv.read_text()),
+                             sent=json.loads(sent.read_text()) if sent.exists() else None))
+        return sorted(caps, key=lambda cap: cap['at'])
+
+    def withheld(story, response, **evidence):
+        """retention(), plus the busy lock that CC1 gives a scoped capabilities
+        under load: H1's unsupported refusal, whose request CC1 answered only
+        after missing control.lock for its whole wait and before observing."""
+        scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
+        last = scoped[-1]['sent'] if scoped else None
+        if (isinstance(response, dict) and response.get('h1_error') == 'ControlUnconfirmed'
+                and response.get('h1_message') == BUSY_UNSUPPORTED and response.get('h1_cause') is None
+                and last is not None and last.get('reason') == 'unsupported'
+                and last.get('seen') == [['lock', False]]):
+            text = json.dumps(dict(response=response, capabilities=scoped, **evidence), sort_keys=True, default=str)
+            return NotReached(f'{story}: control.lock busy under load {text}')
+        return retention(story, response, capabilities=scoped, **evidence)
     hooks = {}
     if busy:
         # A run that never negotiated takes `unsupported` as a run outside
@@ -1538,7 +1586,7 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         expect(isinstance(negotiated, str) and (run / 'pueue.client-host.json').exists(),
                'stop-busy: the run did not negotiate with the lock free', negotiated=negotiated)
         (sb.hook / 'lock-after-rack').touch()
-        hooks = dict(CC3X_LOCK_AFTER_RACK=str(sb.hook), CC3X_CAP_TRACE=str(sb.hook))
+        hooks = dict(CC3X_LOCK_AFTER_RACK=str(sb.hook))
     stopper = sb.h1(run, stop_code(**hooks), asynchronous=True)
 
     def ended():
@@ -1585,12 +1633,8 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         # Which capabilities caused it (H1 client_host): the global one answers
         # before the scoped one arrives, so the 75 is the scoped answer, or the
         # scoped request that CC1 had not answered when H1's deadline expired.
-        caps = []
-        for recv in sb.hook.glob('cap-*.recv'):
-            sent = recv.with_suffix('.sent')
-            caps.append(dict(scope=recv.stem.rsplit('-', 1)[1], at=float(recv.read_text()),
-                             sent=json.loads(sent.read_text()) if sent.exists() else None))
-        after = sorted((cap for cap in caps if cap['at'] >= locked_at), key=lambda cap: cap['at'])
+        caps = capabilities()
+        after = [cap for cap in caps if cap['at'] >= locked_at]
         expect([cap['scope'] for cap in after] == ['global', 'scoped'] and after[0]['sent'] is not None
                and after[0]['sent']['at'] <= after[1]['at'],
                'stop-busy: after the lock, not the global and then the scoped capabilities',
@@ -1598,8 +1642,9 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         scoped = after[1]
         answered = scoped['sent'] if scoped['sent'] is not None and scoped['sent']['at'] <= cause['at'] else None
         if cause['message'] == BUSY_UNSUPPORTED:
+            # CC1 missed the lock for its whole wait; it never observed.
             expect(answered is not None and answered['reason'] == 'unsupported'
-                   and answered['at'] - locked_at >= 3.0,
+                   and answered['seen'] == [['lock', False]] and answered['at'] - locked_at >= 3.0,
                    'stop-busy: unsupported is not the scoped answer after its wait', scoped=scoped,
                    locked_at=locked_at, cause=cause)
         else:
@@ -1629,8 +1674,8 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         if not any(sb.hook.glob('sent-*')):
             # The stop exited before its hold reached the emitter: its trace says why.
             stopped, trace = ended()
-            raise retention('stop-retained: exit before the hold was sent', answer(trace),
-                            stopped=stopped, trace=trace)
+            raise withheld('stop-retained: exit before the hold was sent', answer(trace),
+                           stopped=stopped, trace=trace)
         until(lambda: stopper.poll() is not None, 'retained stop exit', 60, assertion=True)
         stopped, trace = ended()
         hold = first_phase(trace, 'hold')
@@ -1656,7 +1701,7 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         raise AssertionError('stop: no acceptance ' + json.dumps(sb.summary())) from None
     if not (run / 'pueue.cancel').exists():
         stopped, trace = ended()
-        raise retention('stop: exit before the acceptance', answer(trace), stopped=stopped, trace=trace)
+        raise withheld('stop: exit before the acceptance', answer(trace), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     action = next((a for (a, phase) in sb.journal()[0] if phase == 'hold'), None)
     if busy and action is not None:
@@ -1679,8 +1724,8 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
               assertion=True)
         if not any(sb.hook.glob('hello-*')):
             stopped, trace = ended()
-            raise retention('no-observer: exit before the start reached the emitter',
-                            answer(trace, 'cancel-no-payload'), stopped=stopped, trace=trace)
+            raise withheld('no-observer: exit before the start reached the emitter',
+                           answer(trace, 'cancel-no-payload'), stopped=stopped, trace=trace)
         record = sb.phase_record(action, 'cancel-no-payload')
         expect(bool(record and record.get('process')) and (sb.folder(record) / 'claim.json').exists(),
                'no-observer: hello without the claim of the start', summary=sb.summary())
@@ -1702,7 +1747,7 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
     code = stopped.get('code') if isinstance(stopped, dict) else None
     hold = first_phase(trace, 'hold')
     if hold is None or hold.get('status') != 'held':
-        raise retention('stop: first hold answer', hold, stopped=stopped, trace=trace)
+        raise withheld('stop: first hold answer', hold, stopped=stopped, trace=trace)
     try:
         until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
     except AssertionError:

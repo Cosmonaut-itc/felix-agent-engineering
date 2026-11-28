@@ -1281,8 +1281,9 @@ de `control.py` que instala la batería; los instaladores conservan
   capabilities que recibe y cada una que responde. Tras tomarse el candado,
   la batería exige que llegue la global, que CC1 la responda antes de que
   llegue la de `ref`, y que la de `ref` sea la causa. Con `unsupported`, CC1
-  la respondió así antes de la excepción y al menos 3 s después de tomarse el
-  candado. Con el plazo vencido, seguía sin respuesta cuando H1 lanzó la
+  la respondió así antes de la excepción, al menos 3 s después de tomarse el
+  candado y sin observar: la copia registra que `lock_within` devolvió falso.
+  Con el plazo vencido, seguía sin respuesta cuando H1 lanzó la
   excepción. El stop sale con 75 sólo por esa respuesta
   y no cambian ni el diario, ni la reserva, ni la tarea. Sólo queda la intención
   en cola con la acción que acuñó. Con el candado libre, el segundo stop la
@@ -1315,7 +1316,11 @@ de H1 con uno de sus mensajes de retención y la causa encadenada que le
 corresponde. «Respuesta no confirmada» también envuelve `OSError` y una
 respuesta inválida (`c.Invalid`): sólo cuenta con `TimeoutExpired`, el plazo
 del cliente. Una respuesta de H1 que llega antes de la marca del emisor se
-clasifica igual. La respuesta temprana `unknown` con `evidence_missing` y la
+clasifica igual. En las historias del stop, «no acredita esta corrida:
+unsupported» cuenta como el candado ocupado sólo con su prueba. La copia
+privada de CC1 tiene que registrar que la última capabilities con `ref` de
+ese stop no obtuvo `control.lock` en toda su espera y respondió `unsupported`
+sin observar. Un `unsupported` por una observación fallida es una aserción. La respuesta temprana `unknown` con `evidence_missing` y la
 reserva `held` sólo cuenta como `not-reached` si la batería prueba que la
 preparación se abortó: el emisor del diario está muerto por PID y
 nacimiento; su despacho no tiene claim ni sello; el plan es el que el diario
