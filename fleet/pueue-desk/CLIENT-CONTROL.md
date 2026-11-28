@@ -1160,11 +1160,13 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Corte.** Ante SIGTERM la batería sale con 143 tras limpiar el caso en
   curso. El daemon privado y los dobles comparten el grupo de procesos de la
   batería, así que el `killpg` de `remote-run` también los alcanza. Los
-  workers de Pueue son hijos del daemon y no mueren con él: la carga y la
-  muestra `Running` de E10 llevan en su argv la raíz del caso con barra
-  final, la misma marca que busca la limpieza. E10 comprueba en cada muestra
-  `Running` que la limpieza la ve, y la limpieza registra cada proceso que
-  mata (`cleanup-kill`).
+  workers de Pueue son hijos del daemon y no están en ese grupo: sólo mueren
+  con él si el daemon los termina. La carga y la muestra `Running` de E10
+  llevan en su argv la raíz del caso con barra final, la misma marca que busca
+  la limpieza. E10 comprueba en cada muestra `Running` que esa búsqueda la ve.
+  Antes de parar el daemon, la limpieza registra los procesos del caso que no
+  son suyos (`cleanup-seen`), y después registra cada proceso que mata
+  (`cleanup-kill`).
 - **E10.** Corre antes que cualquier otro caso, porque es la precondición de
   X. Mide de la compuerta de CC1 al sello del emisor, con ≥50 RPC por verbo
   (Stash, Start, Kill con señal explícita y Remove), y anota la carga en cada

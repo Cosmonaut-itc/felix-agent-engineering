@@ -761,6 +761,12 @@ class Sandbox:
         return [pid for pid, _ in owned(self.root)]
 
     def cleanup(self):
+        # Before the daemon stops: Pueue workers outlive it unless it ends them
+        # itself, and only owned() finds them, so it records what it sees.
+        mine = {proc.pid for proc in self.procs} | ({self.daemon.pid} if self.daemon is not None else set())
+        seen = [[pid, command[:160]] for pid, command in owned(self.root) if pid not in mine]
+        if seen:
+            emit('cleanup-seen', label=self.name, processes=seen)
         if self.daemon is not None and self.daemon.poll() is None:
             self.resume()
         self.kill_daemon()
