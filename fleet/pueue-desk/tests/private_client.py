@@ -1225,7 +1225,8 @@ def stop_story(sb, kill_runner, retained=False):
     `observe()` plays `remote-run wait`. no-observer: the same stop, but the
     runner dies with the start in flight and only CC2 ticks remain.
     stop-retained: the hold's reply is held back past CC1's second, so the
-    stop keeps the copy with 75 for exactly that cause and the runner resumes."""
+    stop keeps the copy with 75 for exactly that cause; after CC2 settles the
+    hold, the user's second stop finishes the cancellation with 0."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
@@ -1240,23 +1241,40 @@ def stop_story(sb, kill_runner, retained=False):
         stopped = sb.h1_result(stopper, 10)
         return stopped, json.loads(trace_path.read_text()) if trace_path.exists() else []
 
-    def first_hold(trace):
-        return next((entry for entry in trace if entry.get('phase') == 'hold'), None)
+    def first_phase(trace, phase):
+        return next((entry for entry in trace if entry.get('phase') == phase), None)
+
+    def raised(trace):
+        return [(entry['raised'], entry['message']) for entry in trace if 'raised' in entry]
+    first = None
     if retained:
         sb.mark('sent', caller=stopper)
         until(lambda: stopper.poll() is not None, 'retained stop exit', 60, assertion=True)
         stopped, trace = ended()
+        hold = first_phase(trace, 'hold')
+        # The one 75 the battery accepts for a hold: its reply is still held back.
+        expect(stopped.get('code') == 75 and hold is not None and
+               (hold.get('status'), hold.get('reason'), hold.get('reservation')) == ('unknown', 'rpc_unresolved', 'held')
+               and raised(trace) == [('ControlUnconfirmed', RETAINED)], 'stop-retained: 75 without its cause',
+               stopped=stopped, trace=trace)
+        first = dict(stop=75, hold=hold, raised=raised(trace))
         sb.open('reply-open')
+        retained_action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
+        # Nothing resumes a kept copy by itself: CC2 settles the hold from its
+        # seal, and only the user's second stop advances the cancellation.
+        sb.settle(lambda: sb.phase_record(retained_action, 'hold')['response']['status'] == 'held',
+                  'stop-retained: CC2 did not settle the retained hold')
+        trace_path.unlink()
+        stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
     # Only file checks while the stop holds its turn: the battery reads neither
     # the journal nor the queue until the acceptance exists.
     try:
-        until(lambda: (run / 'pueue.cancel').exists() or not retained and stopper.poll() is not None,
-              'acceptance', 90)
+        until(lambda: (run / 'pueue.cancel').exists() or stopper.poll() is not None, 'acceptance', 90)
     except TimeoutError:
         raise AssertionError('stop: no acceptance ' + json.dumps(sb.summary())) from None
     if not (run / 'pueue.cancel').exists():
         stopped, trace = ended()
-        raise retention('stop: exit before the acceptance', first_hold(trace), stopped=stopped, trace=trace)
+        raise retention('stop: exit before the acceptance', first_phase(trace, 'hold'), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
     sb.cli('start', '-g', 'suites')
@@ -1266,17 +1284,16 @@ def stop_story(sb, kill_runner, retained=False):
         runner.wait(timeout=10)
         if sb.phase_record(action, 'finish') is not None:
             raise NotReached('the observer closed before it died')
-    if not retained:
-        end = time.monotonic() + 120
-        while stopper.poll() is None and time.monotonic() < end:
-            if kill_runner:
-                sb.tick()
-            time.sleep(.3)
-        expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
-        stopped, trace = ended()
+    end = time.monotonic() + 120
+    while stopper.poll() is None and time.monotonic() < end:
+        if kill_runner:
+            sb.tick()
+        time.sleep(.3)
+    expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
+    stopped, trace = ended()
     code = stopped.get('code') if isinstance(stopped, dict) else None
-    hold = first_hold(trace)
-    if not retained and (hold is None or hold.get('status') != 'held'):
+    hold = first_phase(trace, 'hold')
+    if hold is None or hold.get('status') != 'held':
         raise retention('stop: first hold answer', hold, stopped=stopped, trace=trace)
     try:
         until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
@@ -1307,26 +1324,25 @@ def stop_story(sb, kill_runner, retained=False):
         closer = 'cc2'
     if observed is None:
         observed = sb.h1(run, 'result = observe()')
-    emit('stop', case=sb.name, observer=not kill_runner, retained=retained, stop=code, hold=hold,
+    emit('stop', case=sb.name, observer=not kill_runner, retained=retained, first=first, stop=code, hold=hold,
          raised=stopped.get('raised'), trace=trace, runner=runner_code, result=result, no_payload=no_payload,
          payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-    raises = [(entry['raised'], entry['message']) for entry in trace if 'raised' in entry]
-    if retained:
-        # The one 75 the battery accepts: the hold's RPC may still be in flight.
-        expect(code == 75 and hold is not None and
-               (hold.get('status'), hold.get('reason'), hold.get('reservation')) == ('unknown', 'rpc_unresolved', 'held')
-               and raises == [('ControlUnconfirmed', RETAINED)], 'stop-retained: 75 without its cause',
-               code=code, hold=hold, trace=trace)
-    else:
-        expect(code == 0 and not raises, 'stop exit', code=code, stopped=stopped, trace=trace)
+    start = first_phase(trace, 'cancel-no-payload')
+    # Without an observer the stop may still own the start when the runner
+    # dies; it keeps the copy with 75 only for that RPC, never for another cause.
+    start_kept = (kill_runner and code == 75 and start is not None and
+                  (start.get('status'), start.get('reason'), start.get('reservation')) ==
+                  ('unknown', 'rpc_unresolved', 'held') and raised(trace) == [('ControlUnconfirmed', RETAINED)])
+    expect(code == 0 and not raised(trace) or start_kept, 'stop exit', code=code, stopped=stopped, trace=trace)
     expect(runner_code == (None if kill_runner else 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
     # H1's 130 above is the run's; the worker's is Pueue's result, or its own
     # no-payload completion record when the finish already removed the task.
     expect(not ran and (result == {'Failed': 130} or result is None and no_payload),
            'the worker did not exit 130 without payload', result=result, ran=ran, no_payload=no_payload)
-    return dict(stop=code, runner=runner_code, result=result, closer=closer)
+    return dict(first_stop=first, stop=code, start_kept=start_kept, runner=runner_code, result=result,
+                closer=closer)
 
 
 def case_relay(sb):

@@ -1176,7 +1176,10 @@ de `control.py` que instala la batería; los instaladores conservan
   recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
   primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
   excepciones. Sin observador, el runner muere con el start en vuelo y CC2
-  cierra la reserva. El 130 del worker se acredita con el resultado `Failed:
+  cierra la reserva. Ahí el stop sale con 0 o, si todavía era dueño de ese
+  start, con 75 sólo por esa causa: el start queda `unknown` con
+  `rpc_unresolved` y la reserva `held`, y H1 lanza `ControlUnconfirmed` con
+  «una RPC del cliente puede seguir en curso». El 130 del worker se acredita con el resultado `Failed:
   130` de Pueue o, si el `finish` ya retiró la tarea, con su registro de
   finalización sin carga; el 130 de H1 se exige aparte. Mientras el stop tiene
   su turno, la batería no lee el diario ni la fila. La batería registra cada
@@ -1188,12 +1191,14 @@ de `control.py` que instala la batería; los instaladores conservan
   respondía `unsupported` sin esperar; H1 la toma como una corrida no
   acreditada y conserva la copia. Desde CC3-X la capabilities con `ref` espera
   el candado como la lectura `rack`.
-- **Stop retenido.** Es la única historia con 75. El envoltorio retiene la
+- **Stop retenido.** El envoltorio retiene la
   respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
   `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con
   «una RPC del cliente puede seguir en curso» y conserva la copia con 75.
-  Cualquier otra causa del 75 hace fallar la historia. Después, el runner
-  reanuda la intención y la corrida termina como en el camino feliz.
+  Cualquier otra causa del 75 hace fallar la historia. Nadie reanuda solo la
+  copia conservada: con la respuesta liberada, CC2 sella el hold como
+  `held`, y un segundo stop del usuario sale con 0 y termina la corrida como
+  en el camino feliz.
 - **Relevo.** El relevo de rápidas publica `pueue.tramo-<id>.json` y el tramo
   original responde `identity`.
 
