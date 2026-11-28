@@ -426,10 +426,13 @@ lectura de la autoridad y la de Pueue, cada una con su propio plazo, y otros
 dueños del candado no tienen plazo. Con carga, la respuesta completa puede
 pasar de los 5 s que el lanzador da al cliente. En ese caso, o con
 `unsupported`, una corrida coordinada no queda acreditada: el stop conserva la
-copia con 75 sin mutar nada. Un stop posterior la termina: por CC1 si la
-corrida ya negoció y, si nunca negoció, por su camino anterior a CC3, que
-conserva hasta CC7. La historia `stop-busy` de CC3-X lo prueba con el plazo
-real de 5 s.
+copia con 75 sin mutar nada. La historia `stop-busy` de CC3-X lo prueba con el
+plazo real de 5 s: el stop de una corrida que ya negoció completa su lectura
+`rack`, y sólo su capabilities con `ref` encuentra el candado ocupado. Con el
+candado libre, un segundo stop de esa corrida termina la cancelación por CC1.
+En el diagnóstico de CC3-X, una corrida que nunca había negociado terminó por
+el camino anterior a CC3: el segundo stop reanudó la intención en cola del
+primero. Esa observación no se generaliza a otros estados.
 
 Antes de crear el hijo se confirma intención `unknown` y reserva. El hijo
 espera en stdin hasta confirmar también su PID y nacimiento; no hereda el
@@ -1229,15 +1232,17 @@ de `control.py` que instala la batería; los instaladores conservan
   respondía `unsupported` sin esperar; H1 la toma como una corrida no
   acreditada y conserva la copia. Desde CC3-X la capabilities con `ref` espera
   el candado hasta 3 s, más que el segundo que espera el panel.
-- **Candado ocupado.** Con el plazo real de 5 s del cliente de H1, la batería
-  toma `control.lock` y lo retiene más allá de los 3 s de CC1. La capabilities
-  con `ref` de H1 espera al menos esos 3 s y no acredita la corrida: responde
-  `unsupported` dentro del plazo o el plazo vence. El stop de H1 cae antes, en
-  la lectura `rack` de su negociación, que espera 1 s; sale con 75 sólo por
-  `ControlUnconfirmed`, y ni el diario ni la tarea cambian. La corrida nunca
-  negoció: con el candado libre, un segundo stop reanuda la intención en cola
-  del primero por el camino anterior a CC3 y sale con 0; el worker termina con
-  `Failed: 130` sin carga y el diario de CC1 sigue vacío.
+- **Candado ocupado.** La corrida negocia con el candado libre, así que queda
+  coordinada. Su stop completa la lectura `rack`. Justo después, un gancho de
+  la copia privada de `control.py`, que sólo actúa en el proceso del stop, toma
+  `control.lock` y lo retiene más allá de los 3 s de CC1. La capabilities con
+  `ref` del stop, con el plazo real de 5 s del cliente de H1, espera al menos
+  esos 3 s desde que se tomó el candado y no acredita la corrida. La batería
+  coteja el mensaje: «no acredita esta corrida: unsupported» o «Respuesta no
+  confirmada» con `TimeoutExpired`. El stop sale con 75 sólo por esa respuesta
+  y no cambian ni el diario, ni la reserva, ni la tarea. Sólo queda la intención
+  en cola, sin acción propia. Con el candado libre, el segundo stop termina por
+  CC1, como el camino feliz, bajo la acción propia que acuña.
 - **Stop retenido.** El envoltorio retiene la
   respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
   `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con
@@ -1286,4 +1291,5 @@ vuelve a estar en la fila: el adaptador proyecta la creación nueva (mismo id,
 con D viva. Antes del alta, con la tarea de verdad ausente, CC1 todavía
 responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
 `m8e` vuelve a la respuesta anterior a CC3-X: con el candado ocupado, la
-capabilities con `ref` responde `unsupported` sin esperar.
+capabilities con `ref` responde `unsupported` sin esperar. Muere dentro de
+`stop-busy`, porque el 75 llega antes de los 3 s.

@@ -26,7 +26,6 @@ Only the whole battery at its default sizes prints `RESULT passed` (exit 0).
 """
 import argparse
 import ctypes
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -60,6 +59,36 @@ CLIENT_RPC_SECONDS = '10'
 LIBRARY = ('control.py', 'mini.py', 'client_actions.py', 'client_contract.py', 'client_rpc.py',
            'client_remote_run.py', 'editor_prioridad.py')
 FILTERED = ("CLIENT_EXCLUSION = 'coordinated'\n", "CLIENT_EXCLUSION = 'filtered'\n")
+# stop-busy: the holder that takes control.lock once the stop's `rack` read has
+# released it, and keeps it until the battery opens `lock-release`.
+LOCKER = r'''import fcntl, pathlib, sys, time
+lock = open(sys.argv[1], 'rb')
+fcntl.flock(lock, fcntl.LOCK_EX)
+hook = pathlib.Path(sys.argv[2])
+(hook / 'lock-held.tmp').write_text(repr(time.time()))
+(hook / 'lock-held.tmp').rename(hook / 'lock-held')
+end = time.monotonic() + 120
+while not (hook / 'lock-release').exists() and time.monotonic() < end:
+    time.sleep(.02)
+'''
+# In the private copy only, and only for a process whose environment names the
+# hook: the `rack` read answers after its lock is free, and before H1 sees that
+# answer, the holder owns control.lock. The mark makes it fire once.
+RACK_ANCHOR = ("        print(json.dumps(response, allow_nan=False))\n        return\n"
+               "    with locked(directory, create=args.command != 'preparar'):\n")
+RACK_HOOK = '''        if os.environ.get('CC3X_LOCK_AFTER_RACK'):
+            _hook = Path(os.environ['CC3X_LOCK_AFTER_RACK'])
+            try:
+                (_hook / 'lock-after-rack').rename(_hook / 'lock-after-rack.used')
+            except FileNotFoundError:
+                pass
+            else:
+                subprocess.Popen([sys.executable, '-I', '-c', %r, str(directory / 'control.lock'), str(_hook)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _end = time.monotonic() + 30
+                while not (_hook / 'lock-held').exists() and time.monotonic() < _end:
+                    time.sleep(.01)
+''' % LOCKER
 # Every way the private PAO copy names a Pueue CLI, with its count. Each one is
 # redirected to the case's wrapper; a copy that still names a CLI fails setup.
 REAL_CLI = re.compile(r"""(['"])(?:/opt/homebrew/bin/pueue|[^'"]*\.local/bin/pueue)\1""")
@@ -133,7 +162,8 @@ MUTANTS = {
     'm8d': ('stop-retained', 'client_remote_run.py',
             "            match(accepted == request['acceptance'] == reservation['acceptance'])\n", '            match(False)\n'),
     # The pre-CC3-X answer: a scoped capabilities facing a busy control.lock
-    # answers unsupported at once instead of waiting its 3 s.
+    # answers unsupported at once instead of waiting its 3 s; stop-busy times
+    # its 75 from the moment the lock was taken.
     'm8e': ('stop-busy', 'client_actions.py',
             "                    if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):\n",
             "                    if 'launcher' in request and False:\n"),
@@ -331,6 +361,16 @@ def birth(pid):
         return None
 
 
+def emitter_dead(pid, born):
+    """Dead by PID and birth: no process, a zombie or another process on the
+    PID. An identity that cannot be read while the PID is present proves no
+    death, so it is False and the caller asserts."""
+    try:
+        return rpc()._load('editor_prioridad.py').birth(pid) != born
+    except (OSError, ValueError):
+        return False
+
+
 def owned(root):
     """(pid, command) of every process of this user whose command line names a
     path under the case root. A Pueue worker is a child of the daemon, not of
@@ -450,6 +490,8 @@ class Sandbox:
             text = (PACKAGE / name).read_text()
             if name == 'control.py' and filtered:
                 text = replace_once(text, *FILTERED)
+            if name == 'control.py':
+                text = replace_once(text, RACK_ANCHOR, RACK_HOOK + RACK_ANCHOR)
             if mutant is not None and MUTANTS[mutant][1] == name:
                 changes = MUTANTS[mutant][2:]
                 for old, new in zip(changes[::2], changes[1::2]):
@@ -722,7 +764,9 @@ class Sandbox:
         seal, its plan is the one the journal names for that dispatch and
         emitter, and the reservation stays open and uncertain while D lives.
         The same answer also covers a broken link of the originals, so a missing
-        proof makes it evidence: the caller raises an assertion."""
+        proof makes it evidence: the caller raises an assertion. An emitter
+        whose identity cannot be read while its PID is present is not dead
+        (emitter_dead), so that answer is an assertion too."""
         if not isinstance(response, dict) or (response.get('status'), response.get('reason'),
                                               response.get('reservation')) != ('unknown', 'evidence_missing', 'held'):
             return False
@@ -737,7 +781,7 @@ class Sandbox:
         except (OSError, rpc().c.Invalid):
             return False
         life = plan['daemon']
-        return (birth(process['pid']) != process['birth']
+        return (emitter_dead(process['pid'], process['birth'])
                 and not (folder / 'claim.json').exists() and not (folder / 'seal.json').exists()
                 and plan['dispatch'] == process['dispatch'] == folder.name
                 and (plan['pid'], plan['birth']) == (process['pid'], process['birth'])
@@ -751,7 +795,7 @@ class Sandbox:
     def kill_emitter(self, pid, born):
         if birth(pid) == born:
             os.kill(pid, signal.SIGKILL)
-        until(lambda: birth(pid) != born, 'emitter exit', 10)
+        until(lambda: emitter_dead(pid, born), 'emitter exit', 10)
 
     def folder(self, record):
         return self.authority / 'client-rpc' / record['process']['dispatch']
@@ -763,12 +807,25 @@ class Sandbox:
     def cleanup(self):
         # Before the daemon stops: Pueue workers outlive it unless it ends them
         # itself, and only owned() finds them, so it records what it sees.
-        mine = {proc.pid for proc in self.procs} | ({self.daemon.pid} if self.daemon is not None else set())
-        seen = [[pid, command[:160]] for pid, command in owned(self.root) if pid not in mine]
-        if seen:
-            emit('cleanup-seen', label=self.name, processes=seen)
-        if self.daemon is not None and self.daemon.poll() is None:
-            self.resume()
+        # The records are instrumentation: a failure in them is logged and the
+        # cleanup goes on to resume and kill the daemon and reap every PID.
+        def note(event, **fields):
+            try:
+                emit(event, label=self.name, **fields)
+            except Exception:
+                pass
+        try:
+            mine = {proc.pid for proc in self.procs} | ({self.daemon.pid} if self.daemon is not None else set())
+            seen = [[pid, command[:160]] for pid, command in owned(self.root) if pid not in mine]
+            if seen:
+                note('cleanup-seen', processes=seen)
+        except Exception as error:
+            note('cleanup-error', step='seen', error=repr(error))
+        try:
+            if self.daemon is not None and self.daemon.poll() is None:
+                self.resume()
+        except Exception as error:
+            note('cleanup-error', step='resume', error=repr(error))
         self.kill_daemon()
         for proc in self.procs:
             if proc.poll() is None:
@@ -778,10 +835,16 @@ class Sandbox:
             except (subprocess.SubprocessError, ValueError, OSError):
                 pass
         for _ in range(3):
-            found = owned(self.root)
+            try:
+                found = owned(self.root)
+            except Exception as error:
+                # Without owned() there is no PID it is safe to signal; the
+                # final check below fails the case loudly.
+                note('cleanup-error', step='owned', error=repr(error))
+                break
             if not found:
                 break
-            emit('cleanup-kill', label=self.name, processes=[[pid, command[:160]] for pid, command in found])
+            note('cleanup-kill', processes=[[pid, str(command)[:160]] for pid, command in found])
             for pid, _ in found:
                 try:
                     os.kill(pid, signal.SIGCONT)
@@ -1342,7 +1405,7 @@ def case_coordinated(sb):
 RETAINED = 'Controlador coordinado: una RPC del cliente puede seguir en curso'
 
 
-BUSY_PROBE = {('El controlador coordinado no acredita esta corrida: unsupported', None),
+BUSY_STOP = {('El controlador coordinado no acredita esta corrida: unsupported', None),
               ('Respuesta no confirmada del controlador coordinado', 'TimeoutExpired')}
 
 
@@ -1356,11 +1419,13 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     only CC2 ticks remain. stop-retained: the hold's reply is held back past
     CC1's second, so the stop keeps the copy with 75 for exactly that cause;
     after CC2 settles the hold, the user's second stop finishes the
-    cancellation with 0. stop-busy: with H1's real 5 s client, the battery
-    holds control.lock past CC1's 3 s capability wait. The scoped capabilities
-    waits and never accredits the run, the stop keeps the copy with 75 and
-    nothing is mutated. The run never negotiated, so once the lock is free a
-    second stop cancels it on H1's pre-CC3 path with 0 and 130."""
+    cancellation with 0. stop-busy: the run negotiates with the lock free, so
+    it is coordinated. Its stop's `rack` read completes, and only then a hook
+    of the private control.py copy takes control.lock past CC1's 3 s wait.
+    The stop's own scoped capabilities, with H1's real 5 s client, waits and
+    answers unsupported (or H1's deadline expires): the stop keeps the copy
+    with 75 for that answer and nothing is mutated. Once the lock is free the
+    user's second stop goes through CC1 like the happy path."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
@@ -1372,14 +1437,16 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     if kill_runner:
         # Only the start's emitter waits at its gate; the hold goes through.
         sb.mode(hold_send='cancel-no-payload')
-    lock = probe = None
+    stop_code = TRACED_STOP % str(trace_path)
     if busy:
-        lock = (sb.authority / 'control.lock').open('rb')
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        probe_started = clock()
-        probe = sb.h1(run, 'result = client_identity()')
-        probe = dict(answer=probe, ms=round((clock() - probe_started) / 1e6, 1))
-    stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
+        # A run that never negotiated takes `unsupported` as a run outside
+        # coordination; only a negotiated (sticky) run keeps its copy for it.
+        negotiated = sb.h1(run, 'result = client_host()')
+        expect(isinstance(negotiated, str) and (run / 'pueue.client-host.json').exists(),
+               'stop-busy: the run did not negotiate with the lock free', negotiated=negotiated)
+        (sb.hook / 'lock-after-rack').touch()
+        stop_code = "__import__('os').environ['CC3X_LOCK_AFTER_RACK'] = %r\n%s" % (str(sb.hook), stop_code)
+    stopper = sb.h1(run, stop_code, asynchronous=True)
 
     def ended():
         stopped = sb.h1_result(stopper, 10)
@@ -1402,46 +1469,41 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
         try:
             until(lambda: stopper.poll() is not None, 'busy stop exit', 90, assertion=True)
         finally:
-            lock.close()
+            (sb.hook / 'lock-release').touch()
         stopped, trace = ended()
+        held_path = sb.hook / 'lock-held'
+        expect(held_path.exists() and (sb.hook / 'lock-after-rack.used').exists(),
+               'stop-busy: the stop rack read did not complete before the lock was taken',
+               stopped=stopped, trace=trace)
+        locked_at = float(held_path.read_text())
+        errors = [entry for entry in trace if 'raised' in entry]
+        cause = errors and errors[0]
+        waited = cause and round(cause['at'] - locked_at, 3)
+        # The stop's own scoped capabilities, with H1's real 5 s: CC1 waits its
+        # 3 s for the lock and answers unsupported, or H1's deadline expires.
+        # Either way the 75 is that answer, by message and chained cause.
+        expect(stopped.get('code') == 75 and stopped.get('raised') is None and errors
+               and all((e['raised'], e['message'], e.get('cause')) == (cause['raised'], cause['message'],
+                                                                      cause.get('cause')) for e in errors)
+               and cause['raised'] == 'ControlUnconfirmed' and (cause['message'], cause.get('cause')) in BUSY_STOP,
+               'stop-busy: the 75 is not the scoped capabilities refusal', stopped=stopped, trace=trace)
+        expect(waited >= 3.0, 'stop-busy: the scoped capabilities did not wait for the lock', waited=waited,
+               trace=trace)
         actions, held = sb.journal()
-        reply = probe['answer']
-        # CC1 waits its 3 s for the lock before it answers unsupported; H1's
-        # deadline is 5 s. Either way the scoped read took at least the wait.
-        expect(isinstance(reply, dict) and reply.get('h1_error') == 'ControlUnconfirmed'
-               and (reply.get('h1_message'), reply.get('h1_cause')) in BUSY_PROBE and probe['ms'] >= 3000,
-               'stop-busy: the scoped capabilities did not wait for the lock and refuse', probe=probe)
-        kept = [entry[0] for entry in raised(trace)] + [(stopped.get('raised') or {}).get('error')]
-        expect(stopped.get('code') == 75 and 'ControlUnconfirmed' in kept
-               and set(kept) <= {'ControlUnconfirmed', None},
-               'stop-busy: the stop did not keep the copy with 75', stopped=stopped, trace=trace)
         state = sb.state(ident)
         expect(not actions and not held and state == 'Queued', 'stop-busy: a stop without the lock mutated',
                summary=sb.summary(), task=state)
-        first = dict(stop=75, probe=probe, raised=raised(trace), top=stopped.get('raised'), trace=trace,
-                     files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-        if trace_path.exists():
-            trace_path.unlink()
+        intent_path = run / 'pueue.queued-intent.json'
+        intent = json.loads(intent_path.read_text()) if intent_path.exists() else None
+        expect(isinstance(intent, dict) and intent.get('task_id') == ident
+               and (intent.get('request') or {}).get('ref') == run.name
+               and not (run / 'pueue.client-own.json').exists(),
+               'stop-busy: the first stop did not keep only its queued intention', intent=intent)
+        first = dict(stop=75, cause=[cause['message'], cause.get('cause')], waited=waited, trace=trace,
+                     intent=intent)
+        trace_path.unlink()
+        # With the lock free, the negotiated run's second stop goes through CC1.
         stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
-        # The run never negotiated (no scoped marker, selection or obligation),
-        # so with the lock free H1 resumes the queued intention of the first stop
-        # on its pre-CC3 path: exit 0 and 130, nothing in CC1's journal.
-        until(lambda: stopper.poll() is not None, 'second busy stop exit', 90, assertion=True)
-        stopped, trace = ended()
-        until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after the second stop', 60, assertion=True)
-        result, ran = sb.result(ident), (run / 'payload-ran').exists()
-        actions, held = sb.journal()
-        last = trace[-1] if trace else {}
-        emit('stop', case=sb.name, observer=True, retained=False, busy=True, first=first, stop=stopped.get('code'),
-             raised=stopped.get('raised'), trace=trace, result=result, payload_ran=ran, summary=sb.summary(),
-             files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-        expect(stopped.get('code') == 0 and not raised(trace) and not actions and not held
-               and (last.get('status'), (last.get('result') or {}).get('exit')) == ('cancelled', 130),
-               'stop-busy: the second stop did not cancel on the pre-CC3 path', stopped=stopped, trace=trace,
-               summary=sb.summary())
-        expect(not ran and result == {'Failed': 130}, 'stop-busy: the worker did not exit 130 without payload',
-               result=result, ran=ran)
-        return dict(first_stop=first, stop=0, result=result, closer='pre-cc3')
     if retained:
         until(lambda: any(sb.hook.glob('sent-*')) or stopper.poll() is not None, 'sent mark', 30)
         if not any(sb.hook.glob('sent-*')):
@@ -1477,6 +1539,13 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
         raise retention('stop: exit before the acceptance', answer(trace), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     action = next((a for (a, phase) in sb.journal()[0] if phase == 'hold'), None)
+    if busy and action is not None:
+        # The first stop fails in client_host() before it mints its own action,
+        # so what links the two stops is the queued intention it kept and the
+        # own action the second stop held under.
+        own = run / 'pueue.client-own.json'
+        own = json.loads(own.read_text()).get('action_id') if own.exists() else None
+        expect(own == action, 'stop-busy: the second stop held under another action', own=own, held=action)
     if action is None:
         # A stash with no hold in the journal went around CC1.
         until(lambda: stopper.poll() is not None, 'stop exit without a hold', 60)
