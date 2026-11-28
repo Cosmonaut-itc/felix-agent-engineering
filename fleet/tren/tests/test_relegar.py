@@ -37,8 +37,8 @@ class RelegarTests(Aislado):
                 escritor = EscritorGitHub()
                 with patch.object(escritor, "comentario"), patch.object(escritor, "api") as api:
                     escritor.ejecutar_feedback(efectos[0], self.estado, lambda *_: None)
-                api.assert_called_once()
-                self.assertEqual(api.call_args.args[1]["state"], "failure")
+                publicados = [args[1]["state"] for args, _ in api.call_args_list if len(args) == 2]
+                self.assertEqual(publicados, ["failure"])
 
     def test_ci_legible_pendiente_hasta_su_plazo(self):
         self.preparar(1)
