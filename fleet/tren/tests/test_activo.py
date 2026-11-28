@@ -1,6 +1,6 @@
 """U13: procesos reales, origen local, gh/lanzador falsos; sólo en host de pruebas.
 
-No se retiran fixtures. Los fallos de muerte usan os._exit, no excepciones
+Los fallos de muerte usan os._exit, no excepciones
 que pudieran limpiar o confirmar accidentalmente una transacción.
 """
 from dataclasses import replace
@@ -23,6 +23,7 @@ from dominio import (Armado, Candidato, Certificado, Congelado,
                      Corriendo, Efecto, Entrada, EsperandoCI, Promoviendo, Retenido,
                      Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
+from coordinadores import ejecutar_tick
 from git_ops import GitTren
 from feedback import EscritorGitHub
 from ledger import Ledger
@@ -187,8 +188,8 @@ class Contexto:
 
     def tick(self, ahora=100, frontera=None):
         args = cli.parser().parse_args(["tick", "--repo", REPO])
-        return cli.ejecutar(args, self.observador, ahora, self.git, self.hasito, frontera,
-                            self.escritor)
+        return ejecutar_tick(cli.ejecutar, args, self.observador, ahora, self.git,
+                             adaptador=self.hasito, frontera=frontera, escritor=self.escritor)
 
 
 class ActivoTests(unittest.TestCase):
