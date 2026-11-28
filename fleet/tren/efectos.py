@@ -92,7 +92,8 @@ def pedidos_adelantados(fase, git, adaptador, tren):
         yield solicitud, commit
 
 
-def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None):
+def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None,
+             solo_recibos=False):
     """Repetible sobre la misma instantánea; los leases hacen converger el IO.
 
     Devuelve Ejecucion; sólo completo=True permite cerrar el efecto del outbox.
@@ -107,11 +108,11 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                      resultado_suite=None, repeticion=None, reproduccion_id="",
                      suite=None, suite_intento=0)
     if efecto.tipo in ("iniciar-suite", "reanudar-suite", "repetir", "armar-subconjunto"):
-        admitidos = lote_admitido(estado, tren, observacion)
+        permitir_lanzar = not solo_recibos and lote_admitido(estado, tren, observacion)
         if efecto.tipo == "armar-subconjunto" and isinstance(fase, Diagnosticando):
             if fase.pendiente is None or efecto != efecto_diagnostico(tren, fase):
                 raise ValueError("subconjunto obsoleto")
-            if not admitidos:
+            if not permitir_lanzar:
                 return Ejecucion(limpia, False)
             miembros = tuple((pr, head) for pr, head, _ in fase.candidato.eslabones
                              if pr in fase.pendiente.prs)
@@ -123,11 +124,13 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 return Ejecucion(replace(llegada, conflicto_cadena=resultado), True)
             raise EfectoFallido(resultado)
         if adaptador is None:
-            if not admitidos:
+            if not permitir_lanzar:
                 return Ejecucion(limpia, False)
             raise ValueError("falta adaptador de suite")
         try:
-            opciones = {"permitir_lanzar": admitidos}
+            opciones = {"permitir_lanzar": permitir_lanzar}
+            if solo_recibos:
+                opciones["solo_recibos"] = True
             if isinstance(fase, (Corriendo, Diagnosticando)):
                 if fase.reenganches:
                     opciones["reenganche"] = (fase.reenganches, fase.registro_reenganche)
@@ -136,8 +139,9 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
             if efecto.tipo == "iniciar-suite" and isinstance(fase, EsperandoCI):
                 if efecto != Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,)):
                     raise ValueError("suite obsoleta")
-                recibo = adaptador.suite(fase.candidato, tren.id,
-                    permitir_lanzar=suite_autorizada(estado, tren, observacion))
+                opciones["permitir_lanzar"] = not solo_recibos and suite_autorizada(
+                    estado, tren, observacion)
+                recibo = adaptador.suite(fase.candidato, tren.id, **opciones)
                 if recibo is EN_CURSO:
                     return Ejecucion(limpia, False, en_curso=True)
                 if recibo is None:
@@ -172,7 +176,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                           if s.objetivo == "B" else fase.subconjunto.C)
                 aviso = None
                 adelantar = getattr(adaptador, "adelantar_repeticiones", None)
-                if (admitidos and not estado.pausa and adelantar is not None and
+                if (permitir_lanzar and not estado.pausa and adelantar is not None and
                         getattr(adaptador, "repeticiones_paralelas", 1) > 1):
                     try:
                         pedidos = tuple(pedidos_adelantados(fase, git, adaptador, tren.id))

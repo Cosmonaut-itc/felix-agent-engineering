@@ -539,16 +539,20 @@ class Jale:
                              'cancelacion_confirmada': False}
 
     def lanzar(self, registro, commit, modo, filtros, permitir_lanzar, tren_id=None,
-               reenganche=None, *, prelanzamiento=False, reenganche_individual=False):
+               reenganche=None, *, prelanzamiento=False, reenganche_individual=False,
+               solo_recibos=False):
         """Devuelve el coordinador, EN_CURSO, None si hay salida o False si no se autorizó."""
+        permitir_lanzar = permitir_lanzar and not solo_recibos
         sin_confirmar = especulativa(registro)
         if (registro / CANCELAR).exists():
             return
         if sin_confirmar and not permitir_lanzar:
             return False
+        codigo = registro / 'codigo.json'
+        if solo_recibos and not codigo.exists():
+            return False
         registro.mkdir(parents=True, exist_ok=True, mode=0o700)
         log = registro / 'corrida.log'
-        codigo = registro / 'codigo.json'
         host = self.host_de(modo)
         argv = ['bash', self.lanzador, host, str(log), modo, commit, *filtros]
         solicitud = registro / 'solicitud.json'
@@ -587,6 +591,10 @@ class Jale:
             guardar(solicitud, argv)
         if sin_confirmar and not prelanzamiento:
             guardar(registro / 'confirmada.json', True)
+        # codigo.json se publica de forma atómica al terminar. La lectura
+        # también sirve si el coordinador aún está soltando su candado.
+        if solo_recibos:
+            return None if codigo.exists() else False
         reenganchar = reenganche and reenganche[1] == str(registro / 'coordinador.log')
         if codigo.exists() and (prelanzamiento or not reenganchar):
             return
@@ -669,16 +677,17 @@ class Jale:
         return None if resultado is FIN_PUEUE_75 else resultado
 
     def lanzar_corrida(self, raiz, commit, modo, filtros, intento, permitir_lanzar, tren_id,
-                       reenganche, *, reenganche_individual=False):
+                       reenganche, *, reenganche_individual=False, solo_recibos=False):
         cache = raiz / 'completo.json'
         if cache.exists():
             guardado = leer_json(cache)
             exigir(type(guardado) is int and guardado >= 0, 'cache-invalida')
             registro = raiz / str(guardado)
-            return registro, self.lanzar(registro, commit, modo, filtros, False)
+            return registro, self.lanzar(registro, commit, modo, filtros, False, solo_recibos=solo_recibos)
         registro = raiz / str(intento)
         return registro, self.lanzar(registro, commit, modo, filtros, permitir_lanzar,
-                                     tren_id, reenganche, reenganche_individual=reenganche_individual)
+                                     tren_id, reenganche, reenganche_individual=reenganche_individual,
+                                     solo_recibos=solo_recibos)
 
     def recoger_corrida(self, registro, proceso, commit, modo, filtros):
         cache = registro.parent / 'completo.json'
@@ -688,7 +697,8 @@ class Jale:
         return r
 
     def suite(self, candidato, tren_id, intento=0, reanudar='', permitir_lanzar=True, *,
-              reenganche=None, registro_absuelto=''):
+              reenganche=None, registro_absuelto='', solo_recibos=False):
+        permitir_lanzar = permitir_lanzar and not solo_recibos
         raiz = self.estado / clave('suite', tren_id)
         exigir(not reanudar or reanudar == str(raiz), 'reanudar-no-corresponde')
         ronda = reenganche[0] if reenganche else 0
@@ -704,7 +714,7 @@ class Jale:
                         permitir_lanzar, registro_absuelto, suite=True)
                 registro, proceso = self.lanzar_corrida(
                     raiz_modo, candidato.C, modo, (), int(registro.name), permitir_lanzar,
-                    tren_id, reenganche_local, reenganche_individual=True)
+                    tren_id, reenganche_local, reenganche_individual=True, solo_recibos=solo_recibos)
             except ResultadoInvalido as exc:
                 fallo_al_lanzar = fallo_al_lanzar or exc
                 continue
@@ -842,7 +852,8 @@ class Jale:
         return registro, (marca, str(registro / 'coordinador.log')) if marca is not None else None
 
     def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar='',
-                permitir_lanzar=True, *, reenganche=None, registro_absuelto=''):
+                permitir_lanzar=True, *, reenganche=None, registro_absuelto='', solo_recibos=False):
+        permitir_lanzar = permitir_lanzar and not solo_recibos
         ronda = reenganche[0] if reenganche else 0
         raiz, base = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id,
                                               reanudar, permitir_lanzar, intento=intento, ronda=ronda)
@@ -874,11 +885,12 @@ class Jale:
                         exigir(isinstance(puntero, str) and re.fullmatch(
                             r'[0-9a-f]{64}/' + str(n) + r'/[0-9]+', puntero), 'cache-invalida')
                         registro = self.estado / puntero
-                        proceso = self.lanzar(registro, commit, fallo.check, filtros, False)
+                        proceso = self.lanzar(registro, commit, fallo.check, filtros, False,
+                                              solo_recibos=solo_recibos)
                     else:
                         registro, proceso = self.lanzar_corrida(raiz_corrida, commit, fallo.check,
                             filtros, int(registro.name), permitir_lanzar, tren_id, reenganche_local,
-                            reenganche_individual=conserva_claves)
+                            reenganche_individual=conserva_claves, solo_recibos=solo_recibos)
                 except ResultadoInvalido as exc:
                     fallo_al_lanzar = fallo_al_lanzar or exc
                     if not paralelo:

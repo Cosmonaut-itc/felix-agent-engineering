@@ -200,12 +200,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if efecto.tipo not in EJECUTABLES:
                 continue
             feedback = efecto.tipo in FEEDBACK
-            # La recuperación precede a paso: el marcador de inicio puede
-            # pertenecer a un lote que ya venció antes de despachar su trabajo.
             tren = next((t for t in estado.trenes if efecto.datos and
                          t.id == efecto.datos[0]), None)
-            if not feedback and (estado.pausa or tren is None or isinstance(tren.fase, Terminal)
-                                 or plazo_progreso_vencido(estado, tren, observacion)):
+            if not feedback and (estado.pausa or tren is None or isinstance(tren.fase, Terminal)):
+                continue
+            # El recibo puede llegar entre ticks. Incorpóralo antes de decidir
+            # el vencimiento, con el despacho y el reenganche deshabilitados.
+            solo_recibos = not feedback and plazo_progreso_vencido(estado, tren, observacion)
+            if solo_recibos and (not recuperacion or efecto.tipo not in EFECTOS_SUITE):
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
@@ -230,7 +232,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     not suite_autorizada(estado, tren, observacion)):
                 continue
             intentados.add(efecto.clave)
-            if fila["estado"] != "ejecutando" or efecto.tipo not in EFECTOS_SUITE:
+            if not solo_recibos and (fila["estado"] != "ejecutando" or efecto.tipo not in EFECTOS_SUITE):
                 ledger.iniciar_efecto(repo, efecto, ahora, limpiar_resultado=(
                     fila["estado"] == "fallido" and efecto.tipo in EFECTOS_SUITE))
             frontera("antes-ejecutar", efecto)
@@ -240,7 +242,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     completo = True
                 else:
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
-                                         leer_ci=getattr(observador, "ci_candidato", None))
+                                         leer_ci=getattr(observador, "ci_candidato", None),
+                                         solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
                         ledger.evento(repo, "prelanzamiento-fallido", ahora, ejecucion.aviso)
                     if ejecucion.en_curso:
@@ -256,6 +259,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             except EfectoFallido as exc:
                 resultado, completo = {"error": datos(exc.resultado)}, False
             except FalloSnapshot as exc:
+                if solo_recibos:
+                    continue
                 detalle = str(exc)
                 if estado.pausa is None:
                     estado = replace(estado, pausa=Pausa(
@@ -267,6 +272,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     StopIteration, subprocess.SubprocessError) as exc:
                 # Nada de argv, stderr, tokens ni rutas privadas en los errores.
                 resultado, completo = {"error": {"clase": type(exc).__name__}}, False
+            if solo_recibos and not completo:
+                continue
             frontera("antes-registrar", efecto)
             ledger.registrar_efecto(repo, efecto, ahora, resultado, completo,
                                     sin_consumo=feedback)
@@ -280,7 +287,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         if nuevo.pausa or aplazado is None:
             return
         for tren in nuevo.trenes:
-            if not isinstance(tren.fase, EsperandoCI) or not aplazado(tren.id):
+            if (not isinstance(tren.fase, EsperandoCI)
+                    or plazo_progreso_vencido(nuevo, tren, observacion) or not aplazado(tren.id)):
                 continue
             # Si falta publicar CI, el efecto hará el prelanzamiento tras publicar.
             if any(efecto.tipo == "solicitar-ci" and efecto.datos == (tren.id,) and

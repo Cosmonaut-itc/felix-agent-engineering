@@ -1,5 +1,6 @@
 """U9: contrato por fixtures; ejecutar sólo en el host de pruebas."""
 from dataclasses import replace
+import fcntl
 import importlib
 import json
 import os
@@ -646,6 +647,34 @@ class JaleTests(Aislado):
         original = self.suite()
         self.assertEqual(self.suite(permitir_lanzar=False), original)
         self.assertEqual(len(self.lanzamientos()), 2)
+
+    def test_solo_recibos_no_reabre_coordinador_sin_resultado(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.adaptador = self.Jale(self.lanzador, modos=('contract',))
+        registro = self.adaptador.estado / clave('suite', 'lote') / 'contract' / '0'
+        registro.mkdir(parents=True)
+        (registro / 'solicitud.json').write_text(json.dumps(['bash', str(self.lanzador.resolve()),
+            'auto', str(registro / 'corrida.log'), 'contract', C]))
+        (registro / 'iniciado.json').write_text(json.dumps({'clave': 'clave-de-prueba'}))
+        with patch('adaptadores.jale.subprocess.Popen') as popen:
+            self.assertIsNone(self.suite(permitir_lanzar=False, solo_recibos=True))
+        popen.assert_not_called()
+
+    def test_solo_recibos_recoge_un_reenganche_antes_de_que_suelte_el_candado(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.adaptador = self.Jale(self.lanzador, modos=('contract',))
+        anterior = self.suite()
+        raiz_modo = self.adaptador.estado / clave('suite', 'lote') / 'contract'
+        registro = raiz_modo / '0'
+        (raiz_modo / 'completo.json').unlink()
+        (registro / 'codigo-reenganche-1.json').write_text('127')
+        (raiz_modo / 'efecto-0-1.json').write_text('[0, "1"]')
+        with (registro / 'candado').open('a') as candado:
+            fcntl.flock(candado, fcntl.LOCK_EX)
+            resultado = self.adaptador.suite(CANDIDATO, 'lote', permitir_lanzar=False,
+                reenganche=(1, str(registro / 'coordinador.log')), solo_recibos=True)
+        self.assertEqual(resultado, anterior)
+        self.assertEqual(len(self.invocaciones()), 1)
 
     def test_crash_real_tick_durante_lanzamiento_se_reengancha(self):
         self.plan([{'esperar': True}, {}])

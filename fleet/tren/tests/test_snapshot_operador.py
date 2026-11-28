@@ -415,6 +415,71 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertFalse(self.filas_suite())
         self.assertEqual(self.pushes_a_main(), 0)
 
+    @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    def test_suite_verde_durable_despues_del_plazo_certifica_sin_devolver(self, _gancho):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.addCleanup((self.raiz / 'seguir').touch)
+        self.gancho()
+        # Un atasco individual, un aterrizaje ajeno y otro intento del primer PR.
+        self.plan([{'codigo': 64, 'sin_linea': True}, {}, {'esperar': True, 'plazo': 8}])
+        aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
+        guardados = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+
+        def habilitar(pr):
+            for numero, ruta in aptos.items():
+                ruta.write_text(guardados[numero] if numero == pr else '{}')
+
+        def hasta_fase(clase, inicio, terminal=None):
+            for n in range(25):
+                self.contexto.tick(inicio + n * 5)
+                tren = self.estado().trenes[-1]
+                if isinstance(tren.fase, clase) and (terminal is None or tren.fase == terminal):
+                    return tren
+            self.fail(f'fase no alcanzada: {clase.__name__}, último lote: {tren.fase}')
+
+        pr, otro = sorted(aptos)[:2]
+        habilitar(pr)
+        hasta_fase(EsperandoCI, 100)
+        self.contexto.tick(400)
+        anterior = self.solicitudes()[0].parent
+        self.esperar(anterior / 'codigo.json')
+        relegado = hasta_fase(Terminal, 405, Terminal('RELEGADO'))
+
+        habilitar(otro)
+        hasta_fase(EsperandoCI, 600)
+        self.contexto.tick(800)
+        intermedio, = (p.parent for p in self.solicitudes() if p.parent != anterior)
+        self.esperar(intermedio / 'codigo.json')
+        aterrizado = hasta_fase(Terminal, 805, Terminal('ATERRIZADO'))
+        self.assertNotEqual(aterrizado.recibos, relegado.recibos)
+
+        habilitar(pr)
+        tren = hasta_fase(EsperandoCI, 1000)
+        self.assertEqual(tren.recibos, relegado.recibos)
+        self.contexto.tick(1200)
+        registro, = (p.parent for p in self.solicitudes() if p.parent not in (anterior, intermedio))
+        self.coordinador_vivo(registro=registro)
+        vence = tren.fase.desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        self.contexto.tick(vence - 1)
+        self.coordinador_vivo(registro=registro)
+        (self.raiz / 'seguir').touch()
+        self.esperar(registro / 'codigo.json')
+        (fila, _), = self.filas_suite()
+        self.assertEqual((fila['estado'], json.loads((registro / 'codigo.json').read_text())),
+                         ('ejecutando', 0))
+        self.assertIn('RECIBO jale-recibo@1', (registro / 'corrida.log').read_text())
+        invocaciones = self.lineas('invocaciones.jsonl')
+
+        self.contexto.tick(vence + 1)
+        estado = self.estado()
+        self.assertIsInstance(estado.trenes[-1].fase, Certificado)
+        self.assertEqual(estado.trenes[-1].fase.C, tren.fase.candidato.C)
+        self.assertIsNone(next(e.terminal for e in estado.entradas if e.entrega.pr == pr))
+        self.assertFalse(self.filas_suite())
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
     def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
@@ -432,9 +497,11 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(fila['estado'], 'ejecutando')
         self.assertFalse(self.solicitudes())
 
-        with patch.object(type(self.contexto.hasito), 'suite', return_value=None) as suite:
+        adaptador = type(self.contexto.hasito)
+        with patch.object(adaptador, 'suite', autospec=True, side_effect=adaptador.suite) as suite:
             self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
-        suite.assert_not_called()
+        suite.assert_called_once()
+        self.assertFalse(suite.call_args.kwargs['permitir_lanzar'])
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
         self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'],

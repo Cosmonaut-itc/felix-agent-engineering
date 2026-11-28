@@ -869,6 +869,8 @@ El plazo vuelve a empezar al levantar o resolver una pausa. Una solicitud
 nueva de CI también abre su propio plazo en `EsperandoCI`.
 El reloj y la relegación automática se evalúan en el tick operativo, donde
 se ejecutan los efectos del lote.
+Al cruzar el plazo, el tick recoge primero los recibos durables de trabajo
+ya iniciado. Una suite verde válida puede certificar el lote en ese tick.
 
 El ledger registra `lote-relegado` con su motivo para `pao-tren latencia`, el
 panel muestra el lote en `recientes` y el PR recibe un aviso informativo sin
