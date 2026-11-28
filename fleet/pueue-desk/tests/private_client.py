@@ -14,7 +14,8 @@ the case's `pueue` wrapper, which adds it and logs the call. Each case kills
 its daemon and workers, also on failure or on SIGTERM (exit 143).
 
 A mutant counts as killed only by an AssertionError of its case; an R3
-contradiction is one. A wait that the story bounds as evidence (`until(...,
+contradiction is one. A mutant with a DEATH_POINT is killed only by that
+assertion; another one is `off-point` and runs again. A wait that the story bounds as evidence (`until(...,
 assertion=True)`, `settle`, the runner's exit) fails as an AssertionError
 that carries the journal. A story that never reached its instant (NotReached)
 runs again in a fresh sandbox, three attempts in all. Any other timeout or
@@ -267,6 +268,11 @@ MUTANTS = {
             "        current = dict(identity, state='Done' if name == 'Running' and request['op'] == 'capabilities' else name,\n"
             "                       enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n"),
 }
+# The assertion where each of these mutants has to die. An attempt that fails
+# another assertion (under load, for example, a refused identity reread leaves
+# m8f's runner hanging) is `off-point`: it runs again, and does not kill.
+DEATH_POINT = {'m8f': 'stop-sync: the stop did not verify the proof against Done',
+               'm8g': "stop-race: PAO did not project what Pueue showed at H1's decision"}
 
 SHIM = r'''# CC3-X observer: the installed emitter, unchanged, plus three file marks.
 import json, os, sys, time
@@ -2048,6 +2054,8 @@ def run_once(base, hasito, name, mutant=None, label=None):
         outcome, detail = 'r3', str(error)[:900]
     except AssertionError as error:
         outcome, detail = 'assertion', str(error)[:900]
+        if mutant in DEATH_POINT and not str(error).startswith(DEATH_POINT[mutant]):
+            outcome = 'off-point'
     except NotReached as error:
         outcome, detail = 'not-reached', str(error)  # The whole answer that kept the story short.
     except Exception as error:
@@ -2069,11 +2077,12 @@ def run_once(base, hasito, name, mutant=None, label=None):
 
 def run_case(base, hasito, name, mutant=None, attempts=3):
     """A case that a loaded host kept from reaching its instant runs again, in a
-    fresh sandbox. Every attempt is reported; only the last one counts."""
+    fresh sandbox, and so does a mutant that died off its DEATH_POINT. Every
+    attempt is reported; only the last one counts."""
     label = mutant or SHORT[name]
     for attempt in range(attempts):
         outcome = run_once(base, hasito, name, mutant, label + 'abc'[attempt] if attempt else label)
-        if outcome != 'not-reached':
+        if outcome not in ('not-reached', 'off-point'):
             break
     return outcome
 

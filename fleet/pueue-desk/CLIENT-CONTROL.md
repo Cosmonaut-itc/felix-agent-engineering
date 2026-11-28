@@ -1372,7 +1372,10 @@ responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
 capabilities con `ref` responde `unsupported` sin esperar. Muere dentro de
 `stop-busy`, porque el 75 llega antes de los 3 s. `m8f` y `m8g` mueren en las
 exigencias de `stop-sync` y `stop-race` que se comprueban en cuanto el stop
-termina.
+termina. Ese punto es obligatorio (`DEATH_POINT`): si uno de los dos falla otra
+aserción, el intento queda `off-point`, no cuenta como muerte y se repite en
+un caso nuevo. Por ejemplo, bajo carga, una relectura de identidad rechazada
+deja colgado al runner de `m8f`.
 
 Quedan para Hasito, porque la batería las registra pero no las decide:
 
