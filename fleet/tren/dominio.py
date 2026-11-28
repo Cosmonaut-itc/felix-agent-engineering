@@ -1394,8 +1394,13 @@ def progreso_de_suite(anterior, fase, observacion):
 
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
-    tren = next((t for t in estado.trenes if t.id == observacion.tren_id
-                 and isinstance(t.fase, FASES_CON_PLAZO_DE_PROGRESO)), None)
+    # Corriendo y Diagnosticando no traen tren_id: la señal es del lote vivo.
+    if observacion.tren_id:
+        tren = next((t for t in estado.trenes if t.id == observacion.tren_id), None)
+    else:
+        tren = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    if tren and not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
+        tren = None
     if tren and (observacion.lectura_incierta or observacion.recibo_invalido
                  or lectura_ci(tren, observacion) == "infraestructura"
                  or isinstance(observacion.resultado_suite, (Incompleto, RechazoLanzador))

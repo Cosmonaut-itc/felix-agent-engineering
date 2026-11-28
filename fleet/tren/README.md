@@ -955,8 +955,10 @@ y registran `atasco-sin-aterrizaje`.
 
 Un vencimiento de progreso cuenta contra el PR sólo cuando la fase transcurrió
 sin señales de infraestructura, incluida la última lectura. Un resultado
-incompleto (75), un rechazo del lanzador, un recibo inválido o una lectura
-incierta descartan la atribución. El plazo de CI exige tiempo observado en
+incompleto (75), un rechazo del lanzador, un recibo inválido, una lectura
+incierta o un efecto del lote que no se pudo ejecutar descartan la
+atribución. La señal vale para el lote vivo aunque la observación no traiga
+su id, como en `Corriendo` y `Diagnosticando`. El plazo de CI exige tiempo observado en
 pendiente legible. Si Actions falla al preparar el runner, el workflow no
 llegó a ejecutarse. Esa señal impide atribuir la espera al PR. En Certificado
 y Promoviendo suspende el reloj igual que una lectura ilegible.
