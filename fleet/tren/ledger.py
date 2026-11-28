@@ -234,6 +234,9 @@ class Ledger:
                         "tren": tren_id, "numero": int(numero), "limite": int(limite),
                         "detalle": detalle, "evidencia": evidencia})
                     continue
+                if efecto.tipo in ("lote-relegado", "atasco-sin-aterrizaje"):
+                    self.evento(estado.repo, efecto.tipo, ahora, json.loads(efecto.datos[1]))
+                    continue
                 if efecto.tipo == "resolver-juicio":
                     identificador, resultado, motivo = efecto.datos
                     actualizado = self.db.execute(
@@ -427,7 +430,8 @@ def filas_latencia(repo, hasta, directorio=None):
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
             (repo, hasta))
         events = db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo='operativo' AND instante < ? ORDER BY seq",
+            "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
+            "AND instante < ? ORDER BY seq",
             (repo, hasta))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",

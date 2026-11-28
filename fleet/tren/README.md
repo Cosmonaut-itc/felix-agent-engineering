@@ -499,7 +499,7 @@ Los recibos anteriores sin `firma` usan `detalle`. `Completo` verde guarda
 B, C, árbol, suite y recibo de CI en `Certificado`; rojo entra al diagnóstico.
 Un verde contra base también certifica. Un 75 conserva `Incompleto`, nunca
 se usa como fallo: espera 5, 15 y 60 minutos según `Observacion.ahora`, y
-pausa `infraestructura` al agotarse las tres reanudaciones. La misma regla
+relega el lote al agotarse las tres reanudaciones. La misma regla
 se aplica a las repeticiones; su costo también consume el presupuesto.
 
 `atribucion.planificar` es puro y elige la siguiente reproducción. Confirma cada
@@ -848,16 +848,28 @@ el feedback conserva B y deja C vacío; no inventa una unidad de prueba.
 «Abortar» cierra `ABORTADO`, libera sus entregas con custodia intacta y sin
 rojo, y las readmite por las reglas normales desde el tick siguiente.
 
-El tren relanza automáticamente una suite o repetición ante `salida-sin-recibo`,
-`corrida-interrumpida` o `cobertura-parcial-boat`. En una suite o repetición
-en serie, `salida-sin-recibo` reengancha el mismo registro y clave. Los otros
-dos detalles abren un registro y una clave nuevos. Un rechazo no relanzable
-en otro modo o intento impide el relanzamiento automático.
-Tiene dos relanzamientos por lote, compartidos entre suite y diagnóstico. La
-tercera señal pausa el tren y permite las decisiones de la tabla. En
-`pao-tren estado`, el evento `relanzamiento-automatico` muestra el número,
-el límite y el detalle, por ejemplo «relanzado automáticamente 1/2 por
-salida-sin-recibo».
+El tren relega el lote ante un rechazo relanzable del lanzador, al agotar las
+reanudaciones de infraestructura o el plazo del CI de un `Certificado`. Un
+`salida-sin-recibo` relanzable conserva hasta dos reenganches por lote, con el
+mismo registro y clave para la corrida que pueda seguir viva. Si se agotan,
+el tren relega. Desde `Promoviendo` se conserva la pausa y la reconciliación
+del push CAS.
+
+Los PRs relegados conservan su fecha FIFO. En la misma base dejan pasar al
+siguiente lote. Si sólo quedan relegados elegibles, entran en orden FIFO.
+Un aterrizaje o un merge por fuera del tren mueve `main` y los devuelve al
+frente. Se vuelven a exigir CI y suite sobre el nuevo candidato. El tren
+también relega si permanece más de dos veces el costo de la última suite
+sana más una hora en `Congelado`, `Armado`, `EsperandoCI`, `Corriendo` o
+`Diagnosticando`. Si falta la medición, usa cinco minutos como costo.
+Una solicitud nueva de CI abre su propio plazo en `EsperandoCI`.
+
+El ledger registra `lote-relegado` con su motivo para `pao-tren latencia` y el
+PR recibe un aviso informativo sin status de fallo. Si el PR vuelve a atascar
+un lote individual después de que aterrizó otro lote, se devuelve por
+`atasco-reincidente`. Si reinciden entregas en un lote conjunto, vuelven de
+una en una para aislar la causa. Los atascos sin un aterrizaje intermedio
+siguen relegándose y registran `atasco-sin-aterrizaje`.
 
 Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
@@ -874,11 +886,10 @@ En un reenganche de la suite, el modo señalado por la pausa recupera su
 registro y clave. Los demás aplican la regla a su propia corrida y abren
 otro registro y clave si su fin está confirmado y hace falta volver a correrla.
 Los recibos válidos con código distinto de 75 se reutilizan desde la caché.
-La regla se aplica a los relanzamientos automáticos y a las decisiones de la
-tabla, incluso al reanudar una pausa guardada con la versión anterior.
+La regla se aplica a los reenganches automáticos y a las decisiones de la
+tabla, incluso al reanudar una pausa histórica.
 
-Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla
-o la relanzará hasta dos veces.
+Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 
 | Motivo de pausa | Detalle | Decisiones admitidas y efecto |
 |---|---|---|
@@ -886,11 +897,13 @@ o la relanzará hasta dos veces.
 | `certificado-sin-base` | vacío | `abortar`: no se puede promover sin B conocido. |
 | `escritor-externo` | vacío | Main avanzó por fuera y el tren lo vio en la promoción. Antes de CI y suite rearma sin esta pausa. `reanudar`: levantar la pausa del tren `REARMAR`; sus entregas ya liberadas se readmiten sobre el main observado de nuevo, en otro tren. Nunca sobrescribe main ni marca el C anterior aterrizado. |
 | `infraestructura` | `lanzador-rechazo` / `corrida-interrumpida` | El lanzador salió 64 o Jale confirmó la interrupción con 125 y `PUEUE_INTERRUPTED=1` sin recibo. La pausa conserva la ruta del log y cierra el efecto. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
+| `infraestructura` | `recibo-malformado` | Un rechazo relanzable por recibo malformado relega el lote. Para una pausa histórica quedan `reanudar` y `abortar`. |
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA o verificar su snapshot. `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
 | `infraestructura` | `ci-sin-resultado` | `reanudar`: solicitar CI sobre el mismo C con ref/clave nuevas y reiniciar los 60 minutos; `abortar`: liberar entregas sin rojo. No admite `absolver`. |
+| `infraestructura` | `pre-aterrizaje:ci-sin-resultado` | En `Certificado` relega. En `Promoviendo`, `reanudar` reinicia el plazo de CI y `abortar` reconcilia el CAS antes de cerrar. |
 | `rama-tren-ocupada` | vacío | `reanudar`: reintentar publicar el C guardado, sin forzar ni reemplazar la rama ajena; si sigue ocupada vuelve a pausar. `abortar`. |
 | `conflicto-en-cadena` | vacío; PR/archivos en la pausa | `expulsar`: sólo el PR en conflicto; sobrevivientes con suite completa. `abortar`. |
 | `candidato-no-corresponde` | vacío | `reanudar`: reintentar el armado sobre la B guardada, con clave nueva; no certificar el candidato rechazado. `abortar`. |
@@ -981,9 +994,9 @@ La promoción vuelve a observar el CI del candidato en `Certificado` y
 `Promoviendo`. El verde vigente permite pedir la promoción. Un rojo aplica
 las salidas de CI del lote y un pendiente espera otro tick. El primer
 pendiente abre el plazo `PLAZO_CI` de 60 minutos. Un verde limpia el plazo.
-Al vencer, el tren pausa en `infraestructura` con detalle
-`pre-aterrizaje:ci-sin-resultado`, que admite `reanudar` para reiniciar la
-espera o `abortar`.
+Al vencer, `pre-aterrizaje:ci-sin-resultado` relega un lote `Certificado`.
+En `Promoviendo` abre una pausa que admite `reanudar` para reiniciar la
+espera o `abortar` tras reconciliar el CAS anterior.
 En `Certificado`, un PR retenido por CI conserva su fecha de admisión FIFO.
 
 El ejecutor reconcilia intentos anteriores y consulta de nuevo el CI del
@@ -1659,13 +1672,13 @@ recuperación.
 El coordinador permite como máximo tres invocaciones ante una salida 255
 o 127. Usa la misma clave y guarda la última salida. Guarda el 125 sin
 reintentar. Un 75 sigue la política de reanudación del tren. Un 64 cierra
-el efecto y pausa `infraestructura` con detalle `lanzador-rechazo`. Si Jale
+el efecto como `lanzador-rechazo` y relega cuando el rechazo es relanzable. Si Jale
 guarda un 125 con `PUEUE_INTERRUPTED=1` en `corrida.log` y sin recibo, el
 detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
 llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
 `lanzador-rechazo`, `corrida-interrumpida` y `salida-sin-recibo` conservan la ruta de
-`coordinador.log`. La política de relanzamientos y pausas también se aplica al
-recuperar un efecto ya fallido. `reanudar` en pausa por `lanzador-rechazo` o
+`coordinador.log`. La política de relegación también se aplica al recuperar
+un efecto ya fallido. `reanudar` en una pausa por `lanzador-rechazo` o
 `corrida-interrumpida` abre clave nueva para la corrida rechazada. Los demás
 modos de una suite conservan su clave mientras puedan seguir vivos. Con
 `salida-sin-recibo`, `reanudar` reengancha el mismo registro con la misma
@@ -1685,17 +1698,15 @@ intento usa el host y la clave que le corresponden. Una causa de interrupción,
 resultado desconocido, cancelación o despacho sin VM en Boat abre otro
 intento con una identidad nueva.
 Un marcador `PARTIAL: boat omitted=N` con N mayor que cero produce el detalle
-`cobertura-parcial-boat` con `corrida.log` como evidencia. Con un relanzamiento
-automático o `reanudar`, el modo afectado usa otro registro y una identidad
-nueva. Un rechazo del lanzador prevalece sobre un recibo inválido del otro
+`cobertura-parcial-boat` con `corrida.log` como evidencia y relega el lote.
+Un rechazo del lanzador prevalece sobre un recibo inválido del otro
 modo. Si se interrumpió el coordinador sin guardar su salida, el efecto
 queda pendiente para recuperar la corrida con la misma identidad. El
 marcador `types-omitted` por sí solo permite usar el recibo.
-Hasito aplica la pausa del 64 y conserva su log y recibo. Estas pausas
-no consumen reanudaciones de 75 ni presupuesto de diagnóstico. Tampoco
-generan feedback de producto. Si ningún rechazo del otro modo prevalece,
-los recibos duplicados, malformados o incoherentes dejan el efecto pendiente
-como error de infraestructura.
+Hasito también relega ante el 64 y conserva su log y recibo. Estos rechazos
+no consumen reanudaciones de 75 ni presupuesto de diagnóstico. Si ningún
+rechazo del otro modo prevalece, los errores de lectura de recibo quedan
+pendientes y se aplica el plazo de progreso.
 
 La regresión U9 y toda la suite del tren, dividida exhaustivamente entre dos
 procesos aislados para el carril rápido, se verifican en el host de pruebas con

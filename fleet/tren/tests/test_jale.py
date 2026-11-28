@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from test_hasito import B, C, CANDIDATO
 from adaptadores.hasito import Hasito, ResultadoInvalido
 from dominio import (Certificado, Completo, Decision, Diagnosticando, Efecto, EsperandoCI, Evidencia,
                      Fallo, Incompleto, Intento, Pausa, RechazoLanzador, Repeticion,
-                     Reproduccion, Tren, clave, datos, desde_datos, intento_suite, paso)
+                     Reproduccion, Terminal, Tren, clave, datos, desde_datos, intento_suite, paso)
 from efectos import EfectoFallido, ejecutar
 from atribucion import planificar
 from git_ops import ErrorGit, Publicado, RamaOcupada
@@ -289,15 +290,14 @@ class JaleTests(Aislado):
     def test_sen7279_reanudar_suite_sin_recibo_despues_de_75(self):
         self.verificar_rechazo('reanudar-suite', codigo=127)
 
-    def test_sen7279_125_interrumpido_reanuda_con_otra_clave_y_certifica(self):
+    def test_sen7279_125_interrumpido_relega_sin_abrir_otra_clave(self):
         from test_hasito import GitFalso, verificar_rechazo
         self.git = GitFalso(self.raiz)
         verificar_rechazo(self, 'iniciar-suite',
             lambda respuesta: self.configurar_rechazo(respuesta, interrumpida=True),
             codigo=125, detalle='corrida-interrumpida')
         contratos = [i for i in self.invocaciones() if '/contract/' in i['log']]
-        self.assertEqual([Path(i['log']).parent.name for i in contratos], ['0', '1'])
-        self.assertEqual(len({i['clave'] for i in contratos}), 2)
+        self.assertEqual([Path(i['log']).parent.name for i in contratos], ['0'])
 
     def test_sen7279_125_sin_marcador_pausa_por_salida_sin_recibo(self):
         self.verificar_rechazo('iniciar-suite', codigo=125, decision='abortar', relanzamientos_previos=2)
@@ -1178,6 +1178,7 @@ class JaleTests(Aislado):
         }, 1)
 
     def verificar_boat_terminal_sin_recibo(self, plan):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='boat')
         self.plan({'e2e': [plan, {}]})
         inicial, obs, efecto = self.preparar_suite_de_prueba()
@@ -1202,12 +1203,12 @@ class JaleTests(Aislado):
             self.assertEqual((ultima['log'], ultima['clave']), (primera['log'], primera['clave']))
             self.assertEqual(json.loads(log.with_name(f'codigo-reenganche-{numero}.json').read_text()),
                              plan['codigo'])
-        pausado, efectos = paso(actual, llegada.observacion)
-        self.assertEqual(pausado.pausa, pausa)
-        self.assertEqual(efectos, ())
+        relegado, efectos = paso(actual, llegada.observacion)
+        self.comprobar_relegacion(relegado, efectos, 'salida-sin-recibo')
         self.assertEqual(len(self.invocaciones()), 4)
         self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
 
+        pausado = replace(actual, pausa=pausa)
         decision = Decision('nuevo-intento', inicial.repo, inicial.trenes[0].id, 'absolver', None,
                             'la corrida terminó', obs.ahora, 'pausa-2', pausa)
         absuelto, (_, reintentar) = paso(pausado, replace(obs, decision=decision, pausa_id='pausa-2'))
@@ -1291,6 +1292,7 @@ class JaleTests(Aislado):
         self.assertIsInstance(final.trenes[0].fase, Certificado)
 
     def test_desktop_64_dentro_del_reenganche_no_abre_otra_clave(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
         self.plan([{'transportes': 3, 'codigo_transporte': 127, 'codigo': 64, 'sin_linea': True}])
         actual, obs, efecto = self.preparar_suite_de_prueba()
@@ -1300,10 +1302,9 @@ class JaleTests(Aislado):
             self.assertIsNone(actual.pausa)
             self.assertEqual(actual.trenes[0].fase.reenganches, numero)
         llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
-        pausado, efectos = paso(actual, llegada.observacion)
-        self.assertEqual(efectos, ())
-        self.assertEqual(pausado.pausa.detalle, 'salida-sin-recibo')
-        self.assertEqual(pausado.trenes[0].relanzamientos_automaticos, 2)
+        relegado, efectos = paso(actual, llegada.observacion)
+        self.comprobar_relegacion(relegado, efectos, 'salida-sin-recibo')
+        self.assertEqual(relegado.trenes[0].relanzamientos_automaticos, 2)
         invocaciones = self.invocaciones()
         self.assertEqual(len(invocaciones), 5)
         self.assertEqual(len({(i['log'], i['clave']) for i in invocaciones}), 1)
@@ -1324,13 +1325,13 @@ class JaleTests(Aislado):
         self.assertEqual(pausado.trenes[0].relanzamientos_automaticos, 0)
         self.assertEqual(len(self.invocaciones()), 4)
 
-    def test_repeticiones_paralelas_sin_recibo_y_64_pausan_sin_relanzar(self):
-        self.verificar_repeticiones_paralelas_sin_relanzar(
+    def test_repeticiones_paralelas_sin_recibo_y_64_relegan_sin_relanzar(self):
+        self.verificar_repeticiones_paralelas_relegadas(
             {'transportes': 3, 'codigo_transporte': 127}, {'codigo': 64, 'sin_linea': True},
             'lanzador-rechazo')
 
-    def test_repeticiones_paralelas_75_y_64_pausan_por_rechazo(self):
-        self.verificar_repeticiones_paralelas_sin_relanzar(
+    def test_repeticiones_paralelas_75_y_64_relegan_por_rechazo(self):
+        self.verificar_repeticiones_paralelas_relegadas(
             {'codigo': 75, 'sin_linea': True}, {'codigo': 64, 'sin_linea': True},
             'lanzador-rechazo')
 
@@ -1358,12 +1359,15 @@ class JaleTests(Aislado):
                            if Path(i['log']).parent.parent.name == n})) for n in ('1', '2'))
 
     def comprobar_absolucion_paralela(self, segundo):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         terminal = {'codigo': 1, 'sin_linea': True, 'terminal': True}
         parte = {'por_intento': {'1': terminal, '2': segundo}}
         estado, obs, efecto = self.preparar_repeticiones_de_prueba([parte, parte, {}])
         tren, = estado.trenes
         estado = replace(estado, trenes=(replace(tren, relanzamientos_automaticos=2),))
-        pausado, efectos = paso(estado, self.llegada_repeticion(efecto, estado, obs))
+        llegada = self.llegada_repeticion(efecto, estado, obs)
+        with patch('juicios.resolver_pausa_automatica', side_effect=lambda estado: (estado, ())):
+            pausado, efectos = paso(estado, llegada)
         self.assertEqual(efectos, ())
         self.assertEqual(pausado.pausa.detalle, 'salida-sin-recibo')
         evidencia, = pausado.pausa.archivos
@@ -1407,6 +1411,7 @@ class JaleTests(Aislado):
         self.comprobar_repeticion_boat_irrecuperable('intento interrupted')
 
     def comprobar_suite_interrumpida_y_75(self, *, manual):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='desktop')
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         self.plan({'contract': [interrumpida, {}], 'e2e': [{'consultas_75': 1}, {}]})
@@ -1418,6 +1423,8 @@ class JaleTests(Aislado):
         self.assertEqual(llegada.observacion.resultado_suite.detalle, 'corrida-interrumpida')
         siguiente, efectos = paso(estado, llegada.observacion)
         if manual:
+            with patch('juicios.resolver_pausa_automatica', side_effect=lambda estado: (estado, ())):
+                siguiente, efectos = paso(estado, llegada.observacion)
             self.assertEqual(siguiente.pausa.detalle, 'corrida-interrumpida')
             self.assertEqual(efectos, ())
             siguiente = desde_datos(datos(siguiente))
@@ -1426,8 +1433,9 @@ class JaleTests(Aislado):
             siguiente, efectos = paso(siguiente, replace(obs, decision=decision, pausa_id='pausa-1'))
             self.assertEqual([e.tipo for e in efectos], ['resolver-juicio', 'reanudar-suite'])
         else:
-            self.assertEqual([e.tipo for e in efectos],
-                             ['registrar-relanzamiento-automatico', 'reanudar-suite'])
+            self.comprobar_relegacion(siguiente, efectos, 'corrida-interrumpida')
+            self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
+            return
         efecto = efectos[-1]
         llegada = esperar_resultado(ejecutar, efecto, siguiente, obs, object(), self.adaptador)
         releida = esperar_resultado(ejecutar, efecto, siguiente, obs, object(), self.adaptador)
@@ -1438,13 +1446,14 @@ class JaleTests(Aislado):
             self.assertEqual((trabajos, len(claves)), (cantidad, cantidad), modo)
         self.assertIsInstance(llegada.observacion.resultado_suite, Completo)
 
-    def test_r6_suite_interrumpida_relanzada_reengancha_el_75(self):
+    def test_r6_suite_interrumpida_relega_sin_relanzar_el_75(self):
         self.comprobar_suite_interrumpida_y_75(manual=False)
 
     def test_r6_suite_interrumpida_reanudada_reengancha_el_75(self):
         self.comprobar_suite_interrumpida_y_75(manual=True)
 
     def comprobar_relanza_interrumpida_y_reengancha_incierta(self, incierta, *, manual=False):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         parte = {'por_intento': {'1': interrumpida, '2': incierta}}
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([parte, parte, {}])
@@ -1455,6 +1464,8 @@ class JaleTests(Aislado):
         siguiente, efectos = paso(diagnostico, llegada)
         self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1), (1, 1)))
         if manual:
+            with patch('juicios.resolver_pausa_automatica', side_effect=lambda estado: (estado, ())):
+                siguiente, efectos = paso(diagnostico, llegada)
             self.assertEqual(siguiente.pausa.detalle, 'corrida-interrumpida')
             self.assertEqual(efectos, ())
             # Simula el registro de una instalación anterior a la selección por intento.
@@ -1466,6 +1477,9 @@ class JaleTests(Aislado):
                 'reanudar', None, 'consultar de nuevo', obs.ahora, 'pausa-1', siguiente.pausa)
             siguiente, efectos = paso(siguiente, replace(obs, decision=decision, pausa_id='pausa-1'))
             self.assertEqual([e.tipo for e in efectos], ['resolver-juicio', 'repetir'])
+        elif llegada.repeticion.detalle == 'corrida-interrumpida':
+            self.comprobar_relegacion(siguiente, efectos, 'corrida-interrumpida')
+            return
         else:
             self.assertEqual([e.tipo for e in efectos], ['registrar-relanzamiento-automatico', 'repetir'])
         self.assertIsNone(siguiente.pausa)
@@ -1473,7 +1487,7 @@ class JaleTests(Aislado):
         self.assertEqual(self.trabajos_y_claves_por_intento(), ((2, 2), (1, 1)))
         self.assertIsInstance(llegada.repeticion, Repeticion)
 
-    def test_repeticiones_paralelas_interrumpida_y_75_relanzan_sin_duplicar(self):
+    def test_repeticiones_paralelas_interrumpida_y_75_relegan_sin_relanzar(self):
         self.comprobar_relanza_interrumpida_y_reengancha_incierta({'consultas_75': 1})
 
     def test_repeticiones_paralelas_interrumpida_y_75_reanudan_sin_duplicar(self):
@@ -1484,6 +1498,7 @@ class JaleTests(Aislado):
             {'transportes': 3, 'codigo_transporte': 127})
 
     def test_repeticiones_paralelas_el_reenganche_agregado_renueva_solo_la_interrumpida(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         parte = {'por_intento': {'1': {'transportes': 3, 'codigo_transporte': 127},
                                  '2': interrumpida}}
@@ -1497,9 +1512,9 @@ class JaleTests(Aislado):
         releida = self.llegada_repeticion(repetir, siguiente, obs)
         self.assertEqual(releida.repeticion, llegada.repeticion)
         self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1), (2, 2)))
-        siguiente, (_, repetir) = paso(siguiente, releida)
-        self.assertIsInstance(self.llegada_repeticion(repetir, siguiente, obs).repeticion, Repeticion)
-        self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1), (3, 3)))
+        siguiente, efectos = paso(siguiente, releida)
+        self.comprobar_relegacion(siguiente, efectos, 'corrida-interrumpida')
+        self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1), (2, 2)))
 
     def test_repeticiones_paralelas_dos_75_sin_recibo_reanudan_ambas_claves(self):
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([{'consultas_75': 1}] * 2)
@@ -1514,21 +1529,15 @@ class JaleTests(Aislado):
         self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1), (1, 1)))
         self.assertIsInstance(llegada.repeticion, Repeticion)
 
-    def test_repeticiones_paralelas_dos_interrumpidas_gastan_un_relanzamiento_por_senal(self):
+    def test_repeticiones_paralelas_dos_interrumpidas_relegan_una_vez(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
-        diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([interrumpida] * 6)
-        for numero in (1, 2):
-            llegada = self.llegada_repeticion(repetir, diagnostico, obs)
-            diagnostico, (registro, repetir) = paso(diagnostico, llegada)
-            self.assertEqual(registro.datos[3], 'corrida-interrumpida')
-            self.assertEqual(diagnostico.trenes[0].relanzamientos_automaticos, numero)
-            self.assertEqual(self.trabajos_y_claves_por_intento(), ((numero, numero),) * 2)
+        diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([interrumpida] * 2)
         llegada = self.llegada_repeticion(repetir, diagnostico, obs)
-        pausado, efectos = paso(diagnostico, llegada)
-        self.assertEqual(pausado.pausa.detalle, 'corrida-interrumpida')
-        self.assertEqual(pausado.trenes[0].relanzamientos_automaticos, 2)
-        self.assertEqual(efectos, ())
-        self.assertEqual(self.trabajos_y_claves_por_intento(), ((3, 3), (3, 3)))
+        relegado, efectos = paso(diagnostico, llegada)
+        self.comprobar_relegacion(relegado, efectos, 'corrida-interrumpida')
+        self.assertEqual(relegado.trenes[0].relanzamientos_automaticos, 0)
+        self.assertEqual(self.trabajos_y_claves_por_intento(), ((1, 1),) * 2)
 
     def test_repeticion_en_serie_75_conserva_la_reanudacion(self):
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba(
@@ -1543,13 +1552,19 @@ class JaleTests(Aislado):
         self.assertIsInstance(self.llegada_repeticion(repetir, siguiente, obs).repeticion, Repeticion)
         self.assertEqual(self.trabajos_y_claves_por_intento(), ((2, 2), (1, 1)))
 
-    def verificar_repeticiones_paralelas_sin_relanzar(self, primera, segunda, detalle):
+    def comprobar_relegacion(self, estado, efectos, detalle):
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual([e.tipo for e in efectos], ['avisar-relegacion', 'lote-relegado'])
+        self.assertEqual(json.loads(efectos[-1].datos[1])['motivo'], detalle)
+
+    def verificar_repeticiones_paralelas_relegadas(self, primera, segunda, detalle):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         parte = {'por_intento': {'1': primera, '2': segunda}}
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([parte, parte])
-        pausado, efectos = paso(diagnostico, self.llegada_repeticion(repetir, diagnostico, obs))
-        self.assertEqual(efectos, ())
-        self.assertEqual(pausado.pausa.detalle, detalle)
-        self.assertEqual(pausado.trenes[0].relanzamientos_automaticos, 0)
+        relegado, efectos = paso(diagnostico, self.llegada_repeticion(repetir, diagnostico, obs))
+        self.comprobar_relegacion(relegado, efectos, detalle)
+        self.assertEqual(relegado.trenes[0].relanzamientos_automaticos, 0)
 
     def test_boat_salida_2_sin_publicacion_reengancha_la_misma_identidad(self):
         self.adaptador = self.Jale(self.lanzador, host='boat', modos=('e2e',))
@@ -1603,7 +1618,8 @@ class JaleTests(Aislado):
         self.assertEqual(self.suite(), (raiz, resultado))
         self.assertEqual(self.invocaciones(), [primera])
 
-    def test_boat_cobertura_parcial_relanzada_en_otro_intento(self):
+    def test_boat_cobertura_parcial_relega_sin_relanzar(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='boat')
         self.plan({'contract': [
             {'cobertura': 'PARTIAL: boat types-omitted=2\nPARTIAL: boat omitted=1\n'}, {}]})
@@ -1615,23 +1631,12 @@ class JaleTests(Aislado):
         efecto = Efecto(clave('suite', tren.id), 'iniciar-suite', (tren.id,))
         llegada = esperar_resultado(ejecutar, efecto, inicial, obs, git, self.adaptador)
         self.assertTrue(llegada.completo)
-        reanudado, (registro, reanudar) = paso(inicial, llegada.observacion)
+        relegado, efectos = paso(inicial, llegada.observacion)
         primera = next(i for i in self.invocaciones() if i['modo'] == 'contract')
-        self.assertEqual(registro.datos, (tren.id, '1', '2', 'cobertura-parcial-boat',
-                                         primera['log']))
+        self.comprobar_relegacion(relegado, efectos, 'cobertura-parcial-boat')
+        self.assertEqual(json.loads(efectos[-1].datos[1])['archivos'], [primera['log']])
         self.assertIn('PARTIAL: boat omitted=1', Path(primera['log']).read_text())
-        self.assertIsNone(reanudado.pausa)
-        self.assertEqual(reanudar.tipo, 'reanudar-suite')
-        fase = reanudado.trenes[0].fase
-        self.assertEqual(intento_suite(fase), 1)
-        self.assertEqual((fase.reenganches, fase.reanudaciones), (0, 0))
-        llegada = esperar_resultado(ejecutar, reanudar, reanudado, obs, git, self.adaptador)
-        final, _ = paso(reanudado, llegada.observacion)
-        self.assertIsInstance(final.trenes[0].fase, Certificado)
-        segunda, = [i for i in self.invocaciones()[2:] if i['modo'] == 'contract']
-        self.assertEqual(Path(segunda['log']).parent.name, '1')
-        self.assertNotEqual(segunda['boat']['SEN_RUN_ID'], primera['boat']['SEN_RUN_ID'])
-        self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'contract', 'e2e'])
+        self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
 
     def test_boat_cobertura_parcial_prevalece_sobre_recibo_invalido_del_otro_modo(self):
         self.adaptador = self.Jale(self.lanzador, host='boat')

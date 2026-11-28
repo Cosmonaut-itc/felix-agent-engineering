@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import json
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -86,6 +87,7 @@ class U13InjertoTests(unittest.TestCase):
         for tipo in ("iniciar-suite", "reanudar-suite", "repetir"):
             for cambio in ("head", "APTO", "CI-rojo", "CI-pendiente"):
                 with self.subTest(tipo=tipo, cambio=cambio), contexto() as c:
+                    c.addCleanup(shutil.rmtree, c.raiz, ignore_errors=True)
                     if tipo == "reanudar-suite":
                         (c.raiz / "suite-75").write_text("75")
                     if tipo == "repetir":
@@ -133,7 +135,9 @@ sys.exit(9)
                     pushes = c.lineas("pushes.log")
                     # Incluso invocar otra vez el lanzador sería un error aquí.
                     c.contexto.hasito.runner = lambda *a, **k: self.fail("relanzó un recibo existente")
-                    c.contexto.tick(20000)
+                    desde = getattr(c.estado().trenes[0], "fase_desde", None)
+                    # Medir la recuperación antes del plazo que puede relegar el lote.
+                    c.contexto.tick(desde + 300 if desde is not None else 20000)
                     with c.ledger() as ledger:
                         fila = ledger.db.execute("SELECT estado FROM outbox WHERE clave=?", (clave,)).fetchone()
                         self.assertEqual(fila[0], "completo", "el tick debe consumir el recibo")

@@ -5,8 +5,10 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import unittest
+from unittest.mock import Mock, patch
 
 import test_aterrizaje as git_fixtures
 from test_tren import Aislado
@@ -102,6 +104,7 @@ class RunnerFalso:
 def verificar_rechazo(caso, tipo, configurar, recuperacion=False, decision="reanudar", codigo=64,
                       detalle=None, relanzamientos_previos=0):
     """Contrato operativo compartido: cada adaptador conserva su productor falso."""
+    caso.addCleanup(shutil.rmtree, caso.raiz, ignore_errors=True)
     from dominio import Decision, intento_suite
     from ledger import Ledger
     from observador import Falso
@@ -134,7 +137,7 @@ def verificar_rechazo(caso, tipo, configurar, recuperacion=False, decision="rean
         actual = replace(actual, trenes=(replace(actual.trenes[0],
             relanzamientos_automaticos=relanzamientos_previos),))
     reengancha = detalle == "salida-sin-recibo" and decision == "reanudar"
-    automatico = relanzamientos_previos == 0 and (reengancha or detalle == "corrida-interrumpida")
+    automatico = relanzamientos_previos == 0 and reengancha
     configurar(str(codigo))
     ledger = Ledger(caso.raiz / ("ledger-" + tipo))
     caso.addCleanup(ledger.close)
@@ -176,8 +179,26 @@ def verificar_rechazo(caso, tipo, configurar, recuperacion=False, decision="rean
         caso.assertTrue(Path(log).is_file())
         if reengancha:
             caso.assertEqual(resuelto.trenes[0].fase.registro_reenganche, log)
+    elif decision == "reanudar":
+        escritor = Mock()
+        escritor.ejecutar_feedback.return_value = {"comentario_url": "aviso", "status_sha": None}
+        tick(ledger, actual.repo, observador, obs.ahora + 1, caso.git, caso.adaptador,
+             escritor=escritor)
+        relegado = ledger.estado(actual.repo, operativo=True)
+        caso.assertIsNone(relegado.pausa)
+        caso.assertEqual(relegado.trenes[0].fase, Terminal("RELEGADO"))
+        caso.assertTrue(all(e.tren is None and e.relegada_en_base == B for e in relegado.entradas))
+        caso.assertEqual(invocaciones(), invocaciones_antes)
+        evento = next(r for r in ledger.ultimos_eventos(actual.repo) if r["tipo"] == "lote-relegado")
+        evidencia = json.loads(evento["payload"])
+        caso.assertEqual(evidencia["motivo"], detalle)
+        caso.assertTrue(all(Path(r).is_file() for r in evidencia["archivos"]))
+        caso.assertEqual({r: r.read_bytes() for r in rechazados}, rechazados)
+        return
     else:
-        tick(ledger, actual.repo, observador, obs.ahora + 1, caso.git, caso.adaptador)
+        # Conserva la cobertura de juicios ya registrados sobre snapshots antiguos.
+        with patch("juicios.resolver_pausa_automatica", side_effect=lambda estado: (estado, ())):
+            tick(ledger, actual.repo, observador, obs.ahora + 1, caso.git, caso.adaptador)
         pausado = ledger.estado(actual.repo, operativo=True)
         caso.assertIsNotNone(pausado.pausa)
         caso.assertEqual((pausado.pausa.motivo, pausado.pausa.detalle),
@@ -197,7 +218,6 @@ def verificar_rechazo(caso, tipo, configurar, recuperacion=False, decision="rean
         caso.assertEqual(desde_datos(datos(pausado)), pausado)
         # La proyección del CLI muestra motivo, evidencia y decisiones admitidas.
         from test_tren import cli
-        from unittest.mock import patch
         with patch.object(cli, "activacion", return_value="activo"), \
              patch.object(cli, "Ledger", return_value=ledger):
             args = cli.parser().parse_args(["estado", "--repo", actual.repo, "--juicio"])
@@ -511,7 +531,8 @@ class HasitoTests(Aislado):
         self.assertEqual(estado.pausa.detalle, "sin-costo-de-suite-sana")
         self.assertEqual(efectos, ())
 
-    def test_75_tres_reanudaciones_esperas_y_pausa_infraestructura(self):
+    def test_75_tres_reanudaciones_esperas_y_relegacion(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.runner.responder = lambda argv: suite_fixture(codigo=75, fallos=())
         estado, efectos = paso(self.estado, self.obs)
         obs = ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador).observacion
@@ -531,8 +552,10 @@ class HasitoTests(Aislado):
                            self.adaptador).observacion
             self.assertEqual(obs.suite_intento, intento)
             estado, efectos = paso(estado, obs)
-        self.assertEqual(estado.pausa.motivo, "infraestructura")
-        self.assertEqual(efectos, ())
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase, Terminal("RELEGADO"))
+        registro = next(e for e in efectos if e.tipo == "lote-relegado")
+        self.assertEqual(json.loads(registro.datos[1])["motivo"], "tres-reanudaciones-agotadas")
         self.assertEqual(len(self.runner.llamadas), 4)
         self.assertTrue(all("--reanudar" in a for a in self.runner.llamadas[1:]))
         self.assertFalse(any(e.terminal for e in estado.entradas))

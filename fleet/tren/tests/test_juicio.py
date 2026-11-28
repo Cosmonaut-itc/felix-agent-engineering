@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -457,7 +458,8 @@ class JuicioTests(unittest.TestCase):
                            if json.loads(r[0])["tipo"] == "promover"]
         self.assertEqual(len(promociones), 4)
 
-    def test_reanudar_infraestructura_otorga_un_intento_nuevo_sin_certificado(self):
+    def test_reanudar_pausa_historica_otorga_un_intento_y_otro_75_relega(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         (self.raiz / "suite-75").write_text("75")
         lanzador = self.contexto.lanzador
         def siempre_75(argv, **kwargs):
@@ -473,20 +475,21 @@ class JuicioTests(unittest.TestCase):
             ruta.write_text(json.dumps(payload))
             return subprocess.CompletedProcess(argv, 75, "SUITE veredicto=75 resultado=" + str(ruta) + "\n", "")
         self.contexto.hasito.runner = siempre_75
-        for n in range(15):
-            estado = self.estado()
-            espera = estado.trenes[0].fase.esperar_hasta if estado.trenes and isinstance(
-                estado.trenes[0].fase, Corriendo) else None
-            self.contexto.tick(espera if espera is not None else 10000 + n * 4000)
-            if self.estado().pausa:
-                break
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        estado = self.hasta_fase(Corriendo)
+        tren = estado.trenes[0]
+        fase = replace(tren.fase, reanudaciones=3, esperar_hasta=None)
+        pausa = Pausa("infraestructura", detalle="tres-reanudaciones-agotadas")
+        ahora = tren.fase_desde + 1
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, trenes=(replace(tren, fase=fase),), pausa=pausa),
+                                (), ahora)
         self.juicio("reanudar")
-        self.contexto.tick(80000)
+        self.contexto.tick(ahora + 1)
         self.assertEqual(self.estado().trenes[0].fase.reanudaciones, 4)
         self.assertEqual(self.remoto(), self.B)
-        self.contexto.tick(81000)
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        self.contexto.tick(ahora + 2)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("RELEGADO"))
 
     def test_infraestructura_de_diagnostico_respeta_presupuesto_d5(self):
         estado = self.rojo()

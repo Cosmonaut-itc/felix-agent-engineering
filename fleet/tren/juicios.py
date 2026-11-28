@@ -8,7 +8,7 @@ from dominio import (Armado, Congelado, Corriendo, Diagnosticando,
                      argv_reproduccion, cambiar_fase, cambiar_plazo_ci_promocion, certificado_de,
                      clave, datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
                      efectos_status, lectura_ci, nuevo_intento_lanzador, reenganchar_lanzador,
-                     separar_devueltos)
+                     relegar, separar_devueltos)
 
 
 # Motivo/detalle -> decisión -> operación. Los prefijos terminan en ':' y
@@ -19,21 +19,25 @@ POLITICA = {
     ("certificado-sin-base", ""): {"abortar": "abortar"},
     ("escritor-externo", ""): {"reanudar": "continuar"},
     ("infraestructura", "tres-reanudaciones-agotadas"):
-        {"reanudar": "infraestructura", "absolver": "suite-nueva", "abortar": "abortar"},
+        {"reanudar": "infraestructura", "absolver": "suite-nueva", "abortar": "abortar",
+         "automatica": "relegar"},
+    ("infraestructura", "recibo-malformado"):
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "lanzador-rechazo"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "corrida-interrumpida"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "cobertura-parcial-boat"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "salida-sin-recibo"):
-        {"reanudar": "reenganchar", "absolver": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "reenganchar", "absolver": "lanzador-nuevo", "abortar": "abortar",
+         "automatica": "relegar"},
     ("infraestructura", "checkout-operador:"):
         {"reanudar": "continuar", "abortar": "abortar"},
     ("infraestructura", "ci-sin-resultado"):
         {"reanudar": "ci-nuevo", "abortar": "abortar"},
     ("infraestructura", "pre-aterrizaje:ci-sin-resultado"):
-        {"reanudar": "reiniciar-ci-promocion", "abortar": "abortar"},
+        {"reanudar": "reiniciar-ci-promocion", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "pre-aterrizaje:"):
         {"reanudar": "promover", "abortar": "abortar"},
     ("infraestructura", "cancelacion-pre-aterrizaje"):
@@ -79,6 +83,15 @@ def politica(pausa):
                  pausa.detalle.startswith(detalle) and len(pausa.detalle) > len(detalle)), {})
 
 
+def resolver_pausa_automatica(estado):
+    pausa = estado.pausa
+    if pausa and pausa.relegable and politica(pausa).get("automatica") == "relegar":
+        tren = tren_pausado(estado)
+        if tren is not None:
+            return relegar(estado, tren, pausa.detalle, pausa.archivos)
+    return estado, ()
+
+
 def candidato_de(tren):
     return getattr(tren.fase, "candidato", None) if tren else None
 
@@ -102,7 +115,7 @@ def error_decision(estado, decision, pausa_id):
     if decision.tren != (tren.id if tren else None):
         return "tren-no-corresponde"
     operacion = politica(estado.pausa).get(decision.decision)
-    if operacion is None:
+    if operacion is None or decision.decision == "automatica":
         return "decision-no-admitida"
     if tren is None and operacion != "continuar":
         return "tren-no-vigente"

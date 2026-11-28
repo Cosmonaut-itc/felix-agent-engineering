@@ -59,6 +59,16 @@ Admision = Union[Admitido, Retenido, Rechazado]
 
 
 @dataclass(frozen=True)
+class Atasco:
+    lote: str
+    B: str
+    C: str
+    motivo: str
+    referencia: str
+    archivos: Tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Entrada:
     entrega: Entrega
     recibida: float
@@ -80,6 +90,10 @@ class Entrada:
     # Sin prefijo espera otra base. Con prefijo evita repetir la combinación.
     aplazada_en_base: str = ""
     prefijo_en_conflicto: Tuple[str, ...] = ()
+    relegada_en_base: str = ""
+    relegaciones: int = 0
+    ultimo_atasco: Optional[Atasco] = None
+    solo_por_atasco: bool = False
 
 
 @dataclass(frozen=True)
@@ -89,6 +103,7 @@ class Pausa:
     main: str = ""
     archivos: Tuple[str, ...] = ()
     detalle: str = ""
+    relegable: bool = True
 
 
 @dataclass(frozen=True)
@@ -385,6 +400,7 @@ class Tren:
     recibos: Tuple[str, ...]
     fase: Fase
     relanzamientos_automaticos: int = 0
+    fase_desde: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -585,6 +601,92 @@ def rearmar(estado, tren, temprano=False, rojo_ci=False):
                        else e for e in estado.entradas))
 
 
+FASES_CON_PLAZO_DE_PROGRESO = (Congelado, Armado, EsperandoCI, Corriendo, Diagnosticando)
+
+
+def registrar_atasco(tren, motivo, archivos):
+    fase = tren.fase
+    candidato = getattr(fase, "candidato", fase)
+    if isinstance(fase, Diagnosticando) and fase.pendiente is not None:
+        referencia = efecto_diagnostico(tren, fase).clave
+    elif isinstance(fase, Corriendo) and (intento_suite(fase) or fase.reenganches):
+        referencia = efecto_reanudar_suite(tren, fase).clave
+    elif isinstance(fase, (Congelado, Armado)):
+        referencia = clave("armar", tren.id)
+    elif motivo == "pre-aterrizaje:ci-sin-resultado":
+        referencia = recibo_ci(tren)
+    else:
+        referencia = clave("suite", tren.id)
+    ruta = getattr(fase, "suite", "")
+    return Atasco(tren.id, candidato.B, getattr(candidato, "C", ""), motivo, referencia,
+                  archivos or ((ruta,) if ruta else ()))
+
+
+def aterrizaje_entre_atascos(trenes, entrada):
+    aterrizo_otro = False
+    recibo = entrada.entrega.recibo
+    for anterior in reversed(trenes):
+        if anterior.id == entrada.ultimo_atasco.lote:
+            return aterrizo_otro
+        if anterior.fase == Terminal("ATERRIZADO") and recibo not in anterior.recibos:
+            aterrizo_otro = True
+    return False
+
+
+def relegar(estado, tren, motivo, archivos=()):
+    fase = tren.fase
+    if not isinstance(fase, (*FASES_CON_PLAZO_DE_PROGRESO, Certificado)):
+        return estado, ()
+    atasco = registrar_atasco(tren, motivo, archivos)
+    if not atasco.B:
+        return estado, ()
+    miembros = [e for e in estado.entradas if e.entrega.recibo in tren.recibos
+                and not isinstance(e.admision, Rechazado)]
+    reincidentes = {e.entrega.recibo for e in miembros if e.ultimo_atasco is not None
+                    and aterrizaje_entre_atascos(estado.trenes, e)}
+    estado = replace(estado, pausa=None)
+    if len(tren.recibos) == 1 and reincidentes:
+        entrada, = miembros
+        entrega = entrada.entrega
+        payload = json.dumps({"lote": tren.id, "B": atasco.B, "C": atasco.C,
+                              "pr": entrega.pr, "head": entrega.head, "fallos": [],
+                              "motivo": "atasco-reincidente",
+                              "atascos": datos((entrada.ultimo_atasco, atasco))}, sort_keys=True)
+        efecto = Efecto(clave("devolver", tren.id, entrega.recibo), "devolver",
+                        (tren.id, entrega.recibo, payload))
+        return separar_devueltos(estado, tren, atasco.B, {entrega.pr}, (efecto,))
+
+    pudo_probarse = isinstance(fase, (EsperandoCI, Corriendo, Diagnosticando, Certificado))
+    efectos = []
+    actualizadas = {}
+    sin_aterrizaje = []
+    for entrada in miembros:
+        recibo = entrada.entrega.recibo
+        cuenta = entrada.ultimo_atasco is None or recibo in reincidentes
+        if not cuenta:
+            sin_aterrizaje.append(entrada.entrega.pr)
+        actualizadas[recibo] = replace(entrada, tren=None, relegada_en_base=atasco.B,
+            ci_ref_nueva=entrada.ci_ref_nueva or pudo_probarse,
+            relegaciones=entrada.relegaciones + cuenta, ultimo_atasco=atasco,
+            solo_por_atasco=entrada.solo_por_atasco or recibo in reincidentes)
+        efectos.append(Efecto(clave("avisar-relegacion", tren.id, recibo), "avisar-relegacion",
+                              (tren.id, recibo, json.dumps(datos(atasco), sort_keys=True))))
+    actualizadas.update((e.entrega.recibo, replace(e, tren=None)) for e in estado.entradas
+                         if e.entrega.recibo in tren.recibos and isinstance(e.admision, Rechazado))
+    entradas = tuple(actualizadas.get(e.entrega.recibo, e) for e in estado.entradas)
+    estado = cambiar_fase(replace(estado, entradas=entradas), tren, Terminal("RELEGADO"))
+    detalle = {"tren": tren.id, "B": atasco.B, "C": atasco.C, "motivo": motivo,
+               "referencia": atasco.referencia, "archivos": atasco.archivos,
+               "prs": [e.entrega.pr for e in miembros]}
+    efectos.append(Efecto(clave("lote-relegado", tren.id), "lote-relegado",
+                          (tren.id, json.dumps(detalle, sort_keys=True))))
+    if sin_aterrizaje:
+        detalle["prs"] = sin_aterrizaje
+        efectos.append(Efecto(clave("atasco-sin-aterrizaje", tren.id), "atasco-sin-aterrizaje",
+                              (tren.id, json.dumps(detalle, sort_keys=True))))
+    return estado, tuple(efectos)
+
+
 def base_vieja(fase, observacion):
     """main ya no es la B de un tren cuya suite aún no empezó.
 
@@ -657,6 +759,7 @@ def liberar_particiones(estado, resueltas):
 
 SALIDAS_CI = {"verde": "suite", "rojo": "separar-o-devolver", "pendiente": "esperar"}
 PLAZO_CI = 3600
+COSTO_SUITE_SIN_MEDICION_S = 300
 
 
 def lectura_ci(tren, observacion):
@@ -753,6 +856,8 @@ def pausar_lanzador(estado, resultado):
         pausa = Pausa("infraestructura", detalle="corrida-interrumpida", archivos=archivos)
     elif resultado.detalle == "cobertura-parcial-boat":
         pausa = Pausa("infraestructura", detalle="cobertura-parcial-boat", archivos=archivos)
+    elif resultado.detalle == "recibo-malformado":
+        pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     else:
         pausa = Pausa("infraestructura", detalle="lanzador-rechazo", archivos=archivos)
     return replace(estado, pausa=pausa), ()
@@ -760,6 +865,7 @@ def pausar_lanzador(estado, resultado):
 
 LIMITE_RELANZAMIENTOS_AUTOMATICOS = 2
 RECHAZOS_RELANZABLES = ("salida-sin-recibo", "corrida-interrumpida", "cobertura-parcial-boat")
+RECHAZOS_RELEGABLES = (*RECHAZOS_RELANZABLES, "recibo-malformado", "lanzador-rechazo")
 
 
 def nuevo_intento_lanzador(fase, registro_absuelto=""):
@@ -772,20 +878,22 @@ def reenganchar_lanzador(fase, evidencia):
                    registro_absuelto="")
 
 
-def puede_relanzar(tren, resultado):
+def puede_reenganchar(tren, resultado):
     return (isinstance(resultado, RechazoLanzador) and resultado.relanzable and
-            resultado.detalle in RECHAZOS_RELANZABLES and
+            resultado.detalle == "salida-sin-recibo" and
             tren.relanzamientos_automaticos < LIMITE_RELANZAMIENTOS_AUTOMATICOS)
 
 
 def resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar):
-    if not puede_relanzar(tren, resultado):
-        return pausar_lanzador(estado, resultado)
+    if not puede_reenganchar(tren, resultado):
+        estado, efectos = pausar_lanzador(estado, resultado)
+        if not resultado.relanzable or resultado.detalle not in RECHAZOS_RELEGABLES:
+            estado = replace(estado, pausa=replace(estado.pausa, relegable=False))
+        return estado, efectos
     if not despachar:
         return estado, ()
     numero = tren.relanzamientos_automaticos + 1
-    fase = (reenganchar_lanzador(fase, resultado.evidencia) if resultado.detalle == "salida-sin-recibo"
-            else nuevo_intento_lanzador(fase))
+    fase = reenganchar_lanzador(fase, resultado.evidencia)
     nuevo = replace(tren, fase=fase, relanzamientos_automaticos=numero)
     estado = replace(estado, trenes=tuple(nuevo if t.id == tren.id else t for t in estado.trenes))
     registro = Efecto(clave("relanzar-automaticamente", tren.id, numero),
@@ -1095,8 +1203,53 @@ def siguiente_lote(fila, *, base=None):
     return tuple(lote)
 
 
+def conservar_fifo_relegado(anterior, nuevo):
+    fechas = {e.entrega.recibo: e.admitida for e in anterior.entradas if e.admitida is not None}
+    # La observación que revela el atasco también puede retener un miembro.
+    return replace(nuevo, entradas=tuple(
+        replace(e, admitida=fechas[e.entrega.recibo])
+        if e.tren is None and e.relegada_en_base and isinstance(e.admision, Retenido)
+        and e.admitida is None and e.entrega.recibo in fechas else e for e in nuevo.entradas))
+
+
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
+    nuevo, efectos = reducir(estado, observacion)
+    if nuevo.pausa:
+        if observacion.decision is not None:
+            return nuevo, efectos
+        from juicios import resolver_pausa_automatica
+        resuelto, automaticos = resolver_pausa_automatica(nuevo)
+        if any(e.tipo == "lote-relegado" for e in automaticos):
+            resuelto = conservar_fifo_relegado(estado, resuelto)
+        return resuelto, efectos + automaticos
+
+    tren = next((t for t in nuevo.trenes if not isinstance(t.fase, Terminal)), None)
+    if tren is None or not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
+        return nuevo, efectos
+    anterior = next((t for t in estado.trenes if t.id == tren.id), None)
+    # Una solicitud de CI nueva abre su propio plazo, incluso si repite C.
+    desde = tren.fase.desde if isinstance(tren.fase, EsperandoCI) else None
+    if desde is None and anterior is not None and type(anterior.fase) is type(tren.fase):
+        desde = anterior.fase_desde
+    if desde is None:
+        desde = observacion.ahora
+    costo = observacion.costo_suite_sana_s or nuevo.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
+    plazo = 2 * costo + PLAZO_CI
+    if observacion.decision is None and observacion.ahora - desde > plazo:
+        resuelto, automaticos = relegar(nuevo, tren, "plazo-progreso:" + type(tren.fase).__name__)
+        if automaticos:
+            # El lote que vence no debe emitir trabajo ni un reenganche nuevo.
+            if any(e.tipo == "lote-relegado" for e in automaticos):
+                resuelto = conservar_fifo_relegado(estado, resuelto)
+            return resuelto, tuple(e for e in efectos if e.datos[0] != tren.id) + automaticos
+    if tren.fase_desde != desde:
+        nuevo = replace(nuevo, trenes=tuple(replace(t, fase_desde=desde) if t.id == tren.id
+                                            else t for t in nuevo.trenes))
+    return nuevo, efectos
+
+
+def reducir(estado, observacion):
     if observacion.decision is not None:
         from juicios import resolver
         return resolver(estado, observacion)
@@ -1168,7 +1321,7 @@ def paso(estado, observacion):
                 admitida = (entrada.admitida if entrada.admitida is not None
                             else observacion.ahora)
             elif (decision == Retenido(Motivo.INCIERTO) or entrada.partida or
-                  entrada.rearmada or entrada.tren in esperando_ci or
+                  entrada.rearmada or entrada.relegada_en_base or entrada.tren in esperando_ci or
                   (decision == Retenido(Motivo.CI) and entrada.tren in certificados) or
                   (cert_vencido is not None and entrada.tren == cert_vencido) or
                   entrada.tren in con_conflicto or
@@ -1185,7 +1338,7 @@ def paso(estado, observacion):
             rechazadas.append(entrada)
         entradas.append(entrada)
     estado = liberar_particiones(replace(estado, entradas=tuple(entradas)), rechazadas)
-    entradas = tuple(replace(e, solo=e.partida or solo_vistas[e.entrega.recibo])
+    entradas = tuple(replace(e, solo=e.partida or e.solo_por_atasco or solo_vistas[e.entrega.recibo])
                      if e.entrega.recibo in solo_vistas else e for e in estado.entradas)
     estado = replace(estado, entradas=entradas)
     if estado.pausa:
@@ -1238,7 +1391,7 @@ def paso(estado, observacion):
                 observacion.resultado_suite is not None):
             admitidos = all(isinstance(e.admision, Admitido) for e in miembros)
             rechazados = any(isinstance(e.admision, Rechazado) for e in miembros)
-            if not admitidos and not rechazados and puede_relanzar(tren, observacion.resultado_suite):
+            if not admitidos and not rechazados and puede_reenganchar(tren, observacion.resultado_suite):
                 return estado, tuple(efectos)
             fase = Corriendo(fase.candidato, observacion.suite, observacion.ci_recibo)
             estado = cambiar_fase(estado, tren, fase)
@@ -1293,7 +1446,8 @@ def paso(estado, observacion):
     fila = sorted((e for e in entradas if isinstance(e.admision, Admitido) and e.tren is None
                    and (e.aplazada_en_base != observacion.base or e.prefijo_en_conflicto)),
                   key=orden_fifo)
-    lote = siguiente_lote(fila, base=observacion.base)
+    disponibles = [e for e in fila if e.relegada_en_base != observacion.base]
+    lote = siguiente_lote(disponibles or fila, base=observacion.base)
     if not lote or not observacion.base:
         return estado, tuple(efectos)
     recibos = tuple(e.entrega.recibo for e in lote)
@@ -1311,7 +1465,7 @@ def paso(estado, observacion):
 
 
 # Tagged encoding keeps the SQLite/event contract explicit and round-trippable.
-_TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada,
+_TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada, Atasco,
           Pausa, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, EscritorExterno,
           Incierto, EsperaPrevia, BloqueoPrevia, VentanaAutorizada, Fallo, Completo, Incompleto, RechazoLanzador, Atribucion, Congelado,
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
@@ -1327,10 +1481,13 @@ def datos(valor):
                        # Conservar payloads históricos de sombra/custodia.
                        if not (isinstance(valor, Entrada) and f.name in (
                                    "partida", "rearmada", "particion", "rearme_ci",
-                                   "ci_ref_nueva", "aplazada_en_base", "prefijo_en_conflicto")
+                                   "ci_ref_nueva", "aplazada_en_base", "prefijo_en_conflicto",
+                                   "relegada_en_base", "relegaciones", "ultimo_atasco", "solo_por_atasco")
                                and not getattr(valor, f.name))
+                       and not (isinstance(valor, Pausa) and f.name == "relegable" and valor.relegable)
                        and not (isinstance(valor, Tren) and f.name == "relanzamientos_automaticos"
                                 and not valor.relanzamientos_automaticos)
+                       and not (isinstance(valor, Tren) and f.name == "fase_desde" and valor.fase_desde is None)
                        and not (isinstance(valor, (Corriendo, Diagnosticando))
                                 and f.name == "registro_absuelto" and not valor.registro_absuelto)
                        and not (isinstance(valor, RechazoLanzador) and f.name == "relanzable"

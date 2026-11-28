@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1162,7 +1163,8 @@ for n in range(15):
         self.assertEqual(ultimo, anterior)
         self.assertEqual(self.argv(peticion), anterior)
 
-    def test_cambio_posterior_del_lanzador_rechaza_64_y_reanuda_desde_snapshot_nuevo(self):
+    def test_cambio_posterior_del_lanzador_relega_64_y_reingresa_desde_snapshot_nuevo(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         seguir = self.raiz / 'seguir'
         mas_nuevo = self.version('tercero', self.nuevo)
         # Publica el cambio al ejecutar, después de fijar y registrar S.
@@ -1178,11 +1180,16 @@ for n in range(15):
         )
         con_guardia = self.version('guardia', self.nuevo, extra=comprobar)
         self.push(con_guardia, 'refs/heads/main')
-        self.assertEqual(self.hasta_pausa().pausa.detalle, 'lanzador-rechazo')
+        relegado = self.hasta_fase(Terminal)
+        self.assertEqual(relegado.trenes[0].fase, Terminal('RELEGADO'))
         primera = self.solicitudes()[0]
         self.comprobar_snapshot(self.argv(primera), con_guardia)
-        self.juicio('reanudar')
-        self.hasta_fase(Certificado)
+        for n in range(15):
+            self.contexto.tick(2000 + n * 120)
+            if isinstance(self.estado().trenes[-1].fase, Certificado):
+                break
+        else:
+            self.fail('el lote nuevo no certificó')
         segunda = next(r for r in self.solicitudes() if r != primera)
         self.comprobar_snapshot(self.argv(segunda), mas_nuevo)
 

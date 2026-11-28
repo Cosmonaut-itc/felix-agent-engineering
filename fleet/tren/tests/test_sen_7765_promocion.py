@@ -1,10 +1,12 @@
 """CI de C en la promoción con remoto Git y transporte GitHub de prueba."""
+import shutil
 import sys
 from unittest.mock import patch
 
 import test_u16_r1 as fixtures
 from test_u16_r1 import ContextoR1, check, status
-from dominio import Certificado, EsperandoCI, Incierto, PLAZO_CI, Pausa, Promoviendo, ResultadoCI, Terminal
+from dominio import (Certificado, Congelado, EsperandoCI, Incierto, PLAZO_CI, Pausa,
+                     Promoviendo, ResultadoCI, Terminal)
 
 
 class PromocionCITests(fixtures.CasosCI):
@@ -106,6 +108,7 @@ class PromocionCITests(fixtures.CasosCI):
         self.assertEqual(acciones, ["verificar", "cancelar", "verificar"])
 
     def test_solicitud_cero_pending_espera_y_vence_sin_publicar(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         datos = self.certificar_solicitud_cero()
         self.ci_status(datos, "pending", 1022)
         self.contexto.tick(1022)
@@ -113,13 +116,14 @@ class PromocionCITests(fixtures.CasosCI):
         self.contexto.tick(1022 + PLAZO_CI - 1)
         self.assertIsNone(self.estado().pausa)
         self.contexto.tick(1022 + PLAZO_CI)
-        self.assertEqual(self.estado().pausa, Pausa(
-            "infraestructura", detalle="pre-aterrizaje:ci-sin-resultado"))
+        self.assertIsNone(self.estado().pausa)
+        anterior = self.estado().trenes[-1]
+        self.assertEqual(anterior.fase, Terminal("RELEGADO"))
         self.assertEqual(self.remoto(), self.B)
-        self.juicio("reanudar")
         self.contexto.tick(1023 + PLAZO_CI)
         self.assertIsNone(self.estado().pausa)
-        self.assertIsInstance(self.estado().trenes[-1].fase, Certificado)
+        self.assertIsInstance(self.estado().trenes[-1].fase, Congelado)
+        self.assertNotEqual(self.estado().trenes[-1].id, anterior.id)
         self.assertEqual(self.remoto(), self.B)
 
     def test_recupera_suite_de_solicitud_cero_sin_autorizar_el_push(self):

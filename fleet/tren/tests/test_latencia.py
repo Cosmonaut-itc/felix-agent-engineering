@@ -2,10 +2,12 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import shutil
 
-from test_tren import Aislado, REPO, entrega
+from test_tren import Aislado, BASE, REPO, entrega, vista
 
-from dominio import Admitido, Congelado, Efecto, Entrada, Estado, Motivo, Pausa, Retenido, Terminal, Tren
+from dominio import (Admitido, Congelado, Efecto, Entrada, Estado, Motivo, Observacion, Pausa,
+                     Retenido, Terminal, Tren, paso)
 
 
 HORA = 3600
@@ -71,6 +73,18 @@ class LatenciaTests(Aislado):
         informe = self.informe()
         self.comprobar_causa(informe, "retención de admisión: conflicto", horas_pr=1, horas_carril=0)
         self.comprobar_causa(informe, "carril libre", horas_pr=0, horas_carril=1)
+
+    def test_relegacion_atribuye_el_tiempo_al_motivo_del_ledger(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.addCleanup(self.db.close)
+        entrada = self.admitir(1)
+        inicio, efectos = paso(Estado(REPO, (entrada,)), Observacion(0, BASE, (vista(),)))
+        self.db.guardar_paso(inicio, efectos, 0)
+        pausa = Pausa("infraestructura", detalle="corrida-interrumpida")
+        final, efectos = paso(replace(inicio, pausa=pausa), Observacion(HORA, BASE, (vista(),)))
+        self.db.guardar_paso(final, efectos, HORA)
+        self.comprobar_causa(self.informe(hasta=2 * HORA),
+                             "lote fallido: RELEGADO (corrida-interrumpida)", 1, 1)
 
     def test_devuelto_reparte_responsabilidad_y_conserva_la_primera_entrega(self):
         primero, segundo = self.admitir(1), self.admitir(2)
