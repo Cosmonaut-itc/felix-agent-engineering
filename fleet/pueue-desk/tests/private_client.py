@@ -1,105 +1,240 @@
-"""CC3 integration on Darwin, inside an authorized remote-run mirror."""
+"""CC3-X: P0, P1, H1 and P2 composed against stock Pueue 4.0.4, Darwin only.
+
+Run on the Mini by remote-run, from a composite folder that holds `git
+archive` trees of exact commits:
+
+    /usr/bin/python3 -I -B pao/tests/private_client.py --run-private \
+        --hasito hasito --arboles arboles.json
+
+Every case boots its own pueued with its own --config, socket, secret and
+state under ./o/<case>. The user's queue, daemon and launchd are never read
+or touched. Every Pueue CLI of the run resolves the private configuration:
+the battery passes --config and the composed code runs with HOME set to the
+case's private home. Each case kills its daemon and workers, also on failure.
+
+A mutant counts as killed only by an AssertionError of its case. A timeout
+or an infrastructure error leaves the mutant inconclusive and fails the run.
+"""
 import argparse
-from contextlib import contextmanager
+import ctypes
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
-import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import struct
 import subprocess
 import sys
 import time
+import traceback
+import types
 
 PACKAGE = Path(__file__).resolve().parents[1]
-DRIVER = Path(__file__).resolve()
+SELF = Path(__file__).resolve()
+PUEUE, PUEUED, PYTHON = '/opt/homebrew/bin/pueue', '/opt/homebrew/bin/pueued', '/usr/bin/python3'
+RELEASE = '4.0.4'
 REF = '20000101-000000-aabbcc'
-ACTION = 'private-cancel'
-GROUP = 'suites'
+PATH = '/usr/bin:/bin:/opt/homebrew/bin'
+# H1's default is 5 s. A loaded Mini can spend that in two CLI reads, and a
+# timeout here only turns every phase into the lost-response story (R1).
+CLIENT_RPC_SECONDS = '10'
+LIBRARY = ('control.py', 'mini.py', 'client_actions.py', 'client_contract.py', 'client_rpc.py',
+           'client_remote_run.py', 'editor_prioridad.py')
+FILTERED = ("CLIENT_EXCLUSION = 'coordinated'\n", "CLIENT_EXCLUSION = 'filtered'\n")
+STAMP = '2000-01-01T00:00:00.000000Z'
 
+# name: (case, file, production line, mutated line). Each line is unique.
+MUTANTS = {
+    'm1': ('lost', 'client_contract.py', '        return False, None, "rpc_unresolved"\n',
+           '        return True, False, "rpc_unresolved"\n'),
+    'm2a': ('crash-closed', 'client_contract.py',
+            '        return True, None, "evidence_missing" if life_alive else "startup"\n',
+            '        return True, False, "startup"\n'),
+    'm2b': ('crash-silent', 'client_contract.py', '            return True, None, "startup"  # S4\n',
+            '            return True, False, "startup"  # S4\n'),
+    'm3': ('restart', 'client_actions.py',
+           "            if (self.daemon_stamp(item['state'], None) != item['daemon_stamp']\n",
+           "            if False and (self.daemon_stamp(item['state'], None) != item['daemon_stamp']\n"),
+    'm4': ('late-start', 'client_contract.py', '    if rpc_attributed(record, plan, seal, pre, post, exclusion):\n',
+           '    if False:\n'),
+    'm5': ('reuse', 'client_actions.py', "        if stock and record['response']['status'] == 'unknown':\n",
+           "        if stock and record['response']['status'] == 'unknown' and r['op'] not in ('retire-held', 'retire-interrupted'):\n"),
+    'm6': ('greeting', 'client_contract.py', '                frame[8:] == PUEUE_PROTOCOL.encode("ascii"), "rpc_greeting")\n',
+           '                True, "rpc_greeting")\n'),
+    'm7': ('coordinated', 'client_actions.py',
+           "        self.exclusion = profile if profile in c.EXCLUSION_PROFILES else 'coordinated'\n",
+           "        self.exclusion = 'filtered'\n"),
+    'm8a': ('happy', 'client_remote_run.py', "            match(accepted == request['acceptance'] == reservation['acceptance'])\n",
+            '            match(False)\n'),
+    'm8b': ('no-observer', 'client_remote_run.py', '                finish = self.finish(request, originals, current, reservation)\n',
+            '                finish = None\n'),
+    'm8c': ('relay', 'client_remote_run.py', '    def require_original_leg(self, task_id):\n',
+            '    def require_original_leg(self, task_id):\n        return\n'),
+}
 
-def load(path):
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+SHIM = r'''# CC3-X observer: the installed emitter, unchanged, plus three file marks.
+import json, os, sys, time
+from pathlib import Path
+_HOOK = Path(@HOOK@)
+_REAL = Path(__file__).with_name('client_rpc.real')
+_main = __name__ == '__main__'
+__name__ = 'client_rpc'
+exec(compile(_REAL.read_bytes(), str(_REAL), 'exec'), globals())
+if _main:
+    __name__ = '__main__'
+    try:
+        _mode = json.loads((_HOOK / 'mode.json').read_text())
+    except FileNotFoundError:
+        _mode = {}
+    _receive, _publish, _calls = receive, publish, [0]
+
+    def _await(name):
+        end = time.monotonic() + 120
+        while not (_HOOK / name).exists() and time.monotonic() < end:
+            time.sleep(.005)
+
+    def _mark(name):
+        (_HOOK / ('.' + name)).write_text(str(_load('editor_prioridad.py').birth(os.getpid())))
+        os.replace(str(_HOOK / ('.' + name)), str(_HOOK / name))
+
+    def receive(connection, size, wait=None):
+        _calls[0] += 1
+        if _calls[0] == 3:
+            _mark('sent-%d' % os.getpid())
+            if _mode.get('hold_reply'):
+                _await('reply-open')
+        data = _receive(connection, size, wait)
+        if _calls[0] == 2 and _mode.get('hold_send'):
+            _mark('hello-%d' % os.getpid())
+            _await('send-open')
+        return data
+
+    def publish(directory, name, document, *rest):
+        _publish(directory, name, document, *rest)
+        if name == 'seal.json':
+            (_HOOK / ('seal-' + Path(directory).name)).write_text(str(time.clock_gettime_ns(time.CLOCK_MONOTONIC)))
+    sys.exit(main(sys.argv))
+'''
+
+H1 = r'''
+import json, runpy, sys
+from pathlib import Path
+namespace = dict(runpy.run_path("pueue.py"), Path=Path, json=json)
+try:
+    exec(compile(sys.argv[1], "<cc3-x>", "exec"), namespace)
+    print("H1-RESULT " + json.dumps(dict(ok=True, value=namespace.get("result")), default=repr))
+except Exception as error:
+    print("H1-RESULT " + json.dumps(dict(ok=False, error=type(error).__name__)))
+'''
 
 
 def emit(event, **fields):
-    print(json.dumps(dict(event=event, **fields), sort_keys=True), flush=True)
+    print(json.dumps(dict(event=event, **fields), sort_keys=True, default=str), flush=True)
 
 
-def read(path):
-    return json.loads(path.read_text())
+class R3Contradiction(AssertionError):
+    """The real payload ran, or the no-payload worker did not exit 130."""
 
 
-def write(path, value):
-    path.write_text(json.dumps(value) + '\n')
-    path.chmod(0o600)
+def expect(condition, explanation, error=AssertionError, **evidence):
+    if not condition:
+        raise error(explanation + (' ' + json.dumps(evidence, sort_keys=True, default=str) if evidence else ''))
 
 
 def clock():
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
 
 
-def until(predicate, explanation, seconds=10):
+def until(predicate, explanation, seconds=20, assertion=False):
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
-        result = predicate()
-        if result:
-            return result
-        time.sleep(.01)
-    raise TimeoutError(explanation)
+    while True:
+        value = predicate()
+        if value:
+            return value
+        if time.monotonic() > end:
+            raise (AssertionError if assertion else TimeoutError)(explanation)
+        time.sleep(.02)
 
 
-def frame(socket_, rpc):
-    header = rpc.receive(socket_, 8)
-    return header + rpc.receive(socket_, struct.unpack('>Q', header)[0])
+def load(path, name):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def hook_environment(root):
-    path = root / 'instrument.json'
-    return read(path) if path.exists() else {}
+def contract_rpc():
+    """PAO's own emitter helpers, never a sandbox copy that a mutant changed."""
+    path = PACKAGE / 'client_rpc.py'
+    module = types.ModuleType('client_rpc')
+    module.__file__ = str(path)
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
+    return module
 
 
-def emitter_main(path, args):
-    root = Path(args[0]).parent.parent.parent.parent
-    rpc = load(path)
-    instrument = hook_environment(root)
-    original_receive, original_publish = rpc.receive, rpc.publish
-    calls = 0
+RPC = None
 
-    def receive(connection, size, wait=None):
-        nonlocal calls
-        calls += 1
-        if calls == 3 and instrument.get('fault'):
-            (root / 'sent').touch()
-            until((root / 'reply-open').exists, 'reply gate', 25)
-        result = original_receive(connection, size, wait)
-        if calls == 2 and instrument.get('fault'):
-            (root / 'hello').touch()
-            until((root / 'send-open').exists, 'frame 3 gate', 25)
-        return result
 
-    def publish(directory, name, value, *extras):
-        original_publish(directory, name, value, *extras)
-        if name == 'seal.json':
-            (directory / 'stamp').write_text(str(clock()))
+def rpc():
+    global RPC
+    if RPC is None:
+        RPC = contract_rpc()
+    return RPC
 
-    rpc.receive, rpc.publish = receive, publish
-    return rpc.main([str(path), *args])
 
+def birth(pid):
+    try:
+        return rpc()._load('editor_prioridad.py').birth(pid)
+    except (OSError, ValueError):
+        return None
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+# --- Exact trees -------------------------------------------------------------
+
+def git_tree(path):
+    entries = []
+    for child in path.iterdir():
+        if child.is_symlink():
+            raise RuntimeError('symlink in the composite tree')
+        if child.is_dir():
+            mode, sha = b'40000', git_tree(child)
+        else:
+            data = child.read_bytes()
+            mode = b'100755' if child.stat().st_mode & 0o100 else b'100644'
+            sha = hashlib.sha1(b'blob %d\0' % len(data) + data).digest()
+        entries.append((child.name.encode() + (b'/' if mode == b'40000' else b''), mode, child.name.encode(), sha))
+    body = b''.join(mode + b' ' + name + b'\0' + sha for _, mode, name, sha in sorted(entries))
+    return hashlib.sha1(b'tree %d\0' % len(body) + body).digest()
+
+
+def verify_trees(pao, hasito, arboles):
+    expected = json.loads(arboles.read_text())
+    for key, path in (('pao', pao), ('hasito', hasito)):
+        item = expected[key]
+        actual = git_tree(path).hex()
+        emit('tree', name=key, commit=item['commit'], commit_tree=item['commit_tree'],
+             subtree=item['path'], subtree_tree=item['tree'], extracted=actual)
+        if actual != item['tree']:
+            raise RuntimeError(f'{key}: extracted tree differs from {item["commit"]}:{item["path"]}')
+
+
+# --- Private daemon ----------------------------------------------------------
 
 class Gate:
-    def __init__(self, stream, authority):
-        self.stream, self.authority = stream, authority
-        self.dispatch = None
+    """CC1's stdin pipe; the gate opens when CC1 closes it after the dispatch."""
+    def __init__(self, stream, hook):
+        self.stream, self.hook, self.dispatch = stream, hook, None
 
     @property
     def closed(self):
@@ -110,116 +245,68 @@ class Gate:
         return self.stream.write(content)
 
     def close(self):
-        opened = clock()
-        loadavg = os.getloadavg()
+        opened, load_average = clock(), os.getloadavg()
         self.stream.close()
         if self.dispatch:
-            write(self.authority / 'client-rpc' / self.dispatch / 'gate', dict(ns=opened, load=loadavg))
+            (self.hook / ('gate-' + self.dispatch)).write_text(json.dumps(dict(ns=opened, load=load_average)))
 
 
-def controller(root, module_path):
-    """Install only the private CLI path, profile and timing/fault observers."""
-    module = load(module_path)
-    instrument = hook_environment(root)
-    original_init = module.Pueue.__init__
-    original_spawn = subprocess.Popen
-    birth = module.priority_helper().birth
-
-    def pueue_init(self, binary=None, env=None, cwd=None):
-        original_init(self, root / 'bin/pueue', env=env, cwd=cwd)
-
-    def spawn(argv, *args, **kwargs):
-        if not isinstance(argv, list) or len(argv) != 7 or Path(argv[3]).name != 'client_rpc.py':
-            return original_spawn(argv, *args, **kwargs)
-        authority = Path(argv[4])
-        assert authority.is_relative_to(root) and Path(argv[5]).is_relative_to(root)
-        assert Path(argv[6]).is_relative_to(root)
-        child = original_spawn([*argv[:3], str(DRIVER), '--emitter', *argv[3:]], *args, **kwargs)
-        child.stdin = Gate(child.stdin, authority)
-        born = birth(child.pid)
-        write(root / f'emitter-{child.pid}.json', dict(pid=child.pid, birth=born))
-        return child
-
-    module.Pueue.__init__ = pueue_init
-    if instrument.get('profile') == 'filtered':
-        module.MiniControl.client_exclusion = 'filtered'
-    if instrument.get('version_socket'):
-        endpoint = module.MiniControl.rpc_endpoint
-
-        def version_endpoint(self, state):
-            return Path(instrument['version_socket']), endpoint(self, state)[1]
-
-        module.MiniControl.rpc_endpoint = version_endpoint
-    subprocess.Popen = spawn
-    try:
-        if sys.argv[1:] == ['private-reconcile']:
-            p = module.Pueue(env=dict(HOME=str(Path.home()), PATH='/usr/bin:/bin', LANG='C'), cwd=Path.home())
-            engine = module.MiniControl(p, authority_dir(Path.home()), host='mini')
-            return 0 if engine.reconcile_clients() >= 0 else 1
-        return module.main()
-    finally:
-        subprocess.Popen = original_spawn
-
-
-def authority_dir(home):
-    return home / '.local/state/pao/pueue-mini'
-
-
-class Private:
-    def __init__(self, root, hasito):
-        self.root, self.home, self.hasito = root, root / 'h', hasito
-        self.authority = authority_dir(self.home)
-        self.runs = self.home / 'remote-run/runs'
+class Sandbox:
+    def __init__(self, base, name, hasito, *, filtered=True, mutant=None, extra_env=None):
+        self.root = base / name
+        self.root.mkdir(mode=0o700)
+        self.name, self.hasito = name, hasito
+        self.home, self.state_dir = self.root / 'h', self.root / 's'
+        self.hook, self.tmp = self.root / 'k', self.root / 't'
+        user = pwd.getpwuid(os.getuid()).pw_name
+        self.socket = self.state_dir / f'pueue_{user}.socket'
+        if len(os.fsencode(str(self.socket))) >= 104:
+            raise RuntimeError('Darwin UNIX socket path too long')
+        self.secret, self.pid_file = self.state_dir / 'shared_secret', self.state_dir / 'pueue.pid'
+        self.authority = self.home / '.local/state/pao/pueue-mini'
         self.library = self.home / '.local/lib/pao-pueue-mini'
-        self.config, self.data, self.pid_file = root / 'c.json', root / 'd', root / 'p'
-        self.sock = root / ('pueue_' + __import__('pwd').getpwuid(os.getuid()).pw_name + '.socket')
-        assert len(os.fsencode(self.sock)) < 104, 'Darwin UNIX socket path'
-        self.secret = self.data / 'shared_secret'
-        self.children = []
-        self.daemon = None
-        self.binary = shutil.which('pueue')
-        self.daemon_binary = shutil.which('pueued')
-        if not self.binary or not self.daemon_binary:
-            raise RuntimeError('stock pueue and pueued are required')
-        for folder in (root / 'bin', self.library, self.data, self.runs, self.authority):
-            folder.mkdir(mode=0o700, parents=True)
-        self.env = dict(HOME=str(self.home), PATH=str(root / 'bin') + ':/usr/bin:/bin',
-                        LANG='C', TMPDIR=str(root))
-        write(self.config, dict(client=dict(show_confirmation_questions=False), daemon=dict(
-            compress_state_file=False, pause_group_on_failure=False, pause_all_on_failure=False),
-            shared=dict(pueue_directory=str(self.data), runtime_directory=str(root),
-                        unix_socket_path=str(self.sock), pid_path=str(self.pid_file),
-                        use_unix_socket=True, shared_secret_path=str(self.secret),
-                        alias_file=str(self.data / 'aliases.yml'))))
-        cli = root / 'bin/pueue'
-        cli.write_text('#!/bin/sh\nexec ' + shlex.join([self.binary, '--config', str(self.config)]) + ' "$@"\n')
-        cli.chmod(0o700)
-        for name in ('control.py', 'client_actions.py', 'client_contract.py', 'client_rpc.py',
-                     'client_remote_run.py', 'editor_prioridad.py'):
-            shutil.copyfile(PACKAGE / name, self.library / ('controller.py' if name == 'control.py' else name))
-        self.controller = self.library / 'control.py'
-        self.controller.write_text(f'import runpy, sys\nfrom pathlib import Path\n'
-                                   f'm = runpy.run_path({str(DRIVER)!r})\n'
-                                   f'sys.exit(m["controller"](Path({str(root)!r}), '
-                                   f'Path({str(self.library / "controller.py")!r})))\n')
-        self.hook(profile='filtered')
-        producer = hashlib.sha256((hasito / 'pueue.py').read_bytes()).hexdigest()
-        write(self.authority / 'remote-run-adapter.json', dict(schema='remote-run-adapter@1',
-              root=str(self.runs), artifacts=[dict(producer=producer, worker='remote-run-no-payload@1')]))
-        self.rpc = load(self.library / 'client_rpc.py')
-        self.birth = self.rpc._load('editor_prioridad.py').birth
-        self.log = (root / 'daemon.log').open('ab')
+        self.runs = self.home / 'remote-run/runs'
+        self.config = self.home / 'Library/Application Support/pueue/pueue.yml'
+        for folder in (self.state_dir, self.hook, self.tmp, self.authority, self.library, self.config.parent,
+                       self.runs, self.home / 'remote-run/work', self.home / 'remote-run/locks'):
+            folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config.write_text(json.dumps(dict(
+            client=dict(edit_mode='toml'),
+            daemon=dict(compress_state_file=False, env_vars={}),
+            shared=dict(pueue_directory=str(self.state_dir), runtime_directory=str(self.state_dir),
+                        pid_path=str(self.pid_file), unix_socket_path=str(self.socket),
+                        shared_secret_path=str(self.secret), alias_file=str(self.state_dir / 'aliases.yml'),
+                        use_unix_socket=True)), indent=1) + '\n')
+        (self.state_dir / 'aliases.yml').write_text('{}\n')
+        self.install(filtered, mutant)
+        self.env = dict(HOME=str(self.home), PATH=PATH, LANG='C', TMPDIR=str(self.tmp),
+                        REMOTE_RUN_TEST_CLIENT_RPC_SECONDS=CLIENT_RPC_SECONDS, **(extra_env or {}))
+        self.procs, self.daemon, self.log = [], None, None
 
-    def hook(self, **fields):
-        write(self.root / 'instrument.json', dict(hook_environment(self.root), **fields))
+    def install(self, filtered, mutant):
+        for name in LIBRARY:
+            target = self.library / name
+            text = (PACKAGE / name).read_text()
+            if name == 'control.py' and filtered:
+                text = replace_once(text, *FILTERED)
+            if mutant is not None and MUTANTS[mutant][1] == name:
+                text = replace_once(text, *MUTANTS[mutant][2:])
+            if name == 'client_rpc.py':
+                (self.library / 'client_rpc.real').write_text(text)
+                text = SHIM.replace('@HOOK@', repr(str(self.hook)))
+            target.write_text(text)
+            target.chmod(0o644)
 
-    def cli(self, *args, check=True, cwd=None):
-        return subprocess.run([self.binary, '--config', str(self.config), *map(str, args)],
-                              cwd=cwd or self.root, env=self.env, capture_output=True, text=True,
-                              timeout=5, check=check)
+    # Pueue -------------------------------------------------------------------
+    def cli(self, *args, check=True, timeout=10):
+        result = subprocess.run([PUEUE, '--config', str(self.config), *map(str, args)], cwd=str(self.home),
+                                env=self.env, capture_output=True, text=True, timeout=timeout)
+        if check and result.returncode:
+            raise RuntimeError(f'pueue {args[0]} rc={result.returncode}')
+        return result.stdout
 
     def status(self):
-        return json.loads(self.cli('status', '--json').stdout)
+        return json.loads(self.cli('status', '--json'))
 
     def task(self, ident):
         return self.status()['tasks'].get(str(ident))
@@ -229,325 +316,899 @@ class Private:
         if task is None:
             return 'Absent'
         status = task['status']
-        return next(iter(status)) if isinstance(status, dict) else status
+        return status if isinstance(status, str) else next(iter(status))
 
-    def connect(self):
-        connection = socket.socket(socket.AF_UNIX)
-        connection.settimeout(5)
-        try:
-            connection.connect(str(self.sock))
-            assert self.rpc.peer_pid(connection) == self.daemon.pid, 'wrong daemon peer'
-            connection.sendall(self.rpc.frame(self.secret.read_bytes()))
-            self.rpc.c.pueue_greeting(frame(connection, self.rpc))
-            return connection
-        except BaseException:
-            connection.close()
-            raise
+    def result(self, ident):
+        task = self.task(ident)
+        status = task and task['status']
+        return status['Done']['result'] if isinstance(status, dict) and 'Done' in status else None
 
-    def boot(self, adopt=True):
-        for binary, name in ((self.binary, 'pueue'), (self.daemon_binary, 'pueued')):
-            version = subprocess.check_output([binary, '--config', str(self.config), '--version'],
-                                              env=self.env, cwd=self.root, text=True, timeout=5).strip()
-            assert version == name + ' 4.0.4', version
-        self.daemon = subprocess.Popen([self.daemon_binary, '--config', str(self.config), '-v'],
-                                       cwd=self.root, env=self.env, stdout=self.log, stderr=self.log)
+    def boot(self):
+        for binary in (PUEUE, PUEUED):
+            version = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10,
+                                     env=self.env).stdout.strip()
+            if version != Path(binary).name + ' ' + RELEASE:
+                raise RuntimeError(f'{Path(binary).name} is not {RELEASE}: {version}')
+        if self.pid_file.exists():
+            self.pid_file.unlink()
+        self.log = (self.root / 'daemon.log').open('ab')
+        self.daemon = subprocess.Popen([PUEUED, '--config', str(self.config), '-vv'], cwd=str(self.home),
+                                       env=dict(self.env, RUST_LOG='debug'), stdin=subprocess.DEVNULL,
+                                       stdout=self.log, stderr=self.log, start_new_session=True)
 
         def ready():
             if self.daemon.poll() is not None:
-                raise RuntimeError(f'daemon exited {self.daemon.returncode}')
+                raise RuntimeError(f'pueued exited {self.daemon.returncode}')
             try:
-                with self.connect():
-                    return self.pid_file.read_text().strip() == str(self.daemon.pid)
-            except (FileNotFoundError, ConnectionRefusedError):
+                self.status()
+                return self.pid_file.read_text().strip() == str(self.daemon.pid)
+            except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
                 return False
+        until(ready, 'private daemon startup', 30)
 
-        until(ready, 'private daemon startup')
+    def setup(self, adopt=True):
+        self.boot()
+        self.cli('group', 'add', 'suites', '--parallel', 3)
+        self.cli('group', 'add', 'rapidas', '--parallel', 3)
         if adopt:
-            self.cli('group', 'add', GROUP, '--parallel', 3)
-            self.cli('group', 'add', 'rapidas', '--parallel', 3)
-            self.control('adoptar', '--host', 'mini', '--pid-file', self.pid_file)
+            self.adopt(self.pid_file)
 
-    def control(self, *args, body=None):
-        result = subprocess.run([sys.executable, '-I', str(self.controller), *map(str, args)],
-                                env=self.env, cwd=self.root, input=json.dumps(body), text=True,
-                                capture_output=True, timeout=12, check=False)
+    def adopt(self, pid_file):
+        self.control('adoptar', '--host', 'mini', '--pid-file', pid_file)
+        producer = hashlib.sha256((self.hasito / 'pueue.py').read_bytes()).hexdigest()
+        path = self.authority / 'remote-run-adapter.json'
+        path.write_text(json.dumps(dict(schema='remote-run-adapter@1', root=str(self.runs), artifacts=[
+            dict(producer=producer, worker='remote-run-no-payload@1')])))
+        path.chmod(0o600)
+
+    def kill_daemon(self):
+        if self.daemon is not None and self.daemon.poll() is None:
+            self.daemon.send_signal(signal.SIGKILL)
+            self.daemon.wait(timeout=10)
+
+    def restart(self):
+        self.kill_daemon()
+        self.log.close()
+        self.boot()
+
+    def stop(self):
+        self.daemon.send_signal(signal.SIGSTOP)
+
+    def resume(self):
+        self.daemon.send_signal(signal.SIGCONT)
+
+    # PAO -----------------------------------------------------------------------
+    def control(self, *args, body=None, timeout=60):
+        result = subprocess.run([PYTHON, '-I', str(self.library / 'control.py'), *map(str, args)],
+                                env=self.env, cwd=str(self.home), capture_output=True, text=True,
+                                input=None if body is None else json.dumps(body), timeout=timeout)
+        if result.returncode and args[0] != 'client':
+            raise RuntimeError(f'control {args[0]} rc={result.returncode}: {result.stderr[-400:]}')
+        return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def client(self, request):
+        return self.control('client', body=request)
+
+    def tick(self):
+        result = subprocess.run([PYTHON, '-I', '-B', str(SELF), '--drive', 'reconcile', str(self.root)],
+                                env=self.env, cwd=str(self.home), capture_output=True, text=True, timeout=60)
         if result.returncode:
-            raise RuntimeError(f'controller {args[0]} rc={result.returncode}: {result.stderr}')
-        return json.loads(result.stdout) if result.stdout else None
+            raise RuntimeError('reconcile tick rc=%d: %s' % (result.returncode, result.stderr[-400:]))
 
-    def command(self, run, op, *args, **options):
-        return subprocess.Popen([sys.executable, '-I', str(run / 'pueue.py'), op, *args],
-                                cwd=run, env=self.env, **options)
+    def journal(self):
+        path = self.authority / 'control.sqlite3'
+        for attempt in range(50):
+            try:
+                db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+                try:
+                    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='client_actions'").fetchone():
+                        return {}, {}
+                    actions = {(row[0], row[1]): json.loads(row[2]) for row in db.execute(
+                        'SELECT action_id, phase, body FROM client_actions WHERE ref=?', (REF,))}
+                    held = {row[0]: json.loads(row[1]) for row in db.execute(
+                        'SELECT action_id, body FROM client_reservations WHERE ref=?', (REF,))}
+                    return actions, held
+                finally:
+                    db.close()
+            except sqlite3.OperationalError:
+                time.sleep(.1)
+        raise RuntimeError('journal unreadable')
 
-    def h1(self, run, expression, *args, asynchronous=False):
-        # Call H1 phase entry points without prebuilding H1 evidence.
-        source = ('import json, runpy, sys\n'
-                  'm = runpy.run_path("pueue.py")\n'
-                  'op, *args = sys.argv[1:]\n'
-                  'result = eval(op, dict(m, args=args))\n'
-                  'print(json.dumps(result))\n')
-        proc = subprocess.Popen([sys.executable, '-I', '-c', source, expression, *args],
-                                cwd=run, env=self.env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
-        self.children.append(proc)
-        return proc if asynchronous else self.result(proc)
+    def phase_record(self, action, phase):
+        return self.journal()[0].get((action, phase))
 
-    @staticmethod
-    def result(proc):
-        output, err = proc.communicate(timeout=12)
-        if proc.returncode:
-            raise RuntimeError(f'Hasito phase rc={proc.returncode}: {err}')
-        return json.loads(output.splitlines()[-1])
+    def reservation(self, action):
+        return self.journal()[1].get(action)
 
-    def new_run(self, group=GROUP, start_runner=False):
-        self.cli('pause', '-g', group)
+    def settle(self, predicate, explanation, ticks=40):
+        for _ in range(ticks):
+            self.tick()
+            value = predicate()
+            if value:
+                return value
+            time.sleep(.2)
+        raise AssertionError(explanation + ' ' + json.dumps(self.summary(), default=str))
+
+    def summary(self):
+        actions, held = self.journal()
+        return dict(phases={f'{a}/{p}': (r['response']['status'], r['response']['reason'])
+                            for (a, p), r in actions.items()},
+                    reservations={a: dict(open=v['open'], uncertain=v['uncertain'],
+                                          reason=v.get('reconcile_reason')) for a, v in held.items()})
+
+    # H1 ------------------------------------------------------------------------
+    def new_run(self, carril='normal', payload_seconds=0):
         run = self.runs / REF
         run.mkdir(mode=0o700)
-        for name in ('pueue.py', 'resource_admission.py'):
-            shutil.copyfile(self.hasito / name, run / name)
-        (run / 'meta').write_text('mirror=remote-run/work/test\n')
-        (run / 'carril').write_text('rapido\n' if group == 'rapidas' else 'normal\n')
-        (run / 'cmd.sh').write_text('#!/bin/sh\n: > payload-ran\n')
-        if start_runner:
-            proc = self.command(run, 'run', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.children.append(proc)
-        else:
-            proc = None
-            self.h1(run, 'encolar(args[0])', group)
-        until((run / 'pueue.client-current.json').exists, 'original H1 add')
-        return run, int((run / 'pueue.id').read_text()), proc
+        shutil.copyfile(str(self.hasito / 'pueue.py'), str(run / 'pueue.py'))
+        (run / 'pueue.py').chmod(0o644)
+        mirror = self.home / 'remote-run/work' / REF
+        mirror.mkdir(mode=0o700)
+        (run / 'meta').write_text(f'mirror={mirror}\n')
+        (run / 'carril').write_text(carril + '\n')
+        (run / 'cmd.sh').write_text(': > payload-ran\nexec /usr/bin/python3 -c "import sys, time; '
+                                    'time.sleep(float(sys.argv[1]))" %d %s\n' % (payload_seconds, self.root))
+        return run
 
-    def stop_daemon(self, signum=signal.SIGKILL):
-        if self.daemon is not None and self.daemon.poll() is None:
-            self.daemon.send_signal(signum)
-            self.daemon.wait(timeout=5)
+    def h1(self, run, code, asynchronous=False, timeout=60):
+        proc = subprocess.Popen([PYTHON, '-I', '-B', '-c', H1, code], cwd=str(run), env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.procs.append(proc)
+        return proc if asynchronous else self.h1_result(proc, timeout)
 
-    def stop_emitter(self, pid):
-        evidence = read(self.root / f'emitter-{pid}.json')
-        if evidence['birth'] is not None and self.birth(pid) == evidence['birth']:
+    @staticmethod
+    def h1_result(proc, timeout=60):
+        output, _ = proc.communicate(timeout=timeout)
+        lines = [line for line in output.splitlines() if line.startswith('H1-RESULT ')]
+        if not lines:
+            raise RuntimeError(f'H1 helper rc={proc.returncode} without a result')
+        value = json.loads(lines[-1][10:])
+        return value['value'] if value['ok'] else dict(h1_error=value['error'])
+
+    def enqueue(self, carril='normal', payload_seconds=0, pause=True):
+        if pause:
+            self.cli('pause', '-g', 'suites')
+        run = self.new_run(carril, payload_seconds)
+        value = self.h1(run, 'with result_control():\n    result = encolar(queue_group())')
+        if not (run / 'pueue.id').exists():
+            raise RuntimeError(f'H1 enqueue did not publish an id: {value}')
+        return run, int((run / 'pueue.id').read_text())
+
+    def phase(self, run, op, action, mode='own', asynchronous=False):
+        code = f'result = coordinated_mutation({op!r}, dict(ref=Path.cwd().name, action_id={action!r}), {mode!r})'
+        return self.h1(run, code, asynchronous)
+
+    def accept(self, run, ident, action):
+        value = self.h1(run, 'with result_control():\n    result = accept_cancel(dict(ref=Path.cwd().name, '
+                             f'action_id={action!r}), sync_attempt(task_record({str(ident)!r})), "queued")')
+        if isinstance(value, dict) and 'h1_error' in value:
+            raise AssertionError(f'H1 acceptance failed: {value}')
+        expect((run / 'pueue.cancel').exists(), 'H1 acceptance left no cancel marker')
+
+    def held(self, run, action, mode='own'):
+        response = self.phase(run, 'hold', action, mode)
+        expect(isinstance(response, dict) and response.get('status') == 'held', 'hold was not held',
+               response=response)
+        return response
+
+    def command(self, run, *args, **options):
+        proc = subprocess.Popen([PYTHON, '-I', '-B', 'pueue.py', *args], cwd=str(run), env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        self.procs.append(proc)
+        return proc
+
+    # Emitter marks -----------------------------------------------------------------
+    def mode(self, **fields):
+        for path in self.hook.glob('*'):
+            if path.name.startswith(('hello-', 'sent-', 'send-open', 'reply-open')):
+                path.rename(path.with_name('old-%d-%s' % (clock(), path.name)))
+        (self.hook / 'mode.json').write_text(json.dumps(fields))
+
+    def mark(self, kind, seconds=30):
+        path = until(lambda: next(iter(sorted(self.hook.glob(kind + '-*'))), None), kind + ' mark', seconds)
+        return int(path.name.split('-')[1]), path.read_text()
+
+    def open(self, name):
+        (self.hook / name).touch()
+
+    def kill_emitter(self, pid, born):
+        if birth(pid) == born:
             os.kill(pid, signal.SIGKILL)
+        until(lambda: birth(pid) != born, 'emitter exit', 10)
+
+    def folder(self, record):
+        return self.authority / 'client-rpc' / record['process']['dispatch']
+
+    # Cleanup --------------------------------------------------------------------------
+    def owned(self):
+        listing = subprocess.run(['/bin/ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,command='],
+                                 capture_output=True, text=True, timeout=10).stdout
+        marker = str(self.root) + '/'
+        return [int(line.split(None, 1)[0]) for line in listing.splitlines()
+                if marker in line and int(line.split(None, 1)[0]) != os.getpid()]
 
     def cleanup(self):
-        for proc in self.children:
+        if self.daemon is not None and self.daemon.poll() is None:
+            self.resume()
+        self.kill_daemon()
+        for proc in self.procs:
             if proc.poll() is None:
                 proc.kill()
-            proc.communicate(timeout=5)
-        # Terminate any synthetic workers that survived an assertion in the case.
-        if self.daemon is not None and self.daemon.poll() is None:
-            self.daemon.send_signal(signal.SIGCONT)
             try:
-                state = self.status()
-                for ident in state['tasks']:
-                    self.cli('kill', '-s', 'SIGKILL', ident, check=False)
-                self.stop_daemon(signal.SIGTERM)
-            finally:
-                self.stop_daemon()
-        for path in self.root.glob('emitter-*.json'):
-            self.stop_emitter(read(path)['pid'])
-        self.log.close()
+                proc.communicate(timeout=10)
+            except (subprocess.SubprocessError, ValueError, OSError):
+                pass
+        for _ in range(3):
+            pids = self.owned()
+            if not pids:
+                break
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGCONT)
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(.5)
+        if self.log is not None:
+            self.log.close()
+        left = self.owned()
+        if left:
+            raise RuntimeError(f'{len(left)} processes of the case survived cleanup')
 
 
-@contextmanager
-def private(root, hasito):
-    daemon = Private(root, hasito)
-    try:
-        daemon.boot()
-        yield daemon
-    finally:
-        daemon.cleanup()
+# --- Requests built from the contract ---------------------------------------------
+
+def identity(generation, task_id, state):
+    value = dict(generation=generation, task_id=task_id, created_at=STAMP, fingerprint='a' * 64,
+                 attempt=STAMP, state=state, enqueued_at=None, enqueue_at=None, started_at=None)
+    if state in ('Queued', 'Running', 'Done'):
+        value['enqueued_at'] = STAMP
+    if state in ('Running', 'Done'):
+        value['started_at'] = STAMP
+    return value
 
 
-def h1_phase(d, run, op, mode='rack-queued', asynchronous=False):
-    return d.h1(run, 'coordinated_mutation(args[0], dict(ref=Path.cwd().name, action_id=args[1]), args[2])',
-                op, ACTION, mode, asynchronous=asynchronous)
+def request(op, action, expected, mode='own', signal_name=None):
+    value = dict(schema='pueue-client-control@1', op=op, launcher='remote-run', ref=REF, action_id=action,
+                 phase=op + ':' + signal_name if signal_name else op, mode=mode, expected=expected,
+                 acceptance=None, proof=None)
+    if signal_name:
+        value['signal'] = signal_name
+    if op == 'cancel-no-payload':
+        accepted = dict(action_id=action, attempt=expected['attempt'], accepted_at=STAMP, origin=None)
+        value['acceptance'] = dict(accepted, receipt=digest(accepted))
+    return value
 
 
-def accept(d, run, ident):
-    return d.h1(run, """accept_cancel(dict(ref=Path.cwd().name, action_id=args[0], origin='rack-panel'),
-                sync_attempt(task_record(args[1])), 'queued')""", ACTION, str(ident))
+def authority_generation(sb):
+    with sqlite3.connect((sb.authority / 'control.sqlite3').as_uri() + '?mode=ro', uri=True) as db:
+        state = json.loads(db.execute('SELECT body FROM policy WHERE id=1').fetchone()[0])
+    return hashlib.sha256(state['generation'].encode()).hexdigest()
 
 
-def held_run(d, **options):
-    run, ident, observer = d.new_run(**options)
-    response = h1_phase(d, run, 'hold')
-    assert response['status'] == 'held', response
-    return run, ident, observer
+# --- Drivers (child processes with the sandbox's HOME) ---------------------------------
+
+def engine_for(root):
+    home = Path(root) / 'h'
+    control = load(home / '.local/lib/pao-pueue-mini/control.py', 'pao_control')
+    pueue = control.Pueue(PUEUE, env=dict(HOME=str(home), PATH=PATH, LANG='C'), cwd=home)
+    return control, control.MiniControl(pueue, home / '.local/state/pao/pueue-mini', host='mini')
 
 
-def phase(d, run, name):
-    return d.h1(run, 'client_phase(dict(ref=Path.cwd().name, action_id=args[0]), args[1])', ACTION, name)
-
-
-def pause_frame(d, group):
-    """Capture a Pause request from the pinned stock CLI, keeping auth private."""
-    path = d.root / 'capture'
-    config = read(d.config)
-    config['shared']['unix_socket_path'] = str(path)
-    capture_config = d.root / 'capture.json'
-    write(capture_config, config)
-    with socket.socket(socket.AF_UNIX) as listener:
-        listener.bind(str(path))
-        listener.listen()
-        listener.settimeout(5)
-        cli = subprocess.Popen([d.binary, '--config', str(capture_config), 'pause', '-g', group],
-                               env=d.env, cwd=d.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        d.children.append(cli)
-        connection, _ = listener.accept()
-        with connection:
-            connection.settimeout(5)
-            assert frame(connection, d.rpc)[8:] == d.secret.read_bytes(), 'pause client auth'
-            connection.sendall(d.rpc.frame(d.rpc.c.PUEUE_PROTOCOL.encode()))
-            request = frame(connection, d.rpc)
-            connection.sendall(d.rpc.frame(d.rpc.encode({'Success': 'Captured pause'})))
-        assert cli.wait(timeout=5) == 0
-    return request
-
-
-def late_start(d, previous_pause_frame=None):
-    run, ident, _ = held_run(d)
-    accept(d, run, ident)
-    d.cli('start', '-g', GROUP)
-    pause = previous_pause_frame or pause_frame(d, GROUP)
-    d.hook(fault='late')
-    with d.connect() as second:
-        started = h1_phase(d, run, 'cancel-no-payload', asynchronous=True)
-        until((d.root / 'hello').exists, 'start after greeting')
-        d.daemon.send_signal(signal.SIGSTOP)
-        (d.root / 'send-open').touch()
-        until((d.root / 'sent').exists, 'start frame 3 written')
-        response = d.result(started)
-        assert (response['status'], response['reason'], response['reservation']) == (
-            'unknown', 'rpc_unresolved', 'held'), response
-
-        # The first message is in the kernel buffer. Queue Pause with its own
-        # authenticated connection and let the daemon choose the handler order.
-        second.sendall(pause)
-        (d.root / 'reply-open').touch()
-        d.daemon.send_signal(signal.SIGCONT)
-        assert d.rpc.reply_class(frame(second, d.rpc)[8:]) == 'success', 'pause reply'
-        at_pause_reply = d.state(ident)
-    until(lambda: d.state(ident) == 'Done' or (run / 'payload-ran').exists(), 'worker after late start')
-    assert not (run / 'payload-ran').exists(), 'R3: payload ran after a late start'
-    result = d.task(ident)['status']['Done']['result']
-    assert result == {'Failed': 130}, ('R3: expected worker exit 130', result)
-    completion = read(next(run.glob('pueue.client-completion-*.json')))
-    assert (completion['kind'], completion['no_payload'], completion['exit']) == ('no-payload', True, 130), completion
-    assert d.status()['groups'][GROUP]['status'] == 'Paused', 'group did not stay paused'
-    emit('late-start', state_at_pause_reply=at_pause_reply, result=result,
-         loaded=(run / 'payload-ran').exists(), load=os.getloadavg())
-    return pause
-
-
-def latency(d):
-    """Measure the real CC1 gate and on-disk seal for each stock RPC verb."""
-    module = load(d.library / 'controller.py')
-    client = module.client_module()
-    pueue = module.Pueue(d.root / 'bin/pueue', env=d.env, cwd=d.root)
-    engine = module.MiniControl(pueue, d.authority, host='mini')
-    actions = client.ClientActions(engine, birth=d.birth, exclusion='filtered')
-    state = actions.authority()
-    generation = hashlib.sha256(state['generation'].encode()).hexdigest()
-    life = actions.daemon_life(state, generation)
-    verbs = dict(hold=('stash', 'Queued'), **{
-        'cancel-no-payload': ('start', 'Stashed'),
-        'signal-manual:TERM': ('kill:SigTerm', 'Running'),
-        'retire-interrupted': ('remove', 'Done'),
-    })
-    for phase_name, (verb, status) in verbs.items():
-        samples = []
-        for index in range(50):
-            if status in ('Queued', 'Stashed'):
-                d.cli('pause', '-g', GROUP)
-            cmd = '/bin/sleep 60' if status == 'Running' else '/usr/bin/true'
-            options = ['--stashed'] if status == 'Stashed' else []
-            ident = int(d.cli('add', '-p', '-g', GROUP if status in ('Queued', 'Stashed') else 'default',
-                              *options, '--', cmd).stdout.strip())
-            task = until(lambda: d.task(ident) if d.state(ident) == status else None, status)
-            stamp = '2000-01-01T00:00:00.000000Z'
-            identity = dict(generation=generation, task_id=ident, created_at=stamp, fingerprint='a'*64,
-                            attempt=stamp, state=status, enqueued_at=None, started_at=None, enqueue_at=None)
-            if status in ('Queued', 'Running', 'Done'):
-                identity['enqueued_at'] = stamp
-            if status in ('Running', 'Done'):
-                identity['started_at'] = stamp
-            op = phase_name.partition(':')[0]
-            request = dict(schema=client.c.SCHEMA, op=op, phase=phase_name, launcher='remote-run',
-                           ref=REF, action_id=f'latency-{index:03d}-{op}', mode='own',
-                           expected=identity, acceptance=None, proof=None)
-            if op == 'cancel-no-payload':
-                accepted = dict(action_id=request['action_id'], attempt=stamp, accepted_at=stamp, origin=None)
-                request['acceptance'] = dict(accepted, receipt=client.digest(accepted))
-            if ':' in phase_name:
-                request['signal'] = 'TERM'
-            record = dict(request=request, digest=client.digest(request))
-            record['response'] = actions.reply(request, 'unknown', 'rpc_unresolved', held=True)
-            # Observe the same physical pipe and emitter publication as the CLI.
-            # The sample uses isolated tasks, so it needs no H1 evidence adapter.
-            original = subprocess.Popen
-
-            def spawn(argv, *args, **kwargs):
-                if len(argv) == 7 and Path(argv[3]).name == 'client_rpc.py':
-                    child = original([*argv[:3], str(DRIVER), '--emitter', *argv[3:]], *args, **kwargs)
-                    child.stdin = Gate(child.stdin, d.authority)
-                    d.children.append(child)
-                    return child
-                return original(argv, *args, **kwargs)
-
-            subprocess.Popen = spawn
-            try:
-                actions.deliver(record, GROUP, identity, life, (), state)
-            finally:
-                subprocess.Popen = original
-            folder = d.authority / 'client-rpc' / record['process']['dispatch']
-            until((folder / 'stamp').exists, 'seal timestamp')
-            gate = read(folder / 'gate')
-            seal = read(folder / 'seal.json')
-            assert (seal['outcome'], seal['reply']) == ('replied', 'success'), (verb, seal)
-            ms = (int((folder / 'stamp').read_text()) - gate['ns']) / 1e6
-            samples.append(ms)
-            emit('seal', verb=verb, ms=round(ms, 3), load=gate['load'])
-            if verb != 'remove':
-                if verb != 'stash':
-                    until(lambda: d.state(ident) == 'Done', 'sample worker exit')
-                d.cli('remove', ident)
-        values = sorted(samples)
-        emit('seal-summary', verb=verb, count=len(values), min_ms=round(values[0], 3),
-             median_ms=round(statistics.median(values), 3), p95_ms=round(values[47], 3),
-             max_ms=round(values[-1], 3), over_1000ms=sum(x > 1000 for x in values))
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run-private', action='store_true', required=True)
-    parser.add_argument('--hasito', type=Path, required=True, help='Archived Hasito source tree')
-    parser.add_argument('--pao-sha', required=True)
-    parser.add_argument('--pao-tree', required=True)
-    parser.add_argument('--hasito-sha', required=True)
-    parser.add_argument('--hasito-tree', required=True)
-    parser.add_argument('--e10-only', action='store_true')
-    args = parser.parse_args()
-    assert sys.platform == 'darwin', 'Darwin required'
-    ident = (Path.cwd() / '.remote-run.lock').read_text().strip()
-    assert re.fullmatch(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}', ident), 'remote-run mirror required'
-    assert args.hasito.resolve().is_relative_to(Path.cwd()), 'Hasito archive must be inside the mirror'
-    root = Path.home() / 'remote-run/runs' / ident / 'x'
-    root.mkdir(mode=0o700)
-    for value in (args.pao_sha, args.pao_tree, args.hasito_sha, args.hasito_tree):
-        assert re.fullmatch(r'[0-9a-f]{40}', value), 'commit and tree IDs required'
-    emit('trees', pao=args.pao_sha, pao_tree=args.pao_tree,
-         hasito=args.hasito_sha, hasito_tree=args.hasito_tree)
-    hasito = args.hasito.resolve() / 'scripts/mini'
-    with private(root / 'l', hasito) as d:
-        latency(d)
-    pause = None
-    for index in range(20):
-        with private(root / f'e{index:02d}', hasito) as d:
-            pause = late_start(d, pause)
-    emit('E10', status='passed', late_starts=20)
+def drive_reconcile(root):
+    _, engine = engine_for(root)
+    engine.reconcile_clients()
     return 0
 
 
+def drive_latency(root, samples):
+    """E10: gate open to on-disk seal for each stock verb, through CC1's deliver."""
+    root = Path(root)
+    hook, config = root / 'k', root / 'h/Library/Application Support/pueue/pueue.yml'
+    control, engine = engine_for(root)
+    client = control.client_module()
+    actions = client.ClientActions(engine, **engine.client_actions_options())
+    state = actions.authority()
+    generation = hashlib.sha256(state['generation'].encode()).hexdigest()
+    life = actions.daemon_life(state, generation)
+    env = dict(os.environ)
+
+    def cli(*args):
+        return subprocess.run([PUEUE, '--config', str(config), *map(str, args)], env=env, capture_output=True,
+                              text=True, timeout=10, check=True).stdout
+
+    def current(ident):
+        status = json.loads(cli('status', '--json'))['tasks'].get(str(ident), {}).get('status')
+        return status if isinstance(status, str) or status is None else next(iter(status))
+
+    cli('pause', '-g', 'suites')
+    plan = (('hold', None, 'Queued', 'stash'), ('cancel-no-payload', None, 'Stashed', 'start'),
+            ('signal', 'TERM', 'Running', 'kill:SigTerm'), ('retire-interrupted', None, 'Done', 'remove'))
+    totals = []
+    for op, signal_name, status, verb in plan:
+        values = []
+        for index in range(samples):
+            group = 'suites' if status in ('Queued', 'Stashed') else 'default'
+            command = ['/bin/sleep', '120'] if status == 'Running' else ['/usr/bin/true']
+            extra = ['--stashed'] if status == 'Stashed' else []
+            ident = int(cli('add', '-p', '-g', group, *extra, '--', *command).strip())
+            until(lambda: current(ident) == status, f'{status} sample', 30)
+            r = request(op, f'cc3x-lat-{op}-{index:03d}', identity(generation, ident, status), 'own', signal_name)
+            record = dict(request=r, digest=client.digest(r), revision=0, process=None,
+                          response=actions.reply(r, 'unknown', 'rpc_unresolved', r['expected'], held=True))
+            original, spawned = subprocess.Popen, []
+
+            def spawn(argv, *args, **kwargs):
+                child = original(argv, *args, **kwargs)
+                if isinstance(argv, list) and len(argv) == 7 and Path(argv[3]).name == 'client_rpc.py':
+                    child.stdin = Gate(child.stdin, hook)
+                    spawned.append(child)
+                return child
+            subprocess.Popen = spawn
+            try:
+                actions.deliver(record, group, r['expected'], life, (), state)
+            finally:
+                subprocess.Popen = original
+            dispatch = record['process']['dispatch']
+            stamp = until(lambda: (hook / ('seal-' + dispatch)).exists() and hook / ('seal-' + dispatch),
+                          'seal mark', 30)
+            for child in spawned:
+                child.wait(timeout=30)
+            gate = json.loads((hook / ('gate-' + dispatch)).read_text())
+            seal = json.loads((engine.directory / 'client-rpc' / dispatch / 'seal.json').read_text())
+            expect((seal['outcome'], seal['reply']) == ('replied', 'success'), 'E10 seal', verb=verb,
+                   outcome=seal['outcome'], reply=seal['reply'])
+            ms = (int(stamp.read_text()) - gate['ns']) / 1e6
+            values.append(ms)
+            emit('seal', verb=verb, ms=round(ms, 3), load=[round(x, 2) for x in gate['load']])
+            if verb != 'remove':
+                if verb != 'stash':
+                    until(lambda: current(ident) == 'Done', 'sample exit', 30)
+                cli('remove', ident)
+        totals += values
+        ordered = sorted(values)
+        emit('seal-summary', verb=verb, count=len(ordered), min_ms=round(ordered[0], 3),
+             median_ms=round(statistics.median(ordered), 3),
+             p95_ms=round(ordered[max(0, int(len(ordered) * .95) - 1)], 3), max_ms=round(ordered[-1], 3),
+             over_1000ms=sum(x > 1000 for x in ordered), fraction_over_1000ms=sum(x > 1000 for x in ordered) / len(ordered))
+    emit('seal-total', count=len(totals), over_1000ms=sum(x > 1000 for x in totals),
+         fraction_over_1000ms=sum(x > 1000 for x in totals) / len(totals))
+    return 0
+
+
+def drive_double(folder, secret):
+    """A daemon double that greets with another protocol and records later bytes."""
+    folder = Path(folder)
+    user = pwd.getpwuid(os.getuid()).pw_name
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(folder / f'pueue_{user}.socket'))
+    listener.listen(8)
+    shutil.copyfile(secret, str(folder / 'shared_secret'))
+    (folder / 'shared_secret').chmod(0o600)
+    (folder / '.pid').write_text(str(os.getpid()) + '\n')
+    os.replace(str(folder / '.pid'), str(folder / 'pueue.pid'))
+    count = 0
+    while True:
+        connection, _ = listener.accept()
+        count += 1
+        with connection:
+            connection.settimeout(5)
+            received = b''
+            try:
+                header = rpc().receive(connection, 8)
+                rpc().receive(connection, struct.unpack('>Q', header)[0])
+                connection.sendall(rpc().frame(b'0.32.0'))
+                connection.settimeout(3)
+                while True:
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        break
+                    received += chunk
+            except (OSError, rpc().Closed):
+                pass
+            (folder / f'after-greeting-{count}').write_text(str(len(received)))
+
+
+# --- Stories ------------------------------------------------------------------------
+
+def pause_frame(sb):
+    """The pause request of the stock CLI, captured on a private listener."""
+    path = sb.root / 'c.sock'
+    settings = json.loads(sb.config.read_text())
+    settings['shared']['unix_socket_path'] = str(path)
+    capture = sb.root / 'capture.yml'
+    capture.write_text(json.dumps(settings))
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(10)
+        cli = subprocess.Popen([PUEUE, '--config', str(capture), 'pause', '--wait', '-g', 'suites'], env=sb.env,
+                               cwd=str(sb.home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        sb.procs.append(cli)
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(10)
+            secret = read_frame(connection)
+            if secret[8:] != sb.secret.read_bytes():
+                raise RuntimeError('pause capture: secret frame')
+            connection.sendall(rpc().frame(rpc().c.PUEUE_PROTOCOL.encode()))
+            captured = read_frame(connection)
+            connection.sendall(rpc().frame(rpc().encode({'Success': 'captured'})))
+        cli.wait(timeout=10)
+    return captured
+
+
+def read_frame(connection):
+    header = rpc().receive(connection, 8)
+    return header + rpc().receive(connection, struct.unpack('>Q', header)[0])
+
+
+def second_connection(sb):
+    connection = socket.socket(socket.AF_UNIX)
+    connection.settimeout(10)
+    connection.connect(str(sb.socket))
+    if rpc().peer_pid(connection) != sb.daemon.pid:
+        raise RuntimeError('second connection: another peer')
+    connection.sendall(rpc().frame(sb.secret.read_bytes()))
+    rpc().c.pueue_greeting(read_frame(connection))
+    return connection
+
+
+ORDER = re.compile(r'\b(Received|Sending|Handling|Got)\b\W+(?:message\W+)?([A-Z][A-Za-z]+)')
+
+
+def late_start(sb, action='cc3x-late'):
+    """R3: start in flight, CC1's second expires, then a pause; real order recorded."""
+    run, ident = sb.enqueue()
+    sb.held(run, action)
+    sb.accept(run, ident, action)
+    sb.cli('start', '-g', 'suites')
+    expect(sb.state(ident) == 'Stashed', 'held task left Stashed before the start', state=sb.state(ident))
+    frame = pause_frame(sb)
+    sb.mode(hold_send=True)
+    with second_connection(sb) as second:
+        started = sb.phase(run, 'cancel-no-payload', action, asynchronous=True)
+        sb.mark('hello')
+        sb.stop()
+        stopped_at = clock()
+        sb.open('send-open')
+        sb.mark('sent')
+        response = sb.h1_result(started)
+        expect(isinstance(response, dict) and (response.get('status'), response.get('reason'),
+               response.get('reservation')) == ('unknown', 'rpc_unresolved', 'held'),
+               'late start: CC1 did not retain an unresolved start', response=response)
+        offset = (sb.root / 'daemon.log').stat().st_size
+        second.sendall(frame)
+        resumed_at = clock()
+        sb.resume()
+        reply = rpc().reply_class(read_frame(second)[8:])
+        at_reply = sb.state(ident)
+    ended = until(lambda: sb.state(ident) == 'Done' or (run / 'payload-ran').exists(), 'worker after late start', 60)
+    ran = (run / 'payload-ran').exists()
+    result = sb.result(ident)
+    with (sb.root / 'daemon.log').open('rb') as stream:
+        stream.seek(offset)
+        order = [m.group(1) + ':' + m.group(2) for m in ORDER.finditer(stream.read().decode('utf-8', 'replace'))]
+    group = sb.status()['groups']['suites']['status']
+    emit('late-start', case=sb.name, pause_reply=reply, state_at_pause_reply=at_reply, result=result,
+         payload_ran=ran, group=group, stopped_ms=round((resumed_at - stopped_at) / 1e6, 1),
+         order=order[:12], load=[round(x, 2) for x in os.getloadavg()])
+    observation = dict(payload_ran=ran, result=result, ended=bool(ended))
+    expect(reply == 'success', 'pause reply', reply=reply)
+    expect(not ran, 'R3: the payload ran after a late start', R3Contradiction, **observation)
+    expect(result == {'Failed': 130}, 'R3: worker exit is not 130', R3Contradiction, **observation)
+    completion = [json.loads(p.read_text()) for p in run.glob('pueue.client-completion-*.json')]
+    expect(any((v.get('kind'), v.get('no_payload'), v.get('exit')) == ('no-payload', True, 130) for v in completion),
+           'R3: no no-payload completion record', count=len(completion))
+    expect(group == 'Paused', 'the pause did not stay', group=group)
+
+    def closed():
+        start, finish = sb.phase_record(action, 'cancel-no-payload'), sb.phase_record(action, 'finish')
+        held = sb.reservation(action)
+        return (start and start['response']['status'] == 'started' and 'attribution' in start and finish
+                and finish['response']['status'] == 'finished' and not held['open'])
+    sb.settle(closed, 'late start: CC2 did not attribute the start and close with finish')
+    return observation
+
+
+def case_lost(sb):
+    action = 'cc3x-lost'
+    run, ident = sb.enqueue()
+    sb.mode(hold_reply=True)
+    proc = sb.phase(run, 'hold', action, asynchronous=True)
+    pid, born = sb.mark('sent')
+    response = sb.h1_result(proc)
+    expect(isinstance(response, dict) and (response.get('status'), response.get('reservation')) == ('unknown', 'held'),
+           'R1: H1 did not keep the lost response unknown', response=response)
+    sb.kill_emitter(pid, born)
+    record, held = sb.phase_record(action, 'hold'), sb.reservation(action)
+    expect((record['response']['status'], record['response']['reason'], record['process']['state']) ==
+           ('unknown', 'rpc_unresolved', 'sent'), 'R1: journal is not unknown/sent', summary=sb.summary())
+    expect(held['open'] and held['uncertain'], 'R1: reservation not open and uncertain', summary=sb.summary())
+    folder = sb.folder(record)
+    expect((folder / 'claim.json').exists() and not (folder / 'seal.json').exists(), 'R1: claim without seal')
+    for _ in range(3):
+        sb.tick()
+        record, held = sb.phase_record(action, 'hold'), sb.reservation(action)
+        expect(held['open'] and record['response']['status'] == 'unknown' and
+               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing'),
+               'R1: a lost response stopped being retained', summary=sb.summary())
+    task_state = sb.state(ident)
+    sb.kill_daemon()
+    sb.settle(lambda: sb.reservation(action)['uncertain'] is False and
+              sb.phase_record(action, 'hold')['response']['reason'] == 'startup', 'R1: no S4 after the daemon ended')
+    record, held = sb.phase_record(action, 'hold'), sb.reservation(action)
+    expect(record['response']['status'] == 'unknown' and held['open'] and 'attribution' not in record,
+           'R1: S4 attributed or closed the hold', summary=sb.summary())
+    return dict(task_state_before_crash=task_state)
+
+
+def crash_start(sb, closed):
+    """R2: the daemon dies while the start is in flight. S3 (closed) or S4 (silent)."""
+    action = 'cc3x-crash'
+    run, ident = sb.enqueue()
+    sb.held(run, action)
+    sb.accept(run, ident, action)
+    sb.cli('start', '-g', 'suites')
+    sb.mode(hold_send=closed, hold_reply=True)
+    proc = sb.phase(run, 'cancel-no-payload', action, asynchronous=True)
+    if closed:
+        sb.mark('hello')
+        sb.stop()  # Frame 3 waits in the kernel buffer; the daemon never reads it.
+        sb.open('send-open')
+    pid, born = sb.mark('sent')
+    sb.kill_daemon()
+    if not closed:
+        sb.kill_emitter(pid, born)
+    response = sb.h1_result(proc)
+    expect(isinstance(response, dict) and response.get('status') == 'unknown' and response.get('reservation') == 'held',
+           'R2: H1 did not keep the start unknown', response=response)
+    sb.open('reply-open')
+    sb.settle(lambda: sb.reservation(action)['uncertain'] is False and
+              sb.phase_record(action, 'cancel-no-payload')['response']['reason'] == 'startup',
+              'R2: the start did not settle with startup')
+    record, held = sb.phase_record(action, 'cancel-no-payload'), sb.reservation(action)
+    expect(record['response']['status'] == 'unknown' and held['open'] and 'attribution' not in record,
+           'R2: the crash closed or attributed the start', summary=sb.summary())
+    seal = sb.folder(record) / 'seal.json'
+    outcome = json.loads(seal.read_text())['outcome'] if seal.exists() else None
+    expect(outcome == ('closed' if closed else None), 'R2: unexpected seal', outcome=outcome)
+    time.sleep(2)
+    expect(not (run / 'payload-ran').exists(), 'R2: the payload ran')
+    return dict(seal=outcome)
+
+
+def case_restart(sb):
+    """R4: daemon restart with an open, held reservation."""
+    action = 'cc3x-restart'
+    run, ident = sb.enqueue()
+    sb.held(run, action)
+    sb.accept(run, ident, action)
+    sb.restart()
+    after = dict(task=sb.state(ident), suites=sb.status()['groups']['suites']['status'])
+    emit('restart', case=sb.name, **after)
+    sb.settle(lambda: sb.reservation(action).get('reconcile_reason') == 'startup', 'R4: no startup after restart')
+    expect(sb.phase_record(action, 'hold')['response']['status'] == 'held' and sb.reservation(action)['open'],
+           'R4: restart released the hold', summary=sb.summary())
+    finish = sb.h1(run, 'result = finish_coordinated_cancel()')
+    recover = sb.h1(run, 'result = client_recover_cancel()')
+    expect(sb.reservation(action)['open'] and sb.phase_record(action, 'finish') is None,
+           'R4: H1 closed the reservation across the restart', summary=sb.summary())
+    sb.cli('start', '-g', 'suites')
+    if sb.state(ident) == 'Stashed':
+        sb.cli('start', ident)
+    until(lambda: sb.state(ident) == 'Done', 'worker after restart', 60)
+    result, ran = sb.result(ident), (run / 'payload-ran').exists()
+    expect(not ran and result == {'Failed': 130}, 'R4: worker did not exit 130 without payload',
+           result=result, payload_ran=ran)
+    for _ in range(3):
+        sb.tick()
+    expect(sb.reservation(action)['open'] and sb.phase_record(action, 'finish') is None and
+           sb.reservation(action).get('reconcile_reason') == 'startup', 'R4: finish across the restart',
+           summary=sb.summary())
+    return dict(after, h1_finish=finish, h1_recover=recover, result=result)
+
+
+def case_reuse(sb):
+    """R6: a remove with a lost response; the id is reused before reconciliation."""
+    action = 'cc3x-reuse'
+    run, ident = sb.enqueue()
+    sb.held(run, action, 'own-legacy')
+    sb.mode(hold_reply=True)
+    proc = sb.phase(run, 'retire-held', action, 'own-legacy', asynchronous=True)
+    pid, born = sb.mark('sent')
+    until(lambda: sb.state(ident) == 'Absent', 'remove effect', 30)
+    sb.kill_emitter(pid, born)
+    response = sb.h1_result(proc)
+    expect(isinstance(response, dict) and (response.get('status'), response.get('reservation')) == ('unknown', 'held'),
+           'R6: H1 did not keep the remove unknown', response=response)
+    reused = int(sb.cli('add', '-p', '-g', 'suites', '--', '/usr/bin/true').strip())
+    if reused != ident:
+        raise RuntimeError(f'Pueue did not reuse id {ident}: {reused}')
+    for _ in range(4):
+        sb.tick()
+        record, held = sb.phase_record(action, 'retire-held'), sb.reservation(action)
+        expect(held['open'] and record['response']['status'] == 'unknown' and
+               record['response']['reason'] in ('rpc_unresolved', 'evidence_missing'),
+               'R6: a reused id settled the remove', summary=sb.summary())
+    sb.kill_daemon()
+    sb.settle(lambda: sb.phase_record(action, 'retire-held')['response']['reason'] == 'startup' and
+              sb.reservation(action)['uncertain'] is False, 'R6: no S4 after the daemon ended')
+    record, held = sb.phase_record(action, 'retire-held'), sb.reservation(action)
+    expect(record['response']['status'] == 'unknown' and held['open'], 'R6: S4 closed the remove',
+           summary=sb.summary())
+    return dict(reused=reused == ident)
+
+
+def python_image():
+    buffer = ctypes.create_string_buffer(4096)
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+    if libproc.proc_pidpath(os.getpid(), buffer, 4096) <= 0:
+        raise RuntimeError('proc_pidpath')
+    return buffer.value.decode()
+
+
+def start_double(sb):
+    folder = sb.root / 'd'
+    folder.mkdir(mode=0o700)
+    argv = [str(folder / 'pueued'), '-I', '-B', str(SELF), '--double', str(folder), str(sb.secret)]
+    for attempt in ('argv0', 'link'):
+        if attempt == 'link':
+            os.symlink(python_image(), str(folder / 'pueued'))
+            proc = subprocess.Popen(argv, env=sb.env, cwd=str(sb.home), start_new_session=True)
+        else:
+            proc = subprocess.Popen(argv, executable=python_image(), env=sb.env, cwd=str(sb.home),
+                                    start_new_session=True)
+        sb.procs.append(proc)
+        until(lambda: (folder / 'pueue.pid').exists() or proc.poll() is not None, 'double startup', 20)
+        command = subprocess.run(['/bin/ps', '-p', str(proc.pid), '-o', 'comm='], capture_output=True,
+                                 text=True, timeout=5).stdout.strip()
+        emit('double', case=sb.name, attempt=attempt, comm=Path(command).name if command else None)
+        if proc.poll() is None and command and Path(command).name == 'pueued':
+            return folder
+        proc.kill()
+        proc.wait(timeout=10)
+        for name in ('pueue.pid', 'shared_secret', f'pueue_{pwd.getpwuid(os.getuid()).pw_name}.socket'):
+            if (folder / name).exists():
+                (folder / name).unlink()
+    raise RuntimeError('the double cannot carry the pueued name')
+
+
+def case_greeting(sb):
+    """A daemon that greets with another protocol never receives frame 3."""
+    sb.setup(adopt=False)
+    folder = start_double(sb)
+    sb.adopt(folder / 'pueue.pid')
+    run, ident = sb.enqueue()
+    response = sb.phase(run, 'hold', 'cc3x-greeting')
+    record, held = sb.phase_record('cc3x-greeting', 'hold'), sb.reservation('cc3x-greeting')
+    seal_path = sb.folder(record) / 'seal.json'
+    seal = json.loads(seal_path.read_text()) if seal_path.exists() else None
+    after = [int(p.read_text()) for p in folder.glob('after-greeting-*')]
+    emit('greeting', case=sb.name, response=response, bytes_after_greeting=after)
+    expect(isinstance(response, dict) and (response.get('status'), response.get('reason')) == ('rejected', 'unsupported'),
+           'another greeting was not rejected as unsupported', response=response)
+    expect(seal is not None and (seal['outcome'], seal['reason']) == ('not-sent', 'unsupported'),
+           'seal is not not-sent/unsupported', seal=seal and seal['outcome'])
+    expect(after and not any(after), 'the double received bytes after its greeting', after=after)
+    expect(not held['open'], 'the rejected hold kept a reservation', summary=sb.summary())
+    expect(sb.state(ident) == 'Queued', 'the real task changed', state=sb.state(ident))
+    return dict(bytes_after_greeting=after)
+
+
+def case_coordinated(sb):
+    """Without `filtered`, every mutating phase of remote-run is unsupported."""
+    run, ident = sb.enqueue()
+    scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
+    expect(scoped['identity'] is None and scoped['reason'] == 'unsupported', 'coordinated scoped capabilities',
+           reason=scoped['reason'])
+    host = sb.h1(run, 'result = client_host()')
+    expect(host is None, 'H1 negotiated a coordinated host', host=host)
+    generation = authority_generation(sb)
+    requests = [request('hold', 'cc3x-c1', identity(generation, ident, 'Queued')),
+                request('cancel-no-payload', 'cc3x-c2', identity(generation, ident, 'Stashed')),
+                request('signal', 'cc3x-c3', identity(generation, ident, 'Running'), signal_name='TERM'),
+                request('retire-held', 'cc3x-c4', identity(generation, ident, 'Stashed'), 'own-legacy'),
+                request('retire-interrupted', 'cc3x-c5', identity(generation, ident, 'Done'))]
+    replies = {}
+    for r in requests:
+        reply = sb.client(r)
+        replies[r['phase']] = (reply['status'], reply['reason'])
+        expect((reply['status'], reply['reason']) == ('rejected', 'unsupported'), 'coordinated phase not unsupported',
+               phase=r['phase'], reply=replies[r['phase']])
+    _, held = sb.journal()
+    expect(not held and not (sb.authority / 'client-rpc').exists(), 'coordinated phase left a reservation or RPC')
+    expect(sb.state(ident) == 'Queued', 'coordinated phase changed the task', state=sb.state(ident))
+    return dict(replies=replies)
+
+
+def stop_story(sb, kill_runner):
+    """Happy path with `filtered`: own stop of a queued run, with or without its observer."""
+    run = sb.new_run()
+    sb.cli('pause', '-g', 'suites')
+    runner = sb.command(run, 'run')
+    until(lambda: (run / 'pueue.client-add.json').exists() and (run / 'pueue.id').exists(), 'H1 binding', 60)
+    ident = int((run / 'pueue.id').read_text())
+    stopper = sb.command(run, 'stop')
+    held = lambda: any(p == 'hold' and r['response']['status'] == 'held' for (_, p), r in sb.journal()[0].items())
+    until(held, 'stop hold', 60, assertion=True)
+    if kill_runner:
+        runner.kill()
+        runner.wait(timeout=10)
+    until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
+    until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
+    sb.cli('start', '-g', 'suites')
+    end = time.monotonic() + 120
+    while stopper.poll() is None and time.monotonic() < end:
+        if kill_runner:
+            sb.tick()
+        time.sleep(.3)
+    if stopper.poll() is None:
+        raise AssertionError('stop did not finish ' + json.dumps(sb.summary()))
+    code = stopper.returncode
+    until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
+    result, ran = sb.result(ident), (run / 'payload-ran').exists()
+    action = next(a for a, p in sb.journal()[0] if p == 'hold')
+
+    def closed():
+        start, finish = sb.phase_record(action, 'cancel-no-payload'), sb.phase_record(action, 'finish')
+        return (start and start['response']['status'] == 'started' and finish and
+                finish['response']['status'] == 'finished' and not sb.reservation(action)['open'])
+    if kill_runner:
+        sb.settle(closed, 'no observer: CC2 did not close with finish')
+        observed = sb.h1(run, 'result = observe()')
+        expect(isinstance(observed, dict) and observed.get('code') == 130, 'no observer: H1 code is not 130',
+               observed=observed)
+        runner_code = None
+    else:
+        runner_code = runner.wait(timeout=120)
+        expect(runner_code == 130, 'runner exit is not 130', code=runner_code)
+        expect(closed(), 'happy path did not close with finish', summary=sb.summary())
+    expect(code == 0, 'stop exit is not 0', code=code)
+    expect(not ran and result in ({'Failed': 130}, None), 'happy path ran the payload', result=result, ran=ran)
+    return dict(stop=code, runner=runner_code, result=result)
+
+
+def case_relay(sb):
+    """A rapidas relay publishes pueue.tramo-<id>.json: the original leg is identity."""
+    sb.cli('pause', '-g', 'suites')
+    run = sb.new_run('rapido', 30)
+    runner = sb.command(run, 'run')
+    until(lambda: (run / 'pueue.id').exists(), 'rapidas id', 60)
+    ident = int((run / 'pueue.id').read_text())
+    until(lambda: (run / f'pueue.tramo-{ident}.json').exists(), 'relay marker', 120)
+    scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
+    expect(scoped['identity'] is None and scoped['reason'] == 'identity', 'relay: original leg still accredited',
+           reason=scoped['reason'], identity=scoped['identity'] is not None)
+    generation = authority_generation(sb)
+    reply = sb.client(request('hold', 'cc3x-relay', identity(generation, ident, 'Queued')))
+    expect((reply['status'], reply['reason']) == ('rejected', 'identity'), 'relay: hold of the original leg',
+           reply=(reply['status'], reply['reason']))
+    runner.kill()
+    return dict(scoped=scoped['reason'], hold=reply['reason'])
+
+
+CASES = {
+    'lost': (case_lost, 'm1'),
+    'crash-closed': (lambda sb: crash_start(sb, True), 'm2a'),
+    'crash-silent': (lambda sb: crash_start(sb, False), 'm2b'),
+    'restart': (case_restart, 'm3'),
+    'late-start': (late_start, 'm4'),
+    'reuse': (case_reuse, 'm5'),
+    'greeting': (case_greeting, 'm6'),
+    'coordinated': (case_coordinated, 'm7'),
+    'happy': (lambda sb: stop_story(sb, False), 'm8a'),
+    'no-observer': (lambda sb: stop_story(sb, True), 'm8b'),
+    'relay': (case_relay, 'm8c'),
+}
+SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
+         'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c'}
+SETUP_BY_CASE = {'greeting': False}
+ENV_BY_CASE = {'relay': dict(REMOTE_RUN_TEST_TOPE_SECONDS='2')}
+
+
+def run_case(base, hasito, name, mutant=None, label=None):
+    """passed, assertion, r3 or infrastructure. Cleanup always runs."""
+    function, _ = CASES[name]
+    label = label or mutant or SHORT[name]  # Short: the socket path must stay under 104 bytes.
+    outcome, detail, sb = 'passed', None, None
+    started = time.monotonic()
+    try:
+        sb = Sandbox(base, label, hasito, filtered=name != 'coordinated', mutant=mutant,
+                     extra_env=ENV_BY_CASE.get(name))
+        if SETUP_BY_CASE.get(name, True):
+            sb.setup()
+        detail = function(sb)
+    except R3Contradiction as error:
+        outcome, detail = 'r3', str(error)[:900]
+    except AssertionError as error:
+        outcome, detail = 'assertion', str(error)[:900]
+    except Exception as error:
+        outcome, detail = 'infrastructure', type(error).__name__ + ': ' + str(error)[:600]
+        traceback.print_exc(limit=4)
+    finally:
+        try:
+            if sb is not None:
+                sb.cleanup()
+        except Exception as error:
+            outcome, detail = 'infrastructure', 'cleanup: ' + str(error)
+    emit('case', case=name, label=label, mutant=mutant, outcome=outcome, seconds=round(time.monotonic() - started, 1),
+         detail=detail, load=[round(x, 2) for x in os.getloadavg()])
+    return outcome
+
+
+def e10(base, hasito, samples, reps):
+    sb = Sandbox(base, 'lat', hasito)
+    try:
+        sb.setup()
+        result = subprocess.run([PYTHON, '-I', '-B', str(SELF), '--drive', 'latency', str(sb.root), str(samples)],
+                                env=sb.env, cwd=str(sb.home), timeout=1800)
+        if result.returncode:
+            raise RuntimeError(f'latency driver rc={result.returncode}')
+    finally:
+        sb.cleanup()
+    return [run_case(base, hasito, 'late-start', label=f'e{index:02d}') for index in range(reps)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--run-private', action='store_true', required=True)
+    parser.add_argument('--hasito', type=Path, required=True, help='archived Hasito scripts/mini tree')
+    parser.add_argument('--arboles', type=Path, required=True, help='commit and tree ids of both archives')
+    parser.add_argument('--only', action='append', choices=sorted(CASES) + ['e10'],
+                        help='e10 runs the latency sample and the late-start repetitions (case late-start)')
+    parser.add_argument('--no-mutants', action='store_true')
+    parser.add_argument('--samples', type=int, default=50)
+    parser.add_argument('--reps', type=int, default=20)
+    args = parser.parse_args()
+    if sys.platform != 'darwin':
+        raise SystemExit('Darwin only')
+    if Path('/etc/pueue/pueue.yml').exists():
+        raise SystemExit('/etc/pueue/pueue.yml would precede the private configuration')
+    hasito = args.hasito.resolve()
+    verify_trees(PACKAGE, hasito, args.arboles)
+    base = Path.cwd() / 'o'
+    base.mkdir(mode=0o700)
+    selected = set(args.only or ['e10', *CASES])
+    if 'e10' in selected:
+        selected.add('late-start')
+    failures = []
+    for name in CASES:
+        if name not in selected:
+            continue
+        if name == 'late-start' and 'e10' in selected:
+            outcomes = e10(base, hasito, args.samples, args.reps)
+            emit('E10', reps=len(outcomes), **{k: outcomes.count(k) for k in ('passed', 'assertion', 'r3', 'infrastructure')})
+            if 'r3' in outcomes:
+                emit('RESULT', status='BLOCKED', reason='E10 contradicts R3')
+                return 3
+            if outcomes.count('passed') != len(outcomes):
+                failures.append('e10')
+        elif run_case(base, hasito, name) != 'passed':
+            failures.append(name)
+    if not args.no_mutants:
+        for mutant, (name, *_rest) in MUTANTS.items():
+            if name not in selected:
+                continue
+            outcome = run_case(base, hasito, name, mutant)
+            killed = outcome in ('assertion', 'r3')
+            emit('mutant', mutant=mutant, case=name, killed=killed, outcome=outcome)
+            if not killed:
+                failures.append(mutant)
+    emit('RESULT', status='passed' if not failures else 'failed', failures=failures)
+    return 1 if failures else 0
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise RuntimeError('mutation anchor is not unique: ' + old.strip()[:60])
+    return text.replace(old, new)
+
+
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--emitter']:
-        sys.exit(emitter_main(Path(sys.argv[2]), sys.argv[3:]))
+    if sys.argv[1:2] == ['--drive']:
+        kind, root = sys.argv[2], sys.argv[3]
+        sys.exit(drive_reconcile(root) if kind == 'reconcile' else drive_latency(root, int(sys.argv[4])))
+    if sys.argv[1:2] == ['--double']:
+        sys.exit(drive_double(sys.argv[2], sys.argv[3]))
     sys.exit(main())
