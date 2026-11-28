@@ -1315,7 +1315,10 @@ cuentan como `not-reached` estas retenciones: `deferred` o `lock_busy`,
 de H1 con uno de sus mensajes de retención y la causa encadenada que le
 corresponde. «Respuesta no confirmada» también envuelve `OSError` y una
 respuesta inválida (`c.Invalid`): sólo cuenta con `TimeoutExpired`, el plazo
-del cliente. Una respuesta de H1 que llega antes de la marca del emisor se
+del cliente. «No se pudo negociar» envuelve cualquier fallo de la
+negociación de `client_host`: sólo cuenta con `TimeoutExpired`, que sólo puede
+venir del plazo de la lectura `rack`, porque los `ControlUnconfirmed` de la
+capabilities no los atrapa. Una respuesta de H1 que llega antes de la marca del emisor se
 clasifica igual. En las historias del stop, «no acredita esta corrida:
 unsupported» cuenta como `not-reached` sólo con su prueba de carga. La copia
 privada de CC1 registra qué encontró cada capabilities antes de responder, y

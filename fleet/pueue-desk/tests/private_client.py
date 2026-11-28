@@ -183,6 +183,8 @@ exec %s --config %s "$@"
 # and only its client deadline is load. Any other ControlUnconfirmed is evidence.
 UNCONFIRMED = {'Controlador coordinado no disponible; se conserva la corrida': None,
                'Respuesta no confirmada del controlador coordinado': 'TimeoutExpired',
+               # Hasito client_host: only its rack read can chain TimeoutExpired.
+               'No se pudo negociar el controlador coordinado': 'TimeoutExpired',
                'Controlador coordinado: una RPC del cliente puede seguir en curso': None,
                'Controlador coordinado: controlador ocupado': None}
 STAMP = '2000-01-01T00:00:00.000000Z'
