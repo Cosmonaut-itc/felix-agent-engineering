@@ -12,13 +12,71 @@ from unittest.mock import patch
 import test_activo as activo
 from dominio import (Armado, Certificado, ConflictoCadena, Congelado, Corriendo,
                      Diagnosticando, EsperandoCI, Motivo, Pausa, Reproduccion,
-                     Retenido, Terminal, clave, datos, rama_ci)
+                     ResultadoCI, Retenido, Terminal, VentanaAutorizada, clave, datos, rama_ci)
 from juicios import politica, tren_pausado
 
 REPO = activo.REPO
 
 
 class JuicioTests(unittest.TestCase):
+    def test_ventana_vence_despues_del_verde(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        for pr in (2, 3):
+            (self.raiz / f"apto-{pr}.json").write_text("{}")
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        observer = self.contexto.observador
+        lectura_real, observacion_real = observer.ci, observer.observar
+        final, preliminar, lecturas = "pendiente", "verde", 0
+        reloj, fin = 2000, 5520
+        vencer_tras_verde = False
+
+        def observar(estado, ahora):
+            observacion = observacion_real(estado, ahora)
+            vistas = tuple(replace(v, ventana=VentanaAutorizada(1000, fin))
+                           if v.pr == 1 else v for v in observacion.prs)
+            return replace(observacion, prs=vistas)
+
+        def ci(repo, commit, ref=None):
+            nonlocal lecturas, reloj
+            if commit != cert.C:
+                return lectura_real(repo, commit, ref)
+            lecturas += 1
+            if vencer_tras_verde and lecturas == 2:
+                reloj = fin
+            return ResultadoCI(preliminar if lecturas == 1 else final)
+
+        def tick(instante):
+            nonlocal lecturas, reloj
+            lecturas, reloj = 0, instante
+            self.contexto.tick(instante)
+            estado = self.estado()
+            reloj_ci = estado.trenes[0].fase.certificado
+            motivo = estado.pausa.detalle if estado.pausa else None
+
+            self.assertEqual(self.remoto(), cert.B)
+            return reloj_ci, motivo
+
+        with patch.object(observer, "observar", side_effect=observar), \
+                patch.object(observer, "ci", side_effect=ci), \
+                patch("preaterrizaje.time.time", side_effect=lambda: reloj):
+            tick(2000)
+            final = "ilegible"
+            tick(5500)
+            final = "verde"
+            vencer_tras_verde = True
+            tras_verde, bloqueo = tick(5510)
+            self.assertEqual(lecturas, 2)
+            self.assertEqual(bloqueo, "pre-aterrizaje:ventana-vencida")
+            vencer_tras_verde = False
+            fin = 20000
+            preliminar = final = "pendiente"
+            self.juicio("reanudar")
+            tick(5530)
+            tick(5531)
+            _, pausa = tick(5631)
+        self.assertEqual((tras_verde.ci_pendiente_desde, tras_verde.ci_ilegible_desde, pausa),
+                         (None, None, None))
+
     def test_conflicto_con_ci_ilegible_y_reanudacion_del_mismo_c(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(Armado).trenes[0]

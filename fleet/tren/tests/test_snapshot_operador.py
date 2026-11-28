@@ -26,6 +26,77 @@ from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
 class SnapshotTests(unittest.TestCase):
+    @patch("preaterrizaje.Previo.llamar", autospec=True, side_effect=lambda previo, registro, accion:
+           "cancelado" if accion == "cancelar" else "seguir")
+    def dos_salidas_sobre_un_pr(self, plan, codigo, _gancho):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.gancho()
+        self.config["costo_suite_sana_s"] = 300
+        self.plan([plan, {}, plan])
+        aptos = {pr: self.raiz / f"apto-{pr}.json" for pr, _ in self.miembros}
+        originales = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+        for pr in (2, 3):
+            aptos[pr].write_text("{}")
+
+        def tick(hora):
+            self.contexto.tick(hora)
+            return self.estado()
+
+        def hasta(hora, predicado):
+            for _ in range(15):
+                estado = tick(hora)
+                if predicado(estado.trenes[-1].fase):
+                    return hora, estado
+                hora += 120
+            self.fail("no converge: " + repr(estado.trenes[-1].fase))
+
+        hora = 100
+        for numero in (1, 2):
+            hora, estado = hasta(hora, lambda fase: isinstance(fase, EsperandoCI))
+            tren = estado.trenes[-1]
+            pr, = (e.entrega.pr for e in estado.entradas if e.entrega.recibo in tren.recibos)
+            self.assertEqual(pr, 1)
+            lote = tren.id
+            tick(hora + 60)
+            registros = set(self.solicitudes())
+            self.assertEqual(len(registros), 2 * numero - 1)
+            nuevos = registros - (previos if numero == 2 else set())
+            solicitud, = nuevos
+            registro = solicitud.parent
+            self.esperar(registro / "codigo.json")
+            self.assertEqual(json.loads((registro / "codigo.json").read_text()), codigo)
+            hora = tren.fase_desde + PLAZO_CI + 601
+            estado = tick(hora)
+
+            if not isinstance(estado.trenes[-1].fase, Terminal):
+                estado = tick(hora + 120)
+            entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+            fallos = [json.loads(linea) for linea in self.lineas("posts.log")
+                      if '"state": "failure"' in linea]
+
+            self.assertEqual(estado.trenes[-1].id, lote)
+            self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
+            self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco, fallos), (0, None, []))
+            self.assertEqual(sum("El tren relegó" in json.loads(linea)["payload"].get("body", "")
+                                 for linea in self.lineas("posts.log")), numero)
+            if numero == 1:
+                self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
+                aptos[2].write_text(originales[2])
+                hora, otro = hasta(hora + 240, lambda fase: fase == Terminal("ATERRIZADO"))
+                self.assertEqual(tuple(e.entrega.pr for e in otro.entradas
+                                       if e.entrega.recibo in otro.trenes[-1].recibos), (2,))
+
+                previos = set(self.solicitudes())
+                hora += 120
+        self.assertEqual((estado.trenes[-1].fase, entrada.ultimo_atasco, len(fallos)),
+                         (Terminal("RELEGADO"), None, 0))
+
+    def test_75_canonico(self):
+        self.dos_salidas_sobre_un_pr({"codigo": 75, "estados": ["no-corrida"]}, 75)
+
+    def test_recibo_malformado(self):
+        self.dos_salidas_sobre_un_pr({"malformado": True}, 0)
+
     def test_recibo_de_diagnostico_al_vencer_renueva_el_plazo(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         _, segundo = self.repeticion_serie_con_segundo_vivo()

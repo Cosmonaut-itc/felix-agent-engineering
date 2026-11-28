@@ -892,17 +892,14 @@ atascos consecutivos del PR en lotes individuales y un aterrizaje de otro
 lote entre ambos. Los atascos sin un aterrizaje intermedio siguen relegándose
 y registran `atasco-sin-aterrizaje`.
 
-Sólo cuentan los vencimientos de progreso de una fase y los de CI legible
-pendiente (`ci-sin-resultado` y `pre-aterrizaje:ci-sin-resultado`).
-Quedan fuera `plazo-progreso:lectura-incierta` (lectura sin confirmar),
-`corrida-interrumpida` (host interrumpido), `salida-sin-recibo` y
-`recibo-malformado` (el lanzador no acreditó la salida), `lanzador-rechazo`
-(no se admitió la corrida), `cobertura-parcial-boat` (faltaron pruebas del
-pool) y `tres-reanudaciones-agotadas` (se agotó la recuperación).
-Las pausas de `checkout-operador:*`, del gancho `pre-aterrizaje:*` y de
-`cancelacion-pre-aterrizaje` requieren intervención sobre la preparación o
-limpieza del checkout. El único detalle atribuible con ese prefijo es el
-vencimiento de CI legible indicado arriba.
+Un vencimiento de progreso cuenta contra el PR sólo cuando la fase transcurrió
+sin señales de infraestructura, incluida la última lectura. Un resultado
+incompleto (75), un rechazo del lanzador, un recibo inválido o una lectura
+incierta descartan la atribución. El plazo de CI exige tiempo observado en
+pendiente legible. Si Actions falla al preparar el runner, el workflow no
+llegó a ejecutarse. Esa señal impide atribuir la espera al PR. En Certificado
+y Promoviendo suspende el reloj igual que una lectura ilegible.
+Cada relegación sin atribución libera el carril y emite un aviso informativo.
 
 Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su

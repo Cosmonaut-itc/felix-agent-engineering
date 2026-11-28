@@ -172,6 +172,7 @@ class BloqueoPrevia:
     B: str
     C: str
     motivo: str
+    ci: Optional['ResultadoCI'] = None
 
 
 @dataclass(frozen=True)
@@ -331,6 +332,7 @@ class ResultadoCI:
     estado: str
     rojos: Tuple[str, ...] = ()
     ilegible: bool = False
+    infraestructura: bool = False
 
 
 @dataclass(frozen=True)
@@ -407,6 +409,7 @@ class Tren:
     # Ancla del progreso del lote. Conserva el nombre del snapshot de esquema 1.
     fase_desde: Optional[float] = None
     ancla_margen_ci: Optional[float] = None
+    infraestructura_en_fase: bool = False
 
 
 @dataclass(frozen=True)
@@ -485,6 +488,7 @@ class Observacion:
     # Ese IO empezó con la solicitud de CI vigente: su plazo ya no aplica.
     suite_de_ci_vigente: bool = False
     lectura_incierta: bool = False
+    recibo_invalido: bool = False
 
 
 @dataclass(frozen=True)
@@ -582,6 +586,8 @@ def aterrizaje(estado, tren, observacion):
             estado = cambiar_fase(estado, tren, fase)
             return liberar_particiones(estado, miembros), efectos
         elif isinstance(lectura, BloqueoPrevia):
+            if lectura.ci and lectura.ci.estado == "verde":
+                estado = cambiar_plazo_ci_promocion(estado, tren, None)
             return pausar_previa(estado, lectura.motivo), ()
         elif isinstance(lectura, EnBase):
             fase = replace(fase, reintento_pendiente=True)
@@ -647,6 +653,18 @@ ATASCOS_ATRIBUIBLES = {"ci-sin-resultado", "pre-aterrizaje:ci-sin-resultado"} | 
     "plazo-progreso:" + fase.__name__ for fase in FASES_CON_PLAZO_DE_PROGRESO}
 
 
+def vencimiento_atribuible(tren, motivo):
+    """El plazo de CI mide pendiente legible; el de progreso exige una fase limpia."""
+    fase = tren.fase
+    if motivo == "pre-aterrizaje:ci-sin-resultado":
+        return isinstance(fase, Certificado) and fase.ci_pendiente_desde is not None and fase.ci_ilegible_desde is None
+    if tren.infraestructura_en_fase:
+        return False
+    if motivo == "ci-sin-resultado":
+        return isinstance(fase, EsperandoCI) and fase.desde is not None
+    return isinstance(fase, FASES_CON_PLAZO_DE_PROGRESO) and motivo == "plazo-progreso:" + type(fase).__name__
+
+
 def relegar(estado, tren, motivo, archivos=()):
     fase = tren.fase
     if not isinstance(fase, (*FASES_CON_PLAZO_DE_PROGRESO, Certificado)):
@@ -660,7 +678,7 @@ def relegar(estado, tren, motivo, archivos=()):
     miembros = [replace(e, ultimo_atasco=None, relegaciones=0, solo_por_atasco=False)
                 if e.ultimo_atasco and e.ultimo_atasco.motivo not in ATASCOS_ATRIBUIBLES else e
                 for e in miembros]
-    atribuible = motivo in ATASCOS_ATRIBUIBLES
+    atribuible = vencimiento_atribuible(tren, motivo)
     reincidentes = {e.entrega.recibo for e in miembros if atribuible and e.ultimo_atasco is not None
                     and aterrizaje_entre_atascos(estado.trenes, e)}
     lotes_reincidentes = {e.ultimo_atasco.lote for e in miembros
@@ -832,7 +850,7 @@ def avanzar_ci_promocion(estado, tren, observacion):
         if desde is not None:
             estado = cambiar_plazo_ci_promocion(estado, tren, None)
         return estado, (), True
-    if lectura == "ilegible":
+    if lectura in ("ilegible", "infraestructura"):
         if desde is not None and cert.ci_ilegible_desde is None:
             estado = cambiar_plazo_ci_promocion(estado, tren, desde, observacion.ahora)
         return estado, (), False
@@ -1308,6 +1326,13 @@ def progreso_de_suite(anterior, fase, observacion):
 
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
+    tren = next((t for t in estado.trenes if t.id == observacion.tren_id
+                 and isinstance(t.fase, FASES_CON_PLAZO_DE_PROGRESO)), None)
+    if tren and (observacion.lectura_incierta or observacion.recibo_invalido
+                 or lectura_ci(tren, observacion) == "infraestructura"
+                 or isinstance(observacion.resultado_suite, (Incompleto, RechazoLanzador))
+                 or isinstance(observacion.repeticion, (Incompleto, RechazoLanzador))):
+        estado = actualizar_tren(estado, replace(tren, infraestructura_en_fase=True))
     nuevo, efectos = reducir(estado, observacion)
     en_pausa = nuevo.pausa is not None
     if en_pausa and observacion.decision is None:
@@ -1342,6 +1367,13 @@ def paso(estado, observacion):
           or progreso_de_suite(anterior.fase, fase, observacion)):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde)
+    if anterior and (estado.pausa or type(anterior.fase) is not type(fase)):
+        # Un 75 recogido en EsperandoCI también inicia Corriendo con ese resultado.
+        infra = isinstance(fase, Corriendo) and isinstance(
+            observacion.resultado_suite, (Incompleto, RechazoLanzador))
+        actualizado = replace(actualizado, infraestructura_en_fase=infra)
+    elif anterior and anterior.ancla_margen_ci is not None and tren.ancla_margen_ci is None:
+        actualizado = replace(actualizado, infraestructura_en_fase=True)
     if actualizado != tren:
         nuevo = actualizar_tren(nuevo, actualizado)
     return nuevo, efectos
@@ -1627,6 +1659,10 @@ def datos(valor):
                        and not (isinstance(valor, Tren) and f.name == "fase_desde" and valor.fase_desde is None)
                        and not (isinstance(valor, Tren) and f.name == "ancla_margen_ci"
                                 and valor.ancla_margen_ci is None)
+                       and not (isinstance(valor, Tren) and f.name == "infraestructura_en_fase"
+                                and not valor.infraestructura_en_fase)
+                       and not (isinstance(valor, ResultadoCI) and f.name == "infraestructura"
+                                and not valor.infraestructura)
                        and not (isinstance(valor, EsperandoCI) and f.name == "suite_solicitada"
                                 and not valor.suite_solicitada)
                        and not (isinstance(valor, (Corriendo, Diagnosticando))
@@ -1637,7 +1673,7 @@ def datos(valor):
                                 and valor.ventana is None)
                        and not (isinstance(valor, Certificado) and f.name in
                                 ("ci_pendiente_desde", "ci_ilegible_desde") and getattr(valor, f.name) is None)
-                       and not (isinstance(valor, EsperaPrevia) and f.name == "ci" and valor.ci is None)
+                       and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)
                        and not (isinstance(valor, Promoviendo) and f.name == "reintento_autorizado"
                                 and not valor.reintento_autorizado)})
     if isinstance(valor, tuple):

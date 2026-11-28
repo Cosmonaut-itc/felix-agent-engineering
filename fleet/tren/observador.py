@@ -296,10 +296,10 @@ class GitHubGit:
                 if p["name"] in ("Set up job", "Set up runner"):
                     if p["conclusion"] == "failure" and not workflow_iniciado:
                         # Los fallos sintéticos posteriores no prueban ejecución.
-                        return "pendiente"
+                        return "infraestructura"
                 elif p["name"] != "Complete job" and p["conclusion"] != "skipped":
                     workflow_iniciado = True
-            return "rojo" if workflow_iniciado else "pendiente"
+            return "rojo" if workflow_iniciado else "infraestructura"
         except ERRORES_LECTURA:
             return None
 
@@ -371,6 +371,9 @@ class GitHubGit:
             return ResultadoCI("rojo", rojos)
         if None in valores.values():
             return ResultadoCI("pendiente", ilegible=True)
+        if "infraestructura" in valores.values() or any(
+                c.get("conclusion") == "startup_failure" for c in checks.values()):
+            return ResultadoCI("pendiente", infraestructura=True)
         if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
@@ -502,6 +505,8 @@ class GitHubGit:
             ci = ResultadoCI("ilegible")
         if ci.ilegible:
             ci = ResultadoCI("ilegible")
+        elif ci.infraestructura:
+            ci = ResultadoCI("infraestructura")
         return tren, ci
 
     def observar(self, estado, ahora):

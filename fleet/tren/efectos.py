@@ -255,8 +255,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)
                     if ventana != "seguir":
-                        return (EsperaPrevia(cert.B, cert.C) if ventana == "esperar" else
-                                BloqueoPrevia(cert.B, cert.C, ventana))
+                        return (EsperaPrevia(cert.B, cert.C, candidato_ci[1]) if ventana == "esperar" else
+                                BloqueoPrevia(cert.B, cert.C, ventana, candidato_ci[1]))
                 return None
 
             if lectura_ci(tren, observacion) != "verde":

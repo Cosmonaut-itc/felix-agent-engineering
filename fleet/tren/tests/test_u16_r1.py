@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import test_activo as activo
 from test_u16 import ContextoCI, REPO
 from adaptadores.hasito import ResultadoInvalido
-from dominio import Certificado, EsperandoCI, Pausa, Terminal, paso
+from dominio import PLAZO_CI, Certificado, EsperandoCI, Pausa, Terminal, paso, rama_ci
 from git_ops import ErrorGit
 from observador import GitHubGit
 
@@ -116,6 +117,53 @@ class CasosCI(ContextoCI):
 
 
 class RearmeCIRefTests(CasosCI):
+    def test_dos_runners_sin_ejecutar_workflow(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.contexto = ContextoR1(self.ruta_contexto)
+        aptos = {pr: self.raiz / f"apto-{pr}.json" for pr, _ in self.miembros}
+        originales = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+
+        def habilitar(elegido):
+            for pr, ruta in aptos.items():
+                ruta.write_text(originales[pr] if pr == elegido else "{}")
+
+        def avanzar(instante, coincide):
+            for _ in range(20):
+                self.contexto.tick(instante)
+                estado = self.estado()
+                if coincide(estado.trenes[-1].fase):
+                    return instante, estado
+                instante += 120
+            self.fail(f"no converge: {estado.trenes[-1].fase!r}")
+
+        ahora = 100
+        for intento in (1, 2):
+            habilitar(1)
+            ahora, estado = avanzar(ahora, lambda fase: isinstance(fase, EsperandoCI))
+            tren = estado.trenes[-1]
+            C = tren.fase.candidato.C
+            self.guardar_ci({"head": C, "checks": [dict(check("failure", actions=True), head_sha=C)],
+                             "suites": [{"id": 1, "head_sha": C, "head_branch": "tren/" + rama_ci(tren)}], "job": job(C)})
+            _, ci = self.contexto.observador.ci_candidato(estado)
+            self.assertEqual(ci.estado, "infraestructura")
+            ahora = tren.fase.desde + PLAZO_CI
+            self.contexto.tick(ahora)
+            estado = self.estado()
+            entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+            fallos = [p for p in self.posts("/statuses/") if p["payload"]["state"] == "failure"]
+
+            self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
+            self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco, fallos), (0, None, []))
+            self.assertEqual(sum("El tren relegó" in p["payload"]["body"] for p in self.posts("/comments")), intento)
+            if intento == 1:
+                habilitar(2)
+                ahora, otro = avanzar(ahora + 120, lambda fase: fase == Terminal("ATERRIZADO"))
+                self.assertEqual(tuple(e.entrega.pr for e in otro.entradas
+                                       if e.entrega.recibo in otro.trenes[-1].recibos), (2,))
+
+                ahora += 120
+        self.assertEqual(fallos, [], "el runner no llegó a ejecutar el workflow")
+
     def rearmar_con_rojo(self):
         estado = self.hasta_fase(EsperandoCI)
         anterior = estado.trenes[0]

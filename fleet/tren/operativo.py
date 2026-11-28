@@ -271,12 +271,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                         frontera("efecto-ejecutado", efecto)
                         continue
                     espera = ejecucion.observacion.main
-                    if isinstance(espera, EsperaPrevia) and espera.ci is not None:
+                    if isinstance(espera, (EsperaPrevia, BloqueoPrevia)) and espera.ci is not None:
                         ci_antes_del_cas = replace(observacion, tren_id=tren.id,
                             ci_recibo=recibo_ci(tren), ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
-                        if not recuperacion and espera.ci.estado in ("pendiente", "ilegible"):
+                        if not recuperacion:
                             previo_al_verde = estado
-                            if activo and activo.id == tren.id and decision is None:
+                            if espera.ci.estado != "verde" and activo and activo.id == tren.id and decision is None:
                                 # La observación verde que acaba de autorizar el
                                 # intento es provisional hasta esta segunda lectura.
                                 anterior = certificado_de(activo.fase)
@@ -296,6 +296,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 frontera("efecto-ejecutado", efecto)
             except EfectoFallido as exc:
                 resultado, completo = {"error": datos(exc.resultado)}, False
+                if efecto.tipo in EFECTOS_SUITE and not tren.infraestructura_en_fase:
+                    estado = actualizar_tren(estado, replace(tren, infraestructura_en_fase=True))
+                    ledger.guardar_paso(estado, (), ahora)
             except FalloSnapshot as exc:
                 detalle = str(exc)
                 if estado.pausa is None:
@@ -350,7 +353,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             try:
                 lectura = ejecutar(efecto, estado, obs, git, adaptador, solo_recibos=True)
             except (EfectoFallido, FalloSnapshot, ValueError, KeyError, TypeError, StopIteration):
-                return obs, None
+                return replace(obs, tren_id=tren.id, recibo_invalido=True), None
             if not lectura.completo:
                 return obs, None
             # Una prelanzada nunca acreditó el CI. Conserva la lectura fresca.

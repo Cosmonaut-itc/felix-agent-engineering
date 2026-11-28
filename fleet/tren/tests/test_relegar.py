@@ -15,6 +15,35 @@ from adaptadores.jale import leer_recibo
 
 
 class RelegarTests(Aislado):
+    def test_reincidencia_con_plazo_de_progreso_limpio(self):
+        self.preparar(2, solos=(1,))
+        for intento in (1, 2):
+            self.tick()
+            self.assertEqual(self.prs_lote(), (1,))
+            self.candidato()
+            self.suite(None)
+            tren = self.lote()
+            self.assertIsInstance(tren.fase, Corriendo)
+            efectos = self.tick(tren_id=tren.id, ahora=tren.fase_desde + 2 * 1000 + PLAZO_CI + 1)
+            if intento == 1:
+                self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+                self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "plazo-progreso:Corriendo")
+                self.tick()
+                self.aterrizar()
+            else:
+                self.assertEqual(self.lote().fase, Terminal("DEVUELTO"))
+                self.assertEqual([e.tipo for e in efectos], ["devolver"])
+
+    def test_ci_legible_pendiente_hasta_su_plazo(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="pendiente")
+        self.tick(**ci)
+        self.tick(ahora=tren.fase.desde + PLAZO_CI, **ci)
+        self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
+
     def setUp(self):
         super().setUp()
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
