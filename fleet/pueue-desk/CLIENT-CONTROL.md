@@ -1319,10 +1319,11 @@ del cliente. «No se pudo negociar» envuelve cualquier fallo de la
 negociación de `client_host`: sólo cuenta con `TimeoutExpired`, que sólo puede
 venir del plazo de la lectura `rack`, porque los `ControlUnconfirmed` de la
 capabilities no los atrapa. Una respuesta de H1 que llega antes de la marca del emisor se
-clasifica igual. En las historias del stop, «no acredita esta corrida:
-unsupported» cuenta como `not-reached` sólo con su prueba de carga. La copia
-privada de CC1 registra qué encontró cada capabilities antes de responder, y
-la última con `ref` de ese stop tiene que haber respondido `unsupported` por
+clasifica igual. En las historias del stop y en el hold con que preparan sus
+historias los demás casos, «no acredita esta corrida: unsupported» cuenta como
+`not-reached` sólo con su prueba de carga. La copia privada de CC1 registra
+qué encontró cada capabilities antes de responder, y la última con `ref` de
+ese stop o de ese hold tiene que haber respondido `unsupported` por
 una de dos causas. La primera es que no obtuvo `control.lock` en toda su
 espera. La segunda es que la lectura acotada de Pueue de su observación agotó
 `READ_SECONDS`: el `TimeoutError` de `Pueue.call`, que el adaptador convierte

@@ -781,8 +781,8 @@ class Sandbox:
                                     % (payload_seconds, shlex.quote(str(self.root) + '/')))
         return run
 
-    def h1(self, run, code, asynchronous=False, timeout=60):
-        proc = subprocess.Popen([PYTHON, '-I', '-B', '-c', H1, code], cwd=str(run), env=self.env,
+    def h1(self, run, code, asynchronous=False, timeout=60, env=None):
+        proc = subprocess.Popen([PYTHON, '-I', '-B', '-c', H1, code], cwd=str(run), env=dict(self.env, **(env or {})),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.procs.append(proc)
         return proc if asynchronous else self.h1_result(proc, timeout)
@@ -806,9 +806,9 @@ class Sandbox:
             raise RuntimeError(f'H1 enqueue did not publish an id: {value}')
         return run, int((run / 'pueue.id').read_text())
 
-    def phase(self, run, op, action, mode='own', asynchronous=False):
+    def phase(self, run, op, action, mode='own', asynchronous=False, env=None):
         code = f'result = coordinated_mutation({op!r}, dict(ref=Path.cwd().name, action_id={action!r}), {mode!r})'
-        return self.h1(run, code, asynchronous)
+        return self.h1(run, code, asynchronous, env=env)
 
     def accept(self, run, ident, action):
         value = self.h1(run, 'with result_control():\n    result = accept_cancel(dict(ref=Path.cwd().name, '
@@ -818,9 +818,11 @@ class Sandbox:
         expect((run / 'pueue.cancel').exists(), 'H1 acceptance left no cancel marker')
 
     def held(self, run, action, mode='own'):
-        response = self.phase(run, 'hold', action, mode)
+        trace = self.hook / ('held-%d' % time.time_ns())
+        trace.mkdir()
+        response = self.phase(run, 'hold', action, mode, env=dict(CC3X_CAP_TRACE=str(trace)))
         if not (isinstance(response, dict) and response.get('status') == 'held'):
-            raise retention('hold before the story', response)
+            raise refusal('hold before the story', response, trace)
         return response
 
     def command(self, run, *args, **options):
@@ -1532,6 +1534,31 @@ def refused_by_load(sent):
                                    and seen[:-1] in ([], [['lock', True]]))
 
 
+def read_capabilities(trace):
+    """The capabilities CC1 received under `trace` (CC3X_CAP_TRACE), in
+    arrival order, with its answer if any."""
+    caps = []
+    for recv in trace.glob('cap-*.recv'):
+        sent = recv.with_suffix('.sent')
+        caps.append(dict(scope=recv.stem.rsplit('-', 1)[1], at=float(recv.read_text()),
+                         sent=json.loads(sent.read_text()) if sent.exists() else None))
+    return sorted(caps, key=lambda cap: cap['at'])
+
+
+def refusal(story, response, trace, **evidence):
+    """retention(), plus the load that CC1 gives a scoped capabilities as
+    `unsupported`: H1's refusal, whose last scoped request under `trace` CC1
+    answered that way only for a missed control.lock or a Pueue read past
+    its deadline (refused_by_load). Any other unsupported is evidence."""
+    scoped = [cap for cap in read_capabilities(trace) if cap['scope'] == 'scoped']
+    if (isinstance(response, dict) and response.get('h1_error') == 'ControlUnconfirmed'
+            and response.get('h1_message') == BUSY_UNSUPPORTED and response.get('h1_cause') is None
+            and scoped and refused_by_load(scoped[-1]['sent'])):
+        text = json.dumps(dict(response=response, capabilities=scoped, **evidence), sort_keys=True, default=str)
+        return NotReached(f'{story}: scoped capabilities refused by load {text}')
+    return retention(story, response, capabilities=scoped, **evidence)
+
+
 def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
     """Own stop of a queued run with `filtered`.
 
@@ -1583,26 +1610,10 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
                 + TRACED_STOP % str(trace_path))
 
     def capabilities():
-        """The current stop's capabilities, in arrival order, with CC1's answer if any."""
-        caps = []
-        for recv in stops[-1].glob('cap-*.recv'):
-            sent = recv.with_suffix('.sent')
-            caps.append(dict(scope=recv.stem.rsplit('-', 1)[1], at=float(recv.read_text()),
-                             sent=json.loads(sent.read_text()) if sent.exists() else None))
-        return sorted(caps, key=lambda cap: cap['at'])
+        return read_capabilities(stops[-1])
 
     def withheld(story, response, **evidence):
-        """retention(), plus the load that CC1 gives a scoped capabilities as
-        `unsupported`: H1's refusal, whose last scoped request CC1 answered
-        that way only for a missed control.lock or a Pueue read past its
-        deadline (refused_by_load). Any other unsupported is evidence."""
-        scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
-        if (isinstance(response, dict) and response.get('h1_error') == 'ControlUnconfirmed'
-                and response.get('h1_message') == BUSY_UNSUPPORTED and response.get('h1_cause') is None
-                and scoped and refused_by_load(scoped[-1]['sent'])):
-            text = json.dumps(dict(response=response, capabilities=scoped, **evidence), sort_keys=True, default=str)
-            return NotReached(f'{story}: scoped capabilities refused by load {text}')
-        return retention(story, response, capabilities=scoped, **evidence)
+        return refusal(story, response, stops[-1], **evidence)
     hooks = {}
     if busy:
         # A run that never negotiated takes `unsupported` as a run outside
