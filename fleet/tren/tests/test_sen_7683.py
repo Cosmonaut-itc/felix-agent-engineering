@@ -92,6 +92,11 @@ with open({str(self.log)!r}, 'a') as log:
         self.observador.observacion = observacion(2)
         return self.guardar(EsperandoCI(candidato, 1), entregas=(self.entrega, segunda))
 
+    def guardar_promocion(self):
+        B, C, arbol = CANDIDATO.B, CANDIDATO.C, CANDIDATO.arbol
+        self.git.reconciliar = Mock(return_value=EnBase(B, C))
+        return self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+
     def estado(self):
         return self.registro.estado(REPO, operativo=True)
 
@@ -200,7 +205,7 @@ with open({str(self.log)!r}, 'a') as log:
     def test_aterrizado_con_reserva_heredada_la_libera_sin_recrear_relevo(self):
         pool, inicio = self.preparar_pool()
         B, C, arbol = CANDIDATO.B, CANDIDATO.C, CANDIDATO.arbol
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         proceso = self.proceso_pool(pool)
         self.assertEqual(self.comando_pool(pool, *self.reserva(tren.id, 99)[0])[0], 0)
         self.assertEqual(self.reservas_pool(pool), {tren.id})
@@ -208,8 +213,7 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), set())
         pool.api.now = inicio + 120
-        self.observador.observacion = observacion(
-            main=Aterrizado(B, C, arbol), tren_id=tren.id, intento_promocion=1)
+        self.git.reconciliar.return_value = Aterrizado(B, C, arbol)
         ejecutar_pool = proceso.run
 
         def demorar_respuesta(argv, **opciones):
@@ -581,8 +585,7 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_reanudar_no_recrea_un_relevo_ya_liberado(self):
         pool, inicio = self.preparar_pool()
-        C, arbol, B = CANDIDATO.C, CANDIDATO.arbol, CANDIDATO.B
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         main_ajeno = 'f' * 40
         self.reloj.monotonic.return_value = 0
         self.assertEqual(self.comando_pool(pool, *self.reserva(tren.id, 99)[0])[0], 0)
@@ -591,8 +594,7 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), set())
             pool.api.now = inicio + 120
-            self.observador.observacion = observacion(
-                main=EscritorExterno(B, C, main_ajeno), tren_id=tren.id, intento_promocion=1)
+            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
 
             clase_ledger = type(self.registro)
             evento = clase_ledger.evento
@@ -774,8 +776,7 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_pool_viejo_libera_en_la_pausa_por_escritor_externo(self):
         pool, inicio = self.preparar_pool()
-        C, arbol, B = CANDIDATO.C, CANDIDATO.arbol, CANDIDATO.B
-        tren = self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
+        tren = self.guardar_promocion()
         main_ajeno = 'f' * 40
         self.assertEqual(self.comando_pool(pool, *self.reserva(tren.id, 99)[0])[0], 0)
         self.assertEqual(self.reservas_pool(pool), {tren.id})
@@ -783,8 +784,7 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), set())
             pool.api.now = inicio + 120
-            self.observador.observacion = observacion(
-                main=EscritorExterno(B, C, main_ajeno), tren_id=tren.id, intento_promocion=1)
+            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
             self.tick(220)
 
         self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))

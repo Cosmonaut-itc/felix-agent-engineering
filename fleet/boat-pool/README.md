@@ -136,9 +136,9 @@ de log. El stderr del agente queda en `launchd.err.log`.
   inmediato. Si `pedir` no consigue un arriendo, sale con 75.
 - `pedir --repo R --corrida ID --clase preparar --vm NOMBRE` reserva toda
   la VM para el repositorio dueño aunque el registro indique `apta: false`.
-  Cuando la reserva del tren lo permite, un turno `preparar` impide que la VM
-  siga otorgando lugares y tiene prioridad sobre `tren`, `suite` y `otra`
-  una vez que terminan los arriendos vigentes.
+  Un turno `preparar` impide que la VM siga otorgando lugares y tiene
+  prioridad sobre `tren`, `suite` y `otra` una vez que terminan los arriendos
+  vigentes.
 - `latido ARRIENDO [--ttl S]` renueva el arriendo desde el momento actual.
   El lanzador lo llama cada `ttl/3`. Si sale 69, el lanzador termina la
   corrida e informa la pérdida del arriendo.
@@ -151,8 +151,9 @@ de log. El stderr del agente queda en `launchd.err.log`.
   Las clases sin límite declarado usan `lugares`. Si el piso de horas o
   monedero está cerrado o el vigía no puede comprobarlo, la reserva no
   protege del apagado por inactividad ni renueva el auto-stop.
-  Mientras viva la reserva, un turno ajeno al tren entra sólo si deja lugar
+  Mientras viva la reserva, un turno `suite` u `otra` entra sólo si deja lugar
   para las clases pendientes. Los arriendos vivos del tren cubren sus clases.
+  Un turno `preparar` no queda frenado por la reserva del lote.
   Si la reserva impide la concesión hasta vencer la espera, `pedir` devuelve `sin_lugar`.
 - `reservar --repo R --lote ID --clases C1,C2 --vence EPOCH` usa un instante
   Unix en segundos, limitado a 3600 s desde la aplicación. Para una reserva

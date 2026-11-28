@@ -28,6 +28,7 @@ from boat_api import Boat, BoatError
 
 POOL_TYPES = ('default', 'large', 'xlarge')
 PRIORITY = {'preparar': 0, 'tren': 1, 'suite': 2, 'otra': 3}
+RESERVATION_EXEMPT_PRIORITIES = {'preparar', 'tren'}
 READY = {'ready', 'idle', 'running'}
 STOPPED = {'archived', 'stopped'}
 STARTING = {'init', 'provisioning', 'provisioned', 'cloning', 'resuming'}
@@ -1051,13 +1052,15 @@ class Pool:
                              if PRIORITY[item['prioridad']] <= priority and vm.accepts(item)
                              and (item['clase'] == 'preparar' or vm.fits(leases, item['clase']))]
                 fits = vm.fits(leases, turn['clase'])
-                other_classes = {item['clase'] for item in accepting if item['prioridad'] != 'tren'}
+                other_classes = {item['clase'] for item in accepting
+                                 if item['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES}
                 if other_classes:
                     pending, capacity = self.reservation_loads(turn['repo'], self.now())
                     refused = {kind for kind in other_classes if not fits_reservations(vm, kind, pending, capacity)}
-                    if turn['prioridad'] != 'tren' and fits and turn['clase'] in refused:
+                    if (turn['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES
+                            and fits and turn['clase'] in refused):
                         blocked.add(vm.name)
-                    accepting = [item for item in accepting if item['prioridad'] == 'tren'
+                    accepting = [item for item in accepting if item['prioridad'] in RESERVATION_EXEMPT_PRIORITIES
                                  or item['clase'] not in refused]
                 first = accepting[0] if accepting else None
                 # Un turno que sigue otra VM conserva su lugar para conceder cuando esté lista.
@@ -1212,7 +1215,8 @@ class Pool:
                                 with lock(self.state / 'espera.lock'):
                                     now = self.now()
                                     pending, capacity = (self.reservation_loads(args.repo, now)
-                                                         if args.prioridad != 'tren' else ([], []))
+                                                         if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
+                                                         else ([], []))
                                     if fits_reservations(vm, args.clase, pending, capacity):
                                         grant = self.grant(vm, args, now)
                                         remove(path)

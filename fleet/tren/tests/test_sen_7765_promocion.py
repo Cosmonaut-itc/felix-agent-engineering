@@ -1,8 +1,10 @@
 """CI de C en la promoción con remoto Git y transporte GitHub de prueba."""
 from dataclasses import replace
+import subprocess
 import sys
 from unittest.mock import patch
 
+from test_activo import REPO, cli
 import test_u16_r1 as fixtures
 from test_u16_r1 import ContextoR1, check, status
 from dominio import (Certificado, Congelado, EsperandoCI, Incierto, PLAZO_CI, Pausa,
@@ -75,6 +77,63 @@ class PromocionCITests(fixtures.CasosCI):
             self.contexto.tick(1022)
         self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
         self.assertEqual(self.remoto(), self.B)
+
+    def test_limite_github_tras_el_gancho_cancela_y_recupera_la_promocion(self):
+        datos = self.certificar_solicitud_cero(individual=True)
+        self.configurar_gancho()
+        contexto = self.contexto
+        observador = contexto.observador
+        transporte = observador.ejecutar
+        ejecutar = cli.ejecutar
+        args = cli.parser().parse_args(["tick", "--repo", REPO])
+        objetivo = "/commits/" + datos["head"] + "/check-runs?"
+        entradas = self.estado().entradas
+        consultas = 0
+        acciones = []
+        ahora = 1022
+
+        def gh(argv, **opciones):
+            nonlocal consultas
+            if argv[0] == "gh" and objetivo in argv[4]:
+                consultas += 1
+                if consultas == 2:
+                    raise subprocess.CalledProcessError(
+                        1, argv, stderr="HTTP 429 secondary rate limit")
+            return transporte(argv, **opciones)
+
+        def tick_real(args, **_):
+            return ejecutar(args, observador, ahora, contexto.git,
+                            adaptador=contexto.hasito, escritor=contexto.escritor)
+
+        def invocar(_config, _solicitud, accion):
+            acciones.append(accion)
+            return "cancelado" if accion == "cancelar" else "seguir"
+
+        with patch.object(observador, "ejecutar", gh), \
+             patch.object(cli, "ejecutar", tick_real), \
+             patch("preaterrizaje.time.time", side_effect=lambda: ahora), \
+             patch("preaterrizaje.invocar", side_effect=invocar):
+            codigo, respuesta = cli.intento(args)
+            self.assertEqual((codigo, consultas), (75, 2))
+            self.assertEqual(respuesta, {"error": "limite-github", "recurso": "secondary",
+                                         "reinicio": "1970-01-01T00:18:02+00:00"})
+            self.assertEqual(acciones, ["verificar", "cancelar"])
+            self.assertEqual(self.remoto(), self.B)
+            self.assertEqual(self.estado().entradas, entradas)
+            fase = self.estado().trenes[-1].fase
+            self.assertIsInstance(fase, Promoviendo)
+            self.assertEqual(fase.intentos, 1)
+            with self.ledger() as ledger:
+                self.assertEqual(ledger.db.execute(
+                    "SELECT COUNT(*) FROM pre_aterrizajes WHERE pendiente=1").fetchone()[0], 0)
+
+            ahora = 2823  # El plazo de la preparación cancelada ya habría vencido.
+            self.assertEqual(cli.intento(args)[0], 0)
+            self.assertEqual(self.remoto(), datos["head"])
+            self.assertEqual(acciones, ["verificar", "cancelar", "verificar"])
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal("ATERRIZADO"))
+            self.assertEqual(sum(p.endswith(":refs/heads/main")
+                                 for p in self.lineas("pushes.log")), 1)
 
     def test_recuperar_ci_no_hereda_el_plazo_del_gancho(self):
         datos = self.certificar_solicitud_cero()

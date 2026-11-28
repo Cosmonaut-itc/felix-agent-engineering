@@ -299,8 +299,13 @@ contra GitHub.
 Un límite de GitHub durante el tick o el sondeo de CI corta la cadena con
 salida 75 y emite un JSON como
 `{"error":"limite-github","recurso":"core","reinicio":"2026-01-01T12:00:00+00:00"}`.
-El tick que encuentra el límite conserva la fase, la cola y las admisiones.
-No guarda un paso operativo ni consume plazos o reintentos con esa lectura.
+Antes de guardar el paso operativo, el límite deja intactas la fase, la cola
+y las admisiones, sin consumir plazos ni reintentos. Si llega en la relectura
+de CI previa al CAS, queda el paso ya guardado que dejó al tren en
+`Promoviendo`. El CAS se recupera con la misma clave de efecto y el mismo
+intento. Se cancela la preparación del gancho, y el próximo verde abre un
+plazo nuevo. Una cancelación sin confirmar deja una obligación durable que
+retiene el push hasta que se resuelva.
 `reinicio` sale de `Retry-After` cuando GitHub lo envía. Si no, sale de
 `X-RateLimit-Reset`. Un límite secundario con cuota primaria disponible, o
 sin `X-RateLimit-Reset`, espera un minuto.

@@ -858,9 +858,12 @@ class Harness(unittest.TestCase):
     def test_reserva_frena_una_e2e_ajena_hasta_vencer_su_espera(self):
         self.reservation_vms()
         self.reserve()
-        with self.resume_clock({}):
-            self.assert_reservation_blocked(*self.args('ajena', 'e2e', '--prioridad', 'suite', '--esperar', '0.5'))
-        self.assertEqual(self.api.now, NOW + 0.5)
+        for priority in ('suite', 'otra'):
+            with self.subTest(priority=priority), self.resume_clock({}):
+                started = self.api.now
+                self.assert_reservation_blocked(*self.args(
+                    'ajena', 'e2e', '--prioridad', priority, '--esperar', '0.5'))
+                self.assertEqual(self.api.now, started + 0.5)
         self.assertFalse(self.api.calls)
 
     def test_reserva_permite_la_contract_y_la_e2e_del_tren(self):
@@ -1157,21 +1160,43 @@ class Harness(unittest.TestCase):
         third = 'vm-tercera'
         self.add_vm(third, fake_id('kmnp2345'), overrides=RESERVATION_VM)
         self.reserve()
-        token = self.get_lease('prep-tercera', 'preparar', '--vm', third)
+        token = self.get_lease('ajena-tercera', 'contract', '--prioridad', 'suite', '--candidatas', third)
         self.assertEqual(self.run_cli('soltar', token)[0], 0)
         self.config['vms'][2]['limite_clase'] = {'e2e': 0}
-        self.assert_reservation_blocked(*self.args('prep-primera', 'preparar', '--vm', NAME))
+        self.assert_reservation_blocked(*self.args('ajena-primera', 'contract', '--prioridad', 'suite',
+                                                  '--candidatas', NAME))
 
-    def test_reserva_no_deja_que_preparar_bloquee_al_tren(self):
+    def test_reserva_deja_preparar_la_vm_entera_y_se_conserva(self):
         self.reservation_vms()
         self.reserve()
+        self.api.now += 1
 
-        def grant_train():
-            self.get_lease('tren', 'contract', '--prioridad', 'tren', '--candidatas', NAME)
+        self.assertEqual(self.get_grant('alinear', 'preparar', '--vm', NAME)['vm'], NAME)
+        self.assert_unavailable('sin_lugar', *self.args('tren', 'contract-filtrada', '--prioridad', 'tren',
+                                                       '--candidatas', NAME))
+        code, output, stderr = self.run_cli('estado', '--json')
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(json.loads(output)['reservas'], [
+            {'repo': REPO, 'lote': 'lote', 'clases': ['contract', 'e2e'], 'vence': pool.stamp(NOW + 900)},
+        ])
 
-        with self.resume_clock({0.25: grant_train}):
-            self.assert_reservation_blocked(*self.args('prep', 'preparar', '--vm', NAME, '--esperar', '0.5'))
-        self.assertEqual(self.api.now, NOW + 0.5)
+    def test_preparar_en_fila_con_reserva_espera_a_que_drene_su_vm(self):
+        self.reservation_vms()
+        train_args = ('contract-filtrada', '--prioridad', 'tren', '--candidatas', NAME)
+        lease = self.get_lease('vigente', *train_args)
+        self.reserve()
+
+        def drain_vm():
+            self.assert_unavailable('sin_lugar', *self.args('tren', *train_args))
+            self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+            code, _, stderr = self.run_cli(*self.args('prep-segunda', 'preparar', '--vm', NAME))
+            self.assertEqual(code, 75, stderr)
+            self.assertEqual(stderr.strip(), 'boat-pool: sin_lugar: sin lugar al vencer la espera')
+
+        with self.resume_clock({0.25: drain_vm}):
+            grant = self.get_grant('prep-primera', 'preparar', '--vm', NAME, '--esperar', '0.5')
+        self.assertEqual(grant['vm'], NAME)
+        self.assertEqual(self.api.now, NOW + 0.25)
 
     def test_reserva_cuenta_una_vm_apagada_o_arrancando(self):
         other = self.reservation_vms()
