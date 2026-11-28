@@ -521,8 +521,9 @@ class Sandbox:
 
     # Cleanup --------------------------------------------------------------------------
     def owned(self):
+        # Other users' command lines on a shared host need not be UTF-8.
         listing = subprocess.run(['/bin/ps', '-ww', '-U', str(os.getuid()), '-o', 'pid=,command='],
-                                 capture_output=True, text=True, timeout=10).stdout
+                                 capture_output=True, timeout=10).stdout.decode('utf-8', 'replace')
         marker = str(self.root) + '/'
         return [int(line.split(None, 1)[0]) for line in listing.splitlines()
                 if marker in line and int(line.split(None, 1)[0]) != os.getpid()]
@@ -774,6 +775,7 @@ def late_start(sb, action='cc3x-late'):
         sb.open('send-open')
         sb.mark('sent')
         response = sb.h1_result(started)
+        answered_at = clock()  # CC1 answered while the daemon was still stopped.
         expect(isinstance(response, dict) and (response.get('status'), response.get('reason'),
                response.get('reservation')) == ('unknown', 'rpc_unresolved', 'held'),
                'late start: CC1 did not retain an unresolved start', response=response)
@@ -792,6 +794,7 @@ def late_start(sb, action='cc3x-late'):
     group = sb.status()['groups']['suites']['status']
     emit('late-start', case=sb.name, pause_reply=reply, state_at_pause_reply=at_reply, result=result,
          payload_ran=ran, group=group, stopped_ms=round((resumed_at - stopped_at) / 1e6, 1),
+         answered_stopped_ms=round((answered_at - stopped_at) / 1e6, 1),
          order=order[:12], load=[round(x, 2) for x in os.getloadavg()])
     observation = dict(payload_ran=ran, result=result, ended=bool(ended))
     expect(reply == 'success', 'pause reply', reply=reply)
@@ -1005,11 +1008,11 @@ def case_coordinated(sb):
     host = sb.h1(run, 'result = client_host()')
     expect(host is None, 'H1 negotiated a coordinated host', host=host)
     generation = authority_generation(sb)
-    requests = [request('hold', 'cc3x-c1', identity(generation, ident, 'Queued')),
-                request('cancel-no-payload', 'cc3x-c2', identity(generation, ident, 'Stashed')),
-                request('signal', 'cc3x-c3', identity(generation, ident, 'Running'), signal_name='TERM'),
-                request('retire-held', 'cc3x-c4', identity(generation, ident, 'Stashed'), 'own-legacy'),
-                request('retire-interrupted', 'cc3x-c5', identity(generation, ident, 'Done'))]
+    requests = [request('hold', 'cc3x-coord-1', identity(generation, ident, 'Queued')),
+                request('cancel-no-payload', 'cc3x-coord-2', identity(generation, ident, 'Stashed')),
+                request('signal', 'cc3x-coord-3', identity(generation, ident, 'Running'), signal_name='TERM'),
+                request('retire-held', 'cc3x-coord-4', identity(generation, ident, 'Stashed'), 'own-legacy'),
+                request('retire-interrupted', 'cc3x-coord-5', identity(generation, ident, 'Done'))]
     replies = {}
     for r in requests:
         reply = sb.client(r)
@@ -1023,7 +1026,10 @@ def case_coordinated(sb):
 
 
 def stop_story(sb, kill_runner):
-    """Happy path with `filtered`: own stop of a queued run, with or without its observer."""
+    """Happy path with `filtered`: own stop of a queued run.
+
+    With an observer, `observe()` plays `remote-run wait`. Without one, the
+    runner dies after the acceptance and only CC2 ticks remain."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
@@ -1032,19 +1038,18 @@ def stop_story(sb, kill_runner):
     stopper = sb.command(run, 'stop')
     held = lambda: any(p == 'hold' and r['response']['status'] == 'held' for (_, p), r in sb.journal()[0].items())
     until(held, 'stop hold', 60, assertion=True)
+    until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
+    until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
     if kill_runner:
         runner.kill()
         runner.wait(timeout=10)
-    until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
-    until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
     sb.cli('start', '-g', 'suites')
     end = time.monotonic() + 120
     while stopper.poll() is None and time.monotonic() < end:
         if kill_runner:
             sb.tick()
         time.sleep(.3)
-    if stopper.poll() is None:
-        raise AssertionError('stop did not finish ' + json.dumps(sb.summary()))
+    expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
     code = stopper.returncode
     until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
     result, ran = sb.result(ident), (run / 'payload-ran').exists()
@@ -1052,21 +1057,29 @@ def stop_story(sb, kill_runner):
 
     def closed():
         start, finish = sb.phase_record(action, 'cancel-no-payload'), sb.phase_record(action, 'finish')
-        return (start and start['response']['status'] == 'started' and finish and
-                finish['response']['status'] == 'finished' and not sb.reservation(action)['open'])
-    if kill_runner:
-        sb.settle(closed, 'no observer: CC2 did not close with finish')
+        return bool(start and start['response']['status'] == 'started' and finish and
+                    finish['response']['status'] == 'finished' and not sb.reservation(action)['open'])
+    runner_code = observed = None
+    if not kill_runner:
+        try:
+            runner_code = runner.wait(timeout=120)
+        except subprocess.TimeoutExpired:
+            raise AssertionError('runner did not end after the stop ' + json.dumps(sb.summary())) from None
         observed = sb.h1(run, 'result = observe()')
-        expect(isinstance(observed, dict) and observed.get('code') == 130, 'no observer: H1 code is not 130',
-               observed=observed)
-        runner_code = None
-    else:
-        runner_code = runner.wait(timeout=120)
-        expect(runner_code == 130, 'runner exit is not 130', code=runner_code)
-        expect(closed(), 'happy path did not close with finish', summary=sb.summary())
+    closer = ('cc2' if kill_runner else 'h1') if closed() else None
+    if closer is None:
+        sb.settle(closed, 'stop: CC2 did not close with finish')
+        closer = 'cc2'
+    if observed is None:
+        observed = sb.h1(run, 'result = observe()')
+    emit('stop', case=sb.name, observer=not kill_runner, stop=code, runner=runner_code, result=result,
+         payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
+         files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
+    expect(runner_code in (None, 130), 'runner exit is not 130', code=runner_code)
+    expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
     expect(code == 0, 'stop exit is not 0', code=code)
-    expect(not ran and result in ({'Failed': 130}, None), 'happy path ran the payload', result=result, ran=ran)
-    return dict(stop=code, runner=runner_code, result=result)
+    expect(not ran and result in ({'Failed': 130}, None), 'stop ran the payload', result=result, ran=ran)
+    return dict(stop=code, runner=runner_code, result=result, closer=closer)
 
 
 def case_relay(sb):
@@ -1104,6 +1117,7 @@ CASES = {
 SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
          'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c'}
 SETUP_BY_CASE = {'greeting': False}
+CLEANUP_FAILURES = []  # A survivor fails the run, but never rewrites the case outcome.
 ENV_BY_CASE = {'relay': dict(REMOTE_RUN_TEST_TOPE_SECONDS='2')}
 
 
@@ -1127,13 +1141,16 @@ def run_case(base, hasito, name, mutant=None, label=None):
         outcome, detail = 'infrastructure', type(error).__name__ + ': ' + str(error)[:600]
         traceback.print_exc(limit=4)
     finally:
+        cleanup = None
         try:
             if sb is not None:
                 sb.cleanup()
         except Exception as error:
-            outcome, detail = 'infrastructure', 'cleanup: ' + str(error)
+            cleanup = type(error).__name__ + ': ' + str(error)[:300]
     emit('case', case=name, label=label, mutant=mutant, outcome=outcome, seconds=round(time.monotonic() - started, 1),
-         detail=detail, load=[round(x, 2) for x in os.getloadavg()])
+         detail=detail, cleanup=cleanup, load=[round(x, 2) for x in os.getloadavg()])
+    if cleanup is not None:
+        CLEANUP_FAILURES.append(label)
     return outcome
 
 
@@ -1146,7 +1163,11 @@ def e10(base, hasito, samples, reps):
         if result.returncode:
             raise RuntimeError(f'latency driver rc={result.returncode}')
     finally:
-        sb.cleanup()
+        try:
+            sb.cleanup()
+        except Exception as error:
+            emit('cleanup', label='lat', detail=type(error).__name__ + ': ' + str(error)[:300])
+            CLEANUP_FAILURES.append('lat')
     return [run_case(base, hasito, 'late-start', label=f'e{index:02d}') for index in range(reps)]
 
 
@@ -1195,6 +1216,7 @@ def main():
             emit('mutant', mutant=mutant, case=name, killed=killed, outcome=outcome)
             if not killed:
                 failures.append(mutant)
+    failures += ['cleanup:' + label for label in CLEANUP_FAILURES]
     emit('RESULT', status='passed' if not failures else 'failed', failures=failures)
     return 1 if failures else 0
 
