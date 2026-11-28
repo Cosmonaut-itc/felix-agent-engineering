@@ -641,7 +641,7 @@ class JaleTests(Aislado):
         helper.write_text('import signal, sys\nsys.path.insert(0, ' + repr(str(Path(__file__).resolve().parents[1])) +
             ')\nfrom adaptadores.jale import Jale\nfrom dominio import Candidato\nJale(' +
             repr(str(self.lanzador)) + ').suite(Candidato(' + repr(B) + ', (), ' + repr(C) +
-            ', "d" * 40), "lote")\nsignal.pause()\n')
+            ', "d" * 40), "lote")\nwhile True:\n    signal.pause()\n')
         proceso = subprocess.Popen([sys.executable, str(helper)])
         try:
             limite = time.monotonic() + 10

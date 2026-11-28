@@ -49,7 +49,7 @@ def waitpid_espiado(pid, opciones):
 def instrumentar(ruta):
     """:param ruta: `tick.py` del test. :returns: None. Reescribe el auxiliar con marcas en su carpeta."""
     texto = ruta.read_text()
-    final = 'signal.pause()\n'
+    final = 'while True:\n    signal.pause()\n'
     if not texto.endswith(final):
         return
     cuerpo = texto[:-len(final)]
@@ -69,8 +69,9 @@ def instrumentar(ruta):
         '    raise\n'
         '_m("suite-volvio", [(int(s), str(signal.getsignal(s))) for s in sorted(signal.valid_signals())\n'
         '                    if signal.getsignal(s) != signal.SIG_DFL])\n'
-        'signal.pause()\n'
-        '_m("pause-volvio")\n')
+        'while True:\n'
+        '    signal.pause()\n'
+        '    _m("pause-volvio")\n')
 
 
 class Espia(PopenReal):
@@ -88,6 +89,13 @@ class Espia(PopenReal):
             self.inicio = time.time()
             self.visto = False
             auxiliares.add(self.pid)
+
+    def kill(self):
+        """:returns: None. Antes de matar al auxiliar anota si su `pause` ya había regresado."""
+        if self.carpeta is not None and (self.carpeta / 'aux-pause-volvio').exists():
+            anotar(evento='pause-volvio-y-siguio', auxiliar=self.pid,
+                   segundos=round(time.time() - self.inicio, 3))
+        super().kill()
 
     def poll(self):
         """:returns: El código de salida o None. Anota la primera vez que el auxiliar se ve terminado."""

@@ -10,12 +10,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        modo: [completa, estres]
-    runs-on: macos-latest
-    timeout-minutes: 45
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Reproduce (${{ matrix.modo }})
+      - name: Sonda de pause y estrés con el arreglo candidato
         shell: bash
         run: |
           export HOME="$RUNNER_TEMP/pao-tren-home"
@@ -25,16 +25,21 @@ jobs:
           export XDG_CACHE_HOME="$HOME/cache"
           mkdir -p "$HOME"
           export DIAG_REGISTRO="$RUNNER_TEMP/diag-sen-8134.jsonl"
-          python3 --version
-          if [ "${{ matrix.modo }}" = completa ]; then
-            python3 -I fleet/tren/tests/diag_sen_8134.py completa > "$RUNNER_TEMP/completa.log" 2>&1 || true
-            tail -n 12 "$RUNNER_TEMP/completa.log"
-          else
-            python3 -I fleet/tren/tests/diag_sen_8134.py clase 900 > "$RUNNER_TEMP/clase.log" 2>&1 &
-            python3 -I fleet/tren/tests/diag_sen_8134.py uno 900 > "$RUNNER_TEMP/uno-1.log" 2>&1 &
-            python3 -I fleet/tren/tests/diag_sen_8134.py uno 900 > "$RUNNER_TEMP/uno-2.log" 2>&1 &
-            wait
-            tail -n 5 "$RUNNER_TEMP/clase.log" "$RUNNER_TEMP/uno-1.log" "$RUNNER_TEMP/uno-2.log"
-          fi
-          echo "=== registro ==="
-          cat "$DIAG_REGISTRO"
+          echo "=== sonda ==="
+          python3 -I fleet/tren/tests/diag_pause_sen_8134.py 20
+          if [ -x /usr/bin/python3 ]; then /usr/bin/python3 -I fleet/tren/tests/diag_pause_sen_8134.py 20; fi
+          python3 -I fleet/tren/tests/diag_sen_8134.py uno 600 > "$RUNNER_TEMP/uno-1.log" 2>&1 &
+          python3 -I fleet/tren/tests/diag_sen_8134.py uno 600 > "$RUNNER_TEMP/uno-2.log" 2>&1 &
+          wait
+          tail -n 5 "$RUNNER_TEMP/uno-1.log" "$RUNNER_TEMP/uno-2.log"
+          echo "=== resumen ==="
+          python3 -I - <<'PY'
+          import collections, json, os
+          eventos = collections.Counter()
+          for linea in open(os.environ['DIAG_REGISTRO']):
+              dato = json.loads(linea)
+              eventos[dato['evento']] += 1
+              if dato['evento'] in ('fin', 'fallo', 'auxiliar-terminado'):
+                  print(json.dumps({k: v for k, v in dato.items() if k != 'pila'})[:900])
+          print(json.dumps(eventos))
+          PY
