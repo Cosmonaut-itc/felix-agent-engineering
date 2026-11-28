@@ -164,7 +164,7 @@ class EscritorExterno:
 class EsperaPrevia:
     B: str
     C: str
-    ci_ilegible_desde: Optional[float] = None
+    ancla_margen_ci: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -405,7 +405,7 @@ class Tren:
     relanzamientos_automaticos: int = 0
     # Ancla del progreso del lote. Conserva el nombre del snapshot de esquema 1.
     fase_desde: Optional[float] = None
-    ci_ilegible_desde: Optional[float] = None
+    ancla_margen_ci: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -726,9 +726,8 @@ def cambiar_fase(estado, tren, fase):
                                        for t in estado.trenes))
 
 
-def cambiar_reloj_ilegible(estado, tren, desde):
-    return replace(estado, trenes=tuple(replace(t, ci_ilegible_desde=desde)
-                                       if t.id == tren.id else t for t in estado.trenes))
+def actualizar_tren(estado, tren):
+    return replace(estado, trenes=tuple(tren if t.id == tren.id else t for t in estado.trenes))
 
 
 def rama_ci(tren):
@@ -822,16 +821,16 @@ def avanzar_ci_promocion(estado, tren, observacion):
     if lectura == "ilegible":
         nuevo, efectos = esperar_lectura(estado, tren, observacion)
         return nuevo, efectos, False
-    if tren.ci_ilegible_desde is not None:
-        estado = cambiar_reloj_ilegible(estado, tren, None)
     if lectura == "verde":
+        if tren.ancla_margen_ci is not None:
+            estado = actualizar_tren(estado, replace(tren, ancla_margen_ci=None))
         if cert.ci_pendiente_desde is not None:
             estado = cambiar_plazo_ci_promocion(estado, tren, None)
         return estado, (), True
     if lectura == "rojo":
         nuevo, efectos = cerrar_por_ci_rojo(estado, tren, cert.B, cert.C, observacion.ci_rojos)
         return nuevo, efectos, False
-    if cert.ci_pendiente_desde is None or tren.ci_ilegible_desde is not None:
+    if cert.ci_pendiente_desde is None:
         estado = cambiar_plazo_ci_promocion(estado, tren, observacion.ahora)
     elif plazo_ci_vencido(cert.ci_pendiente_desde, observacion.ahora):
         estado = replace(estado, pausa=Pausa("infraestructura",
@@ -845,9 +844,9 @@ def avanzar_ci(estado, tren, observacion):
     lectura = lectura_ci(tren, observacion)
     if lectura == "ilegible":
         return esperar_lectura(estado, tren, observacion)
-    if tren.ci_ilegible_desde is not None:
-        estado = cambiar_reloj_ilegible(estado, tren, None)
-    if fase.desde is None or tren.ci_ilegible_desde is not None:
+    if lectura == "verde" and tren.ancla_margen_ci is not None:
+        estado = actualizar_tren(estado, replace(tren, ancla_margen_ci=None))
+    if fase.desde is None:
         fase = replace(fase, desde=observacion.ahora)
         estado = cambiar_fase(estado, tren, fase)
     salida = SALIDAS_CI.get(lectura, "esperar")
@@ -1265,25 +1264,35 @@ def plazo_progreso_vencido(estado, tren, observacion, margen=0):
     return vence is not None and observacion.ahora > vence + margen
 
 
+def inicio_margen_ci(tren, ahora):
+    if tren.ancla_margen_ci is not None:
+        return tren.ancla_margen_ci
+    cert = certificado_de(tren.fase)
+    desde = cert.ci_pendiente_desde if cert else tren.fase.desde
+    return ahora if desde is None else desde
+
+
 def margen_lectura_agotado(estado, tren, observacion):
     """Una hora desde el primero de los plazos que exige la lectura."""
     vence = vencimiento_progreso(estado, tren, observacion)
     if (lectura_ci(tren, observacion) == "ilegible" and
             not (isinstance(tren.fase, EsperandoCI) and observacion.suite_de_ci_vigente)):
-        cert = certificado_de(tren.fase)
-        desde = cert.ci_pendiente_desde if cert else tren.fase.desde
-        if desde is None:
-            desde = tren.ci_ilegible_desde
-        if desde is not None:
-            vence_ci = desde + PLAZO_CI
-            vence = min(vence, vence_ci) if vence is not None else vence_ci
+        vence_ci = inicio_margen_ci(tren, observacion.ahora) + PLAZO_CI
+        vence = min(vence, vence_ci) if vence is not None else vence_ci
     return vence is not None and observacion.ahora > vence + PLAZO_CI
 
 
 def esperar_lectura(estado, tren, observacion):
     fase = tren.fase
-    if lectura_ci(tren, observacion) == "ilegible" and tren.ci_ilegible_desde is None:
-        estado = cambiar_reloj_ilegible(estado, tren, observacion.ahora)
+    if lectura_ci(tren, observacion) == "ilegible":
+        if tren.ancla_margen_ci is None:
+            tren = replace(tren, ancla_margen_ci=inicio_margen_ci(tren, observacion.ahora))
+            estado = actualizar_tren(estado, tren)
+        cert = certificado_de(fase)
+        if cert and cert.ci_pendiente_desde is not None:
+            estado = cambiar_plazo_ci_promocion(estado, tren, None)
+        elif isinstance(fase, EsperandoCI) and fase.desde is not None:
+            estado = cambiar_fase(estado, tren, replace(fase, desde=None))
     if margen_lectura_agotado(estado, tren, observacion):
         if isinstance(fase, Promoviendo):
             # Sólo EnBase confirmado permite abandonar un push con ACK pendiente.
@@ -1333,10 +1342,9 @@ def paso(estado, observacion):
           or progreso_de_suite(anterior.fase, fase, observacion)):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde,
-                          ci_ilegible_desde=None if estado.pausa else tren.ci_ilegible_desde)
+                          ancla_margen_ci=None if estado.pausa else tren.ancla_margen_ci)
     if actualizado != tren:
-        nuevo = replace(nuevo, trenes=tuple(actualizado if t.id == tren.id else t
-                                            for t in nuevo.trenes))
+        nuevo = actualizar_tren(nuevo, actualizado)
     return nuevo, efectos
 
 
@@ -1364,6 +1372,10 @@ def reducir(estado, observacion):
             # Sólo EnBase del intento vigente permite readmitir y reintentar.
             lectura = observacion.main
             cert = fase.certificado
+            if (isinstance(lectura, Incierto) and lectura_ci(tren, observacion) == "ilegible"
+                    and observacion.intento_promocion == fase.intentos
+                    and (lectura.B, lectura.C) == (cert.B, cert.C)):
+                return esperar_lectura(estado, tren, observacion)
             if (estado.pausa or not isinstance(lectura, EnBase) or
                     observacion.tren_id != tren.id or
                     observacion.intento_promocion != fase.intentos or
@@ -1471,7 +1483,8 @@ def reducir(estado, observacion):
                 probado, avisos = avanzar_suite(estado, para_certificar, observacion, despachar=False)
                 if any(t.id == tren.id and isinstance(t.fase, Certificado) for t in probado.trenes):
                     return probado, tuple(efectos) + avisos
-            motivo = LECTURA_INCIERTA if tren.ci_ilegible_desde is not None else "plazo-progreso:" + type(fase).__name__
+            motivo = (LECTURA_INCIERTA if tren.ancla_margen_ci is not None
+                      else "plazo-progreso:" + type(fase).__name__)
             resuelto, avisos = relegar(estado, tren, motivo)
             return conservar_fifo_relegado(anterior, resuelto), tuple(efectos) + avisos
         if isinstance(fase, Congelado) and observacion.candidato:
@@ -1603,8 +1616,8 @@ def datos(valor):
                        and not (isinstance(valor, Tren) and f.name == "relanzamientos_automaticos"
                                 and not valor.relanzamientos_automaticos)
                        and not (isinstance(valor, Tren) and f.name == "fase_desde" and valor.fase_desde is None)
-                       and not (isinstance(valor, (Tren, EsperaPrevia)) and f.name == "ci_ilegible_desde"
-                                and valor.ci_ilegible_desde is None)
+                       and not (isinstance(valor, (Tren, EsperaPrevia)) and f.name == "ancla_margen_ci"
+                                and valor.ancla_margen_ci is None)
                        and not (isinstance(valor, EsperandoCI) and f.name == "suite_solicitada"
                                 and not valor.suite_solicitada)
                        and not (isinstance(valor, (Corriendo, Diagnosticando))

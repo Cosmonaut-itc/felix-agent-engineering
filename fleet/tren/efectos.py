@@ -12,7 +12,7 @@ from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      BloqueoPrevia, EsperaPrevia,
                      Observacion, Promoviendo, RamaOcupada, admision_entrada,
                      clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
-                     intento_suite, lectura_ci, rama_ci, recibo_ci)
+                     inicio_margen_ci, intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
 from git_ops import FalloGit, Publicado
 from adaptadores.hasito import ResultadoInvalido
@@ -250,9 +250,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                         previo.resolver(estado, tren, None)
                     desde = None
                     if candidato_ci and candidato_ci[0] == tren and candidato_ci[1].estado == "ilegible":
-                        desde = tren.ci_ilegible_desde
-                        if desde is None:
-                            desde = observacion.ahora
+                        desde = inicio_margen_ci(tren, observacion.ahora)
                     return EsperaPrevia(cert.B, cert.C, desde)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.

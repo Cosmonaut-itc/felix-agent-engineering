@@ -872,7 +872,11 @@ Si falta la medición, usa cinco minutos como costo. El plazo abarca
 Al vencer, el tick consulta los recibos durables, incluidos
 los de suites prelanzadas antes de registrar su efecto. Un verde válido
 certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
-siguiente tick, sin despachar trabajo. Si la incertidumbre persiste más de
+siguiente tick. Un CI ilegible detiene la suite y el push, pero permite recuperar
+la publicación de la rama y rearmar un lote cuya base ya cambió. El plazo de CI
+pendiente vuelve a empezar con la primera lectura legible. La relectura previa
+al push comparte el margen de incertidumbre. Al agotarlo, el tren reconcilia
+`main` antes de soltar el lote. Si la incertidumbre persiste más de
 una hora desde el vencimiento, relega por `plazo-progreso:lectura-incierta`
 sin contar un atasco al PR. Si la lectura confirma que falta el resultado,
 el lote se relega en ese tick.

@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import selectors
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,7 @@ from unittest.mock import patch
 import test_aterrizaje as fixtures
 from test_hasito import F, repeticion_fixture, suite_fixture
 from dominio import (Armado, Candidato, Certificado, Congelado,
-                     Corriendo, Efecto, Entrada, EsperandoCI, Promoviendo, Retenido,
+                     Corriendo, Efecto, Entrada, EsperandoCI, PLAZO_CI, Promoviendo, Retenido,
                      Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
 from git_ops import GitTren
@@ -209,11 +210,16 @@ class Contexto:
 
 class ActivoTests(unittest.TestCase):
     def test_timeout_previo_al_push_agota_margen_sin_atasco(self):
-        import shutil
-        from dominio import PLAZO_CI
+        self.verificar_timeout_previo(recupera=False)
+
+    def test_relectura_verde_antes_del_limite_aterriza_una_vez(self):
+        self.verificar_timeout_previo(recupera=True)
+
+    def verificar_timeout_previo(self, *, recupera):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(Certificado).trenes[0]
         ci = self.contexto.observador.ci
+
         def consulta(repo, commit, ref=None):
             nonlocal lecturas
             if commit == tren.fase.C:
@@ -223,26 +229,32 @@ class ActivoTests(unittest.TestCase):
             return ci(repo, commit, ref)
 
         with patch.object(self.contexto.observador, "ci", side_effect=consulta):
-            for demora in (0, 120, PLAZO_CI + 20, 2 * PLAZO_CI + 120, 3 * PLAZO_CI):
+            demoras = (0, 120) if recupera else (0, 120, PLAZO_CI + 20, 2 * PLAZO_CI + 120)
+            for demora in demoras:
                 lecturas = 0
                 self.contexto.tick(1000 + demora)
+        if recupera:
+            self.contexto.tick(1300)
+            self.contexto.tick(1420)
         estado = self.estado()
-        self.assertEqual(estado.trenes[0].fase, Terminal("RELEGADO"))
+        self.assertEqual(estado.trenes[0].fase, Terminal("ATERRIZADO" if recupera else "RELEGADO"))
         self.assertTrue(all(e.ultimo_atasco is None for e in estado.entradas))
-        self.assertEqual(self.remoto(), self.B)
-        self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+        self.assertEqual(self.remoto(), tren.fase.C if recupera else self.B)
+        pushes = sum(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log"))
+        self.assertEqual(pushes, int(recupera))
 
     def test_base_obsoleta_rearma_con_ci_ilegible(self):
-        import shutil
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
         main = self.commit({"comun": "base\n", "ajeno": "cambio\n"}, (self.B,))
         self.push(main, "refs/heads/main")
         ci = self.contexto.observador.ci
+
         def consulta(repo, commit, ref=None):
             if commit == tren.fase.candidato.C:
                 raise subprocess.TimeoutExpired("gh", 1)
             return ci(repo, commit, ref)
+
         with patch.object(self.contexto.observador, "ci", side_effect=consulta):
             self.contexto.tick(1000)
         self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))

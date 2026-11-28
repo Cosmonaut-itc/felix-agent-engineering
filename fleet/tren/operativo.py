@@ -12,7 +12,7 @@ import subprocess
 import time
 
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     EsperaPrevia, Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, cambiar_reloj_ilegible, clave,
+                     EsperaPrevia, Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      efecto_promover, margen_lectura_agotado, recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
@@ -143,7 +143,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     previo.limpiar(estado)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     observacion = observador.observar(estado, ahora)
-    reintentar_previa = False
+    reintentar_previa = None
     if activo and isinstance(activo.fase, Promoviendo) and not estado.pausa:
         clave_push = efecto_promover(activo.id, activo.fase.intentos).clave
         for fila in ledger.outbox(repo):
@@ -151,15 +151,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 continue
             campos = json.loads(fila["resultado"]).get("observacion", {})
             espera = desde_datos(campos.get("main"))
-            if (isinstance(espera, EsperaPrevia) and espera.ci_ilegible_desde is not None
+            if (isinstance(espera, EsperaPrevia) and espera.ancla_margen_ci is not None
                     and lectura_ci(activo, observacion) in ("verde", "ilegible")):
                 # El verde externo permite repetir la última consulta. Sólo el
                 # verde de esa consulta puede autorizar el CAS y cerrar su reloj.
-                estado = cambiar_reloj_ilegible(estado, activo, espera.ci_ilegible_desde)
-                activo = next(t for t in estado.trenes if t.id == activo.id)
+                activo = replace(activo, ancla_margen_ci=espera.ancla_margen_ci)
+                estado = actualizar_tren(estado, activo)
                 verde = lectura_ci(activo, observacion) == "verde"
                 observacion = replace(observacion, ci_candidato="ilegible")
-                reintentar_previa = verde and not margen_lectura_agotado(estado, activo, observacion)
+                if verde and not margen_lectura_agotado(estado, activo, observacion):
+                    reintentar_previa = clave_push
             break
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
@@ -170,7 +171,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         if not plazo_progreso_vencido(estado, activo, observacion):
             raise
         suite_iniciada = False
-        observacion = replace(observacion, lectura_incierta=True)
+        # Con el coordinador ilegible tampoco se puede acreditar que la suite
+        # aún no empezó para rearmar sobre otra base.
+        observacion = replace(observacion, lectura_incierta=True, suite_iniciada=True)
     if suite_iniciada:
         observacion = replace(observacion, suite_iniciada=True,
                               suite_de_ci_vigente=suite_de_ci_vigente(activo))
@@ -270,7 +273,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     completo = True
                 else:
                     para_ejecutar = observacion
-                    if reintentar_previa and efecto.clave == clave_push:
+                    if efecto.clave == reintentar_previa:
                         para_ejecutar = replace(observacion, ci_candidato="verde")
                     ejecucion = ejecutar(efecto, estado, para_ejecutar, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
@@ -438,8 +441,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 llegada, fila = recoger_al_vencer(estado, tren, observacion)
             except (FalloGit, OSError, subprocess.SubprocessError):
                 llegada, fila = replace(observacion, lectura_incierta=True), None
-            if (llegada.lectura_incierta or (lectura_ci(tren, observacion) == "ilegible"
-                                            and not llegada.rama_ocupada)):
+            if (not llegada.rama_ocupada and not llegada.conflicto_cadena and
+                    (llegada.lectura_incierta or lectura_ci(tren, observacion) == "ilegible")):
                 # Un resultado del outbox puede ser la única copia. Releer la
                 # tanda entera antes de confirmar cualquier ACK del diagnóstico.
                 estado, consumido = antes_de_leer, None

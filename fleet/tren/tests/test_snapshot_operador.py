@@ -31,6 +31,7 @@ class SnapshotTests(unittest.TestCase):
         ci = self.contexto.observador.ci
         inicio = 10000
         ahora = inicio + PLAZO_CI + 1
+
         def consulta(repo, commit, ref=None):
             if commit != tren.fase.C:
                 return ci(repo, commit, ref)
@@ -490,7 +491,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
         with patch.object(self.contexto.observador, 'ci', side_effect=timeout):
             self.contexto.tick(inicio + PLAZO_CI)
-            self.assertEqual(self.estado().trenes[-1].fase, cert)
+            self.assertEqual(self.estado().trenes[-1].fase, replace(cert, ci_pendiente_desde=None))
             if not recupera:
                 self.contexto.tick(inicio + 2 * PLAZO_CI + 1)
                 self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
@@ -686,7 +687,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             invocaciones = self.lineas('invocaciones.jsonl')
             with patch.object(self.contexto.observador, 'ci', side_effect=leer):
                 self.contexto.tick(vence + 1)
-                self.assertEqual(self.estado().trenes[-1], replace(tren, ci_ilegible_desde=vence + 1))
+                self.assertEqual(self.estado().trenes[-1], replace(tren,
+                    fase=replace(tren.fase, desde=None), ancla_margen_ci=tren.fase.desde))
                 ahora = vence + PLAZO_CI + 1
                 self.contexto.tick(ahora)
             self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))

@@ -12,7 +12,7 @@ from unittest.mock import patch
 import test_activo as activo
 from dominio import (Armado, Certificado, ConflictoCadena, Congelado, Corriendo,
                      Diagnosticando, EsperandoCI, Motivo, Pausa, Reproduccion,
-                     Retenido, Terminal, clave, datos)
+                     Retenido, Terminal, clave, datos, rama_ci)
 from juicios import politica, tren_pausado
 
 REPO = activo.REPO
@@ -20,7 +20,6 @@ REPO = activo.REPO
 
 class JuicioTests(unittest.TestCase):
     def test_conflicto_con_ci_ilegible_y_reanudacion_del_mismo_c(self):
-        from dominio import rama_ci
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(Armado).trenes[0]
         C = tren.fase.candidato.C
@@ -28,6 +27,7 @@ class JuicioTests(unittest.TestCase):
         self.comando(self.origen, "update-ref", ref, self.B)
         self.contexto.tick(410)
         ci = self.contexto.observador.ci
+
         def consulta(repo, commit, ref_ci=None):
             if commit == C and self.contexto.git.leer_ref(ref) != C:
                 raise subprocess.TimeoutExpired("gh", 1)
