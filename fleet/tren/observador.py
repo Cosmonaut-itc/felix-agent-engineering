@@ -281,18 +281,18 @@ class GitHubGit:
             job = re.fullmatch(r"/" + re.escape(repo) +
                                r"/actions/runs/\d+/job/(\d+)", url.path)
             if url.scheme != "https" or url.netloc != "github.com" or not job:
-                return "pendiente"
+                return None
             datos = self.api("repos/{}/actions/jobs/{}".format(repo, job[1]))
             if (datos["head_sha"] != head or datos["check_run_url"] !=
                     "https://api.github.com/repos/{}/check-runs/{}".format(repo, check["id"])):
-                return "pendiente"
+                return None
             pasos = sorted(datos["steps"], key=lambda p: p["number"])
             if not pasos:
-                return "pendiente"
+                return None
             workflow_iniciado = False
             for p in pasos:
                 if p["status"] != "completed" or p["conclusion"] is None:
-                    return "pendiente"
+                    return None
                 if p["name"] in ("Set up job", "Set up runner"):
                     if p["conclusion"] == "failure" and not workflow_iniciado:
                         # Los fallos sintéticos posteriores no prueban ejecución.

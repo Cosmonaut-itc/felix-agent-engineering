@@ -51,6 +51,7 @@ class SnapshotTests(unittest.TestCase):
             self.fail("no converge: " + repr(estado.trenes[-1].fase))
 
         hora = 100
+        previos = set()
         for numero in (1, 2):
             hora, estado = hasta(hora, lambda fase: isinstance(fase, EsperandoCI))
             tren = estado.trenes[-1]
@@ -60,7 +61,7 @@ class SnapshotTests(unittest.TestCase):
             tick(hora + 60)
             registros = set(self.solicitudes())
             self.assertEqual(len(registros), 2 * numero - 1)
-            nuevos = registros - (previos if numero == 2 else set())
+            nuevos = registros - previos
             solicitud, = nuevos
             registro = solicitud.parent
             self.esperar(registro / "codigo.json")
@@ -71,16 +72,14 @@ class SnapshotTests(unittest.TestCase):
             if not isinstance(estado.trenes[-1].fase, Terminal):
                 estado = tick(hora + 120)
             entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
-            fallos = [json.loads(linea) for linea in self.lineas("posts.log")
-                      if '"state": "failure"' in linea]
+            posts = [json.loads(linea)["payload"] for linea in self.lineas("posts.log")]
+            fallos = [p for p in posts if p.get("state") == "failure"]
 
             self.assertEqual(estado.trenes[-1].id, lote)
             self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
             self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco, fallos), (0, None, []))
-            self.assertEqual(sum("El tren relegó" in json.loads(linea)["payload"].get("body", "")
-                                 for linea in self.lineas("posts.log")), numero)
+            self.assertEqual(sum("El tren relegó" in p.get("body", "") for p in posts), numero)
             if numero == 1:
-                self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
                 aptos[2].write_text(originales[2])
                 hora, otro = hasta(hora + 240, lambda fase: fase == Terminal("ATERRIZADO"))
                 self.assertEqual(tuple(e.entrega.pr for e in otro.entradas
@@ -88,8 +87,6 @@ class SnapshotTests(unittest.TestCase):
 
                 previos = set(self.solicitudes())
                 hora += 120
-        self.assertEqual((estado.trenes[-1].fase, entrada.ultimo_atasco, len(fallos)),
-                         (Terminal("RELEGADO"), None, 0))
 
     def test_75_canonico(self):
         self.dos_salidas_sobre_un_pr({"codigo": 75, "estados": ["no-corrida"]}, 75)
