@@ -1369,6 +1369,14 @@ def reducir(estado, observacion):
         # Un merge por fuera deja a C sin poder aterrizar: no gastar CI ni suite.
         if tren.id == cert_vencido or base_vieja(fase, observacion):
             return rearmar(estado, tren, temprano=True), tuple(efectos)
+        ocupada = observacion.rama_ocupada
+        if (isinstance(fase, (Armado, EsperandoCI)) and ocupada and
+                observacion.tren_id == tren.id and
+                ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
+                ocupada.esperado == fase.candidato.C):
+            return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
+        if isinstance(fase, Congelado) and observacion.conflicto_cadena:
+            return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         if plazo_progreso_vencido(estado, tren, observacion):
             if any(isinstance(e.admision, Rechazado) for e in miembros):
                 return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
@@ -1385,14 +1393,6 @@ def reducir(estado, observacion):
                     return probado, tuple(efectos) + avisos
             resuelto, avisos = relegar(estado, tren, "plazo-progreso:" + type(fase).__name__)
             return conservar_fifo_relegado(anterior, resuelto), tuple(efectos) + avisos
-        ocupada = observacion.rama_ocupada
-        if (isinstance(fase, (Armado, EsperandoCI)) and ocupada and
-                observacion.tren_id == tren.id and
-                ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
-                ocupada.esperado == fase.candidato.C):
-            return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
-        if isinstance(fase, Congelado) and observacion.conflicto_cadena:
-            return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         if isinstance(fase, Congelado) and observacion.candidato:
             candidato = observacion.candidato
             por_recibo = {e.entrega.recibo: e for e in miembros}

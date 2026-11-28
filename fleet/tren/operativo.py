@@ -11,7 +11,7 @@ import os
 import subprocess
 import time
 
-from dominio import (Admitido, Aterrizado, BloqueoPrevia, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
+from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      recibo_ci)
@@ -278,6 +278,18 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         # La identidad del trabajo vigente sale del snapshot. La fila puede
         # faltar si se prelanzó al publicar CI, o seguir pendiente tras una caída.
         fase = tren.fase
+        filas = ledger.outbox(repo)
+        # Un conflicto ya observado tiene su salida propia aunque el ACK
+        # se consuma tarde. Recuperar el resultado nunca repite el armado o push.
+        for guardada in filas:
+            if guardada["estado"] != "resultado":
+                continue
+            recibida = json.loads(guardada["resultado"])["observacion"]
+            conflicto = isinstance(fase, Congelado) and recibida.get("conflicto_cadena")
+            ocupada = isinstance(fase, (Armado, EsperandoCI)) and recibida.get("rama_ocupada")
+            if recibida.get("tren_id") == tren.id and (conflicto or ocupada):
+                observada = replace(obs, **{k: desde_datos(v) for k, v in recibida.items()})
+                return observada, guardada["clave"]
         if isinstance(fase, EsperandoCI):
             efecto = Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,))
         elif isinstance(fase, Corriendo) and fase.esperar_hasta is None:
@@ -287,7 +299,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         else:
             return obs, None
 
-        fila = next((f for f in ledger.outbox(repo) if f["clave"] == efecto.clave), None)
+        fila = next((f for f in filas if f["clave"] == efecto.clave), None)
         if (isinstance(fase, EsperandoCI) and (fila is None or fila["estado"] == "pendiente")
                 and consulta is not None and not consulta(tren.id)):
             # Sin un coordinador previo tampoco hay salida especulativa en disco.

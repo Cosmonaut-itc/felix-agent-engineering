@@ -46,9 +46,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(codigo, 0, resultado)
         return resultado["decision"]
 
-    def hasta_pausa(self):
+    def hasta_pausa(self, inicio=5000):
         for n in range(30):
-            self.contexto.tick(5000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             if self.estado().pausa:
                 return self.estado()
         self.fail("no se pausó: " + str(datos(self.estado())))
@@ -431,12 +431,14 @@ class JuicioTests(unittest.TestCase):
         tren = self.estado().trenes[0]
         ref = "refs/heads/tren/" + tren.id
         self.comando(self.origen, "update-ref", ref, self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        # El primer intento de publicación debe ocurrir mientras vive el lote.
+        self.assertEqual(self.hasta_pausa(inicio=tren.fase_desde + 300).pausa.motivo,
+                         "rama-tren-ocupada")
         self.juicio("reanudar")
         self.contexto.tick(8000)
         self.assertEqual(self.remoto(ref), self.B)
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        self.assertEqual(self.hasta_pausa(inicio=8001).pausa.motivo, "rama-tren-ocupada")
         # Intervención explícita que arregla la rama; el tren jamás la fuerza.
         intervencion = self.contexto.git.git("push", str(self.origen), tren.fase.candidato.C + ":" + ref)
         self.assertEqual(intervencion.returncode, 0, intervencion.stderr)
