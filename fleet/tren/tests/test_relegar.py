@@ -236,7 +236,7 @@ class RelegarTests(Aislado):
                     tren = self.lote()
                     ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="ilegible")
                     self.assertEqual(self.tick(**ci), ())
-                    inicio = (self.lote().fase.ci_pendiente_desde if certificado else tren.fase.desde)
+                    inicio = (self.lote().ci_ilegible_desde if certificado else tren.fase.desde)
                     self.ahora = inicio + 2 * PLAZO_CI
                     efectos = self.tick(**ci)
                     self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
@@ -259,7 +259,7 @@ class RelegarTests(Aislado):
         ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren))
         self.tick(ci_candidato="verde", **ci)
         self.tick(ci_candidato="ilegible", **ci)
-        inicio = self.lote().fase.certificado.ci_pendiente_desde
+        inicio = self.lote().ci_ilegible_desde
         self.ahora = inicio + 2 * PLAZO_CI
         self.assertEqual(self.tick(ci_candidato="ilegible", **ci), ())
         self.assertIsInstance(self.lote().fase, Promoviendo)
@@ -283,7 +283,7 @@ class RelegarTests(Aislado):
         corriendo = self.lote()
         self.ahora = tren.fase.desde + 2 * PLAZO_CI
         self.assertEqual(self.tick(ci_candidato="ilegible", suite_de_ci_vigente=True, **ci), ())
-        self.assertEqual(self.lote(), corriendo)
+        self.assertEqual(self.lote(), replace(corriendo, ci_ilegible_desde=self.ahora))
         self.ahora = corriendo.fase_desde + 8000 + 2 * PLAZO_CI
         self.tick(ci_candidato="ilegible", suite_de_ci_vigente=True, **ci)
         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))

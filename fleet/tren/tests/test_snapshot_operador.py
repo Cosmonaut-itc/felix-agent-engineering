@@ -686,7 +686,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             invocaciones = self.lineas('invocaciones.jsonl')
             with patch.object(self.contexto.observador, 'ci', side_effect=leer):
                 self.contexto.tick(vence + 1)
-                self.assertEqual(self.estado().trenes[-1], tren)
+                self.assertEqual(self.estado().trenes[-1], replace(tren, ci_ilegible_desde=vence + 1))
                 ahora = vence + PLAZO_CI + 1
                 self.contexto.tick(ahora)
             self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))

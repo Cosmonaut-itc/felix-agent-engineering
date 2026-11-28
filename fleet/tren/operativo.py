@@ -12,9 +12,9 @@ import subprocess
 import time
 
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, cambiar_fase, clave,
+                     EsperaPrevia, Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, cambiar_reloj_ilegible, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     margen_lectura_agotado, plazo_ci_vencido, rama_ci, recibo_ci)
+                     efecto_promover, margen_lectura_agotado, recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -142,22 +142,25 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     previo.limpiar(estado)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
-    para_observar = estado
-    if (activo and isinstance(activo.fase, EsperandoCI) and not estado.pausa and
-            not plazo_ci_vencido(activo.fase.desde, ahora)):
-        solicitud = activo.fase.solicitud
-        publicacion = clave("ci", activo.id, solicitud) if solicitud else clave("ci", activo.id)
-        if any(f["clave"] == publicacion and f["estado"] != "resultado" for f in ledger.outbox(repo)):
-            # Una caída puede perder el ACK de un push exitoso. Si la ref ya
-            # existe, observar su CI antes de cualquier prelanzamiento.
-            try:
-                publicada = git.leer_ref("refs/heads/tren/" + rama_ci(activo))
-            except FalloGit:
-                publicada = None
-            if publicada == "":
-                # Sin ref todavía, observar las admisiones del candidato armado.
-                para_observar = cambiar_fase(estado, activo, Armado(activo.fase.candidato))
-    observacion = observador.observar(para_observar, ahora)
+    observacion = observador.observar(estado, ahora)
+    reintentar_previa = False
+    if activo and isinstance(activo.fase, Promoviendo) and not estado.pausa:
+        clave_push = efecto_promover(activo.id, activo.fase.intentos).clave
+        for fila in ledger.outbox(repo):
+            if fila["clave"] != clave_push or not fila["resultado"]:
+                continue
+            campos = json.loads(fila["resultado"]).get("observacion", {})
+            espera = desde_datos(campos.get("main"))
+            if (isinstance(espera, EsperaPrevia) and espera.ci_ilegible_desde is not None
+                    and lectura_ci(activo, observacion) in ("verde", "ilegible")):
+                # El verde externo permite repetir la última consulta. Sólo el
+                # verde de esa consulta puede autorizar el CAS y cerrar su reloj.
+                estado = cambiar_reloj_ilegible(estado, activo, espera.ci_ilegible_desde)
+                activo = next(t for t in estado.trenes if t.id == activo.id)
+                verde = lectura_ci(activo, observacion) == "verde"
+                observacion = replace(observacion, ci_candidato="ilegible")
+                reintentar_previa = verde and not margen_lectura_agotado(estado, activo, observacion)
+            break
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(
@@ -232,7 +235,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             ci_ilegible = not feedback and lectura_ci(tren, observacion) == "ilegible"
             solo_recibos = ci_ilegible and efecto.tipo == "iniciar-suite" and fila["estado"] == "ejecutando"
             # promover reconcilia y cancela su preparación sin empujar con CI ilegible.
-            if ci_ilegible and not solo_recibos and efecto.tipo != "promover":
+            if ci_ilegible and efecto.tipo == "iniciar-suite" and not solo_recibos:
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
@@ -266,7 +269,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     resultado = escritor.ejecutar_feedback(efecto, estado, frontera)
                     completo = True
                 else:
-                    ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
+                    para_ejecutar = observacion
+                    if reintentar_previa and efecto.clave == clave_push:
+                        para_ejecutar = replace(observacion, ci_candidato="verde")
+                    ejecucion = ejecutar(efecto, estado, para_ejecutar, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
                                          solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
@@ -432,7 +438,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 llegada, fila = recoger_al_vencer(estado, tren, observacion)
             except (FalloGit, OSError, subprocess.SubprocessError):
                 llegada, fila = replace(observacion, lectura_incierta=True), None
-            if llegada.lectura_incierta or lectura_ci(tren, observacion) == "ilegible":
+            if (llegada.lectura_incierta or (lectura_ci(tren, observacion) == "ilegible"
+                                            and not llegada.rama_ocupada)):
                 # Un resultado del outbox puede ser la única copia. Releer la
                 # tanda entera antes de confirmar cualquier ACK del diagnóstico.
                 estado, consumido = antes_de_leer, None
@@ -471,14 +478,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if fila["estado"] == "resultado":
                 recibida = json.loads(fila["resultado"])["observacion"]
                 efecto = desde_datos(json.loads(fila["payload"]))
-                if (activo and efecto.tipo != "promover" and
-                        lectura_ci(activo, observacion) == "ilegible"):
-                    if efecto.tipo == "iniciar-suite" and efecto.datos == (activo.id,):
-                        observacion = replace(observacion, suite_de_ci_vigente=False)
-                    continue
                 if efecto.tipo == "iniciar-suite":
                     tren = next((t for t in estado.trenes if t.id == efecto.datos[0]), None)
                     if tren is None:
+                        continue
+                    if lectura_ci(tren, observacion) == "ilegible":
+                        observacion = replace(observacion, suite_de_ci_vigente=False)
                         continue
                     if isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud:
                         # La suite terminó. Si falta verde, corre el plazo de CI.

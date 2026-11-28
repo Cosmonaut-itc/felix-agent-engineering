@@ -248,7 +248,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     if requiere_previa:
                         # El próximo verde abre otro plazo para el gancho.
                         previo.resolver(estado, tren, None)
-                    return EsperaPrevia(cert.B, cert.C)
+                    desde = None
+                    if candidato_ci and candidato_ci[0] == tren and candidato_ci[1].estado == "ilegible":
+                        desde = tren.ci_ilegible_desde
+                        if desde is None:
+                            desde = observacion.ahora
+                    return EsperaPrevia(cert.B, cert.C, desde)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)
