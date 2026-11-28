@@ -141,14 +141,16 @@ sys.exit(9)
                         self.assertEqual(fila[0], "completo", "el tick debe consumir el recibo")
                         self.assertIsNotNone(ledger.db.execute("SELECT payload FROM effect_results WHERE clave=?", (clave,)).fetchone())
                     final = c.estado()
-                    if tipo == "repetir":
+                    if cambio == "head":
+                        # U9: tras consumir el recibo, el eslabón viejo sale sin pausa.
+                        self.assertIsNone(final.pausa)
+                        self.assertEqual(final.trenes[0].fase, Terminal("DEVUELTO"))
+                    elif tipo == "repetir":
                         self.assertIsInstance(final.trenes[0].fase, Diagnosticando)
                         self.assertEqual(len(final.trenes[0].fase.evidencias), 1)
                     else:
                         self.assertIsInstance(final.trenes[0].fase, Certificado)
                         self.assertTrue(final.trenes[0].fase.ci)
-                    if cambio == "head":
-                        self.assertEqual(final.pausa.motivo, "head-cambiado-en-tren")
                     self.assertEqual(c.lineas("trabajos.log"), trabajos)
                     self.assertEqual(c.lineas("pushes.log"), pushes)
                     self.assertEqual(c.remoto(), c.B)
