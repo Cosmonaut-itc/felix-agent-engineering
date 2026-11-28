@@ -430,9 +430,8 @@ copia con 75 sin mutar nada. La historia `stop-busy` de CC3-X lo prueba con el
 plazo real de 5 s: el stop de una corrida que ya negoció completa su lectura
 `rack`, y sólo su capabilities con `ref` encuentra el candado ocupado. Con el
 candado libre, un segundo stop de esa corrida termina la cancelación por CC1.
-En el diagnóstico de CC3-X, una corrida que nunca había negociado terminó por
-el camino anterior a CC3: el segundo stop reanudó la intención en cola del
-primero. Esa observación no se generaliza a otros estados.
+La corrida que nunca negoció queda fuera de esa historia y pendiente para
+Hasito (ver «Entrega CC3-X»).
 
 Antes de crear el hijo se confirma intención `unknown` y reserva. El hijo
 espera en stdin hasta confirmar también su PID y nacimiento; no hereda el
@@ -1209,29 +1208,48 @@ de `control.py` que instala la batería; los instaladores conservan
   `coordinated`, capabilities y las cinco fases mutadoras de `remote-run`
   responden `unsupported`, sin reserva ni plan.
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
-  recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
-  primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
-  excepciones. También vale un 75: el worker sin carga puede terminar dentro de
-  la RPC del start, y entonces el mismo `cancel()` lee la prueba antes del
-  `Done` de Pueue. En una corrida coordinada, sólo un observador con un `Done`
-  fresco publica el terminal (`confirm_cancel`). Por eso el stop conserva la
-  copia con `unknown` y el observador publica el 130. La batería acepta ese 75
-  sólo si la traza es exacta: dos start `started`, el `unknown` final sin
-  error y ninguna excepción. Además, el cierre con `finish` tiene que hacerlo
-  quien nombra la historia: el observador o, si no hay, CC2. Los 130 se exigen
-  igual. Esto vale también sin observador y para el segundo stop de
-  `stop-retained` y de `stop-busy`.
+  recorre hold, aceptación, start, worker sin carga, 130 y `finish`. Cada
+  historia del stop exige lo que acredita la composición: la primera respuesta
+  del hold es `held`, el start de la misma acción es `started`, el `finish`
+  cierra la reserva, el worker y H1 dan 130 y no corre carga. Son dos actos
+  distintos:
+  - **Publicar el 130.** Lo hace H1 (`pueue.result.json`): el propio stop si
+    su verificación ve un `Done` fresco, también sin runner, o si no el
+    observador.
+  - **Cerrar la reserva.** Lo hace el `finish`: el observador de H1 o, sin
+    observador, CC2.
+
+  La salida del stop se clasifica, se registra (`exit_class`) y sólo puede
+  ser una de estas:
+  - **0**, sin excepciones.
+  - **75 por la carrera prueba/`Done`.** El worker sin carga termina dentro
+    de la RPC del start, así que el mismo `cancel()` lee la prueba y verifica
+    en `client_recover_cancel`. En una corrida coordinada sólo publica el
+    terminal quien ve un `Done` fresco (`confirm_cancel`). Si Pueue todavía no
+    lo muestra, el stop conserva la copia con `unknown`. La batería acepta ese
+    75 sólo si observa el punto de decisión de H1. La copia privada del
+    adaptador registra, para la capabilities con `ref` de esa verificación, el
+    estado que Pueue mostraba y el que PAO proyectó. La batería exige que sean
+    de esa tarea y de ese intento, que no fuera `Done` y que la proyección
+    coincida con Pueue. Exige además la traza exacta: dos start `started`, la
+    verificación en falso, el `unknown` final sin error y ninguna excepción. El
+    cierre lo tiene que hacer quien nombra la historia: el observador o, si no
+    hay, CC2.
+  - **75 por la retención del start**, sólo sin observador (ver abajo).
+
+  Cualquier otra salida es una aserción. La clasificación vale para `happy`,
+  `no-observer` y el segundo stop de `stop-retained` y de `stop-busy`.
 
   Sin observador, el envoltorio retiene la trama 3 del start
   tras el saludo, con el claim de su emisor ya publicado. La batería mata y
   recoge al runner, comprueba que la tarea sigue `Stashed` y sin carga, y sólo
   entonces libera el envío: el worker no puede empezar con el observador vivo.
   Después CC2 cierra la reserva. Antes del claim, CC1 todavía verifica el
-  start, y la muerte del runner lo rechaza sin RPC. El stop sale con 0 o, si
-  todavía era dueño de ese start, con 75 sólo por esa causa: el start queda
-  `unknown` con
-  `rpc_unresolved` y la reserva `held`, y H1 lanza `ControlUnconfirmed` con
-  «una RPC del cliente puede seguir en curso». El 130 del worker se acredita con el resultado `Failed:
+  start, y la muerte del runner lo rechaza sin RPC. El stop sale con 0, con el
+  75 de la carrera o, si todavía era dueño de ese start, con el 75 de su
+  retención: el start queda `unknown` con `rpc_unresolved` y la reserva
+  `held`, y H1 lanza `ControlUnconfirmed` con «una RPC del cliente puede
+  seguir en curso». El 130 del worker se acredita con el resultado `Failed:
   130` de Pueue o, si el `finish` ya retiró la tarea, con su registro de
   finalización sin carga; el 130 de H1 se exige aparte. Mientras el stop tiene
   su turno, la batería no lee el diario ni la fila. La batería registra cada
@@ -1243,6 +1261,15 @@ de `control.py` que instala la batería; los instaladores conservan
   respondía `unsupported` sin esperar; H1 la toma como una corrida no
   acreditada y conserva la copia. Desde CC3-X la capabilities con `ref` espera
   el candado hasta 3 s, más que el segundo que espera el panel.
+- **Camino síncrono (`stop-sync`).** Es el stop de `happy` con un orden fijo:
+  la copia privada de CC1 responde al start `started` del stop, y a su
+  capabilities con `ref`, sólo cuando Pueue ya no muestra la tarea `Running`.
+  Espera fuera de `control.lock` y como mucho 4 s. Así el mismo `cancel()` lee
+  la prueba del worker y la verifica contra el `Done` de Pueue. La historia
+  exige la salida 0, la verificación en verdadero y que, en ese punto, Pueue
+  mostrara `Done` y PAO proyectara lo mismo. No cambia nada de H1. `m8f`
+  proyecta como `Running` una tarea `Done` ante una capabilities y muere en
+  esta historia.
 - **Candado ocupado.** La corrida negocia con el candado libre, así que queda
   coordinada. Su stop completa la lectura `rack`. Justo después, un gancho de
   la copia privada de `control.py`, que sólo actúa en el proceso del stop, toma
@@ -1250,7 +1277,13 @@ de `control.py` que instala la batería; los instaladores conservan
   `ref` del stop, con el plazo real de 5 s del cliente de H1, espera al menos
   esos 3 s desde que se tomó el candado y no acredita la corrida. La batería
   coteja el mensaje: «no acredita esta corrida: unsupported» o «Respuesta no
-  confirmada» con `TimeoutExpired`. El stop sale con 75 sólo por esa respuesta
+  confirmada» con `TimeoutExpired`. La copia privada de CC1 marca cada
+  capabilities que recibe y cada una que responde. Tras tomarse el candado,
+  la batería exige que llegue la global, que CC1 la responda antes de que
+  llegue la de `ref`, y que la de `ref` sea la causa. Con `unsupported`, CC1
+  la respondió así antes de la excepción y al menos 3 s después de tomarse el
+  candado. Con el plazo vencido, seguía sin respuesta cuando H1 lanzó la
+  excepción. El stop sale con 75 sólo por esa respuesta
   y no cambian ni el diario, ni la reserva, ni la tarea. Sólo queda la intención
   en cola con la acción que acuñó. Con el candado libre, el segundo stop la
   reanuda y termina por CC1, como el camino feliz. La batería coteja que su
@@ -1305,3 +1338,11 @@ responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
 `m8e` vuelve a la respuesta anterior a CC3-X: con el candado ocupado, la
 capabilities con `ref` responde `unsupported` sin esperar. Muere dentro de
 `stop-busy`, porque el 75 llega antes de los 3 s.
+
+Quedan para Hasito, porque la batería las registra pero no las decide:
+
+- Que el stop de H1 salga con 75 cuando lee la prueba antes del `Done`, en vez
+  de seguir sondeando. La batería clasifica esa salida y acredita el 0 sólo en
+  el camino síncrono.
+- El camino de una corrida que nunca negoció cuando su stop recibe
+  `unsupported`. `stop-busy` sólo acredita la corrida ya negociada.
