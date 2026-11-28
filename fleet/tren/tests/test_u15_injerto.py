@@ -51,7 +51,9 @@ class RegresionesTests(ContextoInjerto):
         self.assertTrue(all(isinstance(e.admision, Rechazado) for e in despues.entradas[:2]))
         self.assertEqual(despues.trenes[-1].recibos, (antes.entradas[2].entrega.recibo,))
         self.assertEqual(despues.trenes[0].fase, Terminal("DEVUELTO"))
-        self.aterrizar_ultimo()
+        # El lote rearmado nace en 5000: aterrizar antes de su plazo de progreso.
+        self.aterrizar_ultimo(5120)
+        self.assertEqual(len(self.estado().trenes), 2)
         self.assertEqual(self.decisiones(), [])
         # Las salidas avisan sin failure: sólo el pending y el success del sobreviviente.
         self.assertEqual([p["payload"]["state"] for p in self.posts("/statuses/")],
