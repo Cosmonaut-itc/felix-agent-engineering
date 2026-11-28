@@ -1310,6 +1310,16 @@ class JaleTests(Aislado):
         self.assertEqual(len({(i['log'], i['clave']) for i in invocaciones}), 1)
         self.assertEqual(len(self.lanzamientos()), 1)
 
+    def test_suite_con_dos_64_relega_sin_relanzar(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.plan({modo: [{'codigo': 64, 'sin_linea': True}] for modo in ('contract', 'e2e')})
+        inicial, obs, efecto = self.preparar_suite_de_prueba()
+        llegada = esperar_resultado(ejecutar, efecto, inicial, obs, object(), self.adaptador)
+        relegado, efectos = paso(inicial, llegada.observacion)
+        self.comprobar_relegacion(relegado, efectos, 'lanzador-rechazo')
+        self.assertEqual(relegado.trenes[0].relanzamientos_automaticos, 0)
+        self.assertCountEqual([fila[2] for fila in self.lanzamientos()], ['contract', 'e2e'])
+
     def test_suite_sin_recibo_y_64_pausa_sin_relanzar(self):
         self.adaptador = self.Jale(self.lanzador, host='desktop')
         self.plan({'contract': [{'transportes': 3, 'codigo_transporte': 127}],

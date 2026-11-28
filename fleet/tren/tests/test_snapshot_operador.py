@@ -380,10 +380,67 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             self.assertEqual(fila['estado'], 'resultado')
             self.contexto.tick(fase.desde + PLAZO_CI)
         estado = self.estado()
-        self.assertEqual(estado.pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(estado.trenes[0].fase, fase)
-        self.assertEqual(self.filas_suite()[0][0], fila)
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'], 'ci-sin-resultado')
+        self.assertFalse(self.filas_suite())
         self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
+
+    def test_ci_nuevo_vencido_relega_y_cancela_el_coordinador_anterior(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.suite_lenta()
+        self.contexto.tick(2000)
+        registro = self.coordinador_vivo()
+        estado = self.estado()
+        tren = estado.trenes[0]
+        self.lector_ci_vigente(tren)
+        with self.ledger() as ledger:
+            # La pausa histórica permite publicar otra solicitud con la suite vieja viva.
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), 2001)
+        self.juicio('reanudar')
+        self.contexto.tick(2002)
+        fase = self.estado().trenes[0].fase
+        self.assertEqual((fase.solicitud, fase.desde), (1, 2002))
+        self.coordinador_vivo(registro=registro)
+
+        self.contexto.tick(fase.desde + PLAZO_CI)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'], 'ci-sin-resultado')
+        self.assertTrue((registro / 'cancelar.json').exists())
+        self.assertFalse(lanzamiento_activo(registro / 'candado'))
+        aviso, = self.eventos_suite('suite-sin-leer')
+        self.assertTrue(aviso['cancelacion_confirmada'])
+        self.assertFalse(self.filas_suite())
+        self.assertEqual(self.pushes_a_main(), 0)
+
+    def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+
+        class Muerte(Exception):
+            pass
+
+        def morir(punto, efecto):
+            if punto == 'antes-ejecutar' and efecto.tipo == 'iniciar-suite':
+                raise Muerte()
+
+        with self.assertRaises(Muerte):
+            self.contexto.tick(tren.fase.desde + 1, morir)
+        (fila, _), = self.filas_suite()
+        self.assertEqual(fila['estado'], 'ejecutando')
+        self.assertFalse(self.solicitudes())
+
+        with patch.object(type(self.contexto.hasito), 'suite', return_value=None) as suite:
+            self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+        suite.assert_not_called()
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'],
+                         'plazo-progreso:EsperandoCI')
+        self.assertFalse(self.filas_suite())
+        self.assertFalse(self.solicitudes())
 
     def lector_ci_vigente(self, tren):
         rama = 'tren/' + tren.id + '-ci-1'
@@ -422,8 +479,9 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         tren = self.estado().trenes[0]
         rama, lectura = self.lector_ci_vigente(tren)
         ahora = tren.fase.desde + PLAZO_CI
-        self.contexto.tick(ahora)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(self.estado(), pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), ahora)
         self.juicio('reanudar')
         self.contexto.tick(ahora + 1)
         fase = self.estado().trenes[0].fase
@@ -791,11 +849,16 @@ c.tick(2000, morir)
         self.assertFalse(self.lineas('gancho.log'))
 
     def test_objeto_inexistente_pausa_y_reanuda(self):
-        self.hasta_fase(EsperandoCI)
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        ahora = tren.fase.desde + 120
         lectura = self.contexto.git.leer_ref
         with patch.object(self.contexto.git, 'leer_ref',
                           side_effect=lambda ref: 'f' * 40 if ref == 'refs/heads/main' else lectura(ref)):
-            pausa = self.hasta_pausa().pausa
+            self.contexto.tick(ahora)
+        pausado = self.estado()
+        pausa = pausado.pausa
+        self.assertEqual(pausado.trenes, (tren,))
         self.assertEqual(pausa.detalle, 'checkout-operador:sha-no-disponible')
         self.assertFalse(self.solicitudes())
         with self.ledger() as ledger:
@@ -806,7 +869,19 @@ c.tick(2000, morir)
             self.assertEqual(json.loads(eventos[1][1])['resultado']['error']['codigo'],
                              'checkout-operador')
         self.juicio('reanudar')
-        self.hasta_fase(Certificado)
+        reanudado = ahora + 12 * 3600
+        self.contexto.tick(reanudado)
+        retomado = self.estado().trenes[0]
+        self.assertEqual(retomado.id, tren.id)
+        self.assertEqual((retomado.fase_desde, retomado.fase.desde), (reanudado, reanudado))
+        for n in range(1, 15):
+            self.contexto.tick(reanudado + n * 120)
+            estado = self.estado()
+            self.assertEqual([lote.id for lote in estado.trenes], [tren.id])
+            self.assertIsNone(estado.pausa)
+            if isinstance(estado.trenes[0].fase, Certificado):
+                break
+        self.assertIsInstance(estado.trenes[0].fase, Certificado)
         self.comprobar_snapshot(self.argv(), self.nuevo)
 
     def test_pausa_manual_persiste(self):
@@ -998,12 +1073,13 @@ for n in range(15):
 
     def test_main_avanza_en_pausa_y_reanudar_no_pide_ci_ni_lanza(self):
         self.prelanzar()
-        self.hasta_fase(EsperandoCI)
-        pendiente = self.raiz / 'ci-pendiente'
-        pendiente.touch()
-        self.assertEqual(self.hasta_pausa().pausa.detalle, 'ci-sin-resultado')
+        estado = self.hasta_fase(EsperandoCI)
+        self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (),
+                estado.trenes[0].fase.desde + PLAZO_CI)
         # Con el CI verde, sólo la B vieja impide publicar y prelanzar.
-        pendiente.unlink()
         ramas, lanzamientos = self.ramas_ci(), self.lineas('lanzamientos.jsonl')
         tercero = self.version('tercero', self.nuevo)
         self.push(tercero, 'refs/heads/main')

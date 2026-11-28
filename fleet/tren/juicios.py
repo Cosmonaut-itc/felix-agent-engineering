@@ -35,7 +35,7 @@ POLITICA = {
     ("infraestructura", "checkout-operador:"):
         {"reanudar": "continuar", "abortar": "abortar"},
     ("infraestructura", "ci-sin-resultado"):
-        {"reanudar": "ci-nuevo", "abortar": "abortar"},
+        {"reanudar": "ci-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "pre-aterrizaje:ci-sin-resultado"):
         {"reanudar": "reiniciar-ci-promocion", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "pre-aterrizaje:"):

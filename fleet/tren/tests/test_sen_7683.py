@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 import os
 import shlex
+import shutil
 import sys
 from unittest.mock import Mock, patch
 
@@ -176,23 +177,34 @@ with open({str(self.log)!r}, 'a') as log:
         self.assert_llamadas(self.reserva(lote, 100), self.liberacion(lote, 220),
                              self.liberacion(lote, 340), self.reserva(lote, 460))
 
-    def test_reanudar_reserva_antes_de_lanzar_la_suite(self):
+    def test_cobertura_parcial_libera_y_el_reingreso_reserva_antes_de_lanzar(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         lote = self.guardar(Corriendo(CANDIDATO, 'suite.json'),
                             Pausa('infraestructura', detalle='cobertura-parcial-boat')).id
         self.tick()
-        self.cli('juicio', '--tren', lote, '--decision', 'reanudar', '--motivo', 'prueba')
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertIsNone(self.estado().pausa)
+        self.assert_llamadas(self.liberacion(lote, 100))
+        self.tick(220)
+        self.tick(340)
+        self.tick(460)
+        nuevo = self.estado().trenes[-1]
+        self.assertNotEqual(nuevo.id, lote)
+        self.assertIsInstance(nuevo.fase, EsperandoCI)
+        self.ver_ci(nuevo, 'verde')
         llamadas_al_lanzar = []
 
         def al_lanzar(*args, **kwargs):
             llamadas_al_lanzar.extend(self.llamadas())
 
         with patch.object(Jale, 'suite', side_effect=al_lanzar) as suite:
-            self.tick(220)
+            self.tick(580)
         suite.assert_called_once()
-        self.assertEqual(suite.call_args.args[1], lote)
+        self.assertEqual(suite.call_args.args[1], nuevo.id)
         self.assertTrue(suite.call_args.kwargs['permitir_lanzar'])
         self.assertIsNone(self.estado().pausa)
-        self.assert_llamadas(self.liberacion(lote, 100), self.reserva(lote, 220))
+        self.assert_llamadas(self.liberacion(lote, 100),
+                             *(self.reserva(nuevo.id, hora) for hora in (220, 340, 460, 580)))
         self.assertEqual(llamadas_al_lanzar, self.llamadas())
         self.assert_ultimo_estado_guardado()
 

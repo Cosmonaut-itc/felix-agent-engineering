@@ -9,7 +9,7 @@ FRESH_SECONDS = 660
 DEFAULT_CONFIG = Path(__file__).resolve().with_name('rack.json')
 REPO = r'[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_.-]{1,64}'
 MODE = r'[a-z0-9-]{1,32}'
-RESULTS = ('ATERRIZADO', 'DEVUELTO', 'ABSUELTO', 'ABORTADO', 'PARTIDO', 'REARMAR', 'SIMULADO')
+RESULTS = ('ATERRIZADO', 'DEVUELTO', 'ABSUELTO', 'ABORTADO', 'PARTIDO', 'REARMAR', 'RELEGADO', 'SIMULADO')
 # Vocabulario público de Motivo. El rack no depende del código del proyector.
 MOTIVOS = (
     'custodia', 'head-cambiado', 'base-no-main', 'pr-no-abierto', 'apto-no-vigente',

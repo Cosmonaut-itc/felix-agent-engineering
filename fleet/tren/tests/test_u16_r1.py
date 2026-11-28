@@ -73,12 +73,15 @@ class CasosCI(ContextoCI):
     def guardar_ci(self, datos):
         (self.raiz / 'ci-r1.json').write_text(json.dumps(datos))
 
+    def guardar_pausa_historica(self, estado, ahora):
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), ahora)
+
     def anterior(self, conclusion, individual=True):
         antes = self.individual() if individual else self.hasta_fase(EsperandoCI)
         fase, tren = antes.trenes[0].fase, antes.trenes[0]
-        self.ci_en(lambda head: 'pending' if head == fase.candidato.C else None)
-        self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.guardar_pausa_historica(antes, fase.desde + 3600)
         self.contexto = ContextoR1(self.ruta_contexto)
         viejo = check(conclusion)
         viejo['head_sha'] = fase.candidato.C
@@ -94,6 +97,12 @@ class CasosCI(ContextoCI):
         self.assertEqual(self.posts('/comments'), [])
         self.assertFalse(any(p['payload']['state'] == 'failure' for p in self.posts('/statuses/')))
         self.assertEqual(self.lineas('trabajos.log'), [])
+        self.assertEqual(self.remoto(), self.B)
+
+    def relegado_sin_feedback_rojo(self):
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+        self.assertFalse(any(p['payload']['state'] == 'failure' for p in self.posts('/statuses/')))
         self.assertEqual(self.remoto(), self.B)
 
     def nueva(self, datos, tren, conclusion):
@@ -183,8 +192,7 @@ class RearmeCIRefTests(CasosCI):
         self.contexto.tick(vence - 1)
         self.assertIsNone(self.estado().pausa)
         self.contexto.tick(vence)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.relegado_sin_feedback_rojo()
         self.assertEqual(self.remoto(), self.B)
 
     def perder_ack_suite(self):
@@ -222,8 +230,7 @@ class RearmeCIRefTests(CasosCI):
         with patch.object(self.contexto.hasito, 'suite',
                           side_effect=ResultadoInvalido('resultado-ilegible')):
             self.contexto.tick(vencimiento - 1)
-            self.contexto.tick(vencimiento)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.guardar_pausa_historica(self.estado(), vencimiento)
         self.juicio('reanudar')
         self.contexto.tick(vencimiento + 1)
         self.assertEqual(self.estado().trenes[-1].fase.solicitud, 2)
@@ -283,7 +290,8 @@ ContextoR1(sys.argv[3]).tick(int(sys.argv[4]), frontera)
         self.assertEqual(self.estado().trenes[0].fase.solicitud, 1)
         self.assertEqual(self.estado().trenes[0].fase.desde, ahora)
         self.contexto.tick(ahora + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.relegado_sin_feedback_rojo()
+        self.assertEqual(self.lineas('trabajos.log'), [])
 
     def test_fallo_runner_espera_sin_devolver_ni_partir(self):
         antes = self.hasta_fase(EsperandoCI)
@@ -295,8 +303,8 @@ ContextoR1(sys.argv[3]).tick(int(sys.argv[4]), frontera)
         self.contexto.tick(fase.desde + 1)
         self.sin_feedback()
         self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.sin_feedback()
+        self.relegado_sin_feedback_rojo()
+        self.assertEqual(self.lineas('trabajos.log'), [])
         self.assertEqual(len(self.estado().trenes), 1)
         self.assertEqual(len([p for p in self.lineas('ci-r1-lecturas.log') if '/actions/jobs/' in p]), 2)
 
@@ -363,8 +371,8 @@ class ContratoTests(CasosCI):
         self.contexto.tick(fase.desde + 1)
         self.sin_feedback()
         self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.sin_feedback()
+        self.relegado_sin_feedback_rojo()
+        self.assertEqual(self.lineas('trabajos.log'), [])
 
 
 class LecturaActionsTests(unittest.TestCase):

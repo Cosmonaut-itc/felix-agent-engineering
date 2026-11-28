@@ -171,7 +171,7 @@ class RegresionesTests(ContextoCI):
         self.assertEqual(len(self.estado().trenes), 2)
         self.assertEqual(self.estado().trenes[-1].recibos, (self.estado().entradas[1].entrega.recibo,))
 
-    def test_pendiente_59_60_reanudar_reinicia_y_verde_aterriza(self):
+    def test_pendiente_59_60_relega_y_verde_del_lote_nuevo_aterriza(self):
         antes = self.hasta_fase(EsperandoCI)
         candidato = antes.trenes[0].fase.candidato
         self.ci_en(lambda head: 'pending' if head == candidato.C else None)
@@ -182,29 +182,30 @@ class RegresionesTests(ContextoCI):
         self.contexto.tick(desde + 59 * 60)
         self.assertIsNone(self.estado().pausa)
         self.contexto.tick(desde + 60 * 60)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
         self.assertEqual(self.lineas('trabajos.log'), [])
-        self.assertEqual(self.posts('/comments'), [])
+        self.assertFalse(any(p['payload']['state'] == 'failure' for p in self.posts('/statuses/')))
         self.assertEqual(self.cli('juicio', '--tren', antes.trenes[0].id,
             '--decision', 'absolver', '--motivo', 'no hay prueba')[0], 2)
         (self.raiz / 'apto-1.json').write_text(json.dumps({
             'head': self.miembros[0][1], 'veredicto': 'APTO', 'hallazgos_abiertos': 0}))
-        self.juicio('reanudar')
-        reanudado = desde + 4000
-        self.contexto.tick(reanudado)
-        fase = self.estado().trenes[0].fase
-        self.assertIsNone(self.estado().pausa)
+        reingreso = self.siguiente_hasta(
+            lambda e: len(e.trenes) == 2 and isinstance(e.trenes[-1].fase, EsperandoCI),
+            inicio=desde + 3601)
+        nuevo = reingreso.trenes[-1]
+        self.assertNotEqual(nuevo.id, antes.trenes[0].id)
+        fase = nuevo.fase
         self.assertEqual(fase.candidato, candidato)
-        self.assertEqual(fase.desde, reanudado)
         self.assertEqual(fase.solicitud, 1)
-        self.assertEqual(self.remoto('refs/heads/tren/' + antes.trenes[0].id + '-ci-1'), candidato.C)
-        self.contexto.tick(reanudado + 59 * 60)
+        self.assertEqual(self.remoto('refs/heads/tren/' + nuevo.id + '-ci-1'), candidato.C)
+        self.contexto.tick(fase.desde + 59 * 60)
         self.assertIsNone(self.estado().pausa)
         self.ci_en(lambda head: 'success')
-        final = self.siguiente_hasta(lambda e: e.trenes[0].fase == Terminal('ATERRIZADO'),
-                                    inicio=reanudado + 3599)
+        final = self.siguiente_hasta(lambda e: e.trenes[-1].fase == Terminal('ATERRIZADO'),
+                                    inicio=fase.desde + 3599)
         self.assertEqual(self.remoto(), candidato.C)
-        self.assertEqual(final.trenes[0].fase, Terminal('ATERRIZADO'))
+        self.assertEqual(final.trenes[-1].fase, Terminal('ATERRIZADO'))
         self.assertEqual(len(self.lineas('trabajos.log')), 1)
         self.assertEqual(sum(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')), 1)
 
@@ -336,11 +337,11 @@ class InvariantesTests(ContextoCI):
         self.assertTrue(all(not e.partida and e.rearme_ci for e in actual.entradas[1:3]))
         self.assertEqual(desde_datos(datos(actual)), actual)
 
-    def test_abortar_timeout_libera_sin_feedback_rojo(self):
+    def test_abortar_pausa_historica_de_ci_libera_sin_feedback_rojo(self):
         antes = self.hasta_fase(EsperandoCI)
-        c = antes.trenes[0].fase.candidato.C
-        self.ci_en(lambda head: 'pending' if head == c else None)
-        self.contexto.tick(antes.trenes[0].fase.desde + 3600)
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(antes, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), antes.trenes[0].fase.desde + 3600)
         self.juicio('abortar')
         self.contexto.tick(5000)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ABORTADO'))
@@ -474,6 +475,10 @@ class SombraTests(unittest.TestCase):
             self.assertEqual([a["_tipo"] for a in admisiones[:2]], ["Retenido", "Retenido"])
             self.assertEqual({a["motivo"] for a in admisiones[:2]}, {"ci-no-verde"})
             self.assertEqual(admisiones[2]["_tipo"], "Admitido")
+            if tipo == "sombra":
+                for tren in plan["estado"]["trenes"]:
+                    self.assertEqual(tren["fase"]["_tipo"], "Congelado")
+                    self.assertNotIn("fase_desde", tren)
         texto = json.dumps(eventos, sort_keys=True).replace(str(self.raiz), "<raiz>")
         destino = os.environ.get("PAO_TREN_U16_SOMBRA")
         if destino:

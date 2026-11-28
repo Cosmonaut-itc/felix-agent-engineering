@@ -13,7 +13,8 @@ import time
 
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, Diagnosticando, EnBase, EscritorExterno, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, base_vieja, clave,
-                     datos, desde_datos, lectura_ci, paso, puede_reenganchar, recibo_ci)
+                     datos, desde_datos, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
+                     recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -199,10 +200,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if efecto.tipo not in EJECUTABLES:
                 continue
             feedback = efecto.tipo in FEEDBACK
-            # No ejecutar trabajo de un tren ya cerrado. Se conserva visible.
+            # La recuperación precede a paso: el marcador de inicio puede
+            # pertenecer a un lote que ya venció antes de despachar su trabajo.
             tren = next((t for t in estado.trenes if efecto.datos and
                          t.id == efecto.datos[0]), None)
-            if not feedback and (estado.pausa or tren is None or isinstance(tren.fase, Terminal)):
+            if not feedback and (estado.pausa or tren is None or isinstance(tren.fase, Terminal)
+                                 or plazo_progreso_vencido(estado, tren, observacion)):
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.

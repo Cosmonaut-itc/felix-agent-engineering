@@ -1,4 +1,5 @@
 """CI de C en la promoción con remoto Git y transporte GitHub de prueba."""
+from dataclasses import replace
 import shutil
 import sys
 from unittest.mock import patch
@@ -295,8 +296,9 @@ class CITrasAbortarTests(fixtures.CasosCI):
         self.guardar_ci(datos)
         self.contexto = ContextoR1(self.ruta_contexto)
         vence = viejo.fase.desde + PLAZO_CI
-        self.contexto.tick(vence)
-        self.assertEqual(self.estado().pausa.detalle, "ci-sin-resultado")
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(inicio, pausa=Pausa(
+                "infraestructura", detalle="ci-sin-resultado")), (), vence)
         self.juicio("abortar")
         self.contexto.tick(vence + 1)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal("ABORTADO"))

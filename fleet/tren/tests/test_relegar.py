@@ -7,8 +7,8 @@ from test_tren import Aislado, BASE, HEAD, REPO, estado, vista
 from test_jale import FALLO
 
 from dominio import (Armado, Aterrizado, Candidato, Certificado, Completo, Congelado, Corriendo,
-                     Diagnosticando, EsperandoCI, Observacion, Pausa, PLAZO_CI, Promoviendo,
-                     RechazoLanzador, Terminal, datos, desde_datos, paso, recibo_ci)
+                     Decision, Diagnosticando, EsperandoCI, Observacion, Pausa, PLAZO_CI, Promoviendo,
+                     RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
 from feedback import EscritorGitHub
 
 
@@ -160,11 +160,67 @@ class RelegarTests(Aislado):
         self.aterrizar()
         self.tick()
         self.assertEqual(self.prs_lote(), (1,))
-        efecto, = self.atascar()
-        self.assertEqual(json.loads(efecto.datos[2])["pr"], 1)
+        primero_solo = self.lote().id
+        efectos = self.atascar()
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertNotIn("devolver", [efecto.tipo for efecto in efectos])
         self.tick()
         self.assertEqual(self.prs_lote(), (2,))
         self.aterrizar()
+        self.assertIsNone(self.estado.entradas[1].terminal)
+        sano = self.lote().id
+        self.tick()
+        self.assertEqual(self.prs_lote(), (1,))
+        efecto, = self.atascar()
+        devolucion = json.loads(efecto.datos[2])
+        self.assertEqual(devolucion["pr"], 1)
+        self.assertEqual(devolucion["atascos"][0]["lote"], primero_solo)
+        self.assertEqual(self.estado.entradas[1].tren, sano)
+
+    def test_levantar_pausa_larga_reinicia_el_reloj_en_la_misma_fase(self):
+        candidato = Candidato(BASE, ((1, HEAD, HEAD),), HEAD, HEAD)
+        fases = (Congelado(BASE), Armado(candidato), EsperandoCI(candidato, 100),
+                 Corriendo(candidato, "suite.json"),
+                 Diagnosticando(candidato, (FALLO,), pendiente=Reproduccion("repro", FALLO, "C")))
+        for fase in fases:
+            with self.subTest(fase=type(fase).__name__):
+                self.preparar(1)
+                self.tick()
+                tren = replace(self.lote(), fase=fase)
+                self.estado = replace(self.estado, trenes=(tren,))
+                # Sin APTO no se publica la rama de Armado ni se despacha una repetición.
+                self.vistas = (replace(self.vistas[0], apto=False),)
+                self.tick(decision=Decision("pausar", REPO, None, "pausar", None,
+                                            "mantenimiento", self.ahora, "", None), pausa_id="")
+                self.assertEqual(self.estado.pausa.motivo, "manual")
+                self.ahora += 12 * 3600
+                self.tick(decision=Decision("levantar", REPO, None, "levantar", None,
+                                            "listo", self.ahora, "pausa", self.estado.pausa),
+                          pausa_id="pausa")
+                levantada = self.ahora
+                self.assertIsNone(self.estado.pausa)
+                self.assertEqual(type(self.lote().fase), type(fase))
+                self.assertEqual(self.tick(tren_id=tren.id), ())
+                self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+                self.assertEqual(self.lote().fase_desde, levantada)
+                if isinstance(fase, EsperandoCI):
+                    self.assertEqual(self.lote().fase.desde, levantada)
+
+    def test_ci_sin_resultado_relega_al_vencer_y_deja_pasar(self):
+        self.preparar(2, solos=(1,))
+        self.tick()
+        self.candidato()
+        anterior = self.lote()
+        self.ahora = anterior.fase.desde + PLAZO_CI - 2
+        self.assertEqual(self.tick(tren_id=anterior.id), ())
+        self.assertEqual(self.lote(), anterior)
+        efectos = self.tick(tren_id=anterior.id)
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertIsNone(self.estado.pausa)
+        self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
+        self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
+        self.tick()
+        self.assertEqual(self.prs_lote(), (2,))
 
     def test_progreso_esperando_ci_verde_y_promocion_fuera_de_plazo(self):
         self.preparar(1)
@@ -250,6 +306,26 @@ class RelegarTests(Aislado):
                   resultado_suite=RechazoLanzador("coordinador.log", "corrida-interrumpida"))
         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
         self.assertEqual(self.estado.entradas[0].admitida, admitida)
+
+    def test_reingreso_limpia_la_marca_fifo_de_relegacion(self):
+        self.preparar(2, solos=(1,))
+        self.tick()
+        admitida = self.estado.entradas[0].admitida
+        self.atascar()
+        self.tick()
+        self.aterrizar()
+        self.tick()
+        self.assertEqual(self.prs_lote(), (1,))
+        entrada = self.estado.entradas[0]
+        self.assertEqual(entrada.admitida, admitida)
+        self.assertEqual(entrada.relegada_en_base, "")
+        self.candidato()
+        tren = self.lote()
+        self.tick(tren_id=tren.id, ci_candidato="verde", ci_recibo=recibo_ci(tren), suite="suite.json")
+        self.assertIsInstance(self.lote().fase, Corriendo)
+        self.vistas = (replace(self.vistas[0], apto=False), self.vistas[1])
+        self.tick()
+        self.assertIsNone(self.estado.entradas[0].admitida)
 
     def test_snapshot_compatible_y_un_evento_por_lote_ante_ticks_repetidos(self):
         self.preparar(2, solos=(1,))

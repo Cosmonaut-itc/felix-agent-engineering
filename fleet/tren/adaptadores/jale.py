@@ -17,7 +17,7 @@ from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_inici
                                        clave_registro, guardar)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
 from atribucion import id_reproduccion, identidad
-from dominio import (RECHAZOS_RELANZABLES, Completo, Diagnosticando, Fallo, Incompleto,
+from dominio import (RECHAZOS_RELANZABLES, RECHAZOS_RELEGABLES, Completo, Diagnosticando, Fallo, Incompleto,
                      Intento, RechazoLanzador, Repeticion, UnidadRepetida, clave)
 from git_ops import Publicado, sha
 from ledger import directorio_estado
@@ -736,7 +736,10 @@ class Jale:
         if rechazos:
             # Prioriza el envío incierto: con reanudar conserva su identidad.
             elegido = next((r for r in rechazos if r.detalle == 'salida-sin-recibo'), rechazos[0])
-            if any(not admite_relanzamiento(r) for r in rechazos if r is not elegido):
+            # El reenganche puede abrir otra clave para los demás modos.
+            admisibles = (RECHAZOS_RELANZABLES if elegido.detalle == 'salida-sin-recibo'
+                          else RECHAZOS_RELEGABLES)
+            if any(not r.relanzable or r.detalle not in admisibles for r in rechazos if r is not elegido):
                 elegido = replace(elegido, relanzable=False)
             return str(raiz), elegido
         if any(r is False for r in recibos):

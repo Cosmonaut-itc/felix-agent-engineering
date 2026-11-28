@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -165,6 +166,16 @@ class PanelTests(Aislado):
                          ("DEVUELTO", self.ahora - 170, self.ahora - 130))
         self.assertEqual(reciente["miembros"], [dict(pr=1, resultado="DEVUELTO",
             devolucion=dict(check="contract", unidad=UNIDAD, comentario_url=URL))])
+
+    def test_relegado_aparece_en_recientes_del_panel_y_del_rack(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.paso(-170)
+        estado = replace(self.estado, entradas=(replace(self.entrada, tren=None,
+                                                         relegada_en_base=BASE),))
+        self.paso(-130, Terminal("RELEGADO"), estado=estado)
+        recientes = self.proyectar("--repo", REPO)["repos"][0]["recientes"]
+        self.assertEqual([lote["resultado"] for lote in recientes], ["RELEGADO"])
+        self.assertEqual(recientes[0]["miembros"], [dict(pr=1, resultado="RELEGADO", devolucion=None)])
 
     def test_todos_incluye_sombra_y_etapas_de_espera(self):
         self.registro.write_text(f"{REPO} activo # comentario\n{SOMBRA} sombra\n")

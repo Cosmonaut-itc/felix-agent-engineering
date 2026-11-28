@@ -613,7 +613,7 @@ def registrar_atasco(tren, motivo, archivos):
         referencia = efecto_reanudar_suite(tren, fase).clave
     elif isinstance(fase, (Congelado, Armado)):
         referencia = clave("armar", tren.id)
-    elif motivo == "pre-aterrizaje:ci-sin-resultado":
+    elif motivo in ("ci-sin-resultado", "pre-aterrizaje:ci-sin-resultado"):
         referencia = recibo_ci(tren)
     else:
         referencia = clave("suite", tren.id)
@@ -644,8 +644,12 @@ def relegar(estado, tren, motivo, archivos=()):
                 and not isinstance(e.admision, Rechazado)]
     reincidentes = {e.entrega.recibo for e in miembros if e.ultimo_atasco is not None
                     and aterrizaje_entre_atascos(estado.trenes, e)}
+    lotes_reincidentes = {e.ultimo_atasco.lote for e in miembros
+                          if e.entrega.recibo in reincidentes}
     estado = replace(estado, pausa=None)
-    if len(tren.recibos) == 1 and reincidentes:
+    if len(tren.recibos) == 1 and any(
+            anterior.recibos == tren.recibos and anterior.id in lotes_reincidentes
+            for anterior in estado.trenes):
         entrada, = miembros
         entrega = entrada.entrega
         payload = json.dumps({"lote": tren.id, "B": atasco.B, "C": atasco.C,
@@ -1212,6 +1216,16 @@ def conservar_fifo_relegado(anterior, nuevo):
         and e.admitida is None and e.entrega.recibo in fechas else e for e in nuevo.entradas))
 
 
+def plazo_progreso_vencido(estado, tren, observacion):
+    if not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
+        return False
+    desde = tren.fase.desde if isinstance(tren.fase, EsperandoCI) else None
+    if desde is None:
+        desde = tren.fase_desde
+    costo = observacion.costo_suite_sana_s or estado.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
+    return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI
+
+
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
     nuevo, efectos = reducir(estado, observacion)
@@ -1228,24 +1242,29 @@ def paso(estado, observacion):
     if tren is None or not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
         return nuevo, efectos
     anterior = next((t for t in estado.trenes if t.id == tren.id), None)
+    fase = tren.fase
     # Una solicitud de CI nueva abre su propio plazo, incluso si repite C.
-    desde = tren.fase.desde if isinstance(tren.fase, EsperandoCI) else None
-    if desde is None and anterior is not None and type(anterior.fase) is type(tren.fase):
+    desde = fase.desde if isinstance(fase, EsperandoCI) else None
+    if estado.pausa:
+        # Al levantar o resolver una pausa empieza un plazo completo.
+        desde = observacion.ahora
+        if isinstance(fase, EsperandoCI):
+            fase = replace(fase, desde=desde)
+    elif desde is None and anterior is not None and type(anterior.fase) is type(fase):
         desde = anterior.fase_desde
     if desde is None:
         desde = observacion.ahora
-    costo = observacion.costo_suite_sana_s or nuevo.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
-    plazo = 2 * costo + PLAZO_CI
-    if observacion.decision is None and observacion.ahora - desde > plazo:
-        resuelto, automaticos = relegar(nuevo, tren, "plazo-progreso:" + type(tren.fase).__name__)
+    actualizado = replace(tren, fase=fase, fase_desde=desde)
+    if observacion.decision is None and plazo_progreso_vencido(nuevo, actualizado, observacion):
+        resuelto, automaticos = relegar(nuevo, actualizado, "plazo-progreso:" + type(fase).__name__)
         if automaticos:
             # El lote que vence no debe emitir trabajo ni un reenganche nuevo.
             if any(e.tipo == "lote-relegado" for e in automaticos):
                 resuelto = conservar_fifo_relegado(estado, resuelto)
             return resuelto, tuple(e for e in efectos if e.datos[0] != tren.id) + automaticos
-    if tren.fase_desde != desde:
-        nuevo = replace(nuevo, trenes=tuple(replace(t, fase_desde=desde) if t.id == tren.id
-                                            else t for t in nuevo.trenes))
+    if actualizado != tren:
+        nuevo = replace(nuevo, trenes=tuple(actualizado if t.id == tren.id else t
+                                            for t in nuevo.trenes))
     return nuevo, efectos
 
 
@@ -1321,7 +1340,8 @@ def reducir(estado, observacion):
                 admitida = (entrada.admitida if entrada.admitida is not None
                             else observacion.ahora)
             elif (decision == Retenido(Motivo.INCIERTO) or entrada.partida or
-                  entrada.rearmada or entrada.relegada_en_base or entrada.tren in esperando_ci or
+                  entrada.rearmada or (entrada.tren is None and entrada.relegada_en_base) or
+                  entrada.tren in esperando_ci or
                   (decision == Retenido(Motivo.CI) and entrada.tren in certificados) or
                   (cert_vencido is not None and entrada.tren == cert_vencido) or
                   entrada.tren in con_conflicto or
@@ -1458,7 +1478,8 @@ def reducir(estado, observacion):
         generacion += 1
         tren_id = clave("tren", estado.repo, observacion.base, recibos, generacion)
     tren = Tren(tren_id, recibos, Congelado(observacion.base))
-    estado = replace(estado, entradas=tuple(replace(e, tren=tren_id, rearmada=False)
+    estado = replace(estado, entradas=tuple(replace(e, tren=tren_id, rearmada=False,
+                                                   relegada_en_base="")
                      if e.entrega.recibo in recibos else e for e in entradas))
     estado = programar_armado(estado, tren, efectos)
     return estado, tuple(efectos)
