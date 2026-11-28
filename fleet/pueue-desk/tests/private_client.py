@@ -136,12 +136,12 @@ HANDLE_HOOK = '''    def handle(self, request):
         return response
 
     def _cc3x_until_done(self, began):
-        pueue, end = self.engine.pueue, began + %r
+        pueue, end = self.engine.pueue, began + SYNC_BOUND
         saved, pueue.deadline = pueue.deadline, None
         try:
             while any(next(iter(task['status'])) == 'Running' for task in pueue.status()['tasks'].values()):
                 if time.monotonic() >= end:
-                    Path(os.environ['CC3X_OBSERVE'], 'sync-expired-%%d' %% time.time_ns()).touch()
+                    Path(os.environ['CC3X_OBSERVE'], 'sync-expired-%d' % time.time_ns()).touch()
                     break
                 time.sleep(.05)
         finally:
@@ -149,7 +149,7 @@ HANDLE_HOOK = '''    def handle(self, request):
 
     def _cc3x_handle(self, request):
         c.validate_request(request)
-''' % SYNC_SECONDS
+'''.replace('SYNC_BOUND', repr(SYNC_SECONDS))
 # Appended to the same copy: what a capabilities met before its answer. CC1
 # answers `unsupported` when it never gets control.lock within its wait, and
 # also when the observation fails; `seen` tells them apart, with the exception
