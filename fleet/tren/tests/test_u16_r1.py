@@ -167,14 +167,15 @@ class RearmeCIRefTests(CasosCI):
         self.nueva(datos, nuevo, 'success')
         self.contexto.tick(1020)
         self.assertEqual(len(self.lineas('trabajos.log')), 1)
+        esperando = replace(nuevo, fase=replace(nuevo.fase, suite_solicitada=True), fase_desde=1020)
         datos['statuses'] = [status('pending', 1021)]
         self.guardar_ci(datos)
         self.contexto.tick(1021)
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.assertEqual(self.estado().trenes[-1], esperando)
         datos['statuses'].insert(0, status('failure', 1022))
         self.guardar_ci(datos)
         self.contexto.tick(1022)
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.assertEqual(self.estado().trenes[-1], esperando)
         datos['checks'][1]['conclusion'] = 'failure'
         self.guardar_ci(datos)
         self.contexto.tick(1023)
