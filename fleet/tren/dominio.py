@@ -657,12 +657,14 @@ def vencimiento_atribuible(tren, motivo):
     """El plazo de CI mide pendiente legible; el de progreso exige una fase limpia."""
     fase = tren.fase
     if motivo == "pre-aterrizaje:ci-sin-resultado":
-        return isinstance(fase, Certificado) and fase.ci_pendiente_desde is not None and fase.ci_ilegible_desde is None
+        return (isinstance(fase, Certificado) and fase.ci_pendiente_desde is not None
+                and fase.ci_ilegible_desde is None)
     if tren.infraestructura_en_fase:
         return False
     if motivo == "ci-sin-resultado":
         return isinstance(fase, EsperandoCI) and fase.desde is not None
-    return isinstance(fase, FASES_CON_PLAZO_DE_PROGRESO) and motivo == "plazo-progreso:" + type(fase).__name__
+    return (isinstance(fase, FASES_CON_PLAZO_DE_PROGRESO)
+            and motivo == "plazo-progreso:" + type(fase).__name__)
 
 
 def relegar(estado, tren, motivo, archivos=()):
@@ -1367,7 +1369,7 @@ def paso(estado, observacion):
           or progreso_de_suite(anterior.fase, fase, observacion)):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde)
-    if anterior and (estado.pausa or type(anterior.fase) is not type(fase)):
+    if anterior and type(anterior.fase) is not type(fase):
         # Un 75 recogido en EsperandoCI también inicia Corriendo con ese resultado.
         infra = isinstance(fase, Corriendo) and isinstance(
             observacion.resultado_suite, (Incompleto, RechazoLanzador))

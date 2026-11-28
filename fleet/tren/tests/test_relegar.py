@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import shutil
+from unittest.mock import patch
 
 from test_tren import Aislado, BASE, HEAD, REPO, estado, vista
 from test_jale import FALLO
@@ -33,6 +34,11 @@ class RelegarTests(Aislado):
             else:
                 self.assertEqual(self.lote().fase, Terminal("DEVUELTO"))
                 self.assertEqual([e.tipo for e in efectos], ["devolver"])
+                escritor = EscritorGitHub()
+                with patch.object(escritor, "comentario"), patch.object(escritor, "api") as api:
+                    escritor.ejecutar_feedback(efectos[0], self.estado, lambda *_: None)
+                api.assert_called_once()
+                self.assertEqual(api.call_args.args[1]["state"], "failure")
 
     def test_ci_legible_pendiente_hasta_su_plazo(self):
         self.preparar(1)
@@ -490,6 +496,7 @@ class RelegarTests(Aislado):
         self.assertEqual(self.lote().fase_desde, tren.fase_desde)
         self.tick(ahora=tren.fase_desde + 4201, tren_id=tren.id, costo_suite_sana_s=300)
         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
 
     def test_levantar_pausa_despues_del_vencimiento_da_el_plazo_completo(self):
         self.preparar(1)
