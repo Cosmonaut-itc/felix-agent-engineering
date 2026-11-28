@@ -17,6 +17,7 @@ from atribucion import planificar
 from git_ops import FalloGit, Publicado
 from adaptadores.hasito import ResultadoInvalido
 from adaptadores.jale import EN_CURSO
+from observador import LimiteGitHub
 from operador import FalloSnapshot
 
 
@@ -234,7 +235,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     impedimento = previo.verificar(estado, tren, observacion, efecto)
                     if impedimento is not None:
                         return impedimento
-                candidato_ci = leer_ci(estado) if leer_ci is not None else None
+                try:
+                    candidato_ci = leer_ci(estado) if leer_ci is not None else None
+                except LimiteGitHub:
+                    if requiere_previa:
+                        previo.resolver(estado, tren, None)
+                    raise
                 if candidato_ci is None or candidato_ci[0] != tren or candidato_ci[1].estado != "verde":
                     if requiere_previa:
                         # El próximo verde abre otro plazo para el gancho.
