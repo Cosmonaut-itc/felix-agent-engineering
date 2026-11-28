@@ -147,6 +147,18 @@ class NotReached(RuntimeError):
     """The story never reached the instant it tests (for example, a deferred phase)."""
 
 
+def not_reached(response):
+    """A setup phase that a loaded host retained: CC1's second passed without a
+    seal, the lock was busy, or H1 could not confirm its own control. Any other
+    answer is evidence and stays an assertion."""
+    if not isinstance(response, dict):
+        return False
+    if response.get('h1_error') == 'ControlUnconfirmed':
+        return True
+    return ((response.get('status'), response.get('reason')) in
+            (('unknown', 'rpc_unresolved'), ('deferred', 'lock_busy')))
+
+
 def expect(condition, explanation, error=AssertionError, **evidence):
     if not condition:
         raise error(explanation + (' ' + json.dumps(evidence, sort_keys=True, default=str) if evidence else ''))
@@ -491,6 +503,8 @@ class Sandbox:
 
     def held(self, run, action, mode='own'):
         response = self.phase(run, 'hold', action, mode)
+        if not_reached(response):
+            raise NotReached('hold retained before the story: ' + json.dumps(response, sort_keys=True))
         expect(isinstance(response, dict) and response.get('status') == 'held', 'hold was not held',
                response=response)
         return response
@@ -1001,9 +1015,21 @@ def case_greeting(sb):
     run, ident = sb.enqueue()
     response = sb.phase(run, 'hold', 'cc3x-greeting')
     record, held = sb.phase_record('cc3x-greeting', 'hold'), sb.reservation('cc3x-greeting')
+    if record is None and not_reached(response):
+        raise NotReached('greeting: no delivery ' + json.dumps(response, sort_keys=True))
+    expect(record is not None, 'greeting: the hold left no journal record', response=response)
     seal_path = sb.folder(record) / 'seal.json'
+    if not_reached(response):
+        # CC1's second passed first: the late seal and the double's bytes still decide.
+        try:
+            until(seal_path.exists, 'late greeting seal', 30)
+        except TimeoutError:
+            pass
     seal = json.loads(seal_path.read_text()) if seal_path.exists() else None
     after = [int(p.read_text()) for p in folder.glob('after-greeting-*')]
+    if (not_reached(response) and after and not any(after) and seal is not None
+            and (seal['outcome'], seal['reason']) == ('not-sent', 'unsupported')):
+        raise NotReached('greeting: the rejection sealed after CC1 gave up ' + json.dumps(response, sort_keys=True))
     emit('greeting', case=sb.name, response=response, bytes_after_greeting=after)
     expect(isinstance(response, dict) and (response.get('status'), response.get('reason')) == ('rejected', 'unsupported'),
            'another greeting was not rejected as unsupported', response=response)
@@ -1045,21 +1071,34 @@ def stop_story(sb, kill_runner):
     """Happy path with `filtered`: own stop of a queued run.
 
     With an observer, `observe()` plays `remote-run wait`. Without one, the
-    runner dies after the acceptance and only CC2 ticks remain."""
+    runner dies with the start in flight and only CC2 ticks remain."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
     until(lambda: (run / 'pueue.client-add.json').exists() and (run / 'pueue.id').exists(), 'H1 binding', 60)
     ident = int((run / 'pueue.id').read_text())
     stopper = sb.command(run, 'stop')
-    held = lambda: any(p == 'hold' and r['response']['status'] == 'held' for (_, p), r in sb.journal()[0].items())
-    until(held, 'stop hold', 60, assertion=True)
+
+    def hold():
+        for (action, phase), record in sb.journal()[0].items():
+            if phase == 'hold':
+                if not_reached(record['response']):
+                    raise NotReached('stop hold retained: ' + json.dumps(record['response'], sort_keys=True))
+                return record['response']['status'] == 'held' and action
+        return None
+    try:
+        action = until(hold, 'stop hold', 60)
+    except TimeoutError:
+        raise NotReached('stop hold never answered ' + json.dumps(sb.summary())) from None
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     until(lambda: (run / 'pueue.cancel').exists(), 'acceptance', 60, assertion=True)
+    sb.cli('start', '-g', 'suites')
     if kill_runner:
+        until(lambda: sb.phase_record(action, 'cancel-no-payload'), 'start in flight', 60, assertion=True)
         runner.kill()
         runner.wait(timeout=10)
-    sb.cli('start', '-g', 'suites')
+        if sb.phase_record(action, 'finish') is not None:
+            raise NotReached('the observer closed before it died')
     end = time.monotonic() + 120
     while stopper.poll() is None and time.monotonic() < end:
         if kill_runner:
@@ -1075,7 +1114,6 @@ def stop_story(sb, kill_runner):
              files=sorted(p.name for p in run.iterdir()))
         raise
     result, ran = sb.result(ident), (run / 'payload-ran').exists()
-    action = next(a for a, p in sb.journal()[0] if p == 'hold')
 
     def closed():
         start, finish = sb.phase_record(action, 'cancel-no-payload'), sb.phase_record(action, 'finish')
@@ -1099,7 +1137,8 @@ def stop_story(sb, kill_runner):
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
     expect(runner_code in (None, 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
-    expect(code == 0, 'stop exit is not 0', code=code)
+    # Without observers the stop may give up before the worker ends (75): it keeps the copy.
+    expect(code == 0 or kill_runner and code == 75, 'stop exit', code=code)
     expect(not ran and result in ({'Failed': 130}, None), 'stop ran the payload', result=result, ran=ran)
     return dict(stop=code, runner=runner_code, result=result, closer=closer)
 
@@ -1173,7 +1212,7 @@ CLEANUP_FAILURES = []  # A survivor fails the run, but never rewrites the case o
 ENV_BY_CASE = {'relay': dict(REMOTE_RUN_TEST_TOPE_SECONDS='2')}
 
 
-def run_case(base, hasito, name, mutant=None, label=None):
+def run_once(base, hasito, name, mutant=None, label=None):
     """passed, assertion, r3 or infrastructure. Cleanup always runs."""
     function, _ = CASES[name]
     label = label or mutant or SHORT[name]  # Short: the socket path must stay under 104 bytes.
@@ -1208,6 +1247,17 @@ def run_case(base, hasito, name, mutant=None, label=None):
     return outcome
 
 
+def run_case(base, hasito, name, mutant=None, attempts=3):
+    """A case that a loaded host kept from reaching its instant runs again, in a
+    fresh sandbox. Every attempt is reported; only the last one counts."""
+    label = mutant or SHORT[name]
+    for attempt in range(attempts):
+        outcome = run_once(base, hasito, name, mutant, label + 'abc'[attempt] if attempt else label)
+        if outcome != 'not-reached':
+            break
+    return outcome
+
+
 def e10(base, hasito, samples, reps):
     sb = Sandbox(base, 'lat', hasito)
     try:
@@ -1223,12 +1273,12 @@ def e10(base, hasito, samples, reps):
             emit('cleanup', label='lat', detail=type(error).__name__ + ': ' + str(error)[:300])
             CLEANUP_FAILURES.append('lat')
     # A repetition whose start was never delivered (deferred under load) did not
-    # test R3. It is reported and replaced, up to ten times.
+    # test R3. It is reported and replaced, up to fifteen times.
     outcomes = []
-    for index in range(reps + 10):
+    for index in range(reps + 15):
         if sum(o != 'not-reached' for o in outcomes) == reps:
             break
-        outcomes.append(run_case(base, hasito, 'late-start', label=f'e{index:02d}'))
+        outcomes.append(run_once(base, hasito, 'late-start', label=f'e{index:02d}'))
     return outcomes
 
 

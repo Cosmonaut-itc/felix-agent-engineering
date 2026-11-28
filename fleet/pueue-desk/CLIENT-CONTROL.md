@@ -1145,7 +1145,8 @@ de `control.py` que instala la batería; los instaladores conservan
   responden `unsupported`, sin reserva ni plan.
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
   recorre hold, aceptación, start, worker sin carga, 130 y `finish`. Sin
-  observador, el runner muere tras la aceptación y CC2 cierra la reserva. El
+  observador, el runner muere con el start en vuelo y CC2 cierra la reserva;
+  el stop puede salir con 75 y conservar la copia. El
   relevo de rápidas publica `pueue.tramo-<id>.json` y el tramo original
   responde `identity`.
 
@@ -1154,3 +1155,10 @@ copia privada, que la batería mata por aserción. Un caso que falla por
 infraestructura no cuenta como muerte. La limpieza mata el daemon privado, los
 workers y cualquier proceso cuya línea de órdenes nombre el directorio del
 caso; un superviviente hace fallar la corrida.
+
+Bajo carga, el segundo de CC1 puede vencer antes del sello en una fase de
+preparación, o el candado puede estar ocupado. Esa historia no llegó al
+instante que prueba: la batería la informa como `not-reached` y la repite en un
+directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Un
+caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
+como muerte.
