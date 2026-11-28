@@ -1627,6 +1627,22 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     start_kept = (kill_runner and code == 75 and start is not None and
                   (start.get('status'), start.get('reason'), start.get('reservation')) ==
                   ('unknown', 'rpc_unresolved', 'held') and raised(trace) == [('ControlUnconfirmed', RETAINED)])
+    # With an observer, the stop's proof read can fall between the worker's
+    # completion and Pueue's Done. H1 replays the start only once the
+    # cancellation is proved; without a fresh Done it cannot confirm and keeps
+    # the copy with `unknown`, and the observer publishes the 130. The stop
+    # never reached the instant that gives its 0, so only that exact answer,
+    # with the run closed by the observer, is not-reached; a story that never
+    # reaches it fails.
+    starts = [e for e in trace if e.get('phase') == 'cancel-no-payload']
+    last = trace[-1] if trace else {}
+    if (not kill_runner and code == 75 and stopped.get('raised') is None and not raised(trace)
+            and len(starts) == 2 and all(e.get('status') == 'started' for e in starts)
+            and 'phase' not in last and (last.get('status'), last.get('error')) == ('unknown', None)
+            and runner_code == 130 and closer == 'h1' and isinstance(observed, dict) and observed.get('code') == 130
+            and not ran and result == {'Failed': 130}):
+        raise NotReached('stop: the proof read came before Pueue Done ' +
+                         json.dumps(dict(stopped=stopped, trace=trace, result=result), sort_keys=True, default=str))
     expect(code == 0 and not raised(trace) or start_kept, 'stop exit', code=code, stopped=stopped, trace=trace)
     expect(runner_code == (None if kill_runner else 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)

@@ -1280,7 +1280,13 @@ incierta con D viva. Esa misma respuesta cubre un enlace roto de los
 originales, así que si falta una prueba es una aserción, como cualquier otra
 respuesta temprana. Un stop que sale
 antes de su hold o de la aceptación se clasifica por la primera respuesta de su
-traza. El log guarda la respuesta completa de cada `not-reached`. Un
+traza. Con observador, la lectura de la prueba del stop puede caer entre la
+`completion` del worker y el `Done` de Pueue. H1 reproduce el start sólo con
+la cancelación probada y, sin un `Done` fresco, conserva la copia con
+`unknown`. Ese 75 cuenta como `not-reached` sólo con esta firma exacta: dos
+start `started`, el `unknown` final sin error y ninguna excepción. Además, el
+runner y H1 tienen que dar 130, el observador cerrar con `finish` y el worker
+terminar con `Failed: 130` sin carga. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
 como muerte.
 
