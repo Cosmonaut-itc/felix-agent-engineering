@@ -208,9 +208,13 @@ class Ledger:
             e for e in nuevas if e.entrega.recibo not in recibos))
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=(), suites_sin_leer=()):
+                     prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
+            for lote, hasta in cierres_sin_relevo:
+                self.evento(estado.repo, "relevo-boat", ahora, {"lote": lote, "hasta": hasta})
+            for tipo, motivo, hasta in vencimientos:
+                self.evento(estado.repo, tipo, ahora, {"motivo": motivo, "hasta": hasta})
             for aviso in prelanzadas:
                 self.evento(estado.repo, "suite-prelanzada-sin-leer", ahora, aviso)
             for aviso in suites_sin_leer:
@@ -281,14 +285,20 @@ class Ledger:
             self.evento(estado.repo, "operativo", ahora,
                         {"estado": datos(estado), "efectos": datos(efectos), "consumido": consumido})
 
-    def terminales_hasta(self, repo, instante):
-        from dominio import Terminal
+    def estado_operativo_hasta(self, repo, instante):
         fila = self.db.execute("SELECT payload FROM events WHERE repo=? AND tipo='operativo' "
                                "AND instante<=? ORDER BY seq DESC LIMIT 1", (repo, instante)).fetchone()
-        if fila is None:
-            return set()
-        estado = desde_datos(json.loads(fila[0])["estado"])
-        return {tren.id for tren in estado.trenes if isinstance(tren.fase, Terminal)}
+        return inicial(repo) if fila is None else desde_datos(json.loads(fila[0])["estado"])
+
+    def relevos_boat(self, repo):
+        """Vencimiento por lote, o None si su liberación quedó confirmada."""
+        relevos = {}
+        for fila in self.db.execute(
+                "SELECT payload FROM events WHERE repo=? "
+                "AND tipo IN ('relevo-boat', 'relevo-boat-liberado') ORDER BY seq", (repo,)):
+            payload = json.loads(fila[0])
+            relevos[payload["lote"]] = payload.get("hasta")
+        return relevos
 
     def efecto_iniciado(self, repo, clave, evidencia=None):
         """El efecto pasó por iniciar_efecto en algún tick: su IO pudo ocurrir.
@@ -318,7 +328,6 @@ class Ledger:
     def pausa_id(self, repo, estado=None):
         """Identidad de la aparición de una pausa, aun si se repite su texto.
 
-        No añade campos al contrato de Estado/Pausa ni a eventos de sombra.
         Una sucesión de ticks pausados conserva la primera secuencia.
         """
         from juicios import tren_pausado
@@ -327,9 +336,12 @@ class Ledger:
             return ""
         def firma(e):
             tren = tren_pausado(e)
-            return (e.pausa, tren.id if tren else None)
+            pausa = e.pausa
+            if pausa and pausa.motivo == "manual":
+                pausa = replace(pausa, hasta=None)
+            return (pausa, tren.id if tren else None)
         actual = firma(estado)
-        identificador = clave("pausa-inicial", repo, datos(estado.pausa))
+        identificador = clave("pausa-inicial", repo, datos(actual[0]))
         for fila in self.db.execute(
                 "SELECT seq, payload FROM events WHERE repo=? AND tipo='operativo' ORDER BY seq DESC",
                 (repo,)):

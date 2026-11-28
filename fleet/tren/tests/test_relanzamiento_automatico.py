@@ -1,7 +1,6 @@
 """Relanzamientos por lote a través del reductor y del ledger."""
 from dataclasses import replace
 import json
-import shutil
 
 from test_tren import Aislado, estado, observacion
 from dominio import (Completo, Corriendo, Diagnosticando, Efecto, EsperandoCI,
@@ -37,7 +36,6 @@ class RelanzamientoAutomaticoTests(Aislado):
         self.assertEqual(paso(nuevo, self.obs), (nuevo, (efecto,)))
 
     def test_presupuesto_de_reenganche_sobrevive_a_fases_y_evidencias(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         en_suite, _ = paso(self.inicial, self.sin_recibo)
         en_diagnostico, _ = paso(en_suite, replace(self.suite,
             resultado_suite=Completo("rojo", (FALLO,)), costo_suite_sana_s=1000))
@@ -69,7 +67,6 @@ class RelanzamientoAutomaticoTests(Aislado):
         self.assertEqual(json.loads(efectos[-1].datos[1])["archivos"], ["otra.log"])
 
     def test_rechazo_del_lanzador_relega_en_el_primer_intento(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         relegado, efectos = paso(self.inicial, replace(self.suite,
             resultado_suite=RechazoLanzador("coordinador.log")))
         self.assertIsNone(relegado.pausa)
@@ -98,7 +95,6 @@ class RelanzamientoAutomaticoTests(Aislado):
         self.assertEqual(fila["clave"], efectos[-1].clave)
 
     def test_relanzamiento_diferido_conserva_resultado_en_el_buzon(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         from observador import Falso
         from operativo import resultado_observacion, tick
 
@@ -113,7 +109,8 @@ class RelanzamientoAutomaticoTests(Aislado):
         tick(ledger, repo, Falso(replace(self.obs, prs=())), 100, object())
         retenido = ledger.estado(repo, operativo=True)
         self.assertIsNone(retenido.pausa)
-        self.assertEqual(retenido.trenes, (replace(self.tren, fase_desde=self.tren.fase.desde),))
+        self.assertEqual(retenido.trenes, (replace(self.tren, fase_desde=self.tren.fase.desde,
+                                                  infraestructura_en_fase=True),))
         self.assertFalse(any(e["tipo"] == "relanzamiento-automatico"
                              for e in ledger.ultimos_eventos(repo)))
         fila, = ledger.outbox(repo)

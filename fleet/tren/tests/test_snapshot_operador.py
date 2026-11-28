@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -18,6 +17,7 @@ from test_jale import FALLO, PRODUCTOR, esperar_resultado
 import test_juicio as juicio_fixtures
 from adaptadores import seleccionar
 from adaptadores.jale import EN_CURSO, guardar
+from coordinadores import coordinadores_pendientes, esperar_coordinadores
 from dominio import (PLAZO_CI, Certificado, Congelado, Corriendo, Diagnosticando, Efecto, EsperandoCI,
                      Motivo, Pausa, Promoviendo, Reproduccion, ResultadoCI, Retenido, Terminal,
                      clave, desde_datos, recibo_ci)
@@ -29,7 +29,6 @@ class SnapshotTests(unittest.TestCase):
     @patch("preaterrizaje.Previo.llamar", autospec=True, side_effect=lambda previo, registro, accion:
            "cancelado" if accion == "cancelar" else "seguir")
     def dos_salidas_sobre_un_pr(self, plan, codigo, _gancho):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.gancho()
         self.config["costo_suite_sana_s"] = 300
         self.plan([plan, {}, plan])
@@ -101,8 +100,8 @@ class SnapshotTests(unittest.TestCase):
     def test_recibo_malformado(self):
         self.dos_salidas_sobre_un_pr({"malformado": True}, 0)
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_recibo_de_diagnostico_al_vencer_renueva_el_plazo(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         _, segundo = self.repeticion_serie_con_segundo_vivo()
         tren = self.estado().trenes[0]
         (self.raiz / "seguir-2").touch()
@@ -137,7 +136,6 @@ class SnapshotTests(unittest.TestCase):
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
 
     def test_main_y_ci_ilegibles_recuperan_el_mismo_push(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.gancho()
         cert = self.hasta_fase(Certificado).trenes[0].fase
         ci = self.contexto.observador.ci
@@ -179,7 +177,6 @@ class SnapshotTests(unittest.TestCase):
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
 
     def test_levantar_pausa_con_espera_previa_conserva_la_promocion(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.gancho()
         cert = self.hasta_fase(Certificado).trenes[0].fase
         ci = self.contexto.observador.ci
@@ -206,7 +203,7 @@ class SnapshotTests(unittest.TestCase):
             self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
             self.contexto.tick(1120)
             self.assertEqual(self.estado().pausa.motivo, 'manual')
-            self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo')[0], 0)
+            self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo', ahora=1200)[0], 0)
             fin = 1000 + 3 * PLAZO_CI
             self.contexto.tick(fin)
             self.assertIsNone(self.estado().pausa)
@@ -247,6 +244,8 @@ class SnapshotTests(unittest.TestCase):
         self.config.update(checkout_operador=str(self.operador), adaptador='jale',
                            lanzador=str(self.operador / 'jale.sh'), modos=['contract'])
         self.contexto.hasito = seleccionar(self.config, self.contexto.git)
+        # Las limpiezas de cada caso sueltan seguir antes de borrar los snapshots.
+        self.addCleanup(esperar_coordinadores, self.contexto.hasito.estado)
 
     def plan(self, filas):
         (self.raiz / 'plan.json').write_text(json.dumps(filas))
@@ -447,6 +446,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertFalse((registro / 'codigo.json').exists())
         return registro
 
+    @coordinadores_pendientes()
     def test_suite_libre_candado_y_outbox(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -461,6 +461,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertIsNotNone(self.estado().pausa)
         self.coordinador_vivo(registro=registro)
 
+    @coordinadores_pendientes()
     def test_suite_libre_un_coordinador(self):
         self.suite_lenta()
         with patch('adaptadores.jale.subprocess.Popen', wraps=subprocess.Popen) as popen:
@@ -475,6 +476,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(len([e for e in self.eventos_suite('efecto-iniciado')
                               if e['clave'] == self.filas_suite()[0][0]['clave']]), 1)
 
+    @coordinadores_pendientes()
     def test_suite_iniciada_no_vence_el_plazo_de_ci(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -487,6 +489,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.coordinador_vivo(registro=registro)
 
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    @coordinadores_pendientes()
     def test_reanudar_ci_con_suite_iniciada_exige_el_verde_vigente(self, _gancho):
         self.gancho()
         self.suite_lenta()
@@ -545,6 +548,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(cert.ci, vigente)
         self.assertFalse(self.filas_suite())
 
+    @coordinadores_pendientes()
     def test_ci_nuevo_vence_con_resultado_de_suite_anterior_retenido(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -581,8 +585,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertFalse(self.filas_suite())
         self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
 
+    @coordinadores_pendientes()
     def test_ci_nuevo_vencido_relega_y_cancela_el_coordinador_anterior(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.suite_lenta()
         self.contexto.tick(2000)
         registro = self.coordinador_vivo()
@@ -695,8 +699,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             self.contexto.observador, 'ci', side_effect=leer), plazo_ci=plazo_ci)
 
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    @coordinadores_pendientes()
     def verificar_verde_tardio(self, fila_esperada, _gancho, *, fallo_lectura=None, plazo_ci=False):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.addCleanup((self.raiz / 'seguir').touch)
         self.gancho()
         # Un atasco individual, un aterrizaje ajeno y otro intento del primer PR.
@@ -796,7 +800,6 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
 
     def verificar_salida_tardia(self, plan, codigo):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.config['costo_suite_sana_s'] = 300
         self.plan([plan])
         tren = self.hasta_fase(EsperandoCI).trenes[0]
@@ -825,7 +828,6 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.verificar_salida_tardia({'estados': ['falla']}, 1)
 
     def test_vencimiento_sin_fila_ni_recibo_relega_sin_lanzar(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
         self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
@@ -834,7 +836,6 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
     def test_dos_lecturas_inciertas_agotadas_con_aterrizaje_no_devuelven(self, _gancho):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.gancho()
         self.config['costo_suite_sana_s'] = 300
         aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
@@ -887,7 +888,6 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
 
     def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
 
         class Muerte(Exception):
@@ -933,6 +933,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     def pushes_a_main(self):
         return sum(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log'))
 
+    @coordinadores_pendientes()
     def test_suite_emitida_antes_de_reanudar_arranca_con_el_ci_vigente(self):
         self.suite_lenta()
 
@@ -976,6 +977,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(len(self.lineas('invocaciones.jsonl')), 1)
         self.assertEqual(self.pushes_a_main(), 0)
 
+    @coordinadores_pendientes()
     def test_fila_fallida_reiniciada_tras_el_verde_vigente_conserva_su_solicitud(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -1017,6 +1019,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(len(self.lineas('invocaciones.jsonl')), 1)
         self.assertEqual(self.pushes_a_main(), 0)
 
+    @coordinadores_pendientes()
     def test_resultado_de_suite_sin_tren_deja_consumir_el_siguiente(self):
         self.suite_lenta()
         huerfana = Efecto(clave('suite', 'ausente'), 'iniciar-suite', ('ausente',))
@@ -1031,6 +1034,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertIsInstance(self.estado().trenes[0].fase, Certificado)
         self.assertEqual([efecto for _, efecto in self.filas_suite()], [huerfana])
 
+    @coordinadores_pendientes()
     def test_fallo_de_arranque_espera_al_otro_modo(self):
         self.config['modos'] = ['contract', 'e2e']
         self.contexto.hasito = seleccionar(self.config, self.contexto.git)
@@ -1059,6 +1063,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual(json.loads(fila['resultado'])['error']['codigo'], 'lanzador-no-disponible')
         self.assertEqual(len(self.eventos_suite('efecto-fallido')), 1)
 
+    @coordinadores_pendientes()
     def test_suite_libre_recoge_verde_y_rojo(self):
         for estado, fase in (('pasa', Certificado), ('falla', Diagnosticando)):
             with self.subTest(estado=estado):
@@ -1073,6 +1078,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
                 self.assertIsInstance(self.estado().trenes[0].fase, fase)
                 self.assertFalse(self.filas_suite())
 
+    @coordinadores_pendientes()
     def test_suite_libre_aborta_y_descarta(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -1140,14 +1146,16 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertTrue((segundo.parent / 'completo.json').exists())
         self.assertEqual(len(self.estado().trenes[0].fase.evidencias), 1)
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_suite_libre_repeticion_en_serie(self):
         self.verificar_repeticion_lenta(1)
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_suite_libre_repeticion_en_paralelo(self):
         self.verificar_repeticion_lenta(2)
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_repeticiones_de_c_y_base_durables_al_vencer_certifican(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.lanzar_repeticion_lenta(2)
         tren = self.estado().trenes[0]
         registros = [p.parent for p in self.solicitudes() if p.parent.parent.name in ('1', '2')]
@@ -1171,6 +1179,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.coordinador_vivo(segundo / 'listo', segundo)
         return primero, segundo
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_repeticion_serie_con_cache_invalida_y_segundo_vivo(self):
         primero, segundo = self.repeticion_serie_con_segundo_vivo()
         (primero.parent / 'completo.json').write_text('"inválido"')
@@ -1180,6 +1189,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual((fila['estado'], fila['resultado']), ('ejecutando', None))
         self.assertFalse(self.eventos_suite('efecto-fallido'))
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_repeticion_serie_con_recibo_incompleto_y_segundo_vivo(self):
         primero, segundo = self.repeticion_serie_con_segundo_vivo()
         (primero / 'codigo.json').write_text('75')
@@ -1190,6 +1200,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual((fila['estado'], fila['resultado']), ('ejecutando', None))
         self.assertFalse(self.eventos_suite('efecto-fallido'))
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_repeticion_paralela_retenida_con_segundo_vivo(self):
         self.config.update(costo_suite_sana_s=100, repeticiones_paralelas=2)
         self.contexto.hasito = seleccionar(self.config, self.contexto.git)
@@ -1223,6 +1234,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertEqual((fila['estado'], fila['resultado']), ('ejecutando', None))
         self.assertFalse(self.eventos_suite('efecto-fallido'))
 
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_aborto_en_diagnostico_avisa_por_repeticiones_adelantadas(self):
         self.config.update(costo_suite_sana_s=100, repeticiones_paralelas=2)
         self.contexto.hasito = seleccionar(self.config, self.contexto.git)
@@ -1257,6 +1269,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertCountEqual(self.eventos_suite('suite-sin-leer'), confirmadas)
         self.assertCountEqual(self.eventos_suite('suite-prelanzada-sin-leer'), adelantos)
 
+    @coordinadores_pendientes()
     def test_suite_libre_muerte_despues_de_lanzar(self):
         self.suite_lenta()
         self.ruta_contexto.write_text(json.dumps(self.config))
@@ -1290,6 +1303,7 @@ c.tick(2000, morir)
         self.assertIsInstance(self.estado().trenes[0].fase, Certificado)
         self.assertEqual(len(self.lineas('invocaciones.jsonl')), 1)
 
+    @coordinadores_pendientes()
     def test_suite_libre_recupera_fila_fallida(self):
         self.suite_lenta()
         self.contexto.tick(2000)
@@ -1340,7 +1354,6 @@ c.tick(2000, morir)
         self.assertFalse(self.lineas('gancho.log'))
 
     def test_objeto_inexistente_pausa_y_reanuda(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
         ahora = tren.fase.desde + 120
         lectura = self.contexto.git.leer_ref
@@ -1378,13 +1391,13 @@ c.tick(2000, morir)
 
     def test_pausa_manual_persiste(self):
         self.hasta_fase(EsperandoCI)
-        self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
+        self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento', ahora=890)[0], 0)
         with patch.object(self.contexto.git, 'leer_ref', return_value='f' * 40):
             self.contexto.tick(900)
             self.contexto.tick(910)
-        self.assertEqual(self.estado().pausa, Pausa('manual', detalle='mantenimiento'))
+        self.assertEqual(replace(self.estado().pausa, hasta=None), Pausa('manual', detalle='mantenimiento'))
         self.assertFalse(self.solicitudes())
-        self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo')[0], 0)
+        self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo', ahora=920)[0], 0)
         self.hasta_fase(Certificado)
         self.comprobar_snapshot(self.argv(), self.nuevo)
 
@@ -1414,7 +1427,7 @@ c.tick(2000, morir)
         (arbol / 'modulo').write_text('tocado')
         self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
         self.contexto.tick(4000)
-        self.assertEqual(self.estado().pausa, Pausa('manual', detalle='mantenimiento'))
+        self.assertEqual(replace(self.estado().pausa, hasta=None), Pausa('manual', detalle='mantenimiento'))
         self.assertEqual(self.lineas('gancho.log'), ['verificar nuevo'])
         codigo, estado = self.cli('estado')
         self.assertEqual(codigo, 0)
@@ -1732,7 +1745,6 @@ for n in range(15):
         self.assertEqual(self.argv(peticion), anterior)
 
     def test_cambio_posterior_del_lanzador_relega_64_y_reingresa_desde_snapshot_nuevo(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         seguir = self.raiz / 'seguir'
         mas_nuevo = self.version('tercero', self.nuevo)
         # Publica el cambio al ejecutar, después de fijar y registrar S.

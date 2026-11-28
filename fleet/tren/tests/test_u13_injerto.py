@@ -2,7 +2,6 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import json
-import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -87,7 +86,6 @@ class U13InjertoTests(unittest.TestCase):
         for tipo in ("iniciar-suite", "reanudar-suite", "repetir"):
             for cambio in ("head", "APTO", "CI-rojo", "CI-pendiente"):
                 with self.subTest(tipo=tipo, cambio=cambio), contexto() as c:
-                    c.addCleanup(shutil.rmtree, c.raiz, ignore_errors=True)
                     if tipo == "reanudar-suite":
                         (c.raiz / "suite-75").write_text("75")
                     if tipo == "repetir":

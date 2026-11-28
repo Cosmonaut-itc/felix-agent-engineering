@@ -6,12 +6,11 @@ import json
 import os
 from pathlib import Path
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_tren import Aislado, cli, estado, observacion, REPO
 from test_hasito import B, C, CANDIDATO
@@ -27,6 +26,8 @@ UNIDAD = 'apps/api/src/a.contract.test.ts'
 OTRA = 'apps/api/src/b.contract.test.ts'
 FIRMA = 'sha256:' + 'a' * 64
 FALLO = Fallo(UNIDAD, FIRMA, 'solo-candidato', 'contract', 'contract', 'jale', 4)
+CASO = 'src/a.contract.test.ts › acceso › entra & sale'
+SIN_CASOS = object()
 
 # Escribe exclusivamente fixtures del contrato; no depende del productor real.
 PRODUCTOR = r'''
@@ -128,6 +129,8 @@ if len(estados) > len(rutas):
 unidades = [dict(unidad=u, resultado=e, firma='sha256:' + 'a' * 64 if e == 'falla' else '',
                  fallidas=int(e == 'falla'), duracion_s=0 if e == 'no-corrida' else 4)
             for u, e in zip(rutas, estados)]
+if 'casos' in f:
+    unidades[0]['casos'] = f['casos']
 codigo = f.get('codigo', int('falla' in estados or 'no-corrida' in estados))
 r = dict(esquema='jale-recibo@1', sha=sha, modo=modo,
          alcance='parcial' if filtros else 'completo', filtros=filtros, codigo=codigo,
@@ -138,7 +141,11 @@ if f.get('duplicar_unidad'):
     r['unidades'] *= 2
 if f.get('invertir'):
     r['unidades'].reverse()
-linea = 'RECIBO jale-recibo@1 ' + base64.b64encode(json.dumps(r).encode()).decode() + '\n'
+contenido = json.dumps(r)
+if f.get('campo_duplicado'):
+    campo = json.dumps(f['campo_duplicado']) + ': '
+    contenido = contenido.replace(campo, campo + 'null, ' + campo, 1)
+linea = 'RECIBO jale-recibo@1 ' + base64.b64encode(contenido.encode()).decode() + '\n'
 if f.get('malformado'):
     linea = 'RECIBO jale-recibo@1 xxx\n'
 if f.get('duplicar_recibo'):
@@ -498,12 +505,18 @@ class JaleTests(Aislado):
     def test_recibo_duplicado(self):
         self.invalido({'duplicar_recibo': True}, 'salida-sin-recibo')
 
+    def test_campo_duplicado_fuera_de_casos_invalida_recibo(self):
+        self.plan({'contract': [{'campo_duplicado': 'codigo'}]})
+        _, resultado = self.suite()
+        contract = next(i for i in self.invocaciones() if i['modo'] == 'contract')
+        self.assertEqual(resultado, RechazoLanzador(contract['log'], 'recibo-malformado'))
+
     def repeticion_paralela_malformada(self, malformado):
         self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',),
                                    repeticiones_paralelas=2)
         origen = self.origen()
         solicitud = Reproduccion('solicitud-C', FALLO, 'C')
-        raiz, _ = self.adaptador.preparar_repeticion(CANDIDATO, origen, solicitud, C, 'lote')
+        raiz, _, _ = self.adaptador.preparar_repeticion(CANDIDATO, origen, solicitud, C, 'lote')
         logs = {}
         for n in (1, 2):
             registro = raiz / str(n) / '0'
@@ -608,7 +621,7 @@ class JaleTests(Aislado):
             self.assertIs(resultado, EN_CURSO)
         finally:
             (self.raiz / 'seguir').touch()
-            proceso.wait(timeout=5)
+            proceso.wait(timeout=10)
 
     def repeticion_valida(self, candidato, origen, solicitud, commit, tren, **kwargs):
         try:
@@ -769,6 +782,96 @@ class JaleTests(Aislado):
         self.assertTrue(p.terminado)
         self.assertEqual(p.causas, ())
 
+    def atribuir_con_casos(self, casos_suite, casos_repeticion, *, acreditados=False,
+                          campo_duplicado=None, casos_base=None, acreditados_base=None):
+        previos = sum(a[2] == 'contract' for a in self.lanzamientos())
+        tren = 'casos-' + str(previos)
+        candidato = replace(CANDIDATO, B=format(previos + 1, '040x'))
+        roja = {'estados': ['falla']}
+        repeticion = {'campo_duplicado': campo_duplicado}
+        if casos_suite is not SIN_CASOS:
+            roja['casos'] = casos_suite
+        if casos_repeticion is not SIN_CASOS:
+            repeticion['casos'] = casos_repeticion
+        base = dict(repeticion)
+        if casos_base is SIN_CASOS:
+            base.pop('casos', None)
+        elif casos_base is not None:
+            base['casos'] = casos_base
+        self.plan({'contract': [{}] * previos + [roja] + [repeticion] * 2 + [base] * 2})
+        origen, suite = esperar_resultado(self.adaptador.suite, candidato, tren)
+        self.assertEqual(suite, Completo('rojo', (FALLO,), costo_s=8))
+
+        evidencias = ()
+        for objetivo, commit in (('C', candidato.C), ('B', candidato.B)):
+            plan = planificar(suite.fallos, (1,), evidencias, 100, absolver=True,
+                              firma_distingue_fallo=self.adaptador.firma_distingue_fallo)
+            self.assertEqual(plan.siguiente.objetivo, objetivo)
+            resultado = esperar_resultado(self.adaptador.repetir, candidato, origen,
+                                           plan.siguiente, commit, tren)
+            self.assertEqual([i.veredicto for i in resultado.unidades[0].intentos], ['pasa'] * 2)
+            esperado = acreditados if objetivo == 'C' or acreditados_base is None else acreditados_base
+            self.assertEqual([i.caso_ejecutado for i in resultado.unidades[0].intentos],
+                             [esperado] * 2)
+            evidencias += (Evidencia(plan.siguiente, resultado),)
+        return planificar(suite.fallos, (1,), evidencias, 100, absolver=True,
+                          firma_distingue_fallo=self.adaptador.firma_distingue_fallo)
+
+    def test_atribucion_absuelve_si_c_y_b_acreditan_el_caso_fallido(self):
+        plan = self.atribuir_con_casos([dict(caso=CASO, resultado='falla')],
+                                      [dict(caso=CASO, resultado='pasa')], acreditados=True)
+        self.assertTrue(plan.terminado)
+        self.assertEqual(plan.incierto, '')
+        absolucion, = plan.absoluciones
+        self.assertEqual((absolucion.fallo, absolucion.caso), (FALLO, 1))
+
+    def test_atribucion_pide_juicio_si_falta_evidencia_del_caso(self):
+        falla = dict(caso=CASO, resultado='falla')
+        pasa = dict(caso=CASO, resultado='pasa')
+        escenarios = (
+            ('omitida', [falla], [dict(caso=CASO, resultado='omitida')]),
+            ('recuperada', [falla], [dict(caso=CASO, resultado='recuperada')]),
+            ('suite vieja', SIN_CASOS, [pasa]),
+            ('repetición vieja', [falla], SIN_CASOS),
+            ('sin fallos individuales', [dict(caso=CASO, resultado='recuperada')], [pasa]),
+            ('segundo caso ausente', [falla, dict(caso=CASO + ' dos', resultado='falla')], [pasa]),
+            ('lista malformada', [falla], {'caso': CASO, 'resultado': 'pasa'}),
+            ('identidad vacía', [falla], [dict(caso='', resultado='pasa'), pasa]),
+            ('resultado desconocido', [falla], [pasa, dict(caso='otro', resultado='verde')]),
+            ('identidad duplicada en la suite', [falla, falla], [pasa]),
+            ('identidad duplicada en la repetición', [falla], [pasa, pasa]),
+        )
+        for escenario, casos_suite, casos_repeticion in escenarios:
+            with self.subTest(escenario=escenario):
+                plan = self.atribuir_con_casos(casos_suite, casos_repeticion)
+                self.assertFalse(plan.terminado)
+                self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+                self.assertEqual(plan.absoluciones, ())
+
+    def test_atribucion_pide_juicio_si_b_no_acredita_el_caso(self):
+        falla = dict(caso=CASO, resultado='falla')
+        pasa = dict(caso=CASO, resultado='pasa')
+        for escenario, casos_base in (('omitida', [dict(caso=CASO, resultado='omitida')]),
+                                      ('ausente', [dict(caso='otro', resultado='pasa')]),
+                                      ('recibo viejo', SIN_CASOS)):
+            with self.subTest(escenario=escenario):
+                plan = self.atribuir_con_casos([falla], [pasa], acreditados=True,
+                                               casos_base=casos_base, acreditados_base=False)
+                self.assertFalse(plan.terminado)
+                self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+                self.assertEqual(plan.absoluciones, ())
+
+    def test_clave_duplicada_dentro_de_un_caso_descarta_evidencia_sin_rechazar(self):
+        plan = self.atribuir_con_casos([dict(caso=CASO, resultado='falla')],
+                                      [dict(caso=CASO, resultado='pasa', n=1)],
+                                      campo_duplicado='n')
+        self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+
+    def test_campo_duplicado_en_casos_solo_descarta_evidencia(self):
+        plan = self.atribuir_con_casos([dict(caso=CASO, resultado='falla')],
+                                      [dict(caso=CASO, resultado='pasa')], campo_duplicado='caso')
+        self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+
     def test_sin_permiso_no_lanza_y_recupera_recibo_existente(self):
         self.assertIsNone(self.suite(permitir_lanzar=False))
         self.assertEqual(self.lanzamientos(), [])
@@ -777,7 +880,6 @@ class JaleTests(Aislado):
         self.assertEqual(len(self.lanzamientos()), 2)
 
     def test_solo_recibos_no_reabre_coordinador_sin_resultado(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, modos=('contract',))
         registro = self.adaptador.estado / clave('suite', 'lote') / 'contract' / '0'
         registro.mkdir(parents=True)
@@ -789,7 +891,6 @@ class JaleTests(Aislado):
         popen.assert_not_called()
 
     def test_solo_recibos_recoge_un_reenganche_antes_de_que_suelte_el_candado(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, modos=('contract',))
         anterior = self.suite()
         raiz_modo = self.adaptador.estado / clave('suite', 'lote') / 'contract'
@@ -1152,6 +1253,210 @@ class JaleTests(Aislado):
         self.assertEqual(json.loads(Path(ruta).read_text())[0]['codigo'], 0)
         self.assertEqual(self.invocaciones()[0]['boat']['SEN_BOAT_ESPERAR'], '180')
 
+    def test_boat_adapta_espera_a_la_salud_del_desk_y_guarda_el_motivo(self):
+        from adaptadores import seleccionar
+        casos = (
+            ('running', '14.00', None, True, 'desk-sano'),
+            ('paused', '3.00', None, False, 'grupo-en-pausa'),
+            ('running', '14.01', None, False, 'carga-alta'),
+            ('running', '3.00', OSError(), False, 'sonda-fallida'),
+            ('running', '3.00', subprocess.TimeoutExpired('ssh', 6), False, 'plazo-agotado'),
+            ('desconocido', '3.00', None, False, 'grupo-ilegible'),
+        )
+        for estado_grupo, carga, error, sano, motivo in casos:
+            with self.subTest(motivo=motivo):
+                self.adaptador = seleccionar({'adaptador': 'jale', 'lanzador': str(self.lanzador),
+                    'host': 'boat', 'modos': ['contract'], 'boat_esperar_no_sano_s': 900,
+                    'desk_host': 'desk-de-prueba', 'desk_grupos': ['pesadas', 'contratos']}, None)
+                sonda = Mock(return_value=(f'Group "pesadas" (3 parallel): {estado_grupo}\n'
+                                           'Group "contratos" (1 parallel): running\n'
+                                           f'{carga} 1.00 1.00 1/2 3\n14\n'), side_effect=error)
+                with patch.object(self.adaptador, 'sonda_desk', sonda):
+                    self.assertEqual(self.suite(tren=motivo)[1].veredicto, 'verde')
+                invocacion = self.invocaciones()[-1]
+                registro = Path(invocacion['log']).parent
+                espera = 180 if sano else 900
+                self.assertEqual(invocacion['boat']['SEN_BOAT_ESPERAR'], str(espera))
+                entorno = json.loads((registro / 'entorno.json').read_text())
+                self.assertEqual(entorno['SEN_BOAT_ESPERAR'], str(espera))
+                salud = json.loads((registro / 'salud-desk.json').read_text())
+                self.assertEqual((salud['sano'], salud['motivo'], salud['espera_s']),
+                                 (sano, motivo, espera))
+                self.assertEqual(salud['carga_1m'], None if error else float(carga))
+                sonda.assert_called_once()
+                argv, = sonda.call_args.args
+                self.assertIn('desk-de-prueba', argv)
+                self.assertIn('BatchMode=yes', argv)
+                self.assertNotIn('--json', argv[-1])
+                self.assertLessEqual(sonda.call_args.kwargs['timeout'], 8)
+        self.assertEqual(len(self.invocaciones()), len(casos))
+
+    def test_boat_sondea_grupos_en_ejecucion_sin_tareas(self):
+        def pueue(argv, **opciones):
+            grupos = ('Group "pesadas" (3 parallel): running\n'
+                      'Group "jale" (7 parallel): running\n')
+            # `status` omite las dos cabeceras si los grupos están vacíos.
+            cabeceras = grupos if 'pueue group' in argv[-1] else ''
+            return cabeceras + '2.00 1.00 1.00 1/2 3\n14\n'
+
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',),
+                                   boat_esperar_no_sano_s=900, sonda_desk=pueue)
+        self.assertEqual(self.suite()[1].veredicto, 'verde')
+        invocacion, = self.invocaciones()
+        self.assertEqual(invocacion['boat']['SEN_BOAT_ESPERAR'], '180')
+        decision = Path(invocacion['log']).with_name('salud-desk.json')
+        self.assertEqual(json.loads(decision.read_text())['motivo'], 'desk-sano')
+
+    def test_boat_sondea_solo_con_la_regla_activa_y_en_boat(self):
+        for host, opciones in (('boat', {}), ('desktop', {'boat_esperar_no_sano_s': 900})):
+            with self.subTest(host=host):
+                sonda = Mock()
+                self.adaptador = self.Jale(self.lanzador, host=host, modos=('contract',),
+                                          sonda_desk=sonda, **opciones)
+                self.assertEqual(self.suite(tren=host)[1].veredicto, 'verde')
+                sonda.assert_not_called()
+                registro = Path(self.invocaciones()[-1]['log']).parent
+                entorno = json.loads((registro / 'entorno.json').read_text())
+                self.assertEqual(entorno.get('SEN_BOAT_ESPERAR'), '180' if host == 'boat' else None)
+                self.assertFalse((registro / 'salud-desk.json').exists())
+
+    def test_boat_recupera_el_entorno_de_un_prelanzamiento_sin_sondear(self):
+        sonda = Mock(side_effect=OSError())
+        opciones = dict(host='boat', modos=('contract',), prelanzar=True, sonda_desk=sonda)
+        self.adaptador = self.Jale(self.lanzador, boat_esperar_no_sano_s=900, **opciones)
+        tren = 'prelanzado'
+        registro = self.adaptador.estado / clave('suite', tren) / 'contract' / '0'
+        registro.mkdir(parents=True)
+        entorno = registro / 'entorno.json'
+        contenido = json.dumps({'SEN_BOAT_ESPERAR': '420', 'SEN_RUN_ID': 'clave-guardada',
+                                'SEN_RUN_OWNER': 'pao-tren', 'REMOTE_RUN_CLAVE': None})
+        entorno.write_text(contenido)
+
+        self.adaptador.prelanzar(CANDIDATO, tren)
+        self.assertEqual(self.suite(tren=tren)[1].veredicto, 'verde')
+        sonda.assert_not_called()
+        self.assertEqual(entorno.read_text(), contenido)
+        self.assertEqual(self.invocaciones()[0]['boat']['SEN_BOAT_ESPERAR'], '420')
+
+    def test_boat_cambio_a_desktop_tras_guardar_solo_el_entorno_recupera_la_clave(self):
+        from adaptadores.jale import guardar
+
+        def interrumpir(ruta, valor):
+            if ruta.name == 'solicitud.json':
+                raise InterruptedError
+            guardar(ruta, valor)
+
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        registro = self.adaptador.estado / clave('suite', 'lote') / 'contract' / '0'
+        with patch('adaptadores.jale.guardar', side_effect=interrumpir):
+            with self.assertRaises(InterruptedError):
+                self.suite()
+        entorno = registro / 'entorno.json'
+        self.assertIn('SEN_RUN_ID', json.loads(entorno.read_text()))
+        self.assertFalse((registro / 'solicitud.json').exists())
+
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        self.assertEqual(self.suite()[1].veredicto, 'verde')
+        invocacion, = self.invocaciones()
+        self.assertEqual(invocacion['host'], 'desktop')
+        self.assertEqual(json.loads(entorno.read_text()), {})
+        self.assertRegex(invocacion['clave'], r'^pao-jale-[0-9a-f]{64}$')
+
+    def test_boat_75_pendiente_conserva_la_decision_entre_ticks(self):
+        sana = ('Group "pesadas" (3 parallel): running\n'
+                'Group "jale" (7 parallel): running\n'
+                '2.00 1.00 1.00 1/2 3\n14\n')
+        sonda = Mock(side_effect=[sana.replace('2.00', '15.00'), sana])
+        opciones = dict(host='boat', modos=('contract',), boat_esperar_no_sano_s=900,
+                        sonda_desk=sonda)
+        self.adaptador = self.Jale(self.lanzador, **opciones)
+        self.plan([{'pendiente': 'intento desconocido'}, {}])
+        raiz, incompleto = self.suite()
+        self.assertEqual(incompleto, Incompleto(75, raiz))
+
+        self.adaptador = self.Jale(self.lanzador, **opciones)
+        self.assertEqual(self.suite(intento=1, reanudar=incompleto.reanudar)[1].veredicto, 'verde')
+        sonda.assert_called_once()
+        primera, segunda = self.invocaciones()
+        self.assertEqual(primera['boat']['SEN_RUN_ID'], segunda['boat']['SEN_RUN_ID'])
+        self.assertEqual([i['boat']['SEN_BOAT_ESPERAR'] for i in (primera, segunda)],
+                         ['900', '900'])
+        decisiones = [json.loads(Path(i['log']).with_name('salud-desk.json').read_text())
+                      for i in (primera, segunda)]
+        self.assertEqual(decisiones[0], decisiones[1])
+        self.assertEqual(decisiones[0]['motivo'], 'carga-alta')
+
+    def test_boat_75_pendiente_sin_sonda_usa_la_espera_vigente(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',),
+                                   boat_esperar_s=180)
+        self.plan([{'pendiente': 'intento desconocido'}, {}])
+        raiz, incompleto = self.suite()
+        self.assertEqual(incompleto, Incompleto(75, raiz))
+
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',),
+                                   boat_esperar_s=42)
+        self.assertEqual(self.suite(intento=1, reanudar=incompleto.reanudar)[1].veredicto, 'verde')
+        primera, segunda = self.invocaciones()
+        self.assertEqual(primera['boat']['SEN_RUN_ID'], segunda['boat']['SEN_RUN_ID'])
+        self.assertEqual([i['boat']['SEN_BOAT_ESPERAR'] for i in (primera, segunda)],
+                         ['180', '42'])
+
+    def test_boat_dos_modos_comparten_una_sonda_con_plazo_total(self):
+        ssh = self.raiz / 'ssh'
+        ssh.write_text('#!/bin/sh\nexec sleep 60\n')
+        ssh.chmod(0o700)
+        sonda = Mock(wraps=subprocess.check_output)
+        self.adaptador = self.Jale(self.lanzador, host='boat', boat_esperar_no_sano_s=900,
+                                   sonda_desk=sonda)
+        with patch.dict(os.environ, {'PATH': str(self.raiz) + os.pathsep + os.environ['PATH']}):
+            inicio = time.monotonic()
+            self.adaptador.suite(CANDIDATO, 'lote')
+            self.assertLessEqual(time.monotonic() - inicio, 8)
+            self.assertEqual(self.suite()[1].veredicto, 'verde')
+        sonda.assert_called_once()
+        self.assertCountEqual([i['modo'] for i in self.invocaciones()], ['contract', 'e2e'])
+        for i in self.invocaciones():
+            self.assertEqual(i['boat']['SEN_BOAT_ESPERAR'], '900')
+            decision = Path(i['log']).with_name('salud-desk.json')
+            self.assertEqual(json.loads(decision.read_text())['motivo'], 'plazo-agotado')
+
+    def test_boat_repeticiones_y_adelantos_comparten_la_sonda_del_tick(self):
+        self.adaptador = self.Jale(self.lanzador, modos=('contract',))
+        origen = self.origen()
+        self.plan([{}])
+        sonda = Mock(side_effect=OSError)
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',),
+                                   repeticiones_paralelas=3, boat_esperar_no_sano_s=900,
+                                   sonda_desk=sonda)
+        solicitud = Reproduccion('solicitud-B', FALLO, 'B')
+        self.adaptador.adelantar_repeticiones(CANDIDATO, origen, [(solicitud, B)], 'lote')
+        self.repetir(origen)
+        self.repetir(origen, objetivo='B')
+        sonda.assert_called_once()
+        self.assertEqual([i['boat']['SEN_BOAT_ESPERAR'] for i in self.invocaciones()[1:]],
+                         ['900'] * 4)
+
+        self.adaptador.operador = Mock(checkout=None)
+        self.adaptador.operador.entorno_lanzador.return_value = None
+        self.assertEqual(self.suite(tren='lote-nuevo')[1].veredicto, 'verde')
+        self.assertEqual(sonda.call_count, 2)
+
+    def test_boat_reenganche_conserva_la_espera_del_prelanzamiento(self):
+        sonda = Mock(side_effect=OSError())
+        opciones = dict(host='boat', modos=('contract',), prelanzar=True, sonda_desk=sonda)
+        self.adaptador = self.Jale(self.lanzador, boat_esperar_no_sano_s=900, **opciones)
+        self.plan([{'transportes': 3, 'codigo_transporte': 127}])
+        self.adaptador.prelanzar(CANDIDATO, 'lote')
+        _, rechazo = self.suite()
+        registro = Path(rechazo.evidencia).parent
+        entorno = registro / 'entorno.json'
+        contenido = entorno.read_bytes()
+        self.adaptador = self.Jale(self.lanzador, boat_esperar_no_sano_s=600, **opciones)
+        self.assertEqual(self.suite(reenganche=(1, rechazo.evidencia))[1].veredicto, 'verde')
+        sonda.assert_called_once()
+        self.assertEqual(entorno.read_bytes(), contenido)
+        self.assertEqual([i['boat']['SEN_BOAT_ESPERAR'] for i in self.invocaciones()], ['900'] * 4)
+
     def test_boat_75_tras_corte_de_red_conserva_el_host_guardado_y_la_cache(self):
         self.plan({'contract': [{'pendiente': 'resultado o transporte no acreditado'}] * 2})
         for host in ('auto', 'desktop'):
@@ -1335,7 +1640,6 @@ class JaleTests(Aislado):
         }, 1)
 
     def verificar_boat_terminal_sin_recibo(self, plan):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='boat')
         self.plan({'e2e': [plan, {}]})
         inicial, obs, efecto = self.preparar_suite_de_prueba()
@@ -1449,7 +1753,6 @@ class JaleTests(Aislado):
         self.assertIsInstance(final.trenes[0].fase, Certificado)
 
     def test_desktop_64_dentro_del_reenganche_no_abre_otra_clave(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
         self.plan([{'transportes': 3, 'codigo_transporte': 127, 'codigo': 64, 'sin_linea': True}])
         actual, obs, efecto = self.preparar_suite_de_prueba()
@@ -1468,7 +1771,6 @@ class JaleTests(Aislado):
         self.assertEqual(len(self.lanzamientos()), 1)
 
     def test_suite_con_dos_64_relega_sin_relanzar(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.plan({modo: [{'codigo': 64, 'sin_linea': True}] for modo in ('contract', 'e2e')})
         inicial, obs, efecto = self.preparar_suite_de_prueba()
         llegada = esperar_resultado(ejecutar, efecto, inicial, obs, object(), self.adaptador)
@@ -1526,7 +1828,6 @@ class JaleTests(Aislado):
                            if Path(i['log']).parent.parent.name == n})) for n in ('1', '2'))
 
     def comprobar_absolucion_paralela(self, segundo):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         terminal = {'codigo': 1, 'sin_linea': True, 'terminal': True}
         parte = {'por_intento': {'1': terminal, '2': segundo}}
         estado, obs, efecto = self.preparar_repeticiones_de_prueba([parte, parte, {}])
@@ -1578,7 +1879,6 @@ class JaleTests(Aislado):
         self.comprobar_repeticion_boat_irrecuperable('intento interrupted')
 
     def comprobar_suite_interrumpida_y_75(self, *, manual):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='desktop')
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         self.plan({'contract': [interrumpida, {}], 'e2e': [{'consultas_75': 1}, {}]})
@@ -1620,7 +1920,6 @@ class JaleTests(Aislado):
         self.comprobar_suite_interrumpida_y_75(manual=True)
 
     def comprobar_relanza_interrumpida_y_reengancha_incierta(self, incierta, *, manual=False):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         parte = {'por_intento': {'1': interrumpida, '2': incierta}}
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([parte, parte, {}])
@@ -1665,7 +1964,6 @@ class JaleTests(Aislado):
             {'transportes': 3, 'codigo_transporte': 127})
 
     def test_repeticiones_paralelas_el_reenganche_agregado_renueva_solo_la_interrumpida(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         parte = {'por_intento': {'1': {'transportes': 3, 'codigo_transporte': 127},
                                  '2': interrumpida}}
@@ -1697,7 +1995,6 @@ class JaleTests(Aislado):
         self.assertIsInstance(llegada.repeticion, Repeticion)
 
     def test_repeticiones_paralelas_dos_interrumpidas_relegan_una_vez(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         interrumpida = {'codigo': 125, 'sin_linea': True, 'interrumpida': True}
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([interrumpida] * 2)
         llegada = self.llegada_repeticion(repetir, diagnostico, obs)
@@ -1726,7 +2023,6 @@ class JaleTests(Aislado):
         self.assertEqual(json.loads(efectos[-1].datos[1])['motivo'], detalle)
 
     def verificar_repeticiones_paralelas_relegadas(self, primera, segunda, detalle):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         parte = {'por_intento': {'1': primera, '2': segunda}}
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba([parte, parte])
         relegado, efectos = paso(diagnostico, self.llegada_repeticion(repetir, diagnostico, obs))
@@ -1790,7 +2086,6 @@ class JaleTests(Aislado):
         self.assertEqual(self.invocaciones(), [primera])
 
     def test_boat_cobertura_parcial_relega_sin_relanzar(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.adaptador = self.Jale(self.lanzador, host='boat')
         self.plan({'contract': [
             {'cobertura': 'PARTIAL: boat types-omitted=2\nPARTIAL: boat omitted=1\n'}, {}]})

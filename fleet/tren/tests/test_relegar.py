@@ -1,7 +1,6 @@
 """Relegación, reincidencia y certificación a través del reductor."""
 from dataclasses import replace
 import json
-import shutil
 from unittest.mock import patch
 
 from test_tren import Aislado, BASE, HEAD, REPO, estado, vista
@@ -49,10 +48,6 @@ class RelegarTests(Aislado):
         self.tick(**ci)
         self.tick(ahora=tren.fase.desde + PLAZO_CI, **ci)
         self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
-
-    def setUp(self):
-        super().setUp()
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
 
     def preparar(self, cantidad, solos=(), admitidos=None):
         self.estado = estado(cantidad)
@@ -317,7 +312,7 @@ class RelegarTests(Aislado):
                 self.assertEqual(self.estado.pausa.motivo, "manual")
                 self.ahora += 12 * 3600
                 self.tick(decision=Decision("levantar", REPO, None, "levantar", None,
-                                            "listo", self.ahora, "pausa", self.estado.pausa),
+                                            "listo", self.estado.pausa.hasta - 1, "pausa", self.estado.pausa),
                           pausa_id="pausa")
                 levantada = self.ahora
                 self.assertIsNone(self.estado.pausa)

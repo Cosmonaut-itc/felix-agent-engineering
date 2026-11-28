@@ -2,7 +2,6 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
-import shutil
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -118,7 +117,6 @@ class CasosCI(ContextoCI):
 
 class RearmeCIRefTests(CasosCI):
     def test_dos_runners_sin_ejecutar_workflow(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.contexto = ContextoR1(self.ruta_contexto)
         aptos = {pr: self.raiz / f"apto-{pr}.json" for pr, _ in self.miembros}
         originales = {pr: ruta.read_text() for pr, ruta in aptos.items()}

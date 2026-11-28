@@ -315,10 +315,46 @@ La cadena termina también en dos casos:
 - A la cuota de la API de GitHub le quedan menos de 1,000 llamadas, o no se
   pudo leer.
 
+Cuando uno de esos dos casos corta la cadena con un lote vivo y sin pausa, el
+tick escribe un evento `cadena-cortada` en `events`. El lote tarda entonces un
+disparo de launchd más por paso, y el evento dice por qué. Su payload trae
+`motivo` y las fases de los lotes vivos en `fases`:
+
+| `motivo` | Qué pasó | Campos |
+|---|---|---|
+| `cuota-baja` | Quedaban menos de 1,000 llamadas. | `restante` |
+| `cuota-ilegible` | `gh api rate_limit` falló o pasó de 10 s. | `clase` del error y `lectura_s` |
+| `programa-cambiado` | Se instaló una versión nueva durante el tick. | |
+| `programa-ilegible` | El programa instalado no pudo leerse al arrancar. | |
+
+El tick consulta la cuota y el programa también cuando la huella no cambió,
+antes de sondear el CI del candidato, y escribe el mismo evento. El evento no
+cambia la huella ni el estado del carril. `pao-tren estado` lo muestra entre
+sus diez últimos eventos. Si otro carril tiene ocupado el ledger más de 2 s,
+el evento se pierde y el tick termina igual. Un paso que sale con error, una
+huella ilegible y el tope de ocho ticks no escriben evento: el error lo dice
+la línea del tick en `stdout.log`, y el tope se ve como ocho pasos seguidos
+en `events`.
+
 ### Instalar una versión nueva
 
-Todos los carriles corren el mismo programa instalado. Instala con el candado
-del programa tomado:
+Todos los carriles corren el mismo programa instalado. Si el tren usa Boat,
+actualiza el checkout y copia el pool nuevo bajo el mismo candado del
+programa. Antes de ejecutar el comando, asigna a `checkout` la ruta
+absoluta del checkout instalado y a `sha` el SHA ya descargado.
+
+```sh
+pao-tren candado -- sh -c '
+  git -C "$1" merge --ff-only "$2" &&
+  "$1/fleet/boat-pool/install.sh"
+' sh "$checkout" "$sha"
+```
+
+El tren está enlazado al checkout. Al completar la instalación, el pool
+nuevo está disponible para el siguiente tick. El instalador recarga
+`vigilar`, que funciona con sus propios candados.
+
+En una instalación del tren sin Boat, usa el comando de avance del checkout.
 
 ```sh
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
@@ -478,8 +514,9 @@ REMOTE_RUN_HOST=desk remote-run start --carril rapido --sha <HEAD40> \
 REMOTE_RUN_HOST=desk remote-run wait <id>
 ```
 
-El guion prueba cada intérprete disponible de los tres solicitados. Las
-fixtures se conservan deliberadamente: el código nuevo no borra archivos.
+El guion prueba cada intérprete disponible de los tres solicitados. Cada
+prueba borra sus fixtures al terminar y el guion borra su directorio aislado al
+salir.
 
 ## Suite y atribución (U4)
 
@@ -686,6 +723,8 @@ contiene IDs de lote/entrega, SHAs y números de PR, motivos de un enum y texto
 fijo; no se transportan otros campos del diagnóstico ni del config privado.
 En Hasito se publica la plantilla `bash scripts/mini/run.sh --repetir <resultado.json>
 --sha <SHA-causal> --worktree <worktree-en-SHA> --veces 2 --unidad check=unidad`.
+En caja se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
+`--evidencia <evidencia> --nombre <nombre>` al final, porque su lanzador los exige.
 En Jale se publica `bash scripts/test-hosts/run-remote.sh <host> <log>
 <modo> <SHA-causal> <unidad>`. Con host `boat` el comando empieza con
 `SEN_RUN_OWNER=<agente>`, porque Boat sólo admite corridas con un dueño válido.
@@ -782,17 +821,39 @@ pao-tren juicio --repo owner/project --tren <id> --decision absolver --motivo 'R
 pao-tren juicio --repo owner/project --tren <id> --decision expulsar --pr 123 --motivo 'Devolver al dueño'
 pao-tren juicio --repo owner/project --tren <id> --decision abortar --motivo 'Readmitir las entregas'
 pao-tren juicio --repo owner/project --tren <id> --decision reanudar --motivo 'Causa resuelta'
-pao-tren pausa --repo owner/project --motivo 'Mantenimiento'
+pao-tren pausa --repo owner/project --minutos 30 --motivo 'Mantenimiento'
 pao-tren pausa --repo owner/project --levantar --motivo 'Mantenimiento terminado'
+pao-tren hueco --repo owner/project --minutos 60 --motivo 'Merge por fuera'
+pao-tren hueco --repo owner/project --cerrar --motivo 'Merge terminado'
 ```
 
-`juicio` y `pausa` exigen `activacion(repo) == activo`, antes de abrir el
+`juicio`, `pausa` y `hueco` exigen `activacion(repo) == activo`, antes de abrir el
 ledger y bajo su flock. En sombra, sin inscripción o con inscripción ambigua
 salen con 2. No activan repos, ejecutan efectos, leen recibos ni llaman a
 GitHub. El motivo es obligatorio y no puede estar vacío. `--tren` es
 obligatorio cuando la pausa corresponde a un tren; se omite para `etapa-1`.
-`--pr` es obligatorio para expulsar y se rechaza en las otras decisiones.
+`--pr` es obligatorio para expulsar. Si la entrada está retenida por
+`infraestructura-reincidente`, también identifica el PR que se quiere
+readmitir con `reanudar` o `absolver`.
 Una pausa automática no puede sustituirse ni levantarse con `pausa`.
+
+`pausa` acepta entre 1 y 120 minutos y usa 120 por omisión, desde el tick que
+aplica la decisión. El primer tick al vencer levanta la pausa manual y anota el
+motivo original en `pausa-manual-vencida`. El lote recibe un plazo completo
+de progreso y, en `EsperandoCI`, de CI, igual que al levantarla por orden.
+Para una pausa manual anterior sin vencimiento guardado, las dos horas
+cuentan desde el primer tick que la ve.
+`--levantar` permite terminarla antes. Si se registra a tiempo, el tick aplica
+la orden aunque el plazo haya vencido para entonces.
+
+`hueco` retiene las nuevas promociones mientras siguen el armado, las suites y
+las repeticiones. Mientras está activo, el tren no cambia main. Si un tren está
+en `Promoviendo`, abrirlo devuelve código 2 con `push-a-main-en-curso`. La
+promoción en curso sigue su ciclo de verificación, reconciliación y reintentos.
+El hueco acepta entre 1 y 120 minutos y usa 60 por omisión, desde el tick que
+aplica la orden. El tick lo cierra al vencer con el evento `hueco-vencido`, y
+`--cerrar` permite cerrarlo antes. El carril retoma la promoción al cerrarse.
+Tanto `estado` como el panel muestran el vencimiento de cada control.
 
 Los comandos registran una entrada `pendiente` en la tabla aditiva
 `decisions` y el evento `juicio-registrado`: id, repo, tren, acción, PR,
@@ -818,7 +879,7 @@ readmitiéndose y el feedback pendiente sigue drenándose durante la pausa.
 La identidad de la pausa es la primera secuencia `operativo` de su aparición
 (más el caso de la pausa inicial), no sólo su texto. Ticks pausados conservan
 la identidad; levantar y volver a pausar la renueva. Los snapshots anteriores
-y los contratos de `Estado`, `Pausa` y eventos de sombra no añaden campos.
+se leen con los campos de vencimiento y hueco ausentes.
 `paso` recibe la decisión y la identidad vigente en su observación y vuelve a
 validar repo, pausa, tren, miembro, fase y política. Un juicio ya obsoleto se
 registra `rechazada` sin modificar el estado. Si el CLI puede determinar el
@@ -931,8 +992,8 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `certificado-sin-base` | vacío | `abortar`: no se puede promover sin B conocido. |
 | `escritor-externo` | vacío | Main avanzó por fuera y el tren lo vio en la promoción. Antes de CI y suite rearma sin esta pausa. `reanudar`: levantar la pausa del tren `REARMAR`; sus entregas ya liberadas se readmiten sobre el main observado de nuevo, en otro tren. Nunca sobrescribe main ni marca el C anterior aterrizado. |
 | `infraestructura` | `lanzador-rechazo` / `corrida-interrumpida` | El lanzador salió 64 o Jale confirmó la interrupción con 125 y `PUEUE_INTERRUPTED=1` sin recibo. La pausa conserva la ruta del log y cierra el efecto. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
-| `infraestructura` | `recibo-malformado` | Ante un rechazo del lanzador, el lote conserva su fase y espera `reanudar` o `abortar`. La pausa no cuenta contra el PR. |
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
+| `infraestructura` | `recibo-malformado` | La corrida de Jale terminó, pero su línea `RECIBO` no se puede leer: formato inválido, base64 inválido, JSON que no decodifica o bytes no UTF-8. La pausa conserva la ruta de `corrida.log` y cierra el efecto, así que el tick siguiente no vuelve a leer el mismo log. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA o verificar su snapshot. `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
@@ -948,18 +1009,19 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `necesita-juicio` | `presupuesto-agotado-en-reanudacion`, `suite-incompleta`, `tamano-de-lote-no-soportado`, `sin-costo-de-suite-sana` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
 | `necesita-juicio` | `sin-duracion:<unidad>`, `presupuesto-agotado:<unidad>`, `confirmacion-candidato:<unidad>`, `definicion-distinta:<unidad>`, `confirmacion-base:<unidad>`, `reproduccion-incierta:<unidad>` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
 | `necesita-juicio` | `intermitente-reincidente:<unidad>` | La unidad ya tiene dos absoluciones automáticas en siete días para este repo. `absolver` exige una suite nueva sobre C. También admite `expulsar` y `abortar`. |
-| `manual` | motivo humano | Sólo `pausa --levantar`: continuar desde la fase guardada. `juicio` no la levanta. |
+| `manual` | motivo humano | Continúa desde la fase guardada al vencer o con `pausa --levantar`. |
 
 El tick activo puede absolver una unidad que pasa dos veces en C y dos veces en
 B (caso 1), o que falla dos veces con una firma estable en C y al menos una vez
 con esa firma en B (caso 2). En ambos casos exige dos intentos observados en
 cada commit y la misma definición. Para el caso 1, el recibo debe traer la
 identidad de cada caso que falló en la suite y su resultado en cada repetición
-de C, con un pase para cada caso en los dos intentos. Para el caso 2, el
+de C y de B, con un pase para cada caso en los cuatro intentos. El adaptador de
+Jale lo acredita con el campo `casos` del recibo. Para el caso 2, el
 adaptador debe declarar que la firma del recibo distingue fallos distintos del
-mismo caso. Hoy ningún adaptador habilita estos casos. Los recibos de Hasito y
-Jale carecen de la evidencia de pases por caso, por lo que se conserva
-`confirmacion-candidato`. Sus firmas también pueden coincidir para errores
+mismo caso. Ningún adaptador habilita hoy el caso 2. Los recibos de Hasito
+carecen de la evidencia de pases por caso, por lo que ahí se conserva
+`confirmacion-candidato`. Las firmas de Hasito y Jale pueden coincidir para errores
 distintos del mismo caso, por lo que se conserva `confirmacion-base` con B mixto.
 
 La absolución requiere una suite sin etapas pendientes,
@@ -1495,6 +1557,26 @@ reanudación del mismo tren sin saltar la barrera, y aborto tras recuperar una
 lectura incierta del CAS sin perder el éxito. La suite comprueba además el
 aborto que espera acreditación y C contenido en un main posterior.
 
+## Adaptador de caja
+
+La configuración privada por repo admite `"adaptador": "caja"` con
+`"lanzador"`, la ruta absoluta a `scripts/tren/lanzador` del checkout de caja.
+Ese lanzador habla el contrato de Hasito: recibe los mismos argumentos y
+escribe recibos `suite-resultado@1` y `suite-repeticion@1`. Por eso PAO usa la
+clase `Hasito`. Cambian dos cosas. El estado vive en
+`$XDG_STATE_HOME/pao-tren/caja`. El comando de reproducción que publica cada
+devolución nombra `scripts/tren/lanzador`. Caja ignora `lanzador_hasito`, así
+que sin `lanzador` la selección falla. Esta selección no inscribe ni activa el
+repositorio.
+
+```json
+{
+  "remoto": "https://github.com/owner/caja.git",
+  "adaptador": "caja",
+  "lanzador": "/path/to/caja/scripts/tren/lanzador"
+}
+```
+
 ## Adaptador de Jale (U9)
 
 La configuración privada por repo admite `"adaptador": "jale"`, `"lanzador"`
@@ -1509,9 +1591,27 @@ inscribe ni activa repositorios.
 configurados y sólo puede tener claves `contract` y `e2e`.
 Tras confirmar el estado del tick activo y antes de drenar sus efectos,
 `"boat_pool"` (por omisión `~/.local/bin/boat-pool`) reserva por 30 min los
-modos Boat del lote que aún necesita pruebas y libera la reserva al
-certificar, promover, cerrar el lote o pausar el
-carril. Si el drenado produce otra pausa, libera la reserva al guardarla.
+modos Boat del lote que necesita pruebas. Al certificar o vencer el plazo
+libera la reserva. Al relegar un lote o cerrar un lote certificado, guarda
+con el cierre un vencimiento inmediato y reintenta la liberación hasta
+confirmarla o alcanzar el TTL. Para los demás cierres, el tren fija su
+vencimiento de relevo a 300 s, intenta guardarlo y pide el recorte con
+`reservar --vence` aunque falle el registro. Cada tick reintenta los recortes
+vigentes. Boat conserva el menor vencimiento aplicado y deja de contar la
+reserva al alcanzarlo. Si el tren muere después de guardar el cierre y antes
+de guardar el vencimiento y llamar a Boat, el primer tick que recupere el
+cierre fija los 300 s desde ese tick. Si se recupera en el tick siguiente,
+el relevo se desplaza una cadencia.
+
+El tren renueva al vivo aunque falle un recorte. Tras confirmar la reserva
+del vivo, o en pausa, el tick intenta liberar los terminales del relevo. En
+pausa también libera la reserva del vivo, incluida una pausa guardada al
+drenar. Cuando pasa el vencimiento de un relevo, el tren pide liberar su
+reserva hasta confirmarlo o hasta 1800 s después de ese vencimiento. Si
+Boat sigue caído, la reserva larga vence por su TTL de 1800 s desde la
+última renovación. Para actualizar ambos programas, sigue
+[Instalar una versión nueva](#instalar-una-versión-nueva).
+
 `"boat_esperar_s": 180` fija cuánto espera Boat un lugar con prioridad
 `tren` antes de enviar al desk en la misma invocación. Acepta enteros entre
 0 y 7200 y vale 180 por omisión. Las repeticiones filtradas usan el host de
@@ -1520,6 +1620,19 @@ la suite, y sin lugar corren en el desk en la misma invocación. Esto exige un
 lanzador de Jale que emita en Boat el recibo parcial de una corrida filtrada
 (SEN-7601) y VMs preparadas con esa revisión: sin él, la repetición termina
 sin recibo y el tren se pausa con `salida-sin-recibo`.
+
+`"boat_esperar_no_sano_s": 900` activa una sonda de hasta seis segundos
+que comparten las corridas nuevas de Boat del mismo tick. Conserva
+`boat_esperar_s` si los grupos del desk están en ejecución y la carga de un
+minuto es menor o igual a `nproc`. Si el desk
+está saturado, un grupo está en pausa o la sonda falla, el lanzador usa la
+espera configurada y, si el pool sigue lleno, cae al desk en la misma
+invocación. La espera debe estar entre `boat_esperar_s` y 7200 segundos.
+`desk_host` indica el alias SSH y vale `"desk"` por omisión. `desk_grupos`
+vale `["pesadas", "jale"]` por omisión. El registro de la corrida guarda
+el motivo, la carga y la espera elegida en `salud-desk.json`. Al reanudar
+una corrida con el mismo `SEN_RUN_ID`, se conservan su decisión y su espera.
+Sin la clave `boat_esperar_no_sano_s`, se usa directamente `boat_esperar_s`.
 
 `"prelanzar": true` adelanta todos los modos configurados de Jale al tick que
 publica C y pide su CI. La clave es booleana, vale `false` por omisión y se
@@ -1535,7 +1648,9 @@ no deja un resultado utilizable (un rechazo del lanzador, un 75 o un recibo
 inválido), el efecto recoge antes el otro intento. Si ese intento deja un
 recibo válido con código distinto de 75, queda en la caché y el intento
 siguiente no lo vuelve a lanzar. El efecto devuelve el resultado del primer
-intento que impide la repetición, en orden de intento. Mientras algún
+intento que impide la repetición, en orden de intento, salvo un rechazo del
+lanzador como `recibo-malformado`, que gana sobre un 75 pendiente en
+cualquier orden: el rechazo es definitivo y el 75 sólo pide esperar. Mientras algún
 coordinador sigue vivo, el efecto queda en ejecución y el siguiente tick
 vuelve a consultar sus registros. Un lanzador que sale por un envío sin
 confirmar puede dejar su tarea en la cola del host.
@@ -1747,4 +1862,6 @@ pendientes y se aplica el plazo de progreso.
 
 La regresión U9 y toda la suite del tren, dividida exhaustivamente entre dos
 procesos aislados para el carril rápido, se verifican en el host de pruebas con
-`bash fleet/tren/tests/remoto-u9.sh --completa`. El guion conserva la evidencia.
+`bash fleet/tren/tests/remoto-u9.sh --completa`. El guion imprime los logs de
+los dos procesos y borra sus fixtures al salir; las rutas `EVIDENCIA` que
+imprime ya no existen cuando termina.

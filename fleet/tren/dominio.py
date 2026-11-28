@@ -105,6 +105,16 @@ class Pausa:
     archivos: Tuple[str, ...] = ()
     detalle: str = ""
     relegable: bool = True
+    hasta: Optional[float] = None
+
+
+MAX_MINUTOS_PAUSA = 120
+
+
+@dataclass(frozen=True)
+class Hueco:
+    hasta: float
+    motivo: str
 
 
 @dataclass(frozen=True)
@@ -118,6 +128,11 @@ class Decision:
     instante: float
     pausa_id: str
     pausa: Optional[Pausa]
+    minutos: Optional[int] = None
+
+    def vencimiento(self, aplicacion):
+        defecto = 60 if self.decision == "abrir-hueco" else MAX_MINUTOS_PAUSA
+        return aplicacion + 60 * (defecto if self.minutos is None else self.minutos)
 
 
 @dataclass(frozen=True)
@@ -205,14 +220,28 @@ class Fallo:
 
 
 LANZADOR_JALE = "scripts/test-hosts/run-remote.sh"
+LANZADOR_CAJA = "scripts/tren/lanzador"
+PARTE_CAJA = "caja-desk"
 
 
 def argv_reproduccion(fallo, commit, origen="<resultado.json>", worktree="<worktree>"):
     if fallo.parte == "jale":
         return ["bash", LANZADOR_JALE, "auto", "<log>", fallo.check, commit, fallo.unidad]
-    return ["bash", "scripts/mini/run.sh", "--repetir", origen,
-            "--sha", commit, "--worktree", worktree, "--veces", "2",
-            "--unidad", fallo.check + "=" + fallo.unidad]
+    return argv_repetir_publico(fallo.parte, fallo.check, fallo.unidad, commit, origen, worktree)
+
+
+def argv_repetir_publico(parte, check, unidad, commit, origen, worktree):
+    """Plantilla de repetición con el contrato de Hasito; caja exige evidencia y nombre."""
+    args = ["--repetir", origen, "--sha", commit, "--worktree", worktree, "--veces", "2",
+            "--unidad", check + "=" + unidad]
+    if parte == PARTE_CAJA:
+        return ["bash", LANZADOR_CAJA, *args, "--evidencia", "<evidencia>", "--nombre", "<nombre>"]
+    return ["bash", "scripts/mini/run.sh", *args]
+
+
+def parte_publica(fallo):
+    """Sólo caja viaja con su parte: los payloads guardados de Hasito y Jale no cambian."""
+    return {"parte": fallo.parte} if fallo.parte == PARTE_CAJA else {}
 
 
 @dataclass(frozen=True)
@@ -421,6 +450,10 @@ class Estado:
     pausa: Optional[Pausa] = None
     costo_suite_sana_s: float = 0
     relegaciones_sin_atribucion: Tuple[Tuple[int, int], ...] = ()
+    hueco: Optional[Hueco] = None
+
+    def promocion_retenida(self, ahora):
+        return self.hueco is not None and ahora < self.hueco.hasta
 
 
 def inicial(repo):
@@ -568,6 +601,12 @@ def aterrizaje(estado, tren, observacion):
     if isinstance(fase, Certificado):
         if not fase.B:
             return replace(estado, pausa=Pausa("certificado-sin-base")), ()
+        # Sin push todavía: un main que avanzó (p. ej. un merge por fuera en un
+        # hueco) sólo rearma el lote, como base_vieja antes de la suite.
+        if observacion.base and observacion.base != fase.B:
+            return rearmar(estado, tren, temprano=True), ()
+        if estado.promocion_retenida(observacion.ahora):
+            return estado, ()
         fase = Promoviendo(fase)
         efectos = (efecto_promover(tren.id, fase.intentos),)
     else:
@@ -933,6 +972,8 @@ def pausar_lanzador(estado, resultado):
         pausa = Pausa("infraestructura", detalle="salida-sin-recibo", archivos=archivos)
     elif resultado.detalle == "corrida-interrumpida":
         pausa = Pausa("infraestructura", detalle="corrida-interrumpida", archivos=archivos)
+    elif resultado.detalle == "recibo-malformado":
+        pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     elif resultado.detalle == "cobertura-parcial-boat":
         pausa = Pausa("infraestructura", detalle="cobertura-parcial-boat", archivos=archivos)
     elif resultado.detalle == "recibo-malformado":
@@ -1032,7 +1073,7 @@ def devolver_atribuidos(estado, tren, fase, causas):
                 comando = shlex.join(evidencia.resultado.comando or argv_reproduccion(
                     f, commit, fase.suite, "<worktree-desacoplado-en-" + commit + ">"))
                 detalles.append({"unidad": f.unidad, "check": f.check, "firma": f.firma,
-                                 "conjunto_causal": grupo, "comando": comando})
+                                 "conjunto_causal": grupo, "comando": comando, **parte_publica(f)})
         payload = json.dumps({"lote": tren.id, "B": fase.candidato.B, "C": fase.candidato.C,
                               "pr": entrega.pr, "head": entrega.head, "fallos": detalles}, sort_keys=True)
         efectos.append(Efecto(clave("devolver", tren.id, recibo), "devolver", (tren.id, recibo, payload)))
@@ -1298,6 +1339,15 @@ def inicio_plazo_progreso(tren):
     return tren.fase_desde
 
 
+def reiniciar_plazo_tras_pausa(tren, ahora):
+    fase = tren.fase
+    if not isinstance(fase, FASES_CON_PLAZO_DE_PROGRESO):
+        return tren
+    if isinstance(fase, EsperandoCI):
+        fase = replace(fase, desde=ahora)
+    return replace(tren, fase=fase, fase_desde=ahora, ancla_margen_ci=None)
+
+
 def vencimiento_progreso(estado, tren, observacion):
     if not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
         return None
@@ -1375,16 +1425,15 @@ def paso(estado, observacion):
         return nuevo, efectos
     anterior = next((t for t in estado.trenes if t.id == tren.id), None)
     fase = tren.fase
-    desde = inicio_plazo_progreso(anterior) if anterior else None
     if estado.pausa:
         # Al levantar o resolver una pausa empieza un plazo completo.
-        desde = observacion.ahora
-        if isinstance(fase, EsperandoCI):
-            fase = replace(fase, desde=desde)
-    elif (desde is None or any(e.tipo == "solicitar-ci" for e in efectos)
-          or progreso_de_suite(anterior.fase, fase, observacion)):
-        desde = observacion.ahora
-    actualizado = replace(tren, fase=fase, fase_desde=desde)
+        actualizado = reiniciar_plazo_tras_pausa(tren, observacion.ahora)
+    else:
+        desde = inicio_plazo_progreso(anterior) if anterior else None
+        if (desde is None or any(e.tipo == "solicitar-ci" for e in efectos)
+                or progreso_de_suite(anterior.fase, fase, observacion)):
+            desde = observacion.ahora
+        actualizado = replace(tren, fase_desde=desde)
     if anterior and type(anterior.fase) is not type(fase):
         # Un 75 recogido en EsperandoCI también inicia Corriendo con ese resultado.
         infra = isinstance(fase, Corriendo) and isinstance(
@@ -1657,7 +1706,7 @@ def reducir(estado, observacion):
 
 # Tagged encoding keeps the SQLite/event contract explicit and round-trippable.
 _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada, Atasco,
-          Pausa, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, EscritorExterno,
+          Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, EscritorExterno,
           Incierto, EsperaPrevia, BloqueoPrevia, VentanaAutorizada, Fallo, Completo, Incompleto, RechazoLanzador, Atribucion, Congelado,
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
           Promoviendo, Terminal, Tren, Estado, Efecto, Intento, UnidadRepetida,
@@ -1699,7 +1748,9 @@ def datos(valor):
                                 ("ci_pendiente_desde", "ci_ilegible_desde") and getattr(valor, f.name) is None)
                        and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)
                        and not (isinstance(valor, Promoviendo) and f.name == "reintento_autorizado"
-                                and not valor.reintento_autorizado)})
+                                and not valor.reintento_autorizado)
+                       and not (f.name in ("hasta", "hueco", "minutos")
+                                and getattr(valor, f.name) is None)})
     if isinstance(valor, tuple):
         return [datos(v) for v in valor]
     return valor.value if isinstance(valor, Enum) else valor

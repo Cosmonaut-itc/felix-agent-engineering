@@ -16,6 +16,7 @@ import time
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_iniciada,
                                        clave_registro, guardar)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
+from adaptadores.salud_desk import GRUPOS_DESK, sondear
 from atribucion import id_reproduccion, identidad
 from dominio import (RECHAZOS_RELANZABLES, RECHAZOS_RELEGABLES, Completo, Diagnosticando, Fallo, Incompleto,
                      Intento, RechazoLanzador, Repeticion, UnidadRepetida, clave)
@@ -32,6 +33,7 @@ PLAZO_CANCELACION_S = 30
 SIN_IMPEDIMENTO = object()
 EN_CURSO = object()
 FIN_PUEUE_75 = object()
+CAMPO_DUPLICADO = object()
 
 
 def especulativa(registro):
@@ -145,10 +147,38 @@ def identidad_boat_pendiente(registro):
 def objeto(pares):
     resultado = {}
     for k, v in pares:
-        if k in resultado:
-            raise ValueError('campo duplicado')
-        resultado[k] = v
+        resultado[k] = CAMPO_DUPLICADO if k in resultado else v
     return resultado
+
+
+def sin_campos_duplicados(valor):
+    pendientes = [valor]
+    while pendientes:
+        actual = pendientes.pop()
+        if actual is CAMPO_DUPLICADO:
+            return False
+        if isinstance(actual, dict):
+            pendientes.extend(actual.values())
+        elif isinstance(actual, list):
+            pendientes.extend(actual)
+    return True
+
+
+def resultados_por_caso(casos):
+    if not isinstance(casos, list):
+        return None
+    resultados = {}
+    for caso in casos:
+        if not isinstance(caso, dict):
+            return None
+        identidad_caso = caso.get('caso')
+        resultado = caso.get('resultado')
+        if (not isinstance(identidad_caso, str) or not identidad_caso or
+                identidad_caso in resultados or
+                resultado not in ('pasa', 'falla', 'omitida', 'recuperada')):
+            return None
+        resultados[identidad_caso] = resultado
+    return resultados
 
 
 def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
@@ -184,6 +214,16 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
         r = json.loads(base64.b64decode(match[1], validate=True).decode('utf-8'),
                        object_pairs_hook=objeto)
     except (ValueError, UnicodeError, binascii.Error):
+        return RechazoLanzador(str(log), 'recibo-malformado')
+    # La evidencia opcional inválida se descarta sin invalidar la unidad.
+    unidades = r.get('unidades') if isinstance(r, dict) else None
+    if isinstance(unidades, list):
+        for u in unidades:
+            if isinstance(u, dict) and 'casos' in u and (
+                    resultados_por_caso(u['casos']) is None or
+                    not sin_campos_duplicados(u['casos'])):
+                u.pop('casos')
+    if not sin_campos_duplicados(r):
         return RechazoLanzador(str(log), 'recibo-malformado')
     exigir(isinstance(r, dict) and r.get('esquema') == 'jale-recibo@1', 'esquema-desconocido')
     exigir(sha(commit) and r.get('sha') == commit, 'sha-no-corresponde')
@@ -288,7 +328,8 @@ class Jale:
 
     def __init__(self, lanzador, git=None, host='auto', modos=MODOS, estado=None, *,
                  resolver_lanzador=True, prelanzar=False, boat_esperar_s=ESPERA_BOAT_S,
-                 repeticiones_paralelas=1):
+                 repeticiones_paralelas=1, boat_esperar_no_sano_s=None, desk_host='desk',
+                 desk_grupos=GRUPOS_DESK, sonda_desk=subprocess.check_output):
         if not (isinstance(modos, (tuple, list)) and modos and
                 all(m in MODOS for m in modos) and len(set(modos)) == len(modos)):
             raise ValueError('modos-invalidos')
@@ -300,10 +341,25 @@ class Jale:
             raise ValueError('prelanzar-invalido')
         if type(boat_esperar_s) is not int or not 0 <= boat_esperar_s <= 7200:
             raise ValueError('boat-esperar-invalido')
+        if boat_esperar_no_sano_s is not None:
+            if (type(boat_esperar_no_sano_s) is not int or
+                    not boat_esperar_s <= boat_esperar_no_sano_s <= 7200):
+                raise ValueError('boat-esperar-no-sano-invalido')
+            if not isinstance(desk_host, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', desk_host):
+                raise ValueError('desk-host-invalido')
+            if not (isinstance(desk_grupos, (tuple, list)) and desk_grupos and
+                    all(isinstance(g, str) and g for g in desk_grupos) and
+                    len(set(desk_grupos)) == len(desk_grupos)):
+                raise ValueError('desk-grupos-invalidos')
         if type(repeticiones_paralelas) is not int or not 1 <= repeticiones_paralelas <= 8:
             raise ValueError('repeticiones-paralelas-invalidas')
         self.prelanzar_habilitado = prelanzar
         self.boat_esperar_s = boat_esperar_s
+        self.boat_esperar_no_sano_s = boat_esperar_no_sano_s
+        self.desk_host = desk_host
+        self.desk_grupos = desk_grupos
+        self.sonda_desk = sonda_desk
+        self._salud_desk = None
         self.repeticiones_paralelas = repeticiones_paralelas
         self.lanzador = str(Path(lanzador).resolve()) if resolver_lanzador else str(lanzador)
         self.lanzador_configurado = str(lanzador)
@@ -540,6 +596,42 @@ class Jale:
                              'terminada': terminada, 'cancelacion_pedida': False,
                              'cancelacion_confirmada': False}
 
+    def espera_boat(self, registro):
+        decision = registro / 'salud-desk.json'
+        if decision.exists():
+            return leer_json(decision)['espera_s']
+        if self.boat_esperar_no_sano_s is None:
+            return self.boat_esperar_s
+        # Cada tick operativo asocia su propia instancia de Snapshots.
+        if self._salud_desk is None or self._salud_desk[0] is not self.operador:
+            self._salud_desk = (self.operador,
+                                sondear(self.desk_host, self.desk_grupos, self.sonda_desk))
+        _, salud = self._salud_desk
+        espera = self.boat_esperar_s if salud['sano'] else self.boat_esperar_no_sano_s
+        guardar(decision, dict(salud, espera_s=espera))
+        return espera
+
+    def entorno_boat(self, registro):
+        intento = int(registro.name)
+        if intento:
+            previo = registro.with_name(str(intento - 1))
+            if identidad_boat_pendiente(previo):
+                decision = previo / 'salud-desk.json'
+                if decision.exists():
+                    guardar(registro / decision.name, leer_json(decision))
+                # Sin sonda previa, la espera sigue la configuración vigente.
+                return dict(leer_json(previo / 'entorno.json'),
+                            SEN_BOAT_ESPERAR=str(self.espera_boat(registro)))
+        return {
+            'REMOTE_RUN_CLAVE': None,
+            'SEN_E2E_FRAGMENTO': None,
+            'SEN_RUN_OWNER': 'pao-tren',
+            'SEN_RUN_ID': clave_registro(registro),
+            'SEN_BOAT_PRIORIDAD': 'tren',
+            'SEN_BOAT_ESPERAR': str(self.espera_boat(registro)),
+            'TURBO_FORCE': 'true',
+        }
+
     def lanzar(self, registro, commit, modo, filtros, permitir_lanzar, tren_id=None,
                reenganche=None, *, prelanzamiento=False, reenganche_individual=False,
                solo_recibos=False):
@@ -557,6 +649,7 @@ class Jale:
         host = self.host_de(modo)
         argv = ['bash', self.lanzador, host, str(log), modo, commit, *filtros]
         solicitud = registro / 'solicitud.json'
+        entorno = registro / 'entorno.json'
         candado_corrida = registro / 'candado'
         if solicitud.exists():
             guardado = leer_json(solicitud)
@@ -572,21 +665,10 @@ class Jale:
             registro.mkdir(parents=True, exist_ok=True, mode=0o700)
             if self.operador is not None and self.operador.checkout is not None:
                 argv[1] = self.operador.lanzador(self.lanzador_configurado, tren_id, codigo)
-            variables = {}
-            if host == 'boat':
-                intento = int(registro.name)
-                identidad = (identidad_boat_pendiente(registro.with_name(str(intento - 1)))
-                             if intento else None)
-                variables = {
-                    'REMOTE_RUN_CLAVE': None,
-                    'SEN_E2E_FRAGMENTO': None,
-                    'SEN_RUN_OWNER': 'pao-tren',
-                    'SEN_RUN_ID': identidad or clave_registro(registro),
-                    'SEN_BOAT_PRIORIDAD': 'tren',
-                    'SEN_BOAT_ESPERAR': str(self.boat_esperar_s),
-                    'TURBO_FORCE': 'true',
-                }
-            guardar(registro / 'entorno.json', variables)
+            variables = leer_json(entorno) if entorno.exists() else None
+            # Antes de escribir la solicitud, sólo Boat deja un entorno propio.
+            if variables is None or ('SEN_RUN_ID' in variables) != (host == 'boat'):
+                guardar(entorno, self.entorno_boat(registro) if host == 'boat' else {})
             if prelanzamiento:
                 guardar(registro / 'prelanzada.json', True)
             guardado = argv
@@ -619,6 +701,11 @@ class Jale:
                     if renovar:
                         if not permitir_lanzar:
                             return False
+                        if identidad_boat_pendiente(registro):
+                            variables = leer_json(entorno)
+                            espera = str(self.espera_boat(registro))
+                            if variables.get('SEN_BOAT_ESPERAR') != espera:
+                                guardar(entorno, dict(variables, SEN_BOAT_ESPERAR=espera))
                         if codigo.exists():
                             codigo.rename(anterior)
                         else:
@@ -777,18 +864,23 @@ class Jale:
         base = self.cache_de_base(candidato, commit, fallo)
         exigir(not reanudar or reanudar == str(raiz), 'reanudar-no-corresponde')
         origen = leer_json(suite)
-        exigir(isinstance(origen, list) and all(isinstance(r, dict) for r in origen) and
-            any(r.get('sha') == candidato.C and r.get('modo') == fallo.check and
-                isinstance(r.get('unidades'), list) and any(isinstance(u, dict) and
-                    u.get('unidad') == fallo.unidad for u in r['unidades'])
-                for r in origen), 'origen-no-corresponde')
+        exigir(isinstance(origen, list) and all(isinstance(r, dict) for r in origen),
+               'origen-no-corresponde')
+        unidades = [u for r in origen if r.get('sha') == candidato.C and
+                    r.get('modo') == fallo.check and isinstance(r.get('unidades'), list)
+                    for u in r['unidades'] if isinstance(u, dict) and
+                    u.get('unidad') == fallo.unidad]
+        exigir(bool(unidades), 'origen-no-corresponde')
+        resultados = (resultados_por_caso(unidades[0].get('casos'))
+                      if len(unidades) == 1 and unidades[0].get('resultado') == 'falla' else None)
+        casos_fallidos = {caso for caso, resultado in (resultados or {}).items() if resultado == 'falla'}
         if permitir_lanzar and commit not in (candidato.B, candidato.C) and not any(
                 (leer_seleccion_corrida(raiz / n, intento, ronda)[0]
                  / 'solicitud.json').exists() for n in ('1', '2')):
             exigir(self.git is not None, 'subconjunto-sin-git')
             publicado = self.git.publicar('subconjunto-' + clave(tren_id, commit), commit)
             exigir(isinstance(publicado, Publicado), 'subconjunto-no-publicado')
-        return raiz, base
+        return raiz, base, casos_fallidos
 
     def cache_de_base(self, candidato, commit, fallo):
         return (self.estado / clave('base', commit, fallo.check, fallo.unidad)
@@ -811,7 +903,7 @@ class Jale:
         lanzadas = []
         try:
             for solicitud, commit in islice(pedidos, self.repeticiones_paralelas - 1):
-                raiz, base = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id)
+                raiz, base, _ = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id)
                 fallo = solicitud.fallo
                 indice = self.indice_adelantos(tren_id)
                 indice.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -858,7 +950,7 @@ class Jale:
                 permitir_lanzar=True, *, reenganche=None, registro_absuelto='', solo_recibos=False):
         permitir_lanzar = permitir_lanzar and not solo_recibos
         ronda = reenganche[0] if reenganche else 0
-        raiz, base = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id,
+        raiz, base, casos_fallidos = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id,
                                               reanudar, permitir_lanzar, intento=intento, ronda=ronda)
         fallo = solicitud.fallo
         filtros = (fallo.unidad,)
@@ -935,12 +1027,20 @@ class Jale:
                     break
                 continue
             if impedimento is not SIN_IMPEDIMENTO:
+                # Un recibo malformado decide aunque el otro intento siga en un 75.
+                # Un 75 llega como None (pendiente de Boat) o como recibo con código 75.
+                if isinstance(r, RechazoLanzador) and (impedimento is None
+                                                       or isinstance(impedimento, dict)):
+                    impedimento = r
                 continue
             if isinstance(r, dict) and r['codigo'] != 75:
                 u = r['unidades'][0]
+                resultados = resultados_por_caso(u.get('casos')) or {}
                 intentos.append(Intento(n, 'omitida' if u['resultado'] == 'no-corrida' else
                     u['resultado'], u['firma'], u['duracion_s'], str(ultimo.parent),
-                    json.dumps(r['huella_entorno'], sort_keys=True)))
+                    json.dumps(r['huella_entorno'], sort_keys=True),
+                    caso_ejecutado=bool(casos_fallidos) and all(
+                        resultados.get(caso) == 'pasa' for caso in casos_fallidos)))
                 continue
             impedimento = r
             if not paralelo:

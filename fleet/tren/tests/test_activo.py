@@ -1,6 +1,6 @@
 """U13: procesos reales, origen local, gh/lanzador falsos; sólo en host de pruebas.
 
-No se retiran fixtures. Los fallos de muerte usan os._exit, no excepciones
+Los fallos de muerte usan os._exit, no excepciones
 que pudieran limpiar o confirmar accidentalmente una transacción.
 """
 from dataclasses import replace
@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import selectors
 import shlex
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -24,6 +23,7 @@ from dominio import (Armado, Candidato, Certificado, Congelado,
                      Corriendo, Efecto, Entrada, EsperandoCI, PLAZO_CI, Promoviendo, Retenido,
                      ResultadoCI, Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
+from coordinadores import ejecutar_tick
 from git_ops import GitTren
 from feedback import EscritorGitHub
 from ledger import Ledger
@@ -204,13 +204,12 @@ class Contexto:
 
     def tick(self, ahora=100, frontera=None):
         args = cli.parser().parse_args(["tick", "--repo", REPO])
-        return cli.ejecutar(args, self.observador, ahora, self.git, self.hasito, frontera,
-                            self.escritor)
+        return ejecutar_tick(cli.ejecutar, args, self.observador, ahora, self.git,
+                             adaptador=self.hasito, frontera=frontera, escritor=self.escritor)
 
 
 class ActivoTests(unittest.TestCase):
     def test_pendiente_antes_del_cas_acumula_hasta_la_pausa(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         cert = self.hasta_fase(Certificado).trenes[0].fase
         ci = self.contexto.observador.ci
 
@@ -243,7 +242,6 @@ class ActivoTests(unittest.TestCase):
         self.verificar_timeout_previo(alternar=False, demoras=(0, 120))
 
     def verificar_timeout_previo(self, *, alternar, demoras=(0, 120, PLAZO_CI, 2 * PLAZO_CI + 1, 3 * PLAZO_CI)):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(Certificado).trenes[0]
         ci = self.contexto.observador.ci
 
@@ -273,7 +271,6 @@ class ActivoTests(unittest.TestCase):
                              map(json.loads, self.lineas("posts.log")) if "/statuses/" in p["endpoint"]))
 
     def test_base_obsoleta_rearma_con_ci_ilegible(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(EsperandoCI).trenes[0]
         main = self.commit({"comun": "base\n", "ajeno": "cambio\n"}, (self.B,))
         self.push(main, "refs/heads/main")

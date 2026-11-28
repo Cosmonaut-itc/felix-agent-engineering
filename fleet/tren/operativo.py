@@ -8,13 +8,14 @@ from copy import copy
 from dataclasses import replace
 import json
 import os
+import sqlite3
 import subprocess
 import time
 
-from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
+from dominio import (MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     recibo_ci)
+                     recibo_ci, reiniciar_plazo_tras_pausa)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -65,26 +66,36 @@ def resumen_outbox(ledger, repo):
 
 
 PLAZO_RESERVA_BOAT_S = 10
+PLAZO_RELEVO_BOAT_S = 300
+PLAZO_LOTE_BOAT_S = 1800
 
 
 def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, observacion):
     clases = getattr(adaptador, "clases_boat", ())
     if not clases:
         return
-    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)
-                   and certificado_de(t.fase) is None
-                   and not plazo_progreso_vencido(estado, t, observacion)), None)
-    acciones = []
-    if anterior is not None and (estado.pausa or activo is None or activo.id != anterior.id):
-        acciones.append(("liberar-reserva", anterior.id, ()))
-    if activo is not None and not estado.pausa:
-        acciones.append(("reservar", activo.id, ("--clases", ",".join(clases), "--ttl", "1800")))
-    limite = time.monotonic() + PLAZO_RESERVA_BOAT_S
-    for comando, lote, opciones in acciones:
+    ahora = observacion.ahora
+    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    terminales = [t.id for t in reversed(estado.trenes) if isinstance(t.fase, Terminal)]
+    repo = estado.repo
+    opciones_clases = ("--clases", ",".join(clases))
+
+    def registrar(tipo, instante, payload):
+        try:
+            ledger.evento(repo, tipo, instante, payload)
+        except sqlite3.Error:
+            # El paso ya se guardó. La reserva puede continuar sin este evento.
+            pass
+
+    # La espera del ledger no consume el plazo de los subprocesos.
+    restante = PLAZO_RESERVA_BOAT_S
+
+    def ejecutar_boat(comando, lote, *opciones):
+        nonlocal restante
+        inicio = time.monotonic()
         try:
             binario = os.path.expanduser(config.get("boat_pool", "~/.local/bin/boat-pool"))
-            argv = [binario, comando, "--repo", estado.repo, "--lote", lote, *opciones]
-            restante = limite - time.monotonic()
+            argv = [binario, comando, "--repo", repo, "--lote", lote, *opciones]
             if restante <= 0:
                 raise subprocess.TimeoutExpired(argv, PLAZO_RESERVA_BOAT_S)
             subprocess.run(argv, check=True, timeout=restante, stdin=subprocess.DEVNULL,
@@ -93,11 +104,78 @@ def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, observa
             fallo = {"lote": lote, "comando": comando, "clase": type(exc).__name__}
             if isinstance(exc, subprocess.CalledProcessError):
                 fallo["codigo"] = exc.returncode
-            ledger.evento(estado.repo, "fallo-reserva-boat", observacion.ahora, fallo)
+        else:
+            return True
+        finally:
+            restante -= time.monotonic() - inicio
+        registrar("fallo-reserva-boat", ahora, fallo)
+        return False
+
+    try:
+        relevos = ledger.relevos_boat(repo) if terminales else {}
+        cierre = anterior.id if anterior is not None else None
+        historicos = set()
+        if any(lote not in relevos and lote != cierre for lote in terminales):
+            # Un ledger anterior a este contrato puede tener terminales sin evento.
+            previo = ledger.estado_operativo_hasta(repo, ahora - PLAZO_RELEVO_BOAT_S)
+            historicos = {t.id for t in previo.trenes if isinstance(t.fase, Terminal)}
+    except sqlite3.Error:
+        return
+
+    pendientes = []
+    for lote in terminales:
+        if lote in relevos:
+            hasta = relevos[lote]
+        elif lote not in historicos:
+            instante = time.time()
+            hasta = instante + PLAZO_RELEVO_BOAT_S
+            registrar("relevo-boat", instante, {"lote": lote, "hasta": hasta})
+        else:
+            continue
+        if hasta is None:
+            continue
+        pendientes.append((lote, hasta))
+        if hasta > time.time():
+            ejecutar_boat("reservar", lote, *opciones_clases, "--vence", str(hasta))
+
+    if activo is not None:
+        if estado.pausa or certificado_de(activo.fase) or plazo_progreso_vencido(estado, activo, observacion):
+            ejecutar_boat("liberar-reserva", activo.id)
+        elif not ejecutar_boat("reservar", activo.id, *opciones_clases, "--ttl", str(PLAZO_LOTE_BOAT_S)):
+            return
+
+    for lote, hasta in pendientes:
+        instante = time.time()
+        if instante >= hasta + PLAZO_LOTE_BOAT_S:
+            continue
+        if estado.pausa or activo is not None or instante >= hasta:
+            if ejecutar_boat("liberar-reserva", lote):
+                registrar("relevo-boat-liberado", ahora, {"lote": lote})
+
+
+def actualizar_plazos(ledger, estado, ahora, decision=None):
+    nuevo = estado
+    vencimientos = []
+    accion = decision.decision if decision else None
+    pausa = estado.pausa
+    if pausa and pausa.motivo == "manual":
+        if pausa.hasta is None:
+            nuevo = replace(nuevo, pausa=replace(pausa, hasta=ahora + 60 * MAX_MINUTOS_PAUSA))
+        elif ahora >= pausa.hasta and accion != "levantar":
+            nuevo = replace(nuevo, pausa=None, trenes=tuple(
+                reiniciar_plazo_tras_pausa(t, ahora) for t in nuevo.trenes))
+            vencimientos.append(("pausa-manual-vencida", pausa.detalle, pausa.hasta))
+    if (estado.hueco is not None and not estado.promocion_retenida(ahora)
+            and accion != "cerrar-hueco"):
+        nuevo = replace(nuevo, hueco=None)
+        vencimientos.append(("hueco-vencido", estado.hueco.motivo, estado.hueco.hasta))
+    if nuevo is not estado:
+        ledger.guardar_paso(nuevo, (), ahora, vencimientos=vencimientos)
+    return nuevo
 
 
 def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
-         escritor=None):
+         escritor=None, *, reloj=None):
     """El llamador mantiene el candado durante TODO el tick, incluido el IO.
 
     `frontera` es sólo una costura de inyección para pruebas de muerte real.
@@ -109,7 +187,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     escritor = escritor or EscritorGitHub()
     # Sólo para entregas aún no incorporadas: conserva la primera admisión
     # muestreada en custodia, sin importar ningún lote simulado de sombra.
-    estado = ledger.estado(repo, operativo=True)
+    decision = ledger.siguiente_decision(repo)
+    estado = actualizar_plazos(ledger, ledger.estado(repo, operativo=True), ahora, decision)
     trenes_antes = estado.trenes
     config = getattr(observador, "config", {})
     snapshots = Snapshots(ledger, repo, git, config)
@@ -166,7 +245,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             repeticiones_en_paralelo=getattr(adaptador, "repeticiones_paralelas", 1) > 1)
     previo.limpiar(estado, observacion)
 
-    def guardar_paso(nuevo, efectos, consumido=None, fallo=None):
+    def guardar_paso(nuevo, efectos, consumido=None, fallo=None, *, instante=ahora):
         cerrados = {t.id for t in nuevo.trenes if isinstance(t.fase, Terminal)}
         terminales = [t for t in trenes_antes if t.id in cerrados and
                       not isinstance(t.fase, Terminal)]
@@ -174,7 +253,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         confirmadas = tuple(corridas_sin_leer({t.id for t in terminales}, consumido))
         cancelar = getattr(adaptador, "cancelar_corridas", None)
         prelanzadas = cancelar(terminales, confirmadas) if terminales and cancelar is not None else ()
-        ledger.guardar_paso(nuevo, efectos, ahora, consumido, fallo_operador=fallo,
+        relegados = {t.id for t in nuevo.trenes if t.fase == Terminal("RELEGADO")}
+        liberar = tuple((t.id, time.time()) for t in terminales if t.id in relegados or certificado_de(t.fase))
+        ledger.guardar_paso(nuevo, efectos, instante, consumido, fallo_operador=fallo,
+                            cierres_sin_relevo=liberar,
                             prelanzadas=prelanzadas,
                             suites_sin_leer=(aviso for _, aviso in confirmadas))
 
@@ -405,7 +487,6 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     # Una muerte con el marcador durable puede haber producido IO sin ACK.
     # Recuperarlo antes del paso evita caducar PR cerrados por nuestro push.
-    decision = ledger.siguiente_decision(repo)
     if decision is not None:
         # Antes de recuperar IO: una pausa manual ya registrada lo impide.
         # El juicio ocupa este paso entero; no mezcla un ACK de otra generación.
@@ -433,12 +514,18 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 # El juicio queda rechazado por pausa ya resuelta; el éxito y
                 # su feedback se guardan atómicamente con ese rechazo.
         nuevo, efectos = paso(estado, observacion)
+        aplicada = efectos[0].datos[1] == "aplicada"
         efectos = recuperados + efectos
         frontera("decision-reducida", None)
         nuevo = limpiar(nuevo)
-        guardar_paso(nuevo, efectos)
+        aplicacion = reloj() if reloj is not None else ahora
+        if aplicada and decision.decision == "pausar":
+            nuevo = replace(nuevo, pausa=replace(nuevo.pausa, hasta=decision.vencimiento(aplicacion)))
+        if aplicada and decision.decision == "abrir-hueco":
+            nuevo = replace(nuevo, hueco=replace(nuevo.hueco, hasta=decision.vencimiento(aplicacion)))
+        guardar_paso(nuevo, efectos, instante=aplicacion)
         frontera("paso-guardado", None)
-        return terminar(nuevo, efectos)
+        return terminar(actualizar_plazos(ledger, nuevo, aplicacion), efectos)
     if activo and not estado.pausa and plazo_progreso_vencido(estado, activo, observacion):
         tren = activo
         antes_de_leer = estado

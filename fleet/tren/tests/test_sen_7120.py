@@ -17,6 +17,7 @@ from adaptadores import seleccionar
 from adaptadores.hasito import Hasito, ResultadoInvalido
 from adaptadores.jale import EN_CURSO, Jale
 from atribucion import planificar
+from coordinadores import esperar_coordinadores
 from dominio import (Candidato, ConflictoCadena, Diagnosticando, Evidencia, Incompleto,
                      Intento, RechazoLanzador, Repeticion, Reproduccion, Terminal, Tren,
                      UnidadRepetida, avanzar_suite, clave, desde_datos, efecto_diagnostico)
@@ -256,12 +257,13 @@ class JaleParaleloTests(ProductorParalelo, Aislado):
     def test_fallo_al_lanzar_el_segundo_intento_conserva_el_75_del_primero(self):
         (self.raiz / 'primero-75').touch()
         popen = subprocess.Popen
-        llamadas = count(1)
+        _, segundo = self.registros(self.pedidos[0])
 
-        def sin_segundo(*args, **kwargs):
-            if next(llamadas) == 2:
+        # El primer coordinador puede seguir vivo entre sondeos: el fallo va por registro.
+        def sin_segundo(argv, *args, **kwargs):
+            if argv[-1] == str(segundo):
                 raise OSError('sin procesos')
-            return popen(*args, **kwargs)
+            return popen(argv, *args, **kwargs)
 
         with patch('adaptadores.jale.subprocess.Popen', side_effect=sin_segundo):
             self.assertIsInstance(self.repetir(), Incompleto)
@@ -313,12 +315,16 @@ class JaleParaleloTests(ProductorParalelo, Aislado):
     def test_sin_permiso_no_espera_ni_lee_registros_especulativos(self):
         self.plan([{'esperar': True}])
         self.adelantar(self.pedidos[:1])
+        pedido, commit = self.pedidos[0]
+        args = (CANDIDATO, self.origen, pedido, commit, TREN)
         with patch('adaptadores.jale.leer_salida') as leer, \
              patch('adaptadores.jale.subprocess.Popen') as popen:
-            self.assertIsNone(self.repetir(permitir_lanzar=False))
+            self.assertIs(self.adaptador.repetir(*args, permitir_lanzar=False), EN_CURSO)
+            (self.raiz / 'seguir').touch()
+            esperar_coordinadores(self.adaptador.estado)
+            self.assertIsNone(self.adaptador.repetir(*args, permitir_lanzar=False))
             leer.assert_not_called()
             popen.assert_not_called()
-        (self.raiz / 'seguir').touch()
         confirmada = self.repetir()
         self.assertIsInstance(confirmada, Repeticion)
         self.assertEqual(self.repetir(permitir_lanzar=False), confirmada)

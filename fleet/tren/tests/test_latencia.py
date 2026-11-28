@@ -2,7 +2,6 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
-import shutil
 
 from test_tren import Aislado, BASE, REPO, entrega, vista
 
@@ -75,7 +74,6 @@ class LatenciaTests(Aislado):
         self.comprobar_causa(informe, "carril libre", horas_pr=0, horas_carril=1)
 
     def test_relegacion_atribuye_el_tiempo_al_motivo_del_ledger(self):
-        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         self.addCleanup(self.db.close)
         entrada = self.admitir(1)
         inicio, efectos = paso(Estado(REPO, (entrada,)), Observacion(0, BASE, (vista(),)))
