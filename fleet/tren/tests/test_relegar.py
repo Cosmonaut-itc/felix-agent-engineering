@@ -8,7 +8,7 @@ from test_jale import FALLO
 from test_sen_7120 import evidencia
 
 from dominio import (Armado, Aterrizado, Candidato, Certificado, Completo, Congelado, Corriendo,
-                     Decision, Diagnosticando, EsperandoCI, Incompleto, Observacion, Pausa, PLAZO_CI, Promoviendo,
+                     Decision, Diagnosticando, EnBase, EsperandoCI, Incompleto, Observacion, Pausa, PLAZO_CI, Promoviendo,
                      RechazoLanzador, Reproduccion, Terminal, datos, desde_datos, paso, recibo_ci)
 from feedback import EscritorGitHub
 
@@ -249,6 +249,29 @@ class RelegarTests(Aislado):
                         self.tick()
                         self.assertEqual(self.prs_lote(), (2,))
                         self.aterrizar()
+
+    def test_ci_ilegible_en_promocion_agotada_reconcilia_el_push_antes_de_relegar(self):
+        self.preparar(1)
+        self.tick()
+        candidato = self.candidato()
+        self.suite(Completo("verde"))
+        tren = self.lote()
+        ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren))
+        self.tick(ci_candidato="verde", **ci)
+        self.tick(ci_candidato="ilegible", **ci)
+        inicio = self.lote().fase.certificado.ci_pendiente_desde
+        self.ahora = inicio + 2 * PLAZO_CI
+        self.assertEqual(self.tick(ci_candidato="ilegible", **ci), ())
+        self.assertIsInstance(self.lote().fase, Promoviendo)
+        pendiente = self.estado
+        for main, esperado in ((EnBase(candidato.B, candidato.C), "RELEGADO"),
+                               (Aterrizado(candidato.B, candidato.C, candidato.arbol), "ATERRIZADO")):
+            with self.subTest(esperado=esperado):
+                self.estado = pendiente
+                efectos = self.tick(ci_candidato="ilegible", main=main, intento_promocion=1, **ci)
+                self.assertEqual(self.lote().fase, Terminal(esperado))
+                self.assertFalse(any(e.tipo in ("promover", "devolver") for e in efectos))
+                self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
 
     def test_suite_roja_a_6225_con_repeticion_en_curso_a_8099(self):
         self.preparar(1)
