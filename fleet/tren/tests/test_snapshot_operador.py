@@ -434,12 +434,19 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             'adaptadores.jale.guardar', side_effect=escribir))
 
     def test_timeout_del_ci_numerado_reintenta_la_lectura(self):
+        self.verificar_timeout_ci('ausente')
+
+    def test_timeout_con_fila_conserva_su_resultado_sin_consumir(self):
+        self.verificar_timeout_ci('ejecutando')
+
+    def verificar_timeout_ci(self, fila):
         ci = self.contexto.observador.ci
+
         def leer(repo, commit, ref=None):
             if ref:
                 raise subprocess.TimeoutExpired('gh', 1)
             return ci(repo, commit, ref)
-        self.verificar_verde_tardio('ausente', fallo_lectura=patch.object(
+        self.verificar_verde_tardio(fila, fallo_lectura=patch.object(
             self.contexto.observador, 'ci', side_effect=leer))
 
     @patch('preaterrizaje.Previo.llamar', return_value='seguir')
@@ -516,7 +523,10 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         if fallo_lectura:
             with fallo_lectura:
                 self.contexto.tick(vence + 1)
-            self.assertEqual(self.estado().trenes[-1], tren)
+            self.assertEqual(self.estado().trenes[-1].id, tren.id)
+            self.assertIsInstance(self.estado().trenes[-1].fase, EsperandoCI)
+            if fila_esperada == 'ejecutando':
+                self.assertEqual([f['estado'] for f, _ in self.filas_suite()], ['resultado'])
             self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
         self.contexto.tick(vence + 2)
         estado = self.estado()
@@ -700,7 +710,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.contexto.tick(fase.desde + PLAZO_CI)
         estado = self.estado()
         self.assertIsNone(estado.pausa)
-        self.assertEqual(estado.trenes[0].fase, fase)
+        self.assertEqual(estado.trenes[0], replace(tren, fase=replace(fase, suite_solicitada=True),
+                                                  fase_desde=ahora + 2))
         self.coordinador_vivo(registro=registro)
         fila, _ = self.filas_suite()[0]
         self.assertEqual((fila['estado'], fila['resultado']), ('ejecutando', None))
@@ -1081,7 +1092,8 @@ c.tick(2000, morir)
             self.contexto.tick(ahora)
         pausado = self.estado()
         pausa = pausado.pausa
-        self.assertEqual(pausado.trenes, (tren,))
+        self.assertEqual(pausado.trenes, (replace(tren, fase=replace(tren.fase, suite_solicitada=True),
+                                                  fase_desde=ahora),))
         self.assertEqual(pausa.detalle, 'checkout-operador:sha-no-disponible')
         self.assertFalse(self.solicitudes())
         with self.ledger() as ledger:

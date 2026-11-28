@@ -42,6 +42,8 @@ def leer_json(ruta):
         return json.loads(Path(ruta).read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, TypeError):
         raise ResultadoInvalido("resultado-ilegible") from None
+    except OSError as exc:
+        raise ResultadoInvalido("resultado-ilegible") from exc
 
 
 def sobre(r, esquema, commit, base=None):
@@ -284,6 +286,8 @@ class Hasito:
             exigir(isinstance(r, dict) and r.get("veredicto") == codigo, "salida-no-corresponde")
             return str(ruta), leer_suite(r, candidato.C, candidato.B)
         except FalloGit as exc:
+            if solo_recibos:
+                raise
             raise ResultadoInvalido(str(exc)) from None
 
     def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar="",

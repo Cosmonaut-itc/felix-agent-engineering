@@ -67,11 +67,12 @@ def resumen_outbox(ledger, repo):
 PLAZO_RESERVA_BOAT_S = 10
 
 
-def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, ahora):
+def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, observacion):
     clases = getattr(adaptador, "clases_boat", ())
     if not clases:
         return
-    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)
+                   and not plazo_progreso_vencido(estado, t, observacion)), None)
     acciones = []
     if anterior is not None and (estado.pausa or activo is None or activo.id != anterior.id):
         acciones.append(("liberar-reserva", anterior.id, ()))
@@ -91,7 +92,7 @@ def actualizar_reserva_boat(ledger, config, adaptador, anterior, estado, ahora):
             fallo = {"lote": lote, "comando": comando, "clase": type(exc).__name__}
             if isinstance(exc, subprocess.CalledProcessError):
                 fallo["codigo"] = exc.returncode
-            ledger.evento(estado.repo, "fallo-reserva-boat", ahora, fallo)
+            ledger.evento(estado.repo, "fallo-reserva-boat", observacion.ahora, fallo)
 
 
 def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
@@ -307,10 +308,6 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             return obs, None
 
         fila = next((f for f in filas if f["clave"] == efecto.clave), None)
-        if (isinstance(fase, EsperandoCI) and (fila is None or fila["estado"] == "pendiente")
-                and consulta is not None and not consulta(tren.id)):
-            # Sin un coordinador previo tampoco hay salida especulativa en disco.
-            return obs, None
         if fila and fila["estado"] == "resultado":
             recibida = json.loads(fila["resultado"])["observacion"]
         else:
@@ -357,14 +354,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     def terminar(nuevo, efectos):
         # La reserva pasa al lote vivo antes de que su prelanzamiento aplazado pida VMs.
-        actualizar_reserva_boat(ledger, config, adaptador, activo, nuevo, ahora)
+        actualizar_reserva_boat(ledger, config, adaptador, activo, nuevo, observacion)
         reintentar_prelanzamiento(nuevo)
         drenado, fallo = drenar(nuevo, observacion)
         if fallo is not None:
             ledger.guardar_paso(drenado, (), ahora, fallo_operador=fallo)
             frontera("paso-guardado", None)
             activo_confirmado = next((t for t in nuevo.trenes if not isinstance(t.fase, Terminal)), None)
-            actualizar_reserva_boat(ledger, config, adaptador, activo_confirmado, drenado, ahora)
+            actualizar_reserva_boat(ledger, config, adaptador, activo_confirmado, drenado, observacion)
         snapshots.limpiar(drenado, previo.pendientes(repo), ahora)
         return {"modo": "activo", "estado": datos(drenado), "efectos": datos(efectos),
                 "outbox": resumen_outbox(ledger, repo)}
@@ -407,12 +404,18 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         return terminar(nuevo, efectos)
     if activo and not estado.pausa and plazo_progreso_vencido(estado, activo, observacion):
         tren = activo
+        antes_de_leer = estado
         consumido = None
         while True:
             try:
                 llegada, fila = recoger_al_vencer(estado, tren, observacion)
             except (FalloGit, OSError, subprocess.SubprocessError):
                 llegada, fila = replace(observacion, lectura_incierta=True), None
+            if llegada.lectura_incierta:
+                # Un resultado del outbox puede ser la única copia. Releer la
+                # tanda entera antes de confirmar cualquier ACK del diagnóstico.
+                estado, consumido = antes_de_leer, None
+                break
             # Sólo la solicitud vigente puede tener fila. Las siguientes de
             # una tanda paralela se adelantaron sin crear efectos en el outbox.
             consumido = fila or consumido

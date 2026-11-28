@@ -1239,6 +1239,18 @@ def plazo_progreso_vencido(estado, tren, observacion, margen=0):
     return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI + margen
 
 
+def progreso_de_suite(anterior, fase, observacion):
+    if isinstance(fase, Diagnosticando):
+        return (not isinstance(anterior, Diagnosticando)
+                or len(fase.evidencias) > len(anterior.evidencias))
+    if isinstance(anterior, EsperandoCI) and not anterior.suite_solicitada:
+        if isinstance(fase, EsperandoCI):
+            return fase.suite_solicitada
+        # La llegada de un 75 o de un rechazo también pasa a Corriendo.
+        return isinstance(fase, Corriendo) and observacion.resultado_suite is None
+    return False
+
+
 def paso(estado, observacion):
     """Un paso determinista. Congela a lo sumo un lote y emite sólo datos."""
     nuevo, efectos = reducir(estado, observacion)
@@ -1263,12 +1275,7 @@ def paso(estado, observacion):
         if isinstance(fase, EsperandoCI):
             fase = replace(fase, desde=desde)
     elif (desde is None or any(e.tipo == "solicitar-ci" for e in efectos)
-          or (isinstance(anterior.fase, EsperandoCI) and not anterior.fase.suite_solicitada
-              and (isinstance(fase, EsperandoCI) and fase.suite_solicitada
-                   or isinstance(fase, Corriendo) and observacion.resultado_suite is None))
-          or (isinstance(fase, Diagnosticando) and
-              (not isinstance(anterior.fase, Diagnosticando)
-               or len(fase.evidencias) > len(anterior.fase.evidencias)))):
+          or progreso_de_suite(anterior.fase, fase, observacion)):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde)
     if actualizado != tren:

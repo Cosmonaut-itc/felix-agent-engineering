@@ -124,6 +124,16 @@ with open({str(self.log)!r}, 'a') as log:
         self.assert_llamadas(self.reserva(lote, 100), self.reserva(lote, 220))
         self.assert_ultimo_estado_guardado()
 
+    def test_lectura_incierta_de_lote_vencido_libera_la_reserva(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.guardar(EsperandoCI(CANDIDATO, 100))
+        self.observador.observacion = observacion(
+            tren_id=tren.id, lectura_incierta=True, costo_suite_sana_s=300)
+        self.tick(4301)
+        self.assertIsInstance(self.estado().trenes[0].fase, EsperandoCI)
+        self.assert_llamadas(self.liberacion(tren.id, 4301))
+        self.assert_ultimo_estado_guardado()
+
     def test_clases_solo_de_modos_configurados_en_boat_y_binario_por_omision(self):
         self.escribir_pool(self.home / '.local/bin/boat-pool')
         config = self.observador.config

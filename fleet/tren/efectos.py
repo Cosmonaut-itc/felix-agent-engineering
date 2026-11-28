@@ -194,6 +194,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 return Ejecucion(replace(limpia, repeticion=resultado, reproduccion_id=s.id,
                                          suite_intento=intento_suite(fase)), True, aviso)
         except ResultadoInvalido as exc:
+            if solo_recibos and isinstance(exc.__cause__, OSError):
+                raise exc.__cause__
             raise EfectoFallido(exc.resultado) from None
         raise ValueError("efecto de suite incompatible con fase")
     if efecto.tipo == "armar-candidato" and isinstance(fase, Congelado):
