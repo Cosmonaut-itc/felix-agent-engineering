@@ -30,6 +30,9 @@ REMOTE_RUN = Path(__file__).with_name('client_remote_run.py')
 # CC3-P1: each daemon read of the CC1 turn uses half of CC2's .4 s batch.
 READ_SECONDS = .2
 SEAL_SECONDS = 1.0  # Bounds only the seal wait, never the whole turn.
+# A host read (`control.py rack`) holds control.lock briefly; a scoped
+# capabilities waits that long, as rack does, before answering unsupported.
+CAPABILITY_LOCK_SECONDS = 1.0
 STATUS = {'hold': 'held', 'cancel-no-payload': 'started', 'signal': 'signalled',
           'signal-manual': 'signalled', 'retire-held': 'retired', 'retire-interrupted': 'retired'}
 _RPC = None
@@ -53,6 +56,18 @@ def canonical(value):
 
 def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def lock_within(stream, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(.01)
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            pass
+    return False
 
 
 class Unavailable(Exception):
@@ -237,6 +252,10 @@ class ClientActions:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if request['op'] == 'capabilities':
+                    # Unsupported is a fact about the run, never a busy lock:
+                    # only a scoped read that never got the lock reports it.
+                    if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):
+                        return self._handle(request)
                     return self.capability(request, identity_allowed=False)
                 r = c.action_projection(request) if request['op'] == 'status' else request
                 prior = self.record(r)

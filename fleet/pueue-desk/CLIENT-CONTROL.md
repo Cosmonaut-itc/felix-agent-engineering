@@ -413,7 +413,10 @@ CC3-P1»).
 
 Con `control.lock` ocupado, una fase sin recibo responde `deferred` y
 `lock_busy` sin RPC; si la acción ya tiene una reserva abierta, la respuesta
-la declara `held`.
+la declara `held`. Una capabilities con `ref` espera el candado hasta 1 s
+(`CAPABILITY_LOCK_SECONDS`), como la lectura `rack`, y observa bajo él; sólo si
+no lo obtiene responde identity null con `unsupported`. Así una lectura breve
+del host no se confunde con una corrida sin evidencia acreditada.
 
 Antes de crear el hijo se confirma intención `unknown` y reserva. El hijo
 espera en stdin hasta confirmar también su PID y nacimiento; no hereda el
@@ -1113,7 +1116,9 @@ python -I -m unittest discover -s fleet/pueue-desk/tests -p "test_client_remote_
 
 ## Entrega CC3-X
 
-X no cambia el cable, el contrato ni los instaladores. Añade la batería
+X no cambia el cable ni los instaladores. Del contrato sólo cambia la espera
+de la capabilities con `ref` ante el candado ocupado (véase «Camino feliz»).
+Añade la batería
 `tests/private_client.py --run-private`, que compone en la Mini P0, el emisor
 de P1, el adaptador de P2 y el subárbol `scripts/mini` de Hasito contra un
 daemon Pueue 4.0.4 stock y privado. El daemon usa su propia `--config`, su
@@ -1177,6 +1182,12 @@ de `control.py` que instala la batería; los instaladores conservan
   su turno, la batería no lee el diario ni la fila. La batería registra cada
   respuesta de `cancel()` y de la mutación coordinada de H1, con el mensaje de
   cada excepción.
+  La batería encontró por qué el stop salía con 75 con el observador vivo.
+  El runner negocia con `control.py rack`, que retiene `control.lock` durante
+  su lectura. La capabilities con `ref` del stop caía en ese instante y CC1
+  respondía `unsupported` sin esperar; H1 la toma como una corrida no
+  acreditada y conserva la copia. Desde CC3-X la capabilities con `ref` espera
+  el candado como la lectura `rack`.
 - **Stop retenido.** Es la única historia con 75. El envoltorio retiene la
   respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
   `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con

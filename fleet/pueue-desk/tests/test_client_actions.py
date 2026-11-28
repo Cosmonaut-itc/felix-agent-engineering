@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
@@ -681,6 +682,48 @@ def test_busy_lock_returns_history_conflict_and_no_identity_callback(self):
         parent.close(); child.close()
     self.assertEqual(holder.exitcode, 0)
     self.assertEqual(len(self.rpc_calls), 1)
+
+
+def test_scoped_capabilities_waits_for_a_short_host_read(self):
+    # `control.py rack` holds control.lock for one read: the run stays accredited.
+    ctx = multiprocessing.get_context('spawn'); parent, child = ctx.Pipe()
+    holder = ctx.Process(target=hold_lock, args=(str(self.root), child)); holder.start()
+    try:
+        self.assertTrue(parent.poll(8)); self.assertEqual(parent.recv(), 'locked')
+        scoped = dict(schema=c.SCHEMA, op='capabilities', launcher=self.r['launcher'], ref=self.r['ref'])
+        observed, released = [], []
+        inner = self.evidence.observe
+
+        def observe(*args, **kwargs):
+            # After the host released it, the lock is held: by this reader.
+            observed.append((bool(released), fcntl_held(self.root)))
+            return inner(*args, **kwargs)
+
+        def release():
+            released.append(True)
+            parent.send('release')
+        threading.Timer(.3, release).start()
+        with patch.object(self.evidence, 'observe', side_effect=observe):
+            result = self.actions.handle(scoped)
+        self.assertEqual((result['identity'], result['reason']), (self.evidence.identity, None))
+        self.assertEqual(observed, [(True, True)])
+    finally:
+        holder.join(8)
+        if holder.is_alive(): holder.terminate(); holder.join()
+        parent.close(); child.close()
+    self.assertEqual(holder.exitcode, 0)
+    self.assertEqual(self.rpc_calls, [])
+
+
+def fcntl_held(root):
+    """True when another descriptor holds control.lock: the reader is under it."""
+    with (Path(root) / 'control.lock').open('rb') as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe, fcntl.LOCK_UN)
+        return False
 
 
 def test_term_kill_preserve_first_acceptance(self):
