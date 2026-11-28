@@ -1,0 +1,40 @@
+name: Diag SEN-8134
+# Temporal: reproduce el intermitente de macOS con el auxiliar instrumentado. No entra a main.
+on:
+  push:
+    branches: ['diag/sen-8134-**']
+permissions:
+  contents: read
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        modo: [completa, estres]
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reproduce (${{ matrix.modo }})
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/pao-tren-home"
+          export XDG_STATE_HOME="$HOME/state"
+          export XDG_CONFIG_HOME="$HOME/config"
+          export XDG_DATA_HOME="$HOME/data"
+          export XDG_CACHE_HOME="$HOME/cache"
+          mkdir -p "$HOME"
+          export DIAG_REGISTRO="$RUNNER_TEMP/diag-sen-8134.jsonl"
+          python3 --version
+          if [ "${{ matrix.modo }}" = completa ]; then
+            python3 -I fleet/tren/tests/diag_sen_8134.py completa > "$RUNNER_TEMP/completa.log" 2>&1 || true
+            tail -n 12 "$RUNNER_TEMP/completa.log"
+          else
+            python3 -I fleet/tren/tests/diag_sen_8134.py clase 900 > "$RUNNER_TEMP/clase.log" 2>&1 &
+            python3 -I fleet/tren/tests/diag_sen_8134.py uno 900 > "$RUNNER_TEMP/uno-1.log" 2>&1 &
+            python3 -I fleet/tren/tests/diag_sen_8134.py uno 900 > "$RUNNER_TEMP/uno-2.log" 2>&1 &
+            wait
+            tail -n 5 "$RUNNER_TEMP/clase.log" "$RUNNER_TEMP/uno-1.log" "$RUNNER_TEMP/uno-2.log"
+          fi
+          echo "=== registro ==="
+          cat "$DIAG_REGISTRO"
