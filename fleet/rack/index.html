@@ -528,7 +528,7 @@ const TREN_STAGES = [
 ];
 const TREN_WAIT = {entregado:'Entregado',admitido:'Admitido',retenido:'Retenido',caducado:'Caducado'};
 const TREN_RESULT = {ATERRIZADO:'Aterrizó',DEVUELTO:'Devuelto',ABSUELTO:'Absuelto · se repite en otro lote',
-  ABORTADO:'Abortado',PARTIDO:'Partido',REARMAR:'Rearmado sobre otra base',SIMULADO:'Lote simulado'};
+  ABORTADO:'Abortado',PARTIDO:'Partido',REARMAR:'Rearmado sobre otra base',RELEGADO:'Relegado',SIMULADO:'Lote simulado'};
 const trenDur = seconds => seconds < 60 ? 'menos de 1 min' : fmtDur(seconds);
 const trenAgo = at => 'hace '+trenDur(NOW-at);
 const trenHasta = at => at==null ? '' : ' hasta '+new Date(at*1000).toLocaleTimeString('es-MX',

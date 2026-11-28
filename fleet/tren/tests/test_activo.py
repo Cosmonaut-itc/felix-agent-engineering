@@ -20,8 +20,8 @@ from unittest.mock import patch
 import test_aterrizaje as fixtures
 from test_hasito import F, repeticion_fixture, suite_fixture
 from dominio import (Armado, Candidato, Certificado, Congelado,
-                     Corriendo, Efecto, Entrada, EsperandoCI, Promoviendo, Retenido,
-                     Terminal, clave, datos, desde_datos)
+                     Corriendo, Efecto, Entrada, EsperandoCI, PLAZO_CI, Promoviendo, Retenido,
+                     ResultadoCI, Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
 from coordinadores import ejecutar_tick
 from git_ops import GitTren
@@ -209,6 +209,83 @@ class Contexto:
 
 
 class ActivoTests(unittest.TestCase):
+    def test_pendiente_antes_del_cas_acumula_hasta_la_pausa(self):
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+
+        def consultar(repo, commit, ref=None):
+            nonlocal lecturas
+            if commit != cert.C:
+                return ci(repo, commit, ref)
+            lecturas += 1
+            return ResultadoCI("verde" if lecturas == 1 else "pendiente")
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consultar):
+            for demora in (0, PLAZO_CI - 1, PLAZO_CI):
+                lecturas = 0
+                self.contexto.tick(2000 + demora)
+                self.assertEqual(lecturas, 2)
+                self.assertEqual(self.remoto(), cert.B)
+                self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+                if demora < PLAZO_CI:
+                    self.assertIsNone(self.estado().pausa)
+        self.assertIsNotNone(self.estado().pausa)
+        self.assertEqual(self.estado().pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
+
+    def test_timeout_previo_al_push_espera_hasta_el_verde(self):
+        self.verificar_timeout_previo(alternar=False)
+
+    def test_timeouts_alternos_en_observacion_y_cas(self):
+        self.verificar_timeout_previo(alternar=True)
+
+    def test_relectura_verde_antes_del_limite_aterriza_una_vez(self):
+        self.verificar_timeout_previo(alternar=False, demoras=(0, 120))
+
+    def verificar_timeout_previo(self, *, alternar, demoras=(0, 120, PLAZO_CI, 2 * PLAZO_CI + 1, 3 * PLAZO_CI)):
+        tren = self.hasta_fase(Certificado).trenes[0]
+        ci = self.contexto.observador.ci
+
+        def consulta(repo, commit, ref=None):
+            nonlocal lecturas
+            if commit == tren.fase.C:
+                lecturas += 1
+                if lecturas > 1 or (alternar and numero % 2):
+                    raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            for numero, demora in enumerate(demoras):
+                lecturas = 0
+                self.contexto.tick(1000 + demora)
+                self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+                self.assertEqual(self.remoto(), tren.fase.B)
+        self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+        self.contexto.tick(1001 + demora)
+        self.contexto.tick(1002 + demora)
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase, Terminal("ATERRIZADO"))
+        self.assertTrue(all(e.ultimo_atasco is None for e in estado.entradas))
+        self.assertEqual(self.remoto(), tren.fase.C)
+        self.assertEqual(sum(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")), 1)
+        self.assertFalse(any(p["payload"]["state"] == "failure" for p in
+                             map(json.loads, self.lineas("posts.log")) if "/statuses/" in p["endpoint"]))
+
+    def test_base_obsoleta_rearma_con_ci_ilegible(self):
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        main = self.commit({"comun": "base\n", "ajeno": "cambio\n"}, (self.B,))
+        self.push(main, "refs/heads/main")
+        ci = self.contexto.observador.ci
+
+        def consulta(repo, commit, ref=None):
+            if commit == tren.fase.candidato.C:
+                raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            self.contexto.tick(1000)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
+        self.assertFalse(self.lineas("trabajos.log"))
+
     # Reutilizar únicamente la construcción del origen, no volver a descubrir
     # todas las pruebas U2 por herencia.
     comando = fixtures.AterrizajeTests.comando

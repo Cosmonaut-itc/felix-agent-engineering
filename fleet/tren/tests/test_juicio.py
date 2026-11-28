@@ -6,17 +6,97 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_activo as activo
 from dominio import (Armado, Certificado, ConflictoCadena, Congelado, Corriendo,
                      Diagnosticando, EsperandoCI, Motivo, Pausa, Reproduccion,
-                     Retenido, Terminal, clave, datos)
+                     ResultadoCI, Retenido, Terminal, VentanaAutorizada, clave, datos, rama_ci)
 from juicios import politica, tren_pausado
 
 REPO = activo.REPO
 
 
 class JuicioTests(unittest.TestCase):
+    def test_ventana_vence_despues_del_verde(self):
+        for pr in (2, 3):
+            (self.raiz / f"apto-{pr}.json").write_text("{}")
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        observer = self.contexto.observador
+        lectura_real, observacion_real = observer.ci, observer.observar
+        final, preliminar, lecturas = "pendiente", "verde", 0
+        reloj, fin = 2000, 5520
+        vencer_tras_verde = False
+
+        def observar(estado, ahora):
+            observacion = observacion_real(estado, ahora)
+            vistas = tuple(replace(v, ventana=VentanaAutorizada(1000, fin))
+                           if v.pr == 1 else v for v in observacion.prs)
+            return replace(observacion, prs=vistas)
+
+        def ci(repo, commit, ref=None):
+            nonlocal lecturas, reloj
+            if commit != cert.C:
+                return lectura_real(repo, commit, ref)
+            lecturas += 1
+            if vencer_tras_verde and lecturas == 2:
+                reloj = fin
+            return ResultadoCI(preliminar if lecturas == 1 else final)
+
+        def tick(instante):
+            nonlocal lecturas, reloj
+            lecturas, reloj = 0, instante
+            self.contexto.tick(instante)
+            estado = self.estado()
+            reloj_ci = estado.trenes[0].fase.certificado
+            motivo = estado.pausa.detalle if estado.pausa else None
+
+            self.assertEqual(self.remoto(), cert.B)
+            return reloj_ci, motivo
+
+        with patch.object(observer, "observar", side_effect=observar), \
+                patch.object(observer, "ci", side_effect=ci), \
+                patch("preaterrizaje.time.time", side_effect=lambda: reloj):
+            tick(2000)
+            final = "ilegible"
+            tick(5500)
+            final = "verde"
+            vencer_tras_verde = True
+            tras_verde, bloqueo = tick(5510)
+            self.assertEqual(lecturas, 2)
+            self.assertEqual(bloqueo, "pre-aterrizaje:ventana-vencida")
+            vencer_tras_verde = False
+            fin = 20000
+            preliminar = final = "pendiente"
+            self.juicio("reanudar")
+            tick(5530)
+            tick(5531)
+            _, pausa = tick(5631)
+        self.assertEqual((tras_verde.ci_pendiente_desde, tras_verde.ci_ilegible_desde, pausa),
+                         (None, None, None))
+
+    def test_conflicto_con_ci_ilegible_y_reanudacion_del_mismo_c(self):
+        tren = self.hasta_fase(Armado).trenes[0]
+        C = tren.fase.candidato.C
+        ref = "refs/heads/tren/" + rama_ci(tren)
+        self.comando(self.origen, "update-ref", ref, self.B)
+        self.contexto.tick(410)
+        ci = self.contexto.observador.ci
+
+        def consulta(repo, commit, ref_ci=None):
+            if commit == C and self.contexto.git.leer_ref(ref) != C:
+                raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref_ci)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            self.contexto.tick(530)
+            self.assertEqual(self.estado().pausa, Pausa("rama-tren-ocupada"))
+            self.comando(self.origen, "update-ref", "-d", ref)
+            self.juicio("reanudar")
+            self.contexto.tick(650)
+            self.contexto.tick(770)
+        self.assertEqual(self.remoto(ref), C)
+
     setUp = activo.ActivoTests.setUp
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit
@@ -48,9 +128,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(codigo, 0, resultado)
         return resultado["decision"]
 
-    def hasta_pausa(self):
+    def hasta_pausa(self, inicio=5000):
         for n in range(30):
-            self.contexto.tick(5000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             if self.estado().pausa:
                 return self.estado()
         self.fail("no se pausó: " + str(datos(self.estado())))
@@ -63,9 +143,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(self.remoto(), self.B)
         return estado
 
-    def aterrizar_ultimo(self):
+    def aterrizar_ultimo(self, inicio=10000):
         for n in range(30):
-            self.contexto.tick(10000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             estado = self.estado()
             self.assertIsNone(estado.pausa, datos(estado.pausa))
             if estado.trenes[-1].fase == Terminal("ATERRIZADO"):
@@ -387,7 +467,9 @@ class JuicioTests(unittest.TestCase):
         for texto in ("#1", "archivo", "reintentará en otro lote"):
             self.assertIn(texto, comentario["payload"]["body"])
         self.contexto.tick(6000)
-        self.aterrizar_ultimo()
+        # El superviviente nació al aplicar el conflicto en 5000. Debe pedir
+        # su CI dentro de su propio plazo para que el caso compruebe su aterrizaje.
+        self.aterrizar_ultimo(inicio=6120)
         # Tras aterrizar #1, #2 pasa a ser el primero de un lote sobre otra base.
         self.contexto.tick(15000)
         self.contexto.tick(15120)
@@ -433,12 +515,14 @@ class JuicioTests(unittest.TestCase):
         tren = self.estado().trenes[0]
         ref = "refs/heads/tren/" + tren.id
         self.comando(self.origen, "update-ref", ref, self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        # El primer intento de publicación debe ocurrir mientras vive el lote.
+        self.assertEqual(self.hasta_pausa(inicio=tren.fase_desde + 300).pausa.motivo,
+                         "rama-tren-ocupada")
         self.juicio("reanudar")
         self.contexto.tick(8000)
         self.assertEqual(self.remoto(ref), self.B)
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        self.assertEqual(self.hasta_pausa(inicio=8001).pausa.motivo, "rama-tren-ocupada")
         # Intervención explícita que arregla la rama; el tren jamás la fuerza.
         intervencion = self.contexto.git.git("push", str(self.origen), tren.fase.candidato.C + ":" + ref)
         self.assertEqual(intervencion.returncode, 0, intervencion.stderr)
@@ -460,7 +544,7 @@ class JuicioTests(unittest.TestCase):
                            if json.loads(r[0])["tipo"] == "promover"]
         self.assertEqual(len(promociones), 4)
 
-    def test_reanudar_infraestructura_otorga_un_intento_nuevo_sin_certificado(self):
+    def test_reanudar_pausa_historica_otorga_un_intento_y_otro_75_relega(self):
         (self.raiz / "suite-75").write_text("75")
         lanzador = self.contexto.lanzador
         def siempre_75(argv, **kwargs):
@@ -476,20 +560,21 @@ class JuicioTests(unittest.TestCase):
             ruta.write_text(json.dumps(payload))
             return subprocess.CompletedProcess(argv, 75, "SUITE veredicto=75 resultado=" + str(ruta) + "\n", "")
         self.contexto.hasito.runner = siempre_75
-        for n in range(15):
-            estado = self.estado()
-            espera = estado.trenes[0].fase.esperar_hasta if estado.trenes and isinstance(
-                estado.trenes[0].fase, Corriendo) else None
-            self.contexto.tick(espera if espera is not None else 10000 + n * 4000)
-            if self.estado().pausa:
-                break
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        estado = self.hasta_fase(Corriendo)
+        tren = estado.trenes[0]
+        fase = replace(tren.fase, reanudaciones=3, esperar_hasta=None)
+        pausa = Pausa("infraestructura", detalle="tres-reanudaciones-agotadas")
+        ahora = tren.fase_desde + 1
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, trenes=(replace(tren, fase=fase),), pausa=pausa),
+                                (), ahora)
         self.juicio("reanudar")
-        self.contexto.tick(80000)
+        self.contexto.tick(ahora + 1)
         self.assertEqual(self.estado().trenes[0].fase.reanudaciones, 4)
         self.assertEqual(self.remoto(), self.B)
-        self.contexto.tick(81000)
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        self.contexto.tick(ahora + 2)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("RELEGADO"))
 
     def test_infraestructura_de_diagnostico_respeta_presupuesto_d5(self):
         estado = self.rojo()

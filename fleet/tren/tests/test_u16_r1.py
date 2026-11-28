@@ -9,7 +9,7 @@ from unittest.mock import patch
 import test_activo as activo
 from test_u16 import ContextoCI, REPO
 from adaptadores.hasito import ResultadoInvalido
-from dominio import Certificado, EsperandoCI, Pausa, Terminal, paso
+from dominio import PLAZO_CI, Certificado, EsperandoCI, Pausa, Terminal, paso, rama_ci
 from git_ops import ErrorGit
 from observador import GitHubGit
 
@@ -73,12 +73,15 @@ class CasosCI(ContextoCI):
     def guardar_ci(self, datos):
         (self.raiz / 'ci-r1.json').write_text(json.dumps(datos))
 
+    def guardar_pausa_historica(self, estado, ahora):
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), ahora)
+
     def anterior(self, conclusion, individual=True):
         antes = self.individual() if individual else self.hasta_fase(EsperandoCI)
         fase, tren = antes.trenes[0].fase, antes.trenes[0]
-        self.ci_en(lambda head: 'pending' if head == fase.candidato.C else None)
-        self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.guardar_pausa_historica(antes, fase.desde + 3600)
         self.contexto = ContextoR1(self.ruta_contexto)
         viejo = check(conclusion)
         viejo['head_sha'] = fase.candidato.C
@@ -96,6 +99,12 @@ class CasosCI(ContextoCI):
         self.assertEqual(self.lineas('trabajos.log'), [])
         self.assertEqual(self.remoto(), self.B)
 
+    def relegado_sin_feedback_rojo(self):
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+        self.assertFalse(any(p['payload']['state'] == 'failure' for p in self.posts('/statuses/')))
+        self.assertEqual(self.remoto(), self.B)
+
     def nueva(self, datos, tren, conclusion):
         # El check viejo tiene mayor id: filtrar la solicitud ANTES de agrupar.
         nuevo = check(conclusion, suite=2, identidad=2)
@@ -107,6 +116,51 @@ class CasosCI(ContextoCI):
 
 
 class RearmeCIRefTests(CasosCI):
+    def test_dos_runners_sin_ejecutar_workflow(self):
+        self.contexto = ContextoR1(self.ruta_contexto)
+        aptos = {pr: self.raiz / f"apto-{pr}.json" for pr, _ in self.miembros}
+        originales = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+
+        def habilitar(elegido):
+            for pr, ruta in aptos.items():
+                ruta.write_text(originales[pr] if pr == elegido else "{}")
+
+        def avanzar(instante, coincide):
+            for _ in range(20):
+                self.contexto.tick(instante)
+                estado = self.estado()
+                if coincide(estado.trenes[-1].fase):
+                    return instante, estado
+                instante += 120
+            self.fail(f"no converge: {estado.trenes[-1].fase!r}")
+
+        ahora = 100
+        for intento in (1, 2):
+            habilitar(1)
+            ahora, estado = avanzar(ahora, lambda fase: isinstance(fase, EsperandoCI))
+            tren = estado.trenes[-1]
+            C = tren.fase.candidato.C
+            self.guardar_ci({"head": C, "checks": [dict(check("failure", actions=True), head_sha=C)],
+                             "suites": [{"id": 1, "head_sha": C, "head_branch": "tren/" + rama_ci(tren)}], "job": job(C)})
+            _, ci = self.contexto.observador.ci_candidato(estado)
+            self.assertEqual(ci.estado, "infraestructura")
+            ahora = tren.fase.desde + PLAZO_CI
+            self.contexto.tick(ahora)
+            estado = self.estado()
+            entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+            fallos = [p for p in self.posts("/statuses/") if p["payload"]["state"] == "failure"]
+
+            self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
+            self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco, fallos), (0, None, []))
+            self.assertEqual(sum("El tren relegó" in p["payload"]["body"] for p in self.posts("/comments")), intento)
+            if intento == 1:
+                habilitar(2)
+                ahora, otro = avanzar(ahora + 120, lambda fase: fase == Terminal("ATERRIZADO"))
+                self.assertEqual(tuple(e.entrega.pr for e in otro.entradas
+                                       if e.entrega.recibo in otro.trenes[-1].recibos), (2,))
+
+                ahora += 120
+
     def rearmar_con_rojo(self):
         estado = self.hasta_fase(EsperandoCI)
         anterior = estado.trenes[0]
@@ -158,14 +212,15 @@ class RearmeCIRefTests(CasosCI):
         self.nueva(datos, nuevo, 'success')
         self.contexto.tick(1020)
         self.assertEqual(len(self.lineas('trabajos.log')), 1)
+        esperando = replace(nuevo, fase=replace(nuevo.fase, suite_solicitada=True), fase_desde=1020)
         datos['statuses'] = [status('pending', 1021)]
         self.guardar_ci(datos)
         self.contexto.tick(1021)
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.assertEqual(self.estado().trenes[-1], esperando)
         datos['statuses'].insert(0, status('failure', 1022))
         self.guardar_ci(datos)
         self.contexto.tick(1022)
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.assertEqual(self.estado().trenes[-1], esperando)
         datos['checks'][1]['conclusion'] = 'failure'
         self.guardar_ci(datos)
         self.contexto.tick(1023)
@@ -183,8 +238,7 @@ class RearmeCIRefTests(CasosCI):
         self.contexto.tick(vence - 1)
         self.assertIsNone(self.estado().pausa)
         self.contexto.tick(vence)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(self.estado().trenes[-1].fase, nuevo.fase)
+        self.relegado_sin_feedback_rojo()
         self.assertEqual(self.remoto(), self.B)
 
     def perder_ack_suite(self):
@@ -222,8 +276,7 @@ class RearmeCIRefTests(CasosCI):
         with patch.object(self.contexto.hasito, 'suite',
                           side_effect=ResultadoInvalido('resultado-ilegible')):
             self.contexto.tick(vencimiento - 1)
-            self.contexto.tick(vencimiento)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.guardar_pausa_historica(self.estado(), vencimiento)
         self.juicio('reanudar')
         self.contexto.tick(vencimiento + 1)
         self.assertEqual(self.estado().trenes[-1].fase.solicitud, 2)
@@ -283,7 +336,8 @@ ContextoR1(sys.argv[3]).tick(int(sys.argv[4]), frontera)
         self.assertEqual(self.estado().trenes[0].fase.solicitud, 1)
         self.assertEqual(self.estado().trenes[0].fase.desde, ahora)
         self.contexto.tick(ahora + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        self.relegado_sin_feedback_rojo()
+        self.assertEqual(self.lineas('trabajos.log'), [])
 
     def test_fallo_runner_espera_sin_devolver_ni_partir(self):
         antes = self.hasta_fase(EsperandoCI)
@@ -295,8 +349,8 @@ ContextoR1(sys.argv[3]).tick(int(sys.argv[4]), frontera)
         self.contexto.tick(fase.desde + 1)
         self.sin_feedback()
         self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.sin_feedback()
+        self.relegado_sin_feedback_rojo()
+        self.assertEqual(self.lineas('trabajos.log'), [])
         self.assertEqual(len(self.estado().trenes), 1)
         self.assertEqual(len([p for p in self.lineas('ci-r1-lecturas.log') if '/actions/jobs/' in p]), 2)
 
@@ -363,8 +417,12 @@ class ContratoTests(CasosCI):
         self.contexto.tick(fase.desde + 1)
         self.sin_feedback()
         self.contexto.tick(fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
         self.sin_feedback()
+        self.contexto.tick(fase.desde + 7201)
+        self.relegado_sin_feedback_rojo()
+        entrada = self.estado().entradas[0]
+        self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
+        self.assertEqual(self.lineas('trabajos.log'), [])
 
 
 class LecturaActionsTests(unittest.TestCase):

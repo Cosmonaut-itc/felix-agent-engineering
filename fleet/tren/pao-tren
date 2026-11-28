@@ -19,8 +19,8 @@ ARRANQUE = time.monotonic()
 # Script location is trusted, independent of cwd, including python -I invocations.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cache_github import CacheGitHub
-from dominio import (MAX_MINUTOS_PAUSA, Admitido, Decision, Entrada, Entrega, Estado, Observacion,
-                     Terminal, admision_entrada, datos, paso)
+from dominio import (MAX_MINUTOS_PAUSA, Terminal, Admitido, Decision, Entrada, Entrega, Estado, Observacion,
+                     admision_entrada, datos, reducir)
 from inscripcion import activacion, modo
 from ledger import (CandadoOcupado, Ledger, candado_programa, directorio_estado, filas_medicion,
                     lectura_medicion)
@@ -298,7 +298,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 observador = GitHubGit(configuracion(ruta, args.repo), sombra=doble_camino,
                     cache=recursos.enter_context(CacheGitHub(ledger.directorio)))
             observacion = observador.observar(estado, ahora)
-            reductor = paso_sombra if doble_camino else paso
+            # El plan simulado no ejecuta efectos. El reloj de progreso y la
+            # relegación automática pertenecen al tick operativo.
+            reductor = paso_sombra if doble_camino else reducir
             nuevo, efectos = reductor(estado, observacion)
             # La simulación conserva sus eventos históricos: las señales de
             # incorporación/aterrizaje sólo pertenecen al outbox operativo.
@@ -449,7 +451,7 @@ def esperar_ci(repo, limite, leer, sondear, vigente, dormir, reloj):
             resultado = sondear(estado)
         except ERRORES_LECTURA:
             continue
-        if resultado is not None and resultado[1].estado != "pendiente":
+        if resultado is not None and resultado[1].estado in ("verde", "rojo"):
             # El sondeo tarda: una pausa o una decisión pudo llegar mientras tanto.
             return lectura()[1] == candidato and reloj() < limite
     return False

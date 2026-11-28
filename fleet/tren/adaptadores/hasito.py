@@ -40,8 +40,10 @@ def numero(valor):
 def leer_json(ruta):
     try:
         return json.loads(Path(ruta).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (FileNotFoundError, ValueError, TypeError):
         raise ResultadoInvalido("resultado-ilegible") from None
+    except OSError as exc:
+        raise ResultadoInvalido("resultado-ilegible") from exc
 
 
 def sobre(r, esquema, commit, base=None):
@@ -264,13 +266,17 @@ class Hasito:
         guardar(recibo, {"argv": list(argv), "ruta": str(ruta), "codigo": resultado.returncode})
         return ruta, resultado.returncode, argv
 
-    def suite(self, candidato, tren_id, intento=0, reanudar="", permitir_lanzar=True):
+    def suite(self, candidato, tren_id, intento=0, reanudar="", permitir_lanzar=True, *,
+              solo_recibos=False):
         try:
-            wt = self.git.worktree(candidato.C)
             raiz = self.estado / clave("suite", tren_id)
+            registro = raiz / ("intento-" + str(intento))
+            if solo_recibos and not (registro / "recibo.json").exists():
+                return None
+            wt = self.git.worktree(candidato.C)
             argv = self.argv_suite(candidato, wt, raiz / "evidencia", "suite-" + tren_id)
-            recibo = self.correr(argv, raiz / ("intento-" + str(intento)), tren_id, reanudar,
-                                 permitir_lanzar=permitir_lanzar)
+            recibo = self.correr(argv, registro, tren_id, reanudar,
+                                 permitir_lanzar=permitir_lanzar and not solo_recibos)
             if recibo is None:
                 return None
             ruta, codigo, _ = recibo
@@ -280,18 +286,23 @@ class Hasito:
             exigir(isinstance(r, dict) and r.get("veredicto") == codigo, "salida-no-corresponde")
             return str(ruta), leer_suite(r, candidato.C, candidato.B)
         except FalloGit as exc:
+            if solo_recibos:
+                raise
             raise ResultadoInvalido(str(exc)) from None
 
     def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar="",
-                permitir_lanzar=True):
+                permitir_lanzar=True, *, solo_recibos=False):
         try:
-            wt = self.git.worktree(commit)
             raiz = self.estado / clave("repetir", tren_id, solicitud.id)
+            registro = raiz / ("intento-" + str(intento))
+            if solo_recibos and not (registro / "recibo.json").exists():
+                return None
+            wt = self.git.worktree(commit)
             prefijo = "diag-" if commit == candidato.C else "repro-"
             argv = self.argv_repetir(suite, commit, wt, raiz / "evidencia",
                                     prefijo + solicitud.id, solicitud.fallo)
-            recibo = self.correr(argv, raiz / ("intento-" + str(intento)), tren_id, reanudar,
-                                 repeticion=True, permitir_lanzar=permitir_lanzar)
+            recibo = self.correr(argv, registro, tren_id, reanudar, repeticion=True,
+                                 permitir_lanzar=permitir_lanzar and not solo_recibos)
             if recibo is None:
                 return None
             ruta, codigo, argv = recibo
@@ -304,4 +315,6 @@ class Hasito:
                 resultado = replace(resultado, comando=tuple(a for a in argv if a != "--reanudar"))
             return resultado
         except (FalloGit, OSError) as exc:
+            if solo_recibos:
+                raise
             raise ResultadoInvalido(str(exc) if isinstance(exc, FalloGit) else "origen-ilegible") from None

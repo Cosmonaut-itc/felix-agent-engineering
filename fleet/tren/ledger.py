@@ -208,9 +208,11 @@ class Ledger:
             e for e in nuevas if e.entrega.recibo not in recibos))
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=(), suites_sin_leer=(), vencimientos=()):
+                     prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
+            for lote, hasta in cierres_sin_relevo:
+                self.evento(estado.repo, "relevo-boat", ahora, {"lote": lote, "hasta": hasta})
             for tipo, motivo, hasta in vencimientos:
                 self.evento(estado.repo, tipo, ahora, {"motivo": motivo, "hasta": hasta})
             for aviso in prelanzadas:
@@ -230,6 +232,15 @@ class Ledger:
                 if efecto.tipo == "avisar-conflicto-en-cadena":
                     self.evento(estado.repo, "conflicto-en-cadena-aplazado", ahora,
                                 json.loads(efecto.datos[2]))
+                if efecto.tipo == "registrar-relanzamiento-automatico":
+                    tren_id, numero, limite, detalle, evidencia = efecto.datos
+                    self.evento(estado.repo, "relanzamiento-automatico", ahora, {
+                        "tren": tren_id, "numero": int(numero), "limite": int(limite),
+                        "detalle": detalle, "evidencia": evidencia})
+                    continue
+                if efecto.tipo in ("lote-relegado", "atasco-sin-aterrizaje"):
+                    self.evento(estado.repo, efecto.tipo, ahora, json.loads(efecto.datos[1]))
+                    continue
                 if efecto.tipo == "resolver-juicio":
                     identificador, resultado, motivo = efecto.datos
                     actualizado = self.db.execute(
@@ -438,7 +449,8 @@ def filas_latencia(repo, hasta, directorio=None):
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
             (repo, hasta))
         events = db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo='operativo' AND instante < ? ORDER BY seq",
+            "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
+            "AND instante < ? ORDER BY seq",
             (repo, hasta))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",

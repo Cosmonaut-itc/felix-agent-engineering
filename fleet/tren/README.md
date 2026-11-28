@@ -584,7 +584,7 @@ Los recibos anteriores sin `firma` usan `detalle`. `Completo` verde guarda
 B, C, árbol, suite y recibo de CI en `Certificado`; rojo entra al diagnóstico.
 Un verde contra base también certifica. Un 75 conserva `Incompleto`, nunca
 se usa como fallo: espera 5, 15 y 60 minutos según `Observacion.ahora`, y
-pausa `infraestructura` al agotarse las tres reanudaciones. La misma regla
+relega el lote al agotarse las tres reanudaciones. La misma regla
 se aplica a las repeticiones; su costo también consume el presupuesto.
 
 `atribucion.planificar` es puro y elige la siguiente reproducción. Confirma cada
@@ -880,13 +880,17 @@ ledger y bajo su flock. En sombra, sin inscripción o con inscripción ambigua
 salen con 2. No activan repos, ejecutan efectos, leen recibos ni llaman a
 GitHub. El motivo es obligatorio y no puede estar vacío. `--tren` es
 obligatorio cuando la pausa corresponde a un tren; se omite para `etapa-1`.
-`--pr` es obligatorio para expulsar y se rechaza en las otras decisiones.
+`--pr` es obligatorio para expulsar. Si la entrada está retenida por
+`infraestructura-reincidente`, también identifica el PR que se quiere
+readmitir con `reanudar` o `absolver`.
 Una pausa automática no puede sustituirse ni levantarse con `pausa`.
 
 `pausa` acepta entre 1 y 120 minutos y usa 120 por omisión, desde el tick que
 aplica la decisión. El primer tick al vencer levanta la pausa manual y anota el
-motivo original en `pausa-manual-vencida`. Para una pausa manual anterior sin
-vencimiento guardado, las dos horas cuentan desde el primer tick que la ve.
+motivo original en `pausa-manual-vencida`. El lote recibe un plazo completo
+de progreso y, en `EsperandoCI`, de CI, igual que al levantarla por orden.
+Para una pausa manual anterior sin vencimiento guardado, las dos horas
+cuentan desde el primer tick que la ve.
 `--levantar` permite terminarla antes. Si se registra a tiempo, el tick aplica
 la orden aunque el plazo haya vencido para entonces.
 
@@ -953,18 +957,97 @@ el feedback conserva B y deja C vacío; no inventa una unidad de prueba.
 «Abortar» cierra `ABORTADO`, libera sus entregas con custodia intacta y sin
 rojo, y las readmite por las reglas normales desde el tick siguiente.
 
+El tren relega el lote ante un rechazo relanzable del lanzador, al agotar las
+reanudaciones de infraestructura o el plazo de CI en `EsperandoCI` o
+`Certificado`. Un `salida-sin-recibo` relanzable conserva hasta dos reenganches
+por lote, con el mismo registro y clave para la corrida que pueda seguir viva.
+Si se agotan, el tren relega. Una suite con varios modos que salen 64 relega
+una sola vez. Si otro modo quedó sin recibo, se conserva la pausa para resolver
+la corrida de estado incierto. Desde `Promoviendo` se conserva la pausa y la
+reconciliación del push CAS.
+
+Los PRs relegados conservan su fecha FIFO. En la misma base dejan pasar al
+siguiente lote. Si sólo quedan relegados elegibles, entran en orden FIFO.
+Un aterrizaje o un merge por fuera del tren mueve `main` y los devuelve al
+frente. La marca de relegación se limpia al entrar en otro lote. Se vuelven
+a exigir CI y suite sobre el candidato de ese lote. El tren
+también relega si pasan más de dos veces el costo de la última suite sana
+más una hora desde el último progreso. El reloj empieza al formar el lote
+y se renueva al solicitar CI, levantar una pausa, acreditar el verde que
+autoriza la suite o incorporar un veredicto que avanza el diagnóstico.
+Un 75, un reenganche o un reintento de infraestructura conservan el plazo.
+Si falta la medición, usa cinco minutos como costo. El plazo abarca
+`Congelado`, `Armado`, `EsperandoCI`, `Corriendo` y `Diagnosticando`.
+Al vencer, el tick consulta los recibos durables, incluidos
+los de suites prelanzadas antes de registrar su efecto. Un verde válido
+certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
+siguiente tick. Un CI ilegible detiene la suite y el push, pero permite recuperar
+la publicación de la rama y rearmar un lote cuya base ya cambió. El plazo de CI
+pendiente de `EsperandoCI` vuelve a empezar con la primera lectura legible.
+En `Certificado` y `Promoviendo`, el reloj de CI pendiente se suspende al
+primer fallo de lectura y continúa cuando vuelve un pendiente legible. La
+consulta final antes del push también cuenta y exige verde para publicar.
+En las fases con plazo de
+progreso, si la incertidumbre persiste más de
+una hora desde el vencimiento, relega por `plazo-progreso:lectura-incierta`
+sin contar un atasco al PR. Si la lectura confirma que falta el resultado,
+el lote se relega en ese tick.
+
+El ledger registra `lote-relegado` con su motivo para `pao-tren latencia`, el
+panel muestra el lote en `recientes` y el PR recibe un aviso informativo sin
+status de fallo. Si reinciden entregas en un lote conjunto, vuelven de una en
+una para aislar la causa. La devolución por `atasco-reincidente` exige dos
+atascos consecutivos del PR en lotes individuales y un aterrizaje de otro
+lote entre ambos. Los atascos sin un aterrizaje intermedio siguen relegándose
+y registran `atasco-sin-aterrizaje`.
+
+Un vencimiento de progreso cuenta contra el PR sólo cuando la fase transcurrió
+sin señales de infraestructura, incluida la última lectura. Un resultado
+incompleto (75), un rechazo del lanzador, un recibo inválido, una lectura
+incierta descartan la atribución. La señal vale para el lote vivo aunque la observación no traiga
+su id, como en `Corriendo` y `Diagnosticando`. El plazo de CI exige tiempo observado en
+pendiente legible. Si Actions falla al preparar el runner, el workflow no
+llegó a ejecutarse. Esa señal impide atribuir la espera al PR. En Certificado
+y Promoviendo suspende el reloj igual que una lectura ilegible.
+Cada relegación sin atribución libera el carril y emite un aviso informativo.
+Tras dos relegaciones sin atribución del mismo PR desde su último aterrizaje
+o juicio, la admisión queda retenida por `infraestructura-reincidente`.
+Los demás PRs siguen en la fila. Con `juicio --pr N`, las decisiones
+`reanudar` y `absolver` habilitan otra admisión, y `expulsar` devuelve la entrega.
+
+Cada modo de una suite y cada intento de una repetición paralela conserva su
+registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
+clave si Pueue no confirmó el fin y Boat no indicó una causa sin resultado
+recuperable. Para el desk, incluso si llegó por fallback de Boat,
+`PUEUE_STATE=Done` seguido de `PUEUE_EXIT=75` confirma el fin de la corrida
+y la siguiente reanudación abre otro registro y clave. Un 75 tras perder el
+contacto con el desk conserva su clave para recuperar el mismo trabajo.
+Si el fallback deja `corrida.log.boat-pendiente`, el fin confirmado sólo
+prevalece cuando `corrida.log` tiene una fecha de modificación estrictamente
+posterior. Con un pendiente recuperable más reciente o de la misma fecha,
+la reanudación conserva la clave.
+En un reenganche de la suite, el modo señalado por la pausa recupera su
+registro y clave. Los demás aplican la regla a su propia corrida y abren
+otro registro y clave si su fin está confirmado y hace falta volver a correrla.
+Los recibos válidos con código distinto de 75 se reutilizan desde la caché.
+La regla se aplica a los reenganches automáticos y a las decisiones de la
+tabla, incluso al reanudar una pausa histórica.
+
+Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
+
 | Motivo de pausa | Detalle | Decisiones admitidas y efecto |
 |---|---|---|
 | `etapa-1` | vacío | `reanudar`: levantar la pausa del repo; siguen vigentes los permisos operativos externos para cada suite. |
 | `certificado-sin-base` | vacío | `abortar`: no se puede promover sin B conocido. |
 | `escritor-externo` | vacío | Main avanzó por fuera y el tren lo vio en la promoción. Antes de CI y suite rearma sin esta pausa. `reanudar`: levantar la pausa del tren `REARMAR`; sus entregas ya liberadas se readmiten sobre el main observado de nuevo, en otro tren. Nunca sobrescribe main ni marca el C anterior aterrizado. |
 | `infraestructura` | `lanzador-rechazo` / `corrida-interrumpida` | El lanzador salió 64 o Jale confirmó la interrupción con 125 y `PUEUE_INTERRUPTED=1` sin recibo. La pausa conserva la ruta del log y cierra el efecto. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
-| `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. `absolver` abandona el reenganche y lanza otro intento con registro y clave nuevos para cada modo sin recibo válido, no sólo el de la pausa. Úsalo cuando el log de cada uno de esos modos muestra que la corrida terminó, porque reenganchar repetiría la misma salida. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
+| `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `recibo-malformado` | La corrida de Jale terminó, pero su línea `RECIBO` no se puede leer: formato inválido, base64 inválido, JSON que no decodifica o bytes no UTF-8. La pausa conserva la ruta de `corrida.log` y cierra el efecto, así que el tick siguiente no vuelve a leer el mismo log. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA o verificar su snapshot. `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
-| `infraestructura` | `ci-sin-resultado` | `reanudar`: solicitar CI sobre el mismo C con ref/clave nuevas y reiniciar los 60 minutos; `abortar`: liberar entregas sin rojo. No admite `absolver`. |
+| `infraestructura` | `ci-sin-resultado` | Relega al vencer los 60 minutos. En una pausa histórica, `reanudar` solicita CI sobre el mismo C con ref y clave nuevas y reinicia el plazo, y `abortar` libera las entregas sin rojo. |
+| `infraestructura` | `pre-aterrizaje:ci-sin-resultado` | En `Certificado` relega. En `Promoviendo`, `reanudar` reinicia el plazo de CI y `abortar` reconcilia el CAS antes de cerrar. |
 | `rama-tren-ocupada` | vacío | `reanudar`: reintentar publicar el C guardado, sin forzar ni reemplazar la rama ajena; si sigue ocupada vuelve a pausar. `abortar`. |
 | `conflicto-en-cadena` | vacío; PR/archivos en la pausa | `expulsar`: sólo el PR en conflicto; sobrevivientes con suite completa. `abortar`. |
 | `candidato-no-corresponde` | vacío | `reanudar`: reintentar el armado sobre la B guardada, con clave nueva; no certificar el candidato rechazado. `abortar`. |
@@ -1056,9 +1139,9 @@ La promoción vuelve a observar el CI del candidato en `Certificado` y
 `Promoviendo`. El verde vigente permite pedir la promoción. Un rojo aplica
 las salidas de CI del lote y un pendiente espera otro tick. El primer
 pendiente abre el plazo `PLAZO_CI` de 60 minutos. Un verde limpia el plazo.
-Al vencer, el tren pausa en `infraestructura` con detalle
-`pre-aterrizaje:ci-sin-resultado`, que admite `reanudar` para reiniciar la
-espera o `abortar`.
+Al vencer, `pre-aterrizaje:ci-sin-resultado` relega un lote `Certificado`.
+En `Promoviendo` abre una pausa que admite `reanudar` para reiniciar la
+espera o `abortar` tras reconciliar el CAS anterior.
 En `Certificado`, un PR retenido por CI conserva su fecha de admisión FIFO.
 
 El ejecutor reconcilia intentos anteriores y consulta de nuevo el CI del
@@ -1151,17 +1234,21 @@ La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
   enlazado al comentario. No inventa unidad ni comando de reproducción de
   Hasito para un fallo de GitHub. Otra entrega puede formar tren en el
   siguiente tick, aun si queda feedback pendiente.
-- **Pendiente:** a los 59 minutos sigue esperando; desde los 60 minutos
-  pausa `infraestructura` / `ci-sin-resultado`, sin rojo al dueño. El plazo
+- **Pendiente:** a los 59 minutos sigue esperando y a los 60 relega por
+  `ci-sin-resultado`, sin rojo al dueño. El plazo
   usa `observacion.ahora` desde la transición a `EsperandoCI`, aunque falten
   checks o la admisión esté retenida, y se evalúa cuando el tick puede
-  observar. Un fallo al leer el CI cuenta como pendiente. Una caída que
+  observar. Una caída que
   impide leer `main` hace fallar el tick hasta que vuelva GitHub; el primer
   tick que pueda observar evalúa el plazo vencido. Un snapshot anterior sin
   `desde` comienza a contar en el primer tick de U16.
+- **Ilegible:** el tick conserva el resultado de suite y vuelve a consultar el CI.
+  Si pasa una hora más desde el primer vencimiento de CI o de progreso aplicable,
+  relega por `plazo-progreso:lectura-incierta`, sin sumar un atasco. En `Certificado` y `Promoviendo` la espera por CI ilegible carece de límite.
+  Si ya hubo un intento de push, el tren reconcilia su resultado en main.
   Un verde observado sin suite confirmada **no detiene el plazo**: si el CI
-  vuelve a pendiente se cuenta desde la entrada original. Una pausa manual
-  tampoco descuenta tiempo. La solicitud 0 puede recuperar una suite con el
+  vuelve a pendiente se cuenta desde la entrada original. Levantar una pausa
+  reinicia el plazo. La solicitud 0 puede recuperar una suite con el
   CI verde guardado en su recibo. Las solicitudes positivas requieren CI
   verde fresco de su ref antes de consumir la suite. Una suite en curso
   iniciada con el verde vigente mantiene suspendido el plazo. Si ya terminó
@@ -1169,9 +1256,9 @@ La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
   un fallo de recuperación al siguiente tick y, si la fila sigue fallida,
   vuelve a evaluar el vencimiento.
 
-`reanudar` conserva el tren y C, reinicia `desde` al consumir el juicio y
-emite `solicitar-ci` con contador/clave nuevos. Publica una ref
-`tren/<id>-ci-<n>` sobre ese mismo C: repetir la publicación de la ref
+En una pausa histórica de CI, `reanudar` conserva el tren y C, reinicia
+`desde` al consumir el juicio y emite `solicitar-ci` con contador y clave
+nuevos. Publica una ref `tren/<id>-ci-<n>` sobre ese mismo C: repetir la publicación de la ref
 original sería un no-op de git y no pediría otra ejecución. Una muerte
 reutiliza exactamente la ref del contador guardado. Se sigue leyendo el CI
 por C y se exige verde antes de consumir la suite. Para esta nueva solicitud se
@@ -1193,12 +1280,9 @@ mantiene el resultado de la suite hasta que el tick observe ese verde fresco.
 `abortar` conserva el comportamiento U15: cierra `ABORTADO`, libera
 la custodia sin rojo y permite readmisión desde el tick siguiente.
 
-**No aplica `absolver` a `ci-sin-resultado`.** En `juicios.POLITICA` esa fila
-sólo contiene `reanudar -> ci-nuevo` y `abortar -> abortar`. `suite-nueva`,
-la operación de absolución U15, exige `Corriendo` o `Diagnosticando`: aquí
-no existe suite ni diagnóstico que absolver y omitir CI sería un certificado
-falso. El validador exige `EsperandoCI` para `ci-nuevo`; el expediente sólo
-ofrece las decisiones que pasan esa validación.
+El expediente ofrece `reanudar` y `abortar` para una pausa de
+`ci-sin-resultado` en `EsperandoCI`. `absolver` exige `Corriendo` o
+`Diagnosticando`.
 
 La marca `rearme_ci` pertenece al recibo `(repo, PR, head)` y se borra al
 aterrizar, devolver o rechazar esa entrega. Un CI verde conserva la marca.
@@ -1556,7 +1640,10 @@ inscribe ni activa repositorios.
 configurados y sólo puede tener claves `contract` y `e2e`.
 Tras confirmar el estado del tick activo y antes de drenar sus efectos,
 `"boat_pool"` (por omisión `~/.local/bin/boat-pool`) reserva por 30 min los
-modos Boat del lote vivo. Al observar el cierre de un lote, el tren fija su
+modos Boat del lote que necesita pruebas. Al certificar o vencer el plazo
+libera la reserva. Al relegar un lote o cerrar un lote certificado, guarda
+con el cierre un vencimiento inmediato y reintenta la liberación hasta
+confirmarla o alcanzar el TTL. Para los demás cierres, el tren fija su
 vencimiento de relevo a 300 s, intenta guardarlo y pide el recorte con
 `reservar --vence` aunque falle el registro. Cada tick reintenta los recortes
 vigentes. Boat conserva el menor vencimiento aplicado y deja de contar la
@@ -1767,7 +1854,8 @@ fila `fallido` no cambia la solicitud con la que empezó. Si `juicio
 reanudar` emite otra solicitud, su plazo cuenta desde que se reinicia
 `desde`. El tren retiene el resultado de una suite que empezó con una
 solicitud anterior hasta leer el verde de la vigente. Si el CI sigue
-pendiente al vencer ese plazo, vuelve a pausar con `ci-sin-resultado`.
+pendiente al vencer ese plazo, el tren relega por `ci-sin-resultado` y el tick
+pide cancelar las corridas vivas de ese lote.
 
 Si el tren pasa a `Terminal` con una corrida confirmada viva o con salida
 pendiente de leer, el mismo paso emite `suite-sin-leer` con `tren`, `modo`,
@@ -1788,39 +1876,41 @@ recuperación.
 El coordinador permite como máximo tres invocaciones ante una salida 255
 o 127. Usa la misma clave y guarda la última salida. Guarda el 125 sin
 reintentar. Un 75 sigue la política de reanudación del tren. Un 64 cierra
-el efecto y pausa `infraestructura` con detalle `lanzador-rechazo`. Si Jale
-guarda un 125 con `PUEUE_INTERRUPTED=1` en `corrida.log` y sin recibo, la
-pausa indica `corrida-interrumpida`. Las demás salidas enteras sin recibo
-pausan con detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
+el efecto como `lanzador-rechazo` y relega cuando el rechazo es relanzable. Si Jale
+guarda un 125 con `PUEUE_INTERRUPTED=1` en `corrida.log` y sin recibo, el
+detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
+llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
 `lanzador-rechazo`, `corrida-interrumpida` y `salida-sin-recibo` conservan la ruta de
-`coordinador.log`. Estas pausas también se aplican al recuperar un efecto ya
-fallido. Con `lanzador-rechazo` o `corrida-interrumpida`,
-`reanudar` lanza otro intento con registro y clave nuevos. Con
+`coordinador.log`. La política de relegación también se aplica al recuperar
+un efecto ya fallido. `reanudar` en una pausa por `lanzador-rechazo` o
+`corrida-interrumpida` abre clave nueva para la corrida rechazada. Los demás
+modos de una suite conservan su clave mientras puedan seguir vivos. Con
 `salida-sin-recibo`, `reanudar` reengancha el mismo registro con la misma
 clave y conserva la salida anterior. Si hay un checkout del operador, usa su
 lanzador vigente. Consulta `coordinador.log` y, si existe, el `corrida.log`
 del mismo registro. Cuando el log muestra que la corrida terminó y
-reenganchar repetiría la misma salida, `absolver` abre un registro con una
-clave nueva. El modo con recibo válido se recupera de la caché.
+reenganchar repetiría la misma salida, `absolver` abre un registro y una
+clave nueva para la corrida que figura en la pausa. El modo con recibo
+válido se recupera de la caché.
 `abortar` libera las entregas sin rojo.
-Cuando Boat devuelve 75 pendiente, el siguiente intento usa la misma
-identidad con un log nuevo si el modo sigue configurado en Boat. Esto también
-recupera un envío del fallback cuyo desk devolvió 75 sin resultado. Si cambia
-el host del modo a `auto` o `desktop`, el intento nuevo usa ese host y su clave
-del desk. Una causa de interrupción, resultado desconocido, cancelación o
-despacho sin VM en Boat abre otro intento con una identidad nueva.
-Un marcador `PARTIAL: boat omitted=N` con N mayor que cero pausa el tren por
-infraestructura con detalle `cobertura-parcial-boat` y `corrida.log` como
-evidencia. Con `reanudar`, el modo afectado usa otro registro y una identidad
-nueva. Un rechazo del lanzador prevalece sobre un recibo inválido del otro
+Si Boat devuelve 75 con un resultado recuperable, una suite o repetición
+paralela reengancha el registro con el host y la clave guardados. Esto también
+recupera un envío del fallback cuyo desk devolvió 75 sin confirmar el fin. En una
+repetición en serie, el siguiente intento usa un log nuevo y conserva la
+identidad si el modo sigue configurado en Boat. Si el host cambia, el nuevo
+intento usa el host y la clave que le corresponden. Una causa de interrupción,
+resultado desconocido, cancelación o despacho sin VM en Boat abre otro
+intento con una identidad nueva.
+Un marcador `PARTIAL: boat omitted=N` con N mayor que cero produce el detalle
+`cobertura-parcial-boat` con `corrida.log` como evidencia y relega el lote.
+Un rechazo del lanzador prevalece sobre un recibo inválido del otro
 modo. Si se interrumpió el coordinador sin guardar su salida, el efecto
 queda pendiente para recuperar la corrida con la misma identidad. El
 marcador `types-omitted` por sí solo permite usar el recibo.
-Hasito aplica la pausa del 64 y conserva su log y recibo. Estas pausas
-no consumen reanudaciones de 75 ni presupuesto de diagnóstico. Tampoco
-generan feedback de producto. Si ningún rechazo del otro modo prevalece,
-los recibos duplicados, malformados o incoherentes dejan el efecto pendiente
-como error de infraestructura.
+Hasito también relega ante el 64 y conserva su log y recibo. Estos rechazos
+no consumen reanudaciones de 75 ni presupuesto de diagnóstico. Si ningún
+rechazo del otro modo prevalece, los errores de lectura de recibo quedan
+pendientes y se aplica el plazo de progreso.
 
 La regresión U9 y toda la suite del tren, dividida exhaustivamente entre dos
 procesos aislados para el carril rápido, se verifican en el host de pruebas con

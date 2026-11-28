@@ -356,9 +356,7 @@ class TickActivoTests(Productor, unittest.TestCase):
     def test_reanudar_el_ci_prelanza_aunque_la_solicitud_anterior_lea_rojo(self):
         self.configurar(False)
         tren, _ = self.hasta(EsperandoCI)
-        self.reloj = count(4000)
-        self.tick()
-        self.assertEqual(self.estado().pausa.detalle, 'ci-sin-resultado')
+        self.pausa_historica_de_ci()
         self.configurar(True)
         self.ci = 'rojo'
         anterior = self.contexto.observador.ci
@@ -425,6 +423,12 @@ class TickActivoTests(Productor, unittest.TestCase):
 
     def abortar(self, tren):
         self.cli('juicio', '--tren', tren.id, '--decision', 'abortar', '--motivo', 'prueba')
+
+    def pausa_historica_de_ci(self):
+        self.reloj = count(4000)
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(self.estado(), pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), next(self.reloj))
 
     def instalar_lanzador_cancelable(self):
         productor = self.raiz / 'cancelable.py'
@@ -834,8 +838,7 @@ class TickActivoTests(Productor, unittest.TestCase):
     def test_juicio_aborta_prelanzadas_y_una_salida_de_transporte_no_reintenta(self):
         tren, registros = self.lote_con_prelanzadas()
         (self.raiz / 'codigo-cancelacion').write_text('255')
-        self.reloj = count(4000)
-        self.tick()
+        self.pausa_historica_de_ci()
         self.abortar(tren)
         self.tick()
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ABORTADO'))
@@ -983,8 +986,7 @@ class TickActivoTests(Productor, unittest.TestCase):
 
     def test_aborto_por_juicio_registra_los_modos_sin_leer(self):
         tren, _ = self.hasta(EsperandoCI)
-        self.reloj = count(4000)
-        self.tick()
+        self.pausa_historica_de_ci()
         self.abortar(tren)
         self.assert_sin_leer_por_modo(tren)
 

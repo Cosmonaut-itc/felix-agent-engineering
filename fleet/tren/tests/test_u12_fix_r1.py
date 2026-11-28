@@ -110,16 +110,19 @@ class U12FixR1Tests(Aislado):
         control = ledger.estado(REPO)
         control = replace(control, entradas=tuple(replace(e, admision=Admitido(), admitida=100)
                                                  for e in control.entradas))
-        esperado = paso(control, replace(observacion(), ahora=3800))
+        estado_activo, efectos_activos = paso(control, replace(observacion(), ahora=3800))
+        tren_activo, = estado_activo.trenes
+        self.assertEqual(tren_activo.fase_desde, 3800)
         self.registry.write_text(REPO + "\n")
         # Reentregar no debe necesitar un nuevo head ni alterar el recibo.
         self.entregar(cuando=3750)
         _, resultado = self.tick(3800)
         self.assertEqual([e["tipo"] for e in resultado["plan"]["efectos"]], ["armar-candidato"])
-        # Las nuevas señales sólo van al outbox operativo, no al evento sombra.
-        efectos_historicos = tuple(e for e in esperado[1] if e.tipo not in
+        # El reloj y las señales de feedback pertenecen al tick operativo.
+        estado_esperado = replace(estado_activo, trenes=(replace(tren_activo, fase_desde=None),))
+        efectos_historicos = tuple(e for e in efectos_activos if e.tipo not in
                                    ("avisar-en-tren", "avisar-aterrizaje"))
-        self.assertEqual(resultado["plan"], {"estado": datos(esperado[0]),
+        self.assertEqual(resultado["plan"], {"estado": datos(estado_esperado),
                                             "efectos": datos(efectos_historicos)})
         self.assertEqual(ledger.db.execute(
             "SELECT tipo FROM events WHERE repo=? AND tipo LIKE 'sombra%' ORDER BY seq", (REPO,)
