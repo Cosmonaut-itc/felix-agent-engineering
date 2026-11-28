@@ -863,13 +863,19 @@ Un aterrizaje o un merge por fuera del tren mueve `main` y los devuelve al
 frente. La marca de relegación se limpia al entrar en otro lote. Se vuelven
 a exigir CI y suite sobre el candidato de ese lote. El tren
 también relega si pasan más de dos veces el costo de la última suite sana
-más una hora desde la formación del lote, la última solicitud nueva de CI
-o la resolución de una pausa. Si falta la medición, usa cinco minutos como
-costo. El plazo abarca `Congelado`, `Armado`, `EsperandoCI`, `Corriendo`
-y `Diagnosticando`. El lote conserva su reloj al recibir resultados de suite
-o diagnóstico. Al vencer, el tick consulta los recibos durables, incluidos
+más una hora desde el último progreso. El reloj empieza al formar el lote
+y se renueva al solicitar CI, levantar una pausa, acreditar el verde que
+autoriza la suite o incorporar un veredicto que avanza el diagnóstico.
+Un 75, un reenganche o un reintento de infraestructura conservan el plazo.
+Si falta la medición, usa cinco minutos como costo. El plazo abarca
+`Congelado`, `Armado`, `EsperandoCI`, `Corriendo` y `Diagnosticando`.
+Al vencer, el tick consulta los recibos durables, incluidos
 los de suites prelanzadas antes de registrar su efecto. Un verde válido
-certifica el candidato. En los demás casos el lote sale sin gastar otra corrida.
+certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
+siguiente tick, sin despachar trabajo. Si la incertidumbre persiste más de
+una hora desde el vencimiento, relega por `plazo-progreso:lectura-incierta`
+sin contar un atasco al PR. Si la lectura confirma que falta el resultado,
+el lote se relega en ese tick.
 
 El ledger registra `lote-relegado` con su motivo para `pao-tren latencia`, el
 panel muestra el lote en `recientes` y el PR recibe un aviso informativo sin

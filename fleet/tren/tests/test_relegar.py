@@ -290,6 +290,8 @@ class RelegarTests(Aislado):
         verde = dict(tren_id=tren.id, ci_candidato="verde", ci_recibo=recibo_ci(tren),
                      costo_suite_sana_s=300)
         self.assertEqual([e.tipo for e in self.tick(**verde)], ["iniciar-suite"])
+        self.assertEqual(self.lote().fase_desde, self.ahora)
+        self.ahora += PLAZO_CI + 600
         self.tick(**verde)
         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
 
@@ -303,8 +305,11 @@ class RelegarTests(Aislado):
                      costo_suite_sana_s=800)
         self.ahora += plazo - 1
         self.assertEqual([e.tipo for e in self.tick(**verde)], ["iniciar-suite"])
-        self.assertEqual(self.lote().fase, tren.fase)
-        self.assertEqual(datos(self.lote()).get("fase_desde"), datos(tren).get("fase_desde"))
+        ancla = self.ahora
+        self.assertEqual(self.lote().fase_desde, ancla)
+        self.assertEqual([e.tipo for e in self.tick(**verde)], ["iniciar-suite"])
+        self.assertEqual(self.lote().fase_desde, ancla)
+        self.ahora = ancla + plazo
         efectos = self.tick(**verde)
         self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
         evento = next(e for e in efectos if e.tipo == "lote-relegado")

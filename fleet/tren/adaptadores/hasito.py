@@ -40,7 +40,7 @@ def numero(valor):
 def leer_json(ruta):
     try:
         return json.loads(Path(ruta).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+    except (FileNotFoundError, ValueError, TypeError):
         raise ResultadoInvalido("resultado-ilegible") from None
 
 
@@ -311,4 +311,6 @@ class Hasito:
                 resultado = replace(resultado, comando=tuple(a for a in argv if a != "--reanudar"))
             return resultado
         except (FalloGit, OSError) as exc:
+            if solo_recibos:
+                raise
             raise ResultadoInvalido(str(exc) if isinstance(exc, FalloGit) else "origen-ilegible") from None

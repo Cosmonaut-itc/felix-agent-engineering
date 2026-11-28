@@ -516,7 +516,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         if fallo_lectura:
             with fallo_lectura:
                 self.contexto.tick(vence + 1)
-            self.assertEqual(self.estado().trenes[-1].fase, tren.fase)
+            self.assertEqual(self.estado().trenes[-1], tren)
             self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
         self.contexto.tick(vence + 2)
         estado = self.estado()
@@ -543,7 +543,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         if codigo == 127:
             self.assertNotIn('RECIBO', (registro / 'corrida.log').read_text())
         invocaciones = self.lineas('invocaciones.jsonl')
-        self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+        self.contexto.tick(self.estado().trenes[0].fase_desde + PLAZO_CI + 601)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
         self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
         self.assertEqual(self.solicitudes(), [registro / 'solicitud.json'])
@@ -638,7 +638,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
         adaptador = type(self.contexto.hasito)
         with patch.object(adaptador, 'suite', autospec=True, side_effect=adaptador.suite) as suite:
-            self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+            self.contexto.tick(self.estado().trenes[0].fase_desde + PLAZO_CI + 601)
         suite.assert_called_once()
         self.assertFalse(suite.call_args.kwargs['permitir_lanzar'])
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))

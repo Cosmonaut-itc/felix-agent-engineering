@@ -143,9 +143,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     observacion = observador.observar(estado, ahora)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     consulta = getattr(adaptador, "suite_con_coordinador", None)
-    if activo is not None and ledger.efecto_iniciado(
+    try:
+        suite_iniciada = activo is not None and ledger.efecto_iniciado(
             repo, clave("suite", activo.id),
-            None if consulta is None else (lambda: consulta(activo.id))):
+            None if consulta is None else (lambda: consulta(activo.id)))
+    except (OSError, subprocess.SubprocessError):
+        if not plazo_progreso_vencido(estado, activo, observacion):
+            raise
+        suite_iniciada = False
+        observacion = replace(observacion, lectura_incierta=True)
+    if suite_iniciada:
         observacion = replace(observacion, suite_iniciada=True,
                               suite_de_ci_vigente=suite_de_ci_vigente(activo))
     if not estado.pausa and any(isinstance(t.fase, Diagnosticando) for t in estado.trenes):
@@ -311,8 +318,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 return obs, None
             try:
                 lectura = ejecutar(efecto, estado, obs, git, adaptador, solo_recibos=True)
-            except (EfectoFallido, FalloSnapshot, FalloGit, OSError, ValueError,
-                    KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+            except (EfectoFallido, FalloSnapshot, ValueError, KeyError, TypeError, StopIteration):
                 return obs, None
             if not lectura.completo:
                 return obs, None
@@ -403,7 +409,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         tren = activo
         consumido = None
         while True:
-            llegada, fila = recoger_al_vencer(estado, tren, observacion)
+            try:
+                llegada, fila = recoger_al_vencer(estado, tren, observacion)
+            except (FalloGit, OSError, subprocess.SubprocessError):
+                llegada, fila = replace(observacion, lectura_incierta=True), None
             # Sólo la solicitud vigente puede tener fila. Las siguientes de
             # una tanda paralela se adelantaron sin crear efectos en el outbox.
             consumido = fila or consumido

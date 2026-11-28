@@ -221,7 +221,7 @@ def resolver(estado, observacion):
         estado, efectos = separar_devueltos(estado, tren, base, {decision.pr}, (efecto,))
     elif operacion == "ci-nuevo":
         fase = replace(tren.fase, desde=observacion.ahora,
-                       solicitud=tren.fase.solicitud + 1)
+                       solicitud=tren.fase.solicitud + 1, suite_solicitada=False)
         estado = cambiar_fase(estado, tren, fase)
         efectos = (Efecto(clave("ci", tren.id, fase.solicitud),
                           "solicitar-ci", (tren.id,)),)

@@ -300,8 +300,8 @@ class GitHubGit:
                 elif p["name"] != "Complete job" and p["conclusion"] != "skipped":
                     workflow_iniciado = True
             return "rojo" if workflow_iniciado else "pendiente"
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            return "pendiente"
+        except ERRORES_LECTURA:
+            return None
 
     def ci(self, repo, head, rama=None):
         # --slurp retains every page of both APIs, including >100 checks/statuses.
@@ -369,6 +369,8 @@ class GitHubGit:
         # Un esperado ausente impide verde, pero no oculta un rojo presente.
         if rojos:
             return ResultadoCI("rojo", rojos)
+        if None in valores.values():
+            return ResultadoCI("pendiente", ilegible=True)
         if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
@@ -497,7 +499,7 @@ class GitHubGit:
         try:
             ci = self.ci(estado.repo, commit, "tren/" + rama if rama else None)
         except ERRORES_LECTURA:
-            ci = ResultadoCI("pendiente")
+            ci = ResultadoCI("pendiente", ilegible=True)
         return tren, ci
 
     def observar(self, estado, ahora):
@@ -548,7 +550,7 @@ class GitHubGit:
             if candidato is not None:
                 tren, ci = candidato
                 observacion = replace(observacion, tren_id=tren.id, ci_candidato=ci.estado,
-                                      ci_rojos=ci.rojos,
+                                      ci_rojos=ci.rojos, lectura_incierta=ci.ilegible,
                                       ci_recibo=recibo_ci(tren))
             if self.almacen is not None and not estado.pausa:
                 diagnostico = next((t.fase for t in estado.trenes

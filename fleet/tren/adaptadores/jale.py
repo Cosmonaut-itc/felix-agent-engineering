@@ -70,7 +70,7 @@ def leer_log_corrida(log, *, errores):
         with Path(log).open(encoding='utf-8', errors=errores) as archivo:
             mtime = os.fstat(archivo.fileno()).st_mtime_ns
             return archivo.read().splitlines(), mtime
-    except OSError:
+    except FileNotFoundError:
         return [], None
     except UnicodeError:
         raise ResultadoInvalido('recibo-malformado') from None

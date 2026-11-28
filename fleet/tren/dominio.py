@@ -322,12 +322,14 @@ class EsperandoCI:
     candidato: Candidato
     desde: Optional[float] = None
     solicitud: int = 0
+    suite_solicitada: bool = False
 
 
 @dataclass(frozen=True)
 class ResultadoCI:
     estado: str
     rojos: Tuple[str, ...] = ()
+    ilegible: bool = False
 
 
 @dataclass(frozen=True)
@@ -479,6 +481,7 @@ class Observacion:
     suite_iniciada: bool = False
     # Ese IO empezó con la solicitud de CI vigente: su plazo ya no aplica.
     suite_de_ci_vigente: bool = False
+    lectura_incierta: bool = False
 
 
 @dataclass(frozen=True)
@@ -634,6 +637,9 @@ def aterrizaje_entre_atascos(trenes, entrada):
     return False
 
 
+LECTURA_INCIERTA = "plazo-progreso:lectura-incierta"
+
+
 def relegar(estado, tren, motivo, archivos=()):
     fase = tren.fase
     if not isinstance(fase, (*FASES_CON_PLAZO_DE_PROGRESO, Certificado)):
@@ -643,7 +649,8 @@ def relegar(estado, tren, motivo, archivos=()):
         return estado, ()
     miembros = [e for e in estado.entradas if e.entrega.recibo in tren.recibos
                 and not isinstance(e.admision, Rechazado)]
-    reincidentes = {e.entrega.recibo for e in miembros if e.ultimo_atasco is not None
+    atribuible = motivo != LECTURA_INCIERTA
+    reincidentes = {e.entrega.recibo for e in miembros if atribuible and e.ultimo_atasco is not None
                     and aterrizaje_entre_atascos(estado.trenes, e)}
     lotes_reincidentes = {e.ultimo_atasco.lote for e in miembros
                           if e.entrega.recibo in reincidentes}
@@ -667,12 +674,13 @@ def relegar(estado, tren, motivo, archivos=()):
     sin_aterrizaje = []
     for entrada in miembros:
         recibo = entrada.entrega.recibo
-        cuenta = entrada.ultimo_atasco is None or recibo in reincidentes
-        if not cuenta:
+        cuenta = atribuible and (entrada.ultimo_atasco is None or recibo in reincidentes)
+        if atribuible and not cuenta:
             sin_aterrizaje.append(entrada.entrega.pr)
         actualizadas[recibo] = replace(entrada, tren=None, relegada_en_base=atasco.B,
             ci_ref_nueva=entrada.ci_ref_nueva or pudo_probarse,
-            relegaciones=entrada.relegaciones + cuenta, ultimo_atasco=atasco,
+            relegaciones=entrada.relegaciones + cuenta,
+            ultimo_atasco=atasco if atribuible else entrada.ultimo_atasco,
             solo_por_atasco=entrada.solo_por_atasco or recibo in reincidentes)
         efectos.append(Efecto(clave("avisar-relegacion", tren.id, recibo), "avisar-relegacion",
                               (tren.id, recibo, json.dumps(datos(atasco), sort_keys=True))))
@@ -1223,12 +1231,12 @@ def inicio_plazo_progreso(tren):
     return tren.fase_desde
 
 
-def plazo_progreso_vencido(estado, tren, observacion):
+def plazo_progreso_vencido(estado, tren, observacion, margen=0):
     if not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
         return False
     desde = inicio_plazo_progreso(tren)
     costo = observacion.costo_suite_sana_s or estado.costo_suite_sana_s or COSTO_SUITE_SIN_MEDICION_S
-    return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI
+    return desde is not None and observacion.ahora - desde > 2 * costo + PLAZO_CI + margen
 
 
 def paso(estado, observacion):
@@ -1254,7 +1262,13 @@ def paso(estado, observacion):
         desde = observacion.ahora
         if isinstance(fase, EsperandoCI):
             fase = replace(fase, desde=desde)
-    elif desde is None or any(e.tipo == "solicitar-ci" for e in efectos):
+    elif (desde is None or any(e.tipo == "solicitar-ci" for e in efectos)
+          or (isinstance(anterior.fase, EsperandoCI) and not anterior.fase.suite_solicitada
+              and (isinstance(fase, EsperandoCI) and fase.suite_solicitada
+                   or isinstance(fase, Corriendo) and observacion.resultado_suite is None))
+          or (isinstance(fase, Diagnosticando) and
+              (not isinstance(anterior.fase, Diagnosticando)
+               or len(fase.evidencias) > len(anterior.fase.evidencias)))):
         desde = observacion.ahora
     actualizado = replace(tren, fase=fase, fase_desde=desde)
     if actualizado != tren:
@@ -1378,6 +1392,11 @@ def reducir(estado, observacion):
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         if plazo_progreso_vencido(estado, tren, observacion):
+            if observacion.lectura_incierta:
+                if not plazo_progreso_vencido(estado, tren, observacion, margen=PLAZO_CI):
+                    return estado, tuple(efectos)
+                resuelto, avisos = relegar(estado, tren, LECTURA_INCIERTA)
+                return conservar_fifo_relegado(anterior, resuelto), tuple(efectos) + avisos
             if any(isinstance(e.admision, Rechazado) for e in miembros):
                 return replace(estado, pausa=Pausa("head-cambiado-en-tren")), tuple(efectos)
             # Conserva las mismas comprobaciones de identidad, intento y veredicto
@@ -1465,6 +1484,7 @@ def reducir(estado, observacion):
               (not fase.solicitud or (observacion.tren_id == tren.id and
                                      observacion.ci_recibo == recibo_ci(tren)))):
             if observacion.resultado_suite is None:
+                fase = replace(fase, suite_solicitada=True)
                 efectos.append(Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,)))
             if observacion.suite:
                 fase = Corriendo(fase.candidato, observacion.suite, observacion.ci_recibo)
@@ -1521,6 +1541,8 @@ def datos(valor):
                        and not (isinstance(valor, Tren) and f.name == "relanzamientos_automaticos"
                                 and not valor.relanzamientos_automaticos)
                        and not (isinstance(valor, Tren) and f.name == "fase_desde" and valor.fase_desde is None)
+                       and not (isinstance(valor, EsperandoCI) and f.name == "suite_solicitada"
+                                and not valor.suite_solicitada)
                        and not (isinstance(valor, (Corriendo, Diagnosticando))
                                 and f.name == "registro_absuelto" and not valor.registro_absuelto)
                        and not (isinstance(valor, RechazoLanzador) and f.name == "relanzable"
