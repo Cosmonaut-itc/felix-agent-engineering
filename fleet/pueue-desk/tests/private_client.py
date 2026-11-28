@@ -1409,7 +1409,9 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
         state = sb.state(ident)
         expect(not actions and not held and state == 'Queued', 'stop-busy: a stop without the lock mutated',
                summary=sb.summary(), task=state)
-        first = dict(stop=75, probe=probe, raised=raised(trace), top=stopped.get('raised'))
+        first = dict(stop=75, probe=probe, raised=raised(trace), top=stopped.get('raised'), trace=trace,
+                     files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
+        emit('stop-busy-first', case=sb.name, **first)
         if trace_path.exists():
             trace_path.unlink()
         stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
@@ -1447,7 +1449,14 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
         stopped, trace = ended()
         raise retention('stop: exit before the acceptance', answer(trace), stopped=stopped, trace=trace)
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
-    action = next(a for (a, phase) in sb.journal()[0] if phase == 'hold')
+    action = next((a for (a, phase) in sb.journal()[0] if phase == 'hold'), None)
+    if action is None:
+        # A stash with no hold in the journal went around CC1.
+        until(lambda: stopper.poll() is not None, 'stop exit without a hold', 60)
+        stopped, trace = ended()
+        emit('stop-diagnosis', case=sb.name, stopped=stopped, trace=trace, summary=sb.summary(),
+             runner_log=sb.command_log('run'), files=sorted(p.name for p in run.iterdir()))
+        raise AssertionError('stop: the task was stashed without a coordinated hold')
     sb.cli('start', '-g', 'suites')
     if kill_runner:
         # The emitter claims after CC1 verified and saved the intent, and greets
