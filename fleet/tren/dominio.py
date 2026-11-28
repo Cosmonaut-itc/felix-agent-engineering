@@ -928,8 +928,8 @@ def puede_reenganchar(tren, resultado):
             tren.relanzamientos_automaticos < LIMITE_RELANZAMIENTOS_AUTOMATICOS)
 
 
-def resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar):
-    if not puede_reenganchar(tren, resultado):
+def resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar, al_vencer):
+    if al_vencer or not puede_reenganchar(tren, resultado):
         estado, efectos = pausar_lanzador(estado, resultado)
         if not resultado.relanzable or resultado.detalle not in RECHAZOS_RELEGABLES:
             estado = replace(estado, pausa=replace(estado.pausa, relegable=False))
@@ -1093,7 +1093,7 @@ def registrar_absoluciones(repo, tren, candidato, absoluciones):
                      "registrar-absolucion", (tren.id, payload))
 
 
-def avanzar_suite(estado, tren, observacion, despachar=True):
+def avanzar_suite(estado, tren, observacion, despachar=True, *, al_vencer=False):
     """Incorpora resultados ligados al intento antes de requerir readmisión."""
     from atribucion import planificar
     fase = tren.fase
@@ -1107,7 +1107,7 @@ def avanzar_suite(estado, tren, observacion, despachar=True):
         if resultado is not None and fase.esperar_hasta is None:
             fase = replace(fase, suite=observacion.suite)
             if isinstance(resultado, RechazoLanzador):
-                return resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar)
+                return resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar, al_vencer)
             if isinstance(resultado, Incompleto):
                 return esperar_infraestructura(estado, tren, fase, resultado, observacion.ahora)
             if not isinstance(resultado, Completo):
@@ -1152,7 +1152,7 @@ def avanzar_suite(estado, tren, observacion, despachar=True):
         resultado = observacion.repeticion if ligada and observacion.suite_intento == intento_suite(fase) else None
         if resultado is not None and fase.esperar_hasta is None:
             if isinstance(resultado, RechazoLanzador):
-                return resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar)
+                return resolver_rechazo_lanzador(estado, tren, fase, resultado, despachar, al_vencer)
             if isinstance(resultado, Incompleto):
                 return esperar_infraestructura(estado, tren, fase, resultado, observacion.ahora)
             commit = (fase.candidato.C if s.objetivo == "C" else fase.candidato.B if
@@ -1479,12 +1479,13 @@ def reducir(estado, observacion):
                 para_certificar = replace(tren, fase=Corriendo(
                     fase.candidato, observacion.suite, observacion.ci_recibo))
             if isinstance(para_certificar.fase, (Corriendo, Diagnosticando)):
-                probado, avisos = avanzar_suite(estado, para_certificar, observacion, despachar=False)
+                probado, avisos = avanzar_suite(estado, para_certificar, observacion,
+                                                despachar=False, al_vencer=True)
                 if probado.pausa and probado.pausa.motivo == "infraestructura":
                     return probado, tuple(efectos) + avisos
-                if any(t.id == tren.id and isinstance(t.fase, Certificado) for t in probado.trenes):
-                    return probado, tuple(efectos) + avisos
                 siguiente = next(t for t in probado.trenes if t.id == tren.id)
+                if isinstance(siguiente.fase, Certificado):
+                    return probado, tuple(efectos) + avisos
                 if (isinstance(fase, Diagnosticando) and isinstance(siguiente.fase, Diagnosticando)
                         and siguiente.fase.pendiente and not probado.pausa
                         and len(siguiente.fase.evidencias) > len(fase.evidencias)):

@@ -734,6 +734,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         invocaciones = self.lineas('invocaciones.jsonl')
         self.contexto.tick(self.estado().trenes[0].fase_desde + PLAZO_CI + 601)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        if codigo == 127:
+            self.assertTrue(all(e.ultimo_atasco is None for e in self.estado().entradas))
         self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
         self.assertEqual(self.solicitudes(), [registro / 'solicitud.json'])
         self.assertFalse(list(registro.glob('codigo-reenganche-*.json')))
