@@ -1545,12 +1545,12 @@ def read_capabilities(trace):
     return sorted(caps, key=lambda cap: cap['at'])
 
 
-def refusal(story, response, trace, **evidence):
+def refusal(story, response, cap_trace, **evidence):
     """retention(), plus the load that CC1 gives a scoped capabilities as
-    `unsupported`: H1's refusal, whose last scoped request under `trace` CC1
+    `unsupported`: H1's refusal, whose last scoped request under `cap_trace` CC1
     answered that way only for a missed control.lock or a Pueue read past
     its deadline (refused_by_load). Any other unsupported is evidence."""
-    scoped = [cap for cap in read_capabilities(trace) if cap['scope'] == 'scoped']
+    scoped = [cap for cap in read_capabilities(cap_trace) if cap['scope'] == 'scoped']
     if (isinstance(response, dict) and response.get('h1_error') == 'ControlUnconfirmed'
             and response.get('h1_message') == BUSY_UNSUPPORTED and response.get('h1_cause') is None
             and scoped and refused_by_load(scoped[-1]['sent'])):
