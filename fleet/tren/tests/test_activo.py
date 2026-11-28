@@ -209,13 +209,16 @@ class Contexto:
 
 
 class ActivoTests(unittest.TestCase):
-    def test_timeout_previo_al_push_agota_margen_sin_atasco(self):
-        self.verificar_timeout_previo(recupera=False)
+    def test_timeout_previo_al_push_espera_hasta_el_verde(self):
+        self.verificar_timeout_previo(alternar=False)
+
+    def test_timeouts_alternos_en_observacion_y_cas(self):
+        self.verificar_timeout_previo(alternar=True)
 
     def test_relectura_verde_antes_del_limite_aterriza_una_vez(self):
-        self.verificar_timeout_previo(recupera=True)
+        self.verificar_timeout_previo(alternar=False, demoras=(0, 120))
 
-    def verificar_timeout_previo(self, *, recupera):
+    def verificar_timeout_previo(self, *, alternar, demoras=(0, 120, PLAZO_CI, 2 * PLAZO_CI + 1, 3 * PLAZO_CI)):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
         tren = self.hasta_fase(Certificado).trenes[0]
         ci = self.contexto.observador.ci
@@ -224,24 +227,26 @@ class ActivoTests(unittest.TestCase):
             nonlocal lecturas
             if commit == tren.fase.C:
                 lecturas += 1
-                if lecturas > 1:
+                if lecturas > 1 or (alternar and numero % 2):
                     raise subprocess.TimeoutExpired("gh", 1)
             return ci(repo, commit, ref)
 
         with patch.object(self.contexto.observador, "ci", side_effect=consulta):
-            demoras = (0, 120) if recupera else (0, 120, PLAZO_CI + 20, 2 * PLAZO_CI + 120)
-            for demora in demoras:
+            for numero, demora in enumerate(demoras):
                 lecturas = 0
                 self.contexto.tick(1000 + demora)
-        if recupera:
-            self.contexto.tick(1300)
-            self.contexto.tick(1420)
+                self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+                self.assertEqual(self.remoto(), tren.fase.B)
+        self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+        self.contexto.tick(1001 + demora)
+        self.contexto.tick(1002 + demora)
         estado = self.estado()
-        self.assertEqual(estado.trenes[0].fase, Terminal("ATERRIZADO" if recupera else "RELEGADO"))
+        self.assertEqual(estado.trenes[0].fase, Terminal("ATERRIZADO"))
         self.assertTrue(all(e.ultimo_atasco is None for e in estado.entradas))
-        self.assertEqual(self.remoto(), tren.fase.C if recupera else self.B)
-        pushes = sum(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log"))
-        self.assertEqual(pushes, int(recupera))
+        self.assertEqual(self.remoto(), tren.fase.C)
+        self.assertEqual(sum(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")), 1)
+        self.assertFalse(any(p["payload"]["state"] == "failure" for p in
+                             map(json.loads, self.lineas("posts.log")) if "/statuses/" in p["endpoint"]))
 
     def test_base_obsoleta_rearma_con_ci_ilegible(self):
         self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)

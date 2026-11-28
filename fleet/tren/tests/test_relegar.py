@@ -237,35 +237,75 @@ class RelegarTests(Aislado):
         self.ahora += PLAZO_CI
         self.tick(ci_candidato="pendiente", **ci)
         self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertIsNone(self.lote().ancla_margen_ci)
+
+    def test_alternancia_en_esperando_ci_agota_progreso_sin_atasco(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), costo_suite_sana_s=300)
+        for demora, lectura in ((20, "ilegible"), (300, "pendiente"), (1000, "ilegible"),
+                                (2100, "pendiente"), (4000, "ilegible")):
+            self.tick(ahora=tren.fase_desde + demora, ci_candidato=lectura, **ci)
+            self.assertIsInstance(self.lote().fase, EsperandoCI)
+        efectos = self.tick(ahora=tren.fase_desde + PLAZO_CI + 601, ci_candidato="pendiente", **ci)
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertEqual(json.loads(efectos[-1].datos[1])["motivo"], "plazo-progreso:lectura-incierta")
+        self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+
+    def test_solicitud_nueva_descarta_el_ancla_de_la_anterior(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren))
+        self.tick(ci_candidato="ilegible", **ci)
+        pausa = Pausa("infraestructura", detalle="ci-sin-resultado", relegable=False)
+        self.estado = replace(self.estado, pausa=pausa)
+        decision = Decision("reanudar", REPO, tren.id, "reanudar", None, "nueva solicitud",
+                            10000, "pausa", pausa)
+        self.tick(ahora=10000, decision=decision, pausa_id="pausa", **ci)
+        self.assertEqual(self.lote().fase.solicitud, tren.fase.solicitud + 1)
+        self.assertEqual(self.lote().fase.desde, 10000)
+        self.assertIsNone(self.lote().ancla_margen_ci)
+
+    def test_snapshot_esperando_ci_sin_relojes(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        snapshot = datos(self.estado)
+        del snapshot["trenes"][0]["fase_desde"], snapshot["trenes"][0]["fase"]["desde"]
+        self.estado = desde_datos(snapshot)
+        tren = self.lote()
+        self.tick(ahora=10000, tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="pendiente")
+        self.assertEqual((self.lote().fase_desde, self.lote().fase.desde), (10000, 10000))
 
     def test_ci_ilegible_agota_el_margen_sin_atribuir_ninguno_de_los_dos_atascos(self):
-        for certificado in (False, True):
-            with self.subTest(certificado=certificado):
-                self.preparar(2, solos=(1,))
-                for intento in (1, 2):
-                    self.tick()
-                    self.assertEqual(self.prs_lote(), (1,))
-                    self.candidato()
-                    if certificado:
-                        self.suite(Completo("verde"))
-                    tren = self.lote()
-                    ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="ilegible")
-                    self.assertEqual(self.tick(**ci), ())
-                    inicio = (self.lote().ancla_margen_ci if certificado else tren.fase.desde)
-                    self.ahora = inicio + 2 * PLAZO_CI
-                    efectos = self.tick(**ci)
-                    self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
-                    self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
-                    self.assertEqual(json.loads(efectos[-1].datos[1])["motivo"],
-                                     "plazo-progreso:lectura-incierta")
-                    entrada = self.estado.entradas[0]
-                    self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
-                    if intento == 1:
-                        self.tick()
-                        self.assertEqual(self.prs_lote(), (2,))
-                        self.aterrizar()
+        self.preparar(2, solos=(1,))
+        for intento in (1, 2):
+            self.tick()
+            self.assertEqual(self.prs_lote(), (1,))
+            self.candidato()
+            tren = self.lote()
+            ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), ci_candidato="ilegible")
+            self.assertEqual(self.tick(**ci), ())
+            inicio = tren.fase.desde
+            self.ahora = inicio + 2 * PLAZO_CI
+            efectos = self.tick(**ci)
+            self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+            self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
+            self.assertEqual(json.loads(efectos[-1].datos[1])["motivo"],
+                             "plazo-progreso:lectura-incierta")
+            entrada = self.estado.entradas[0]
+            self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
+            if intento == 1:
+                self.tick()
+                self.assertEqual(self.prs_lote(), (2,))
+                self.aterrizar()
 
-    def test_ci_ilegible_en_promocion_agotada_reconcilia_el_push_antes_de_relegar(self):
+    def test_ci_ilegible_en_promocion_reconcilia_el_push(self):
         self.preparar(1)
         self.tick()
         candidato = self.candidato()
@@ -274,17 +314,17 @@ class RelegarTests(Aislado):
         ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren))
         self.tick(ci_candidato="verde", **ci)
         self.tick(ci_candidato="ilegible", **ci)
-        inicio = self.lote().ancla_margen_ci
-        self.ahora = inicio + 2 * PLAZO_CI
+        self.ahora += 3 * PLAZO_CI
         self.assertEqual(self.tick(ci_candidato="ilegible", **ci), ())
         self.assertIsInstance(self.lote().fase, Promoviendo)
         pendiente = self.estado
-        for main, esperado in ((EnBase(candidato.B, candidato.C), "RELEGADO"),
-                               (Aterrizado(candidato.B, candidato.C, candidato.arbol), "ATERRIZADO")):
+        for main, esperado in ((EnBase(candidato.B, candidato.C),
+                                replace(pendiente.trenes[-1].fase, reintento_pendiente=True)),
+                               (Aterrizado(candidato.B, candidato.C, candidato.arbol), Terminal("ATERRIZADO"))):
             with self.subTest(esperado=esperado):
                 self.estado = pendiente
                 efectos = self.tick(ci_candidato="ilegible", main=main, intento_promocion=1, **ci)
-                self.assertEqual(self.lote().fase, Terminal(esperado))
+                self.assertEqual(self.lote().fase, esperado)
                 self.assertFalse(any(e.tipo in ("promover", "devolver") for e in efectos))
                 self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
 

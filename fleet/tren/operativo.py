@@ -12,9 +12,9 @@ import subprocess
 import time
 
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     EsperaPrevia, Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
+                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     efecto_promover, margen_lectura_agotado, recibo_ci)
+                     recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -143,25 +143,6 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     previo.limpiar(estado)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     observacion = observador.observar(estado, ahora)
-    reintentar_previa = None
-    if activo and isinstance(activo.fase, Promoviendo) and not estado.pausa:
-        clave_push = efecto_promover(activo.id, activo.fase.intentos).clave
-        for fila in ledger.outbox(repo):
-            if fila["clave"] != clave_push or not fila["resultado"]:
-                continue
-            campos = json.loads(fila["resultado"]).get("observacion", {})
-            espera = desde_datos(campos.get("main"))
-            if (isinstance(espera, EsperaPrevia) and espera.ancla_margen_ci is not None
-                    and lectura_ci(activo, observacion) in ("verde", "ilegible")):
-                # El verde externo permite repetir la última consulta. Sólo el
-                # verde de esa consulta puede autorizar el CAS y cerrar su reloj.
-                activo = replace(activo, ancla_margen_ci=espera.ancla_margen_ci)
-                estado = actualizar_tren(estado, activo)
-                verde = lectura_ci(activo, observacion) == "verde"
-                observacion = replace(observacion, ci_candidato="ilegible")
-                if verde and not margen_lectura_agotado(estado, activo, observacion):
-                    reintentar_previa = clave_push
-            break
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(
@@ -272,10 +253,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     resultado = escritor.ejecutar_feedback(efecto, estado, frontera)
                     completo = True
                 else:
-                    para_ejecutar = observacion
-                    if efecto.clave == reintentar_previa:
-                        para_ejecutar = replace(observacion, ci_candidato="verde")
-                    ejecucion = ejecutar(efecto, estado, para_ejecutar, git, adaptador, previo,
+                    ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
                                          solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
@@ -529,9 +507,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         heads = tuple(e.entrega.head for e in estado.entradas
                       if e.entrega.recibo in activo.recibos)
         lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
-        if (isinstance(lectura, (Aterrizado, EscritorExterno, Incierto)) or
-                (isinstance(lectura, EnBase) and lectura_ci(activo, observacion) == "ilegible"
-                 and margen_lectura_agotado(estado, activo, observacion))):
+        if isinstance(lectura, (Aterrizado, EscritorExterno, Incierto)):
             observacion = replace(observacion, main=lectura, tren_id=activo.id,
                                   intento_promocion=activo.fase.intentos)
     nuevo, efectos = paso(estado, observacion)

@@ -874,9 +874,9 @@ los de suites prelanzadas antes de registrar su efecto. Un verde válido
 certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
 siguiente tick. Un CI ilegible detiene la suite y el push, pero permite recuperar
 la publicación de la rama y rearmar un lote cuya base ya cambió. El plazo de CI
-pendiente vuelve a empezar con la primera lectura legible. La relectura previa
-al push comparte el margen de incertidumbre. Al agotarlo, el tren reconcilia
-`main` antes de soltar el lote. Si la incertidumbre persiste más de
+pendiente vuelve a empezar con la primera lectura legible. En `Certificado` y `Promoviendo` el lote espera hasta poder leer el CI.
+La última consulta antes del push exige verde. En las fases con plazo de
+progreso, si la incertidumbre persiste más de
 una hora desde el vencimiento, relega por `plazo-progreso:lectura-incierta`
 sin contar un atasco al PR. Si la lectura confirma que falta el resultado,
 el lote se relega en ese tick.
@@ -1117,9 +1117,8 @@ La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
   `desde` comienza a contar en el primer tick de U16.
 - **Ilegible:** el tick conserva el resultado de suite y vuelve a consultar el CI.
   Si pasa una hora más desde el primer vencimiento de CI o de progreso aplicable,
-  relega por `plazo-progreso:lectura-incierta`, sin sumar un atasco. La misma
-  regla rige antes de promover. Si ya hubo un intento de push, primero se
-  reconcilia su resultado en main.
+  relega por `plazo-progreso:lectura-incierta`, sin sumar un atasco. En `Certificado` y `Promoviendo` la espera por CI ilegible carece de límite.
+  Si ya hubo un intento de push, el tren reconcilia su resultado en main.
   Un verde observado sin suite confirmada **no detiene el plazo**: si el CI
   vuelve a pendiente se cuenta desde la entrada original. Levantar una pausa
   reinicia el plazo. La solicitud 0 puede recuperar una suite con el

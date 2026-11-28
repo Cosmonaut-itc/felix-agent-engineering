@@ -21,6 +21,7 @@ from adaptadores.jale import EN_CURSO, guardar
 from dominio import (PLAZO_CI, Certificado, Congelado, Corriendo, Diagnosticando, Efecto, EsperandoCI,
                      Motivo, Pausa, Promoviendo, Reproduccion, ResultadoCI, Retenido, Terminal,
                      clave, desde_datos, recibo_ci)
+from git_ops import FalloGit
 from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
@@ -30,7 +31,7 @@ class SnapshotTests(unittest.TestCase):
         tren = self.estado().trenes[-1]
         ci = self.contexto.observador.ci
         inicio = 10000
-        ahora = inicio + PLAZO_CI + 1
+        ahora = inicio + 3 * PLAZO_CI + 1
 
         def consulta(repo, commit, ref=None):
             if commit != tren.fase.C:
@@ -40,11 +41,94 @@ class SnapshotTests(unittest.TestCase):
             return ResultadoCI('pendiente')
 
         with patch.object(self.contexto.observador, 'ci', side_effect=consulta):
-            for instante in (inicio, inicio + PLAZO_CI // 2, inicio + PLAZO_CI - 1, ahora):
+            for instante in (inicio, inicio + PLAZO_CI // 2, inicio + 3 * PLAZO_CI, ahora):
                 self.contexto.tick(instante)
         self.assertEqual(self.estado().trenes[-1].fase, replace(tren.fase, ci_pendiente_desde=ahora))
         self.assertFalse(any(p['payload']['state'] == 'failure'
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def test_main_y_ci_ilegibles_recuperan_el_mismo_push(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.gancho()
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+        leer_ref = self.contexto.git.leer_ref
+        lecturas = 0
+
+        def consulta(repo, sha, ref=None):
+            nonlocal lecturas
+            if sha == cert.C:
+                lecturas += 1
+                if lecturas > 1:
+                    raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, sha, ref)
+
+        def ref_incierta(ref):
+            if ref == 'refs/heads/main':
+                raise FalloGit('main-no-disponible')
+            return leer_ref(ref)
+
+        fin = 1000 + 3 * PLAZO_CI
+        pushes = self.pushes_a_main()
+        with patch('preaterrizaje.Previo.llamar', autospec=True, side_effect=lambda p, r, accion:
+                   'cancelado' if accion == 'cancelar' else 'seguir'):
+            with patch.object(self.contexto.observador, 'ci', side_effect=consulta):
+                self.contexto.tick(1000)
+                self.assertEqual(lecturas, 2)
+                with patch.object(self.contexto.git, 'leer_ref', side_effect=ref_incierta):
+                    for ahora in (1001, fin):
+                        self.contexto.tick(ahora)
+                        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+                self.assertEqual(self.remoto(), cert.B)
+                self.assertEqual(self.pushes_a_main(), pushes)
+            self.contexto.tick(fin + 1)
+            self.contexto.tick(fin + 2)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
+        self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.pushes_a_main(), pushes + 1)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def test_levantar_pausa_con_espera_previa_conserva_la_promocion(self):
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        self.gancho()
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+        lecturas = 0
+        cancelar = False
+
+        def consulta(repo, sha, ref=None):
+            nonlocal lecturas
+            if sha == cert.C:
+                lecturas += 1
+                if lecturas > 1:
+                    raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, sha, ref)
+
+        def gancho(previo, registro, accion):
+            if accion == 'cancelar':
+                return 'cancelado' if cancelar else 'timeout'
+            return 'seguir'
+
+        pushes = self.pushes_a_main()
+        with patch.object(self.contexto.observador, 'ci', side_effect=consulta), \
+             patch('preaterrizaje.Previo.llamar', autospec=True, side_effect=gancho):
+            self.contexto.tick(1000)
+            self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
+            self.contexto.tick(1120)
+            self.assertEqual(self.estado().pausa.motivo, 'manual')
+            self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo')[0], 0)
+            fin = 1000 + 3 * PLAZO_CI
+            self.contexto.tick(fin)
+            self.assertIsNone(self.estado().pausa)
+            with self.ledger() as ledger:
+                self.assertTrue(any('"EsperaPrevia"' in (f['resultado'] or '')
+                                    for f in ledger.outbox(activo.REPO)))
+            cancelar = True
+            self.contexto.tick(fin + 1)
+        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+        self.assertEqual(self.remoto(), cert.B)
+        self.assertEqual(self.pushes_a_main(), pushes)
 
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit
@@ -494,16 +578,19 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             self.assertEqual(self.estado().trenes[-1].fase, replace(cert, ci_pendiente_desde=None))
             if not recupera:
                 self.contexto.tick(inicio + 2 * PLAZO_CI + 1)
-                self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+                self.assertEqual(self.estado().trenes[-1].fase, replace(cert, ci_pendiente_desde=None))
                 despues = next(e for e in self.estado().entradas if e.entrega == entrada.entrega)
                 self.assertEqual((despues.ultimo_atasco, despues.relegaciones),
                                  (entrada.ultimo_atasco, entrada.relegaciones))
         self.assertEqual(self.pushes_a_main(), pushes)
         self.assertFalse(any(p['payload']['state'] == 'failure'
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
-        if recupera:
-            self.contexto.tick(inicio + PLAZO_CI + 1)
-            self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
+        ahora = inicio + (PLAZO_CI if recupera else 2 * PLAZO_CI + 1)
+        self.contexto.tick(ahora + 1)
+        self.assertEqual(self.estado().trenes[-1].fase.certificado.C, cert.C)
+        self.contexto.tick(ahora + 2)
+        self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.pushes_a_main(), pushes + 1)
 
     def verificar_timeout_ci(self, fila, *, plazo_ci=False):
         ci = self.contexto.observador.ci
