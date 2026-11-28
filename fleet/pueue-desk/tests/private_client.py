@@ -1495,10 +1495,14 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
                summary=sb.summary(), task=state)
         intent_path = run / 'pueue.queued-intent.json'
         intent = json.loads(intent_path.read_text()) if intent_path.exists() else None
-        expect(isinstance(intent, dict) and intent.get('task_id') == ident
-               and (intent.get('request') or {}).get('ref') == run.name
-               and not (run / 'pueue.client-own.json').exists(),
-               'stop-busy: the first stop did not keep only its queued intention', intent=intent)
+        # The first stop minted its action (pueue.stop.json) and kept it in the
+        # queued intention, the only thing it leaves for the second stop.
+        saved = run / 'pueue.stop.json'
+        saved = json.loads(saved.read_text()) if saved.exists() else {}
+        kept = (intent or {}).get('request') or {}
+        expect(isinstance(intent, dict) and intent.get('task_id') == ident and kept.get('ref') == run.name
+               and kept.get('action_id') and kept.get('action_id') == saved.get('action_id'),
+               'stop-busy: the first stop did not keep its queued intention', intent=intent, saved=saved)
         first = dict(stop=75, cause=[cause['message'], cause.get('cause')], waited=waited, trace=trace,
                      intent=intent)
         trace_path.unlink()
@@ -1540,12 +1544,9 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     until(lambda: sb.state(ident) == 'Stashed', 'stash after the hold', 30, assertion=True)
     action = next((a for (a, phase) in sb.journal()[0] if phase == 'hold'), None)
     if busy and action is not None:
-        # The first stop fails in client_host() before it mints its own action,
-        # so what links the two stops is the queued intention it kept and the
-        # own action the second stop held under.
-        own = run / 'pueue.client-own.json'
-        own = json.loads(own.read_text()).get('action_id') if own.exists() else None
-        expect(own == action, 'stop-busy: the second stop held under another action', own=own, held=action)
+        # The second stop resumes the first stop's intention, under its action.
+        kept = first['intent']['request']['action_id']
+        expect(action == kept, 'stop-busy: the second stop held under another action', first=kept, held=action)
     if action is None:
         # A stash with no hold in the journal went around CC1.
         until(lambda: stopper.poll() is not None, 'stop exit without a hold', 60)

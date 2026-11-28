@@ -1241,8 +1241,9 @@ de `control.py` que instala la batería; los instaladores conservan
   coteja el mensaje: «no acredita esta corrida: unsupported» o «Respuesta no
   confirmada» con `TimeoutExpired`. El stop sale con 75 sólo por esa respuesta
   y no cambian ni el diario, ni la reserva, ni la tarea. Sólo queda la intención
-  en cola, sin acción propia. Con el candado libre, el segundo stop termina por
-  CC1, como el camino feliz, bajo la acción propia que acuña.
+  en cola con la acción que acuñó. Con el candado libre, el segundo stop la
+  reanuda y termina por CC1, como el camino feliz. La batería coteja que su
+  hold lleve esa misma acción.
 - **Stop retenido.** El envoltorio retiene la
   respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
   `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con
