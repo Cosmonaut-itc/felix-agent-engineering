@@ -501,6 +501,7 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_sqlite_ocupado_al_guardar_el_relevo_conserva_el_primer_vencimiento(self):
         pool, inicio, lote = self.iniciar_cierre_lento()
+        relevos = self.registro.relevos_boat(REPO)
         proceso = self.proceso_pool(pool)
         proceso.run = Mock(wraps=proceso.run)
         clase_ledger = type(self.registro)
@@ -523,6 +524,7 @@ with open({str(self.log)!r}, 'a') as log:
         self.assertEqual(codigo, 0, resultado)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal('PARTIDO'))
         self.assertNotIn(lote, self.registro.relevos_boat(REPO))
+        self.assertEqual(self.registro.relevos_boat(REPO), relevos)
         proceso.run.assert_called_once()
         self.assertEqual(proceso.run.call_args.args[0][1:], self.recorte(lote, 220, inicio + 510)[0])
         self.assert_pool(pool, {lote}, 75)

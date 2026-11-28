@@ -575,7 +575,9 @@ class TickActivoTests(Productor, unittest.TestCase):
 
     def comprobar_aplazamiento_por_candado(self, cierre):
         tren, registros = self.lote_con_prelanzadas(cierre)
-        publicaciones = sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log'))
+        # El PARTIDO llega tras un rearme, que publica un candidato más.
+        publicaciones = {'REARMAR': 1, 'PARTIDO': 2}[cierre]
+        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')), publicaciones)
         (self.raiz / 'retener-cancelacion').touch()
         self.ci = 'rojo'
         with patch('adaptadores.jale.PLAZO_CANCELACION_S', .5):
