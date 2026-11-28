@@ -443,8 +443,16 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.verificar_timeout_ci('ejecutando', plazo_ci=True)
 
     def test_timeout_al_vencer_ci_de_promocion_espera_el_verde_vigente(self):
+        self.verificar_timeout_de_promocion(recupera=True)
+
+    def test_timeout_persistente_de_promocion_con_atasco_previo_no_publica_failure(self):
+        self.verificar_timeout_de_promocion(recupera=False)
+
+    def verificar_timeout_de_promocion(self, *, recupera):
         self.verificar_verde_tardio('ejecutando')
         tren = self.estado().trenes[-1]
+        entrada = next(e for e in self.estado().entradas if e.entrega.recibo in tren.recibos)
+        self.assertEqual(entrada.relegaciones, 1)
         ci = self.contexto.observador.ci
         def pendiente(repo, commit, ref=None):
             return ResultadoCI('pendiente') if commit == tren.fase.C else ci(repo, commit, ref)
@@ -462,12 +470,19 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
 
         with patch.object(self.contexto.observador, 'ci', side_effect=timeout):
             self.contexto.tick(inicio + PLAZO_CI)
-        self.assertEqual(self.estado().trenes[-1].fase, cert)
+            self.assertEqual(self.estado().trenes[-1].fase, cert)
+            if not recupera:
+                self.contexto.tick(inicio + 2 * PLAZO_CI + 1)
+                self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+                despues = next(e for e in self.estado().entradas if e.entrega == entrada.entrega)
+                self.assertEqual((despues.ultimo_atasco, despues.relegaciones),
+                                 (entrada.ultimo_atasco, entrada.relegaciones))
         self.assertEqual(self.pushes_a_main(), pushes)
         self.assertFalse(any(p['payload']['state'] == 'failure'
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
-        self.contexto.tick(inicio + PLAZO_CI + 1)
-        self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
+        if recupera:
+            self.contexto.tick(inicio + PLAZO_CI + 1)
+            self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
 
     def verificar_timeout_ci(self, fila, *, plazo_ci=False):
         ci = self.contexto.observador.ci

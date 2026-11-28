@@ -1241,15 +1241,16 @@ def vencimiento_progreso(estado, tren, observacion):
     return desde + 2 * costo + PLAZO_CI if desde is not None else None
 
 
-def plazo_progreso_vencido(estado, tren, observacion):
+def plazo_progreso_vencido(estado, tren, observacion, margen=0):
     vence = vencimiento_progreso(estado, tren, observacion)
-    return vence is not None and observacion.ahora > vence
+    return vence is not None and observacion.ahora > vence + margen
 
 
 def margen_lectura_agotado(estado, tren, observacion):
     """Una hora desde el primero de los plazos que exige la lectura."""
     vence = vencimiento_progreso(estado, tren, observacion)
-    if lectura_ci(tren, observacion) == "ilegible":
+    if (lectura_ci(tren, observacion) == "ilegible" and
+            not (isinstance(tren.fase, EsperandoCI) and observacion.suite_de_ci_vigente)):
         cert = certificado_de(tren.fase)
         desde = cert.ci_pendiente_desde if cert else tren.fase.desde
         if desde is not None:
@@ -1268,7 +1269,7 @@ def esperar_lectura(estado, tren, observacion):
     if margen_lectura_agotado(estado, tren, observacion):
         if isinstance(fase, Promoviendo):
             # Sólo EnBase confirmado permite abandonar un push con ACK pendiente.
-            if not fase.reintento_pendiente:
+            if not fase.reintento_pendiente or isinstance(observacion.main, Incierto):
                 return estado, ()
             tren = replace(tren, fase=cert)
         return relegar(estado, tren, LECTURA_INCIERTA)
@@ -1328,10 +1329,10 @@ def reducir(estado, observacion):
     cert_vencido = None
     if not estado.pausa and activos:
         tren = activos[0]
-        if (lectura_ci(tren, observacion) == "ilegible" or observacion.lectura_incierta):
+        if lectura_ci(tren, observacion) == "ilegible" or observacion.lectura_incierta:
             if isinstance(tren.fase, Promoviendo) and observacion.main is not None:
                 estado, efectos = aterrizaje(estado, tren, observacion)
-                if not isinstance(observacion.main, EnBase):
+                if not isinstance(observacion.main, (EnBase, Incierto, EsperaPrevia)):
                     return estado, efectos
                 tren = next(t for t in estado.trenes if t.id == tren.id)
             return esperar_lectura(estado, tren, observacion)

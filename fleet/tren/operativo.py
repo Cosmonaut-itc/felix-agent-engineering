@@ -215,8 +215,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if not feedback and plazo_progreso_vencido(estado, tren, observacion):
                 continue
             ci_ilegible = not feedback and lectura_ci(tren, observacion) == "ilegible"
-            if (ci_ilegible and
-                    not (efecto.tipo == "iniciar-suite" and fila["estado"] == "ejecutando")):
+            solo_recibos = ci_ilegible and efecto.tipo == "iniciar-suite" and fila["estado"] == "ejecutando"
+            # promover reconcilia y cancela su preparación sin empujar con CI ilegible.
+            if ci_ilegible and not solo_recibos and efecto.tipo != "promover":
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
@@ -252,10 +253,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 else:
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
-                                         solo_recibos=ci_ilegible)
+                                         solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
                         ledger.evento(repo, "prelanzamiento-fallido", ahora, ejecucion.aviso)
-                    if ejecucion.en_curso or (ci_ilegible and not ejecucion.completo):
+                    if ejecucion.en_curso or (solo_recibos and not ejecucion.completo):
                         frontera("efecto-ejecutado", efecto)
                         continue
                     ci_numerado = isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud > 0
@@ -421,7 +422,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 # tanda entera antes de confirmar cualquier ACK del diagnóstico.
                 estado, consumido = antes_de_leer, None
                 if not llegada.lectura_incierta:
-                    llegada = observacion
+                    llegada = replace(observacion, suite_de_ci_vigente=(
+                        observacion.suite_de_ci_vigente and llegada.resultado_suite is None))
                 break
             # Sólo la solicitud vigente puede tener fila. Las siguientes de
             # una tanda paralela se adelantaron sin crear efectos en el outbox.
@@ -456,6 +458,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 efecto = desde_datos(json.loads(fila["payload"]))
                 if (activo and efecto.tipo != "promover" and
                         lectura_ci(activo, observacion) == "ilegible"):
+                    if efecto.tipo == "iniciar-suite" and efecto.datos == (activo.id,):
+                        observacion = replace(observacion, suite_de_ci_vigente=False)
                     continue
                 if efecto.tipo == "iniciar-suite":
                     tren = next((t for t in estado.trenes if t.id == efecto.datos[0]), None)

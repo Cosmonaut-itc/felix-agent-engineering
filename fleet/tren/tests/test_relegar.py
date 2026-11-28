@@ -273,6 +273,22 @@ class RelegarTests(Aislado):
                 self.assertFalse(any(e.tipo in ("promover", "devolver") for e in efectos))
                 self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
 
+    def test_suite_vigente_en_curso_usa_solo_su_plazo_de_progreso(self):
+        self.preparar(1)
+        self.tick()
+        self.candidato()
+        tren = self.lote()
+        ci = dict(tren_id=tren.id, ci_recibo=recibo_ci(tren), costo_suite_sana_s=4000)
+        self.tick(ci_candidato="verde", **ci)
+        corriendo = self.lote()
+        self.ahora = tren.fase.desde + 2 * PLAZO_CI
+        self.assertEqual(self.tick(ci_candidato="ilegible", suite_de_ci_vigente=True, **ci), ())
+        self.assertEqual(self.lote(), corriendo)
+        self.ahora = corriendo.fase_desde + 8000 + 2 * PLAZO_CI
+        self.tick(ci_candidato="ilegible", suite_de_ci_vigente=True, **ci)
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertIsNone(self.estado.entradas[0].ultimo_atasco)
+
     def test_suite_roja_a_6225_con_repeticion_en_curso_a_8099(self):
         self.preparar(1)
         self.tick()
