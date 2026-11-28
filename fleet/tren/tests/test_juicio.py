@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_activo as activo
 from dominio import (Armado, Certificado, ConflictoCadena, Congelado, Corriendo,
@@ -18,6 +19,29 @@ REPO = activo.REPO
 
 
 class JuicioTests(unittest.TestCase):
+    def test_conflicto_con_ci_ilegible_y_reanudacion_del_mismo_c(self):
+        from dominio import rama_ci
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(Armado).trenes[0]
+        C = tren.fase.candidato.C
+        ref = "refs/heads/tren/" + rama_ci(tren)
+        self.comando(self.origen, "update-ref", ref, self.B)
+        self.contexto.tick(410)
+        ci = self.contexto.observador.ci
+        def consulta(repo, commit, ref_ci=None):
+            if commit == C and self.contexto.git.leer_ref(ref) != C:
+                raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref_ci)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            self.contexto.tick(530)
+            self.assertEqual(self.estado().pausa, Pausa("rama-tren-ocupada"))
+            self.comando(self.origen, "update-ref", "-d", ref)
+            self.juicio("reanudar")
+            self.contexto.tick(650)
+            self.contexto.tick(770)
+        self.assertEqual(self.remoto(ref), C)
+
     setUp = activo.ActivoTests.setUp
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit

@@ -25,6 +25,26 @@ from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_primer_pendiente_legible_tras_timeouts_no_devuelve(self):
+        self.verificar_verde_tardio('ejecutando')
+        tren = self.estado().trenes[-1]
+        ci = self.contexto.observador.ci
+        inicio = 10000
+        ahora = inicio + PLAZO_CI + 1
+        def consulta(repo, commit, ref=None):
+            if commit != tren.fase.C:
+                return ci(repo, commit, ref)
+            if instante < ahora:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ResultadoCI('pendiente')
+
+        with patch.object(self.contexto.observador, 'ci', side_effect=consulta):
+            for instante in (inicio, inicio + PLAZO_CI // 2, inicio + PLAZO_CI - 1, ahora):
+                self.contexto.tick(instante)
+        self.assertEqual(self.estado().trenes[-1].fase, replace(tren.fase, ci_pendiente_desde=ahora))
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit
     push = activo.ActivoTests.push

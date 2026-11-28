@@ -208,6 +208,46 @@ class Contexto:
 
 
 class ActivoTests(unittest.TestCase):
+    def test_timeout_previo_al_push_agota_margen_sin_atasco(self):
+        import shutil
+        from dominio import PLAZO_CI
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(Certificado).trenes[0]
+        ci = self.contexto.observador.ci
+        def consulta(repo, commit, ref=None):
+            nonlocal lecturas
+            if commit == tren.fase.C:
+                lecturas += 1
+                if lecturas > 1:
+                    raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            for demora in (0, 120, PLAZO_CI + 20, 2 * PLAZO_CI + 120, 3 * PLAZO_CI):
+                lecturas = 0
+                self.contexto.tick(1000 + demora)
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase, Terminal("RELEGADO"))
+        self.assertTrue(all(e.ultimo_atasco is None for e in estado.entradas))
+        self.assertEqual(self.remoto(), self.B)
+        self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+
+    def test_base_obsoleta_rearma_con_ci_ilegible(self):
+        import shutil
+        self.addCleanup(shutil.rmtree, self.raiz, ignore_errors=True)
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        main = self.commit({"comun": "base\n", "ajeno": "cambio\n"}, (self.B,))
+        self.push(main, "refs/heads/main")
+        ci = self.contexto.observador.ci
+        def consulta(repo, commit, ref=None):
+            if commit == tren.fase.candidato.C:
+                raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref)
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            self.contexto.tick(1000)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
+        self.assertFalse(self.lineas("trabajos.log"))
+
     # Reutilizar únicamente la construcción del origen, no volver a descubrir
     # todas las pruebas U2 por herencia.
     comando = fixtures.AterrizajeTests.comando
