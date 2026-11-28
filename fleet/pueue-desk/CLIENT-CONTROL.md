@@ -1211,7 +1211,15 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
   recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
   primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
-  excepciones. Sin observador, el envoltorio retiene la trama 3 del start
+  excepciones. También vale un 75: el worker sin carga puede terminar dentro de
+  la RPC del start, y entonces el mismo `cancel()` lee la prueba antes del
+  `Done` de Pueue. En una corrida coordinada, sólo un observador con un `Done`
+  fresco publica el terminal (`confirm_cancel`). Por eso el stop conserva la
+  copia con `unknown` y el observador publica el 130. La batería acepta ese 75
+  sólo si la traza es exacta: dos start `started`, el `unknown` final sin
+  error y ninguna excepción. Además, el observador tiene que cerrar con
+  `finish`. Los 130 del runner, de H1 y del worker se exigen igual. Esto vale
+  también para el segundo stop de `stop-retained` y de `stop-busy`. Sin observador, el envoltorio retiene la trama 3 del start
   tras el saludo, con el claim de su emisor ya publicado. La batería mata y
   recoge al runner, comprueba que la tarea sigue `Stashed` y sin carga, y sólo
   entonces libera el envío: el worker no puede empezar con el observador vivo.
@@ -1250,8 +1258,8 @@ de `control.py` que instala la batería; los instaladores conservan
   «una RPC del cliente puede seguir en curso» y conserva la copia con 75.
   Cualquier otra causa del 75 hace fallar la historia. Nadie reanuda solo la
   copia conservada: con la respuesta liberada, CC2 sella el hold como
-  `held`, y un segundo stop del usuario sale con 0 y termina la corrida como
-  en el camino feliz.
+  `held`, y un segundo stop del usuario termina la corrida como en el camino
+  feliz.
 - **Relevo.** El relevo de rápidas publica `pueue.tramo-<id>.json` y el tramo
   original responde `identity`.
 
@@ -1280,13 +1288,7 @@ incierta con D viva. Esa misma respuesta cubre un enlace roto de los
 originales, así que si falta una prueba es una aserción, como cualquier otra
 respuesta temprana. Un stop que sale
 antes de su hold o de la aceptación se clasifica por la primera respuesta de su
-traza. Con observador, la lectura de la prueba del stop puede caer entre la
-`completion` del worker y el `Done` de Pueue. H1 reproduce el start sólo con
-la cancelación probada y, sin un `Done` fresco, conserva la copia con
-`unknown`. Ese 75 cuenta como `not-reached` sólo con esta firma exacta: dos
-start `started`, el `unknown` final sin error y ninguna excepción. Además, el
-runner y H1 tienen que dar 130, el observador cerrar con `finish` y el worker
-terminar con `Failed: 130` sin carga. El log guarda la respuesta completa de cada `not-reached`. Un
+traza. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
 como muerte.
 
