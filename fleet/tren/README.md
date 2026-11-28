@@ -344,8 +344,11 @@ arranque: si no se puede guardar, el vigía no arranca nada, y un arranque
 que falla consume su lugar.
 
 Cada vuelta da 15 s en total a `gh` y a la consulta a launchd; pasado ese
-plazo no empieza ninguna lectura ni guarda la cuenta. Con la cuenta ya
-guardada, el arranque se pide siempre, con su propio límite de 3 s. La caché
+plazo no empieza ninguna lectura. Si la consulta a launchd termina dentro
+del plazo, la cuenta se guarda aunque el plazo venza en ese momento; guardarla
+no tiene límite propio, así que una vuelta puede pasar de 18 s con el disco
+lento. Con la cuenta ya guardada, el arranque se pide siempre, con su propio
+límite de 3 s. La caché
 ETag puede añadir su espera fija de 1 s por operación, y un fallo al
 escribirla no descarta la respuesta de CI ya leída.
 
