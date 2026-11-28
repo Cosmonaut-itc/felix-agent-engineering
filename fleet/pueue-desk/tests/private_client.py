@@ -132,11 +132,11 @@ MUTANTS = {
     # The retained stop still closes only through the verified acceptance.
     'm8d': ('stop-retained', 'client_remote_run.py',
             "            match(accepted == request['acceptance'] == reservation['acceptance'])\n", '            match(False)\n'),
-    # A scoped capabilities that never got control.lock observes without it and
-    # accredits the run.
+    # The pre-CC3-X answer: a scoped capabilities facing a busy control.lock
+    # answers unsupported at once instead of waiting its 3 s.
     'm8e': ('stop-busy', 'client_actions.py',
-            '                    return self.capability(request, identity_allowed=False)\n',
-            '                    return self.capability(request)\n'),
+            "                    if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):\n",
+            "                    if 'launcher' in request and False:\n"),
 }
 
 SHIM = r'''# CC3-X observer: the installed emitter, unchanged, plus three file marks.
@@ -1352,8 +1352,9 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     after CC2 settles the hold, the user's second stop finishes the
     cancellation with 0. stop-busy: with H1's real 5 s client, the battery
     holds control.lock past CC1's 3 s capability wait. The scoped capabilities
-    never accredits the run, the stop keeps the copy with 75 and nothing is
-    mutated; once the lock is free, a second stop finishes with 0."""
+    waits and never accredits the run, the stop keeps the copy with 75 and
+    nothing is mutated. The run never negotiated, so once the lock is free a
+    second stop cancels it on H1's pre-CC3 path with 0 and 130."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
     runner = sb.command(run, 'run')
@@ -1399,9 +1400,11 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
         stopped, trace = ended()
         actions, held = sb.journal()
         reply = probe['answer']
+        # CC1 waits its 3 s for the lock before it answers unsupported; H1's
+        # deadline is 5 s. Either way the scoped read took at least the wait.
         expect(isinstance(reply, dict) and reply.get('h1_error') == 'ControlUnconfirmed'
-               and (reply.get('h1_message'), reply.get('h1_cause')) in BUSY_PROBE,
-               'stop-busy: the scoped capabilities accredited the run without the lock', probe=probe)
+               and (reply.get('h1_message'), reply.get('h1_cause')) in BUSY_PROBE and probe['ms'] >= 3000,
+               'stop-busy: the scoped capabilities did not wait for the lock and refuse', probe=probe)
         kept = [entry[0] for entry in raised(trace)] + [(stopped.get('raised') or {}).get('error')]
         expect(stopped.get('code') == 75 and 'ControlUnconfirmed' in kept
                and set(kept) <= {'ControlUnconfirmed', None},
@@ -1411,10 +1414,28 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
                summary=sb.summary(), task=state)
         first = dict(stop=75, probe=probe, raised=raised(trace), top=stopped.get('raised'), trace=trace,
                      files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-        emit('stop-busy-first', case=sb.name, **first)
         if trace_path.exists():
             trace_path.unlink()
         stopper = sb.h1(run, TRACED_STOP % str(trace_path), asynchronous=True)
+        # The run never negotiated (no scoped marker, selection or obligation),
+        # so with the lock free H1 resumes the queued intention of the first stop
+        # on its pre-CC3 path: exit 0 and 130, nothing in CC1's journal.
+        until(lambda: stopper.poll() is not None, 'second busy stop exit', 90, assertion=True)
+        stopped, trace = ended()
+        until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after the second stop', 60, assertion=True)
+        result, ran = sb.result(ident), (run / 'payload-ran').exists()
+        actions, held = sb.journal()
+        last = trace[-1] if trace else {}
+        emit('stop', case=sb.name, observer=True, retained=False, busy=True, first=first, stop=stopped.get('code'),
+             raised=stopped.get('raised'), trace=trace, result=result, payload_ran=ran, summary=sb.summary(),
+             files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
+        expect(stopped.get('code') == 0 and not raised(trace) and not actions and not held
+               and (last.get('status'), (last.get('result') or {}).get('exit')) == ('cancelled', 130),
+               'stop-busy: the second stop did not cancel on the pre-CC3 path', stopped=stopped, trace=trace,
+               summary=sb.summary())
+        expect(not ran and result == {'Failed': 130}, 'stop-busy: the worker did not exit 130 without payload',
+               result=result, ran=ran)
+        return dict(first_stop=first, stop=0, result=result, closer='pre-cc3')
     if retained:
         until(lambda: any(sb.hook.glob('sent-*')) or stopper.poll() is not None, 'sent mark', 30)
         if not any(sb.hook.glob('sent-*')):
