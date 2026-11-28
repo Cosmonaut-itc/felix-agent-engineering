@@ -143,6 +143,10 @@ class R3Contradiction(AssertionError):
     """The real payload ran, or the no-payload worker did not exit 130."""
 
 
+class NotReached(RuntimeError):
+    """The story never reached the instant it tests (for example, a deferred phase)."""
+
+
 def expect(condition, explanation, error=AssertionError, **evidence):
     if not condition:
         raise error(explanation + (' ' + json.dumps(evidence, sort_keys=True, default=str) if evidence else ''))
@@ -492,10 +496,16 @@ class Sandbox:
         return response
 
     def command(self, run, *args, **options):
-        proc = subprocess.Popen([PYTHON, '-I', '-B', 'pueue.py', *args], cwd=str(run), env=self.env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        # Output goes beside the case, never into the run directory H1 reads.
+        with (self.root / ('command-%s.log' % args[0])).open('ab') as log:
+            proc = subprocess.Popen([PYTHON, '-I', '-B', 'pueue.py', *args], cwd=str(run), env=self.env,
+                                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, **options)
         self.procs.append(proc)
         return proc
+
+    def command_log(self, name):
+        path = self.root / ('command-%s.log' % name)
+        return path.read_bytes()[-600:].decode('utf-8', 'replace') if path.exists() else None
 
     # Emitter marks -----------------------------------------------------------------
     def mode(self, **fields):
@@ -504,8 +514,14 @@ class Sandbox:
                 path.rename(path.with_name('old-%d-%s' % (clock(), path.name)))
         (self.hook / 'mode.json').write_text(json.dumps(fields))
 
-    def mark(self, kind, seconds=30):
-        path = until(lambda: next(iter(sorted(self.hook.glob(kind + '-*'))), None), kind + ' mark', seconds)
+    def mark(self, kind, seconds=30, caller=None):
+        """With `caller`, an H1 phase that answers before the mark means no delivery."""
+        def seen():
+            found = next(iter(sorted(self.hook.glob(kind + '-*'))), None)
+            if found is None and caller is not None and caller.poll() is not None:
+                raise NotReached('%s: H1 answered before the emitter %s' % (kind, json.dumps(self.h1_result(caller))))
+            return found
+        path = until(seen, kind + ' mark', seconds)
         return int(path.name.split('-')[1]), path.read_text()
 
     def open(self, name):
@@ -769,7 +785,7 @@ def late_start(sb, action='cc3x-late'):
     sb.mode(hold_send=True)
     with second_connection(sb) as second:
         started = sb.phase(run, 'cancel-no-payload', action, asynchronous=True)
-        sb.mark('hello')
+        sb.mark('hello', caller=started)
         sb.stop()
         stopped_at = clock()
         sb.open('send-open')
@@ -1051,7 +1067,13 @@ def stop_story(sb, kill_runner):
         time.sleep(.3)
     expect(stopper.poll() is not None, 'stop did not finish', summary=sb.summary())
     code = stopper.returncode
-    until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
+    try:
+        until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
+    except AssertionError:
+        emit('stop-diagnosis', case=sb.name, stop=code, task=sb.state(ident), stop_log=sb.command_log('stop'),
+             runner_log=sb.command_log('run'), summary=sb.summary(),
+             files=sorted(p.name for p in run.iterdir()))
+        raise
     result, ran = sb.result(ident), (run / 'payload-ran').exists()
     action = next(a for a, p in sb.journal()[0] if p == 'hold')
 
@@ -1083,22 +1105,52 @@ def stop_story(sb, kill_runner):
 
 
 def case_relay(sb):
-    """A rapidas relay publishes pueue.tramo-<id>.json: the original leg is identity."""
+    """A rapidas relay publishes pueue.tramo-<id>.json: the original leg is identity.
+
+    relevar() writes the marker and then enqueues the successor under the same
+    lock, in the runner process. The runner is stopped as soon as the marker
+    exists, so it never binds the successor and the binding names the original leg."""
     sb.cli('pause', '-g', 'suites')
     run = sb.new_run('rapido', 30)
     runner = sb.command(run, 'run')
-    until(lambda: (run / 'pueue.id').exists(), 'rapidas id', 60)
+    def bound():
+        try:
+            return (run / 'pueue.id').exists() and json.loads((run / 'pueue.client.json').read_bytes())['identity']
+        except (OSError, ValueError, KeyError):
+            return None
+    until(bound, 'rapidas binding', 60)
     ident = int((run / 'pueue.id').read_text())
-    until(lambda: (run / f'pueue.tramo-{ident}.json').exists(), 'relay marker', 120)
-    scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
-    expect(scoped['identity'] is None and scoped['reason'] == 'identity', 'relay: original leg still accredited',
-           reason=scoped['reason'], identity=scoped['identity'] is not None)
-    generation = authority_generation(sb)
-    reply = sb.client(request('hold', 'cc3x-relay', identity(generation, ident, 'Queued')))
-    expect((reply['status'], reply['reason']) == ('rejected', 'identity'), 'relay: hold of the original leg',
-           reply=(reply['status'], reply['reason']))
+    binding = (run / 'pueue.client.json').read_bytes()
+    original = json.loads(binding)['identity']
+    expect(isinstance(original, dict) and original.get('state') == 'Queued', 'relay: no accredited add binding',
+           binding=json.loads(binding).get('schema'))
+    expect(original['task_id'] == ident, 'relay: binding names another task', task=original['task_id'])
+    marker = str(run / f'pueue.tramo-{ident}.json')
+    end = time.monotonic() + 120
+    while True:
+        try:
+            os.stat(marker)
+            break
+        except FileNotFoundError:
+            if time.monotonic() > end:
+                raise TimeoutError('relay marker') from None
+            time.sleep(.001)
+    os.kill(runner.pid, signal.SIGSTOP)
+    try:
+        if ((run / 'pueue.client.json').read_bytes() != binding or
+                int((run / 'pueue.id').read_text()) != ident):
+            raise NotReached('relay: the successor was bound before the runner stopped')
+        scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
+        expect(scoped['identity'] is None and scoped['reason'] == 'identity', 'relay: original leg still accredited',
+               reason=scoped['reason'], identity=scoped['identity'] is not None)
+        reply = sb.client(request('hold', 'cc3x-relay', original))
+        expect((reply['status'], reply['reason']) == ('rejected', 'identity'), 'relay: hold of the original leg',
+               reply=(reply['status'], reply['reason']))
+        expect(not sb.journal()[1], 'relay: the original leg got a reservation', summary=sb.summary())
+    finally:
+        os.kill(runner.pid, signal.SIGCONT)
     runner.kill()
-    return dict(scoped=scoped['reason'], hold=reply['reason'])
+    return dict(scoped=scoped['reason'], hold=reply['reason'], state=original['state'])
 
 
 CASES = {
@@ -1137,6 +1189,8 @@ def run_case(base, hasito, name, mutant=None, label=None):
         outcome, detail = 'r3', str(error)[:900]
     except AssertionError as error:
         outcome, detail = 'assertion', str(error)[:900]
+    except NotReached as error:
+        outcome, detail = 'not-reached', str(error)[:900]
     except Exception as error:
         outcome, detail = 'infrastructure', type(error).__name__ + ': ' + str(error)[:600]
         traceback.print_exc(limit=4)
@@ -1168,7 +1222,14 @@ def e10(base, hasito, samples, reps):
         except Exception as error:
             emit('cleanup', label='lat', detail=type(error).__name__ + ': ' + str(error)[:300])
             CLEANUP_FAILURES.append('lat')
-    return [run_case(base, hasito, 'late-start', label=f'e{index:02d}') for index in range(reps)]
+    # A repetition whose start was never delivered (deferred under load) did not
+    # test R3. It is reported and replaced, up to ten times.
+    outcomes = []
+    for index in range(reps + 10):
+        if sum(o != 'not-reached' for o in outcomes) == reps:
+            break
+        outcomes.append(run_case(base, hasito, 'late-start', label=f'e{index:02d}'))
+    return outcomes
 
 
 def main():
@@ -1199,11 +1260,13 @@ def main():
             continue
         if name == 'late-start' and 'e10' in selected:
             outcomes = e10(base, hasito, args.samples, args.reps)
-            emit('E10', reps=len(outcomes), **{k: outcomes.count(k) for k in ('passed', 'assertion', 'r3', 'infrastructure')})
+            reached = [o for o in outcomes if o != 'not-reached']
+            emit('E10', reps=len(reached), attempts=len(outcomes),
+                 **{k: outcomes.count(k) for k in ('passed', 'assertion', 'r3', 'infrastructure', 'not-reached')})
             if 'r3' in outcomes:
                 emit('RESULT', status='BLOCKED', reason='E10 contradicts R3')
                 return 3
-            if outcomes.count('passed') != len(outcomes):
+            if len(reached) != args.reps or reached.count('passed') != len(reached):
                 failures.append('e10')
         elif run_case(base, hasito, name) != 'passed':
             failures.append(name)
