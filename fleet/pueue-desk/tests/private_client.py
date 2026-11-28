@@ -1628,19 +1628,19 @@ def stop_story(sb, kill_runner, retained=False, busy=False):
     start_kept = (kill_runner and code == 75 and start is not None and
                   (start.get('status'), start.get('reason'), start.get('reservation')) ==
                   ('unknown', 'rpc_unresolved', 'held') and raised(trace) == [('ControlUnconfirmed', RETAINED)])
-    # With an observer, the no-payload worker can finish inside the start's RPC,
-    # so the same cancel() reads the proof before Pueue's Done. H1 replays the
-    # start only once the cancellation is proved, and in a coordinated run only
-    # an observer with a fresh Done publishes the terminal (confirm_cancel), so
-    # the stop keeps the copy with `unknown` and the observer publishes the
-    # 130. That 75 is H1's contract, accepted only with this exact trace and
-    # with the run closed by the observer.
+    # The no-payload worker can finish inside the start's RPC, so the same
+    # cancel() reads the proof before Pueue's Done. H1 replays the start only
+    # once the cancellation is proved, and in a coordinated run only an
+    # observer with a fresh Done publishes the terminal (confirm_cancel), so
+    # the stop keeps the copy with `unknown`. The observer publishes the 130,
+    # or CC2 closes when there is none. That 75 is H1's contract, accepted only
+    # with this exact trace and with the run closed by whoever the story names.
     starts = [e for e in trace if e.get('phase') == 'cancel-no-payload']
     last = trace[-1] if trace else {}
-    proof_kept = (not kill_runner and code == 75 and stopped.get('raised') is None and not raised(trace)
+    proof_kept = (code == 75 and stopped.get('raised') is None and not raised(trace)
                   and len(starts) == 2 and all(e.get('status') == 'started' for e in starts)
                   and 'phase' not in last and (last.get('status'), last.get('error')) == ('unknown', None)
-                  and closer == 'h1')
+                  and closer == ('cc2' if kill_runner else 'h1'))
     expect(code == 0 and not raised(trace) or start_kept or proof_kept, 'stop exit', code=code, stopped=stopped,
            trace=trace)
     expect(runner_code == (None if kill_runner else 130), 'runner exit is not 130', code=runner_code)

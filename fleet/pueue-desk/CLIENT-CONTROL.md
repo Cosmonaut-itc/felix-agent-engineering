@@ -1217,9 +1217,12 @@ de `control.py` que instala la batería; los instaladores conservan
   fresco publica el terminal (`confirm_cancel`). Por eso el stop conserva la
   copia con `unknown` y el observador publica el 130. La batería acepta ese 75
   sólo si la traza es exacta: dos start `started`, el `unknown` final sin
-  error y ninguna excepción. Además, el observador tiene que cerrar con
-  `finish`. Los 130 del runner, de H1 y del worker se exigen igual. Esto vale
-  también para el segundo stop de `stop-retained` y de `stop-busy`. Sin observador, el envoltorio retiene la trama 3 del start
+  error y ninguna excepción. Además, el cierre con `finish` tiene que hacerlo
+  quien nombra la historia: el observador o, si no hay, CC2. Los 130 se exigen
+  igual. Esto vale también sin observador y para el segundo stop de
+  `stop-retained` y de `stop-busy`.
+
+  Sin observador, el envoltorio retiene la trama 3 del start
   tras el saludo, con el claim de su emisor ya publicado. La batería mata y
   recoge al runner, comprueba que la tarea sigue `Stashed` y sin carga, y sólo
   entonces libera el envío: el worker no puede empezar con el observador vivo.
