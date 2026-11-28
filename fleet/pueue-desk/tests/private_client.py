@@ -1847,11 +1847,20 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         exit_class = 'start-retained'
     else:
         exit_class = None
+    scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
     emit('stop', case=sb.name, observer=not kill_runner, retained=retained, busy=busy, sync=sync, first=first,
          stop=code, exit_class=exit_class, hold=hold, verdict=verdict, seen=seen, attempt=attempt,
          raised=stopped.get('raised'), trace=trace, runner=runner_code, result=result, no_payload=no_payload,
-         payload_ran=ran, closer=closer, observed=observed and observed.get('code'),
+         payload_ran=ran, closer=closer, observed=observed and observed.get('code'), capabilities=scoped,
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
+    if (exit_class is None and code == 75 and stopped.get('raised') is None
+            and raised(trace) == [('ControlUnconfirmed', BUSY_UNSUPPORTED)]
+            and all(e.get('cause') is None for e in trace if 'raised' in e)
+            and scoped and refused_by_load(scoped[-1]['sent'])):
+        # After a mutation H1 rereads the identity (Hasito _queue_mutation);
+        # under load CC1 may refuse that scoped capabilities with its proof.
+        raise NotReached('stop: scoped capabilities refused by load after a mutation '
+                         + json.dumps(dict(trace=trace, capabilities=scoped), sort_keys=True))
     expect(exit_class is not None, 'stop exit', code=code, stopped=stopped, trace=trace, verdict=verdict,
            seen=seen, attempt=attempt)
     if sync:

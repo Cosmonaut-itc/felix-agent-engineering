@@ -1323,10 +1323,11 @@ la última con `ref` de ese stop tiene que haber respondido `unsupported` por
 una de dos causas. La primera es que no obtuvo `control.lock` en toda su
 espera. La segunda es que la lectura acotada de Pueue de su observación agotó
 `READ_SECONDS`: el `TimeoutError` de `Pueue.call`, que el adaptador convierte
-en `evidence_missing`, o el `TimeoutExpired` del CLI. Vale también cuando una
-corrida todavía no fija toma ese `unsupported` como ajena a la coordinación y
-el stop pasa por el camino anterior a CC3. Cualquier otro `unsupported` es una
-aserción. La respuesta temprana `unknown` con `evidence_missing` y la
+en `evidence_missing`, o el `TimeoutExpired` del CLI. Vale para la
+capabilities con la que H1 vuelve a leer la identidad tras una mutación, y
+también cuando una corrida todavía no fija toma ese `unsupported` como ajena a
+la coordinación y el stop pasa por el camino anterior a CC3. Cualquier otro
+`unsupported` es una aserción. La respuesta temprana `unknown` con `evidence_missing` y la
 reserva `held` sólo cuenta como `not-reached` si la batería prueba que la
 preparación se abortó: el emisor del diario está muerto por PID y
 nacimiento; su despacho no tiene claim ni sello; el plan es el que el diario
