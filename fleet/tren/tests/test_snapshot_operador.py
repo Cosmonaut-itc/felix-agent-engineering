@@ -586,9 +586,11 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.assertFalse(any(p['payload']['state'] == 'failure'
                              for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
         ahora = inicio + (PLAZO_CI if recupera else 2 * PLAZO_CI + 1)
-        self.contexto.tick(ahora + 1)
-        self.assertEqual(self.estado().trenes[-1].fase.certificado.C, cert.C)
-        self.contexto.tick(ahora + 2)
+        with patch('preaterrizaje.Previo.llamar', return_value='seguir'):
+            self.contexto.tick(ahora + 1)
+            self.assertEqual(self.estado().trenes[-1].fase.certificado.C, cert.C)
+            self.contexto.tick(ahora + 2)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal('ATERRIZADO'))
         self.assertEqual(self.remoto(), cert.C)
         self.assertEqual(self.pushes_a_main(), pushes + 1)
 
