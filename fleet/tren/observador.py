@@ -497,7 +497,7 @@ class GitHubGit:
         commit = cert.C if cert is not None else tren.fase.candidato.C
         _, _, rama = recibo_ci(tren).partition(":tren/")
         try:
-            ci = self.ci(estado.repo, commit, "tren/" + rama if rama else None)
+            ci = self.ci(estado.repo, commit, "tren/" + rama) if rama else self.ci(estado.repo, commit)
         except ERRORES_LECTURA:
             ci = ResultadoCI("ilegible")
         if ci.ilegible:

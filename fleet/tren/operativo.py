@@ -12,9 +12,9 @@ import subprocess
 import time
 
 from dominio import (Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperandoCI, Incierto,
-                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, clave,
+                     Pausa, Promoviendo, Terminal, admision_entrada, aterrizaje, avanzar_suite, base_vieja, cambiar_fase, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     margen_lectura_agotado, recibo_ci)
+                     margen_lectura_agotado, plazo_ci_vencido, recibo_ci)
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -141,8 +141,18 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         return ci is not None and ci < inicio
 
     previo.limpiar(estado)
-    observacion = observador.observar(estado, ahora)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    para_observar = estado
+    if (activo and isinstance(activo.fase, EsperandoCI) and not estado.pausa and
+            not plazo_ci_vencido(activo.fase.desde, ahora)):
+        solicitud = activo.fase.solicitud
+        publicacion = clave("ci", activo.id, solicitud) if solicitud else clave("ci", activo.id)
+        if any(f["clave"] == publicacion and f["estado"] != "resultado" for f in ledger.outbox(repo)):
+            # La publicación todavía no tiene ACK. Para el observador C está
+            # armado: leer las admisiones antes de recuperar el push con lease.
+            # GitHub no puede informar el CI de un commit que aún no conoce.
+            para_observar = cambiar_fase(estado, activo, Armado(activo.fase.candidato))
+    observacion = observador.observar(para_observar, ahora)
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(

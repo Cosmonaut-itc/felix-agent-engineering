@@ -372,7 +372,11 @@ class ContratoTests(CasosCI):
         self.contexto.tick(fase.desde + 1)
         self.sin_feedback()
         self.contexto.tick(fase.desde + 3600)
+        self.sin_feedback()
+        self.contexto.tick(fase.desde + 7201)
         self.relegado_sin_feedback_rojo()
+        entrada = self.estado().entradas[0]
+        self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
         self.assertEqual(self.lineas('trabajos.log'), [])
 
 

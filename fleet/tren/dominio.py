@@ -821,7 +821,7 @@ def avanzar_ci_promocion(estado, tren, observacion):
         return nuevo, efectos, False
     if cert.ci_pendiente_desde is None:
         estado = cambiar_plazo_ci_promocion(estado, tren, observacion.ahora)
-    elif observacion.ahora - cert.ci_pendiente_desde >= PLAZO_CI:
+    elif plazo_ci_vencido(cert.ci_pendiente_desde, observacion.ahora):
         estado = replace(estado, pausa=Pausa("infraestructura",
                                             detalle="pre-aterrizaje:ci-sin-resultado"))
     return estado, (), False
@@ -839,9 +839,13 @@ def avanzar_ci(estado, tren, observacion):
     if salida == "separar-o-devolver":
         return cerrar_por_ci_rojo(estado, tren, fase.candidato.B, fase.candidato.C, observacion.ci_rojos)
     if (salida == "esperar" and not observacion.suite_de_ci_vigente and
-            observacion.ahora - fase.desde >= PLAZO_CI):
+            plazo_ci_vencido(fase.desde, observacion.ahora)):
         return replace(estado, pausa=Pausa("infraestructura", detalle="ci-sin-resultado")), ()
     return estado, ()
+
+
+def plazo_ci_vencido(desde, ahora):
+    return desde is not None and ahora - desde >= PLAZO_CI
 
 
 def intento_suite(fase):
