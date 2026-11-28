@@ -144,8 +144,10 @@ HANDLE_HOOK = '''    def handle(self, request):
         c.validate_request(request)
 '''
 # Appended to the same copy: what a capabilities met before its answer. CC1
-# answers `unsupported` when it never gets control.lock within its wait, but
-# also when the observation fails; `seen` tells the two apart.
+# answers `unsupported` when it never gets control.lock within its wait, and
+# also when the observation fails; `seen` tells them apart, with the exception
+# that the adapter turned into its reason (for a bounded Pueue read past its
+# READ_SECONDS, a TimeoutError).
 SEEN_HOOK = '''
 _CC3X_SEEN = []
 _cc3x_lock_within = lock_within
@@ -158,7 +160,8 @@ def _cc3x_traced_observe(self, r, *args, **kwargs):
     try:
         return _cc3x_observe(self, r, *args, **kwargs)
     except Exception as error:
-        _CC3X_SEEN.append(['observe', type(error).__name__, getattr(error, 'reason', None)])
+        _CC3X_SEEN.append(['observe', type(error).__name__, getattr(error, 'reason', None),
+                           error.__context__ and type(error.__context__).__name__])
         raise
 ClientActions.observe = _cc3x_traced_observe
 '''
@@ -1504,6 +1507,27 @@ RETAINED = 'Controlador coordinado: una RPC del cliente puede seguir en curso'
 
 BUSY_UNSUPPORTED = 'El controlador coordinado no acredita esta corrida: unsupported'
 BUSY_STOP = {(BUSY_UNSUPPORTED, None), ('Respuesta no confirmada del controlador coordinado', 'TimeoutExpired')}
+# The two loads behind CC1's `unsupported` to a scoped capabilities (SEEN_HOOK):
+# control.lock missed for its whole wait, or the bounded Pueue read of the
+# observation past READ_SECONDS, which the adapter reports as evidence_missing.
+LOCK_MISSED = [['lock', False]]
+
+
+def read_deadline(entry):
+    """The observation failed only because its bounded Pueue read ran out:
+    Pueue.call's TimeoutError under the adapter's evidence_missing, or the
+    CLI's own TimeoutExpired."""
+    return (isinstance(entry, list) and len(entry) == 4 and entry[0] == 'observe'
+            and (entry[1:] == ['Unavailable', 'evidence_missing', 'TimeoutError'] or entry[1] == 'TimeoutExpired'))
+
+
+def refused_by_load(sent):
+    """CC1 answered this capabilities unsupported only for one of those loads."""
+    if sent is None or sent.get('reason') != 'unsupported':
+        return False
+    seen = sent.get('seen')
+    return seen == LOCK_MISSED or (isinstance(seen, list) and len(seen) in (1, 2) and read_deadline(seen[-1])
+                                   and seen[:-1] in ([], [['lock', True]]))
 
 
 def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
@@ -1566,17 +1590,16 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         return sorted(caps, key=lambda cap: cap['at'])
 
     def withheld(story, response, **evidence):
-        """retention(), plus the busy lock that CC1 gives a scoped capabilities
-        under load: H1's unsupported refusal, whose request CC1 answered only
-        after missing control.lock for its whole wait and before observing."""
+        """retention(), plus the load that CC1 gives a scoped capabilities as
+        `unsupported`: H1's refusal, whose last scoped request CC1 answered
+        that way only for a missed control.lock or a Pueue read past its
+        deadline (refused_by_load). Any other unsupported is evidence."""
         scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
-        last = scoped[-1]['sent'] if scoped else None
         if (isinstance(response, dict) and response.get('h1_error') == 'ControlUnconfirmed'
                 and response.get('h1_message') == BUSY_UNSUPPORTED and response.get('h1_cause') is None
-                and last is not None and last.get('reason') == 'unsupported'
-                and last.get('seen') == [['lock', False]]):
+                and scoped and refused_by_load(scoped[-1]['sent'])):
             text = json.dumps(dict(response=response, capabilities=scoped, **evidence), sort_keys=True, default=str)
-            return NotReached(f'{story}: control.lock busy under load {text}')
+            return NotReached(f'{story}: scoped capabilities refused by load {text}')
         return retention(story, response, capabilities=scoped, **evidence)
     hooks = {}
     if busy:
@@ -1644,7 +1667,7 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         if cause['message'] == BUSY_UNSUPPORTED:
             # CC1 missed the lock for its whole wait; it never observed.
             expect(answered is not None and answered['reason'] == 'unsupported'
-                   and answered['seen'] == [['lock', False]] and answered['at'] - locked_at >= 3.0,
+                   and answered['seen'] == LOCK_MISSED and answered['at'] - locked_at >= 3.0,
                    'stop-busy: unsupported is not the scoped answer after its wait', scoped=scoped,
                    locked_at=locked_at, cause=cause)
         else:
@@ -1712,8 +1735,14 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         # A stash with no hold in the journal went around CC1.
         until(lambda: stopper.poll() is not None, 'stop exit without a hold', 60)
         stopped, trace = ended()
+        scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
         emit('stop-diagnosis', case=sb.name, stopped=stopped, trace=trace, summary=sb.summary(),
-             runner_log=sb.command_log('run'), files=sorted(p.name for p in run.iterdir()))
+             runner_log=sb.command_log('run'), files=sorted(p.name for p in run.iterdir()), capabilities=scoped)
+        if scoped and refused_by_load(scoped[-1]['sent']):
+            # A run not yet sticky takes that unsupported as outside
+            # coordination and keeps H1's pre-CC3 path (Hasito client_host).
+            raise NotReached('stop: stashed around CC1 after a scoped capabilities refused by load '
+                             + json.dumps(scoped, sort_keys=True))
         raise AssertionError('stop: the task was stashed without a coordinated hold')
     sb.cli('start', '-g', 'suites')
     if kill_runner:
