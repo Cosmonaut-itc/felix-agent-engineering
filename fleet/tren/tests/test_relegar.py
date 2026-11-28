@@ -49,6 +49,22 @@ class RelegarTests(Aislado):
         self.tick(ahora=tren.fase.desde + PLAZO_CI, **ci)
         self.assertEqual(self.estado.entradas[0].ultimo_atasco.motivo, "ci-sin-resultado")
 
+    def test_lectura_incierta_sin_tren_id_al_vencer_corriendo_no_atribuye(self):
+        # El observador sólo pone tren_id en EsperandoCI, Certificado y Promoviendo.
+        self.preparar(2, solos=(1,))
+        self.tick()
+        self.candidato()
+        self.suite(None)
+        tren = self.lote()
+        self.assertIsInstance(tren.fase, Corriendo)
+        self.ahora = tren.fase_desde + 2 * 1000 + PLAZO_CI
+        self.tick(lectura_incierta=True)
+        self.tick()
+        vencido = next(t for t in self.estado.trenes if t.id == tren.id)
+        self.assertEqual(vencido.fase, Terminal("RELEGADO"))
+        self.assertEqual((self.estado.entradas[0].ultimo_atasco,
+                          self.estado.entradas[0].relegaciones), (None, 0))
+
     def preparar(self, cantidad, solos=(), admitidos=None):
         self.estado = estado(cantidad)
         self.vistas = tuple(vista(i, sensible=i in solos, autorizado=i in solos)
