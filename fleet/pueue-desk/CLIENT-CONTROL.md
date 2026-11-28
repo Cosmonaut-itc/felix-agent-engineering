@@ -1219,8 +1219,8 @@ de `control.py` que instala la batería; los instaladores conservan
   - **Cerrar la reserva.** Lo hace el `finish`: el observador de H1 o, sin
     observador, CC2.
 
-  La salida del stop se clasifica, se registra (`exit_class`) y sólo puede
-  ser una de estas:
+  La salida del stop se clasifica y se registra (`exit_class`) en cuanto el
+  stop termina, antes de esperar al runner. Sólo puede ser una de estas:
   - **0**, sin excepciones.
   - **75 por la carrera prueba/`Done`.** El worker sin carga termina dentro
     de la RPC del start, así que el mismo `cancel()` lee la prueba y verifica
@@ -1230,11 +1230,11 @@ de `control.py` que instala la batería; los instaladores conservan
     75 sólo si observa el punto de decisión de H1. La copia privada del
     adaptador registra, para la capabilities con `ref` de esa verificación, el
     estado que Pueue mostraba y el que PAO proyectó. La batería exige que sean
-    de esa tarea y de ese intento, que no fuera `Done` y que la proyección
-    coincida con Pueue. Exige además la traza exacta: dos start `started`, la
-    verificación en falso, el `unknown` final sin error y ninguna excepción. El
-    cierre lo tiene que hacer quien nombra la historia: el observador o, si no
-    hay, CC2.
+    de esa tarea y de ese intento, que Pueue mostrara `Running` y que la
+    proyección coincida con Pueue. Exige además la traza exacta: dos start
+    `started`, la verificación en falso, el `unknown` final sin error y
+    ninguna excepción. Después, el cierre lo tiene que hacer quien nombra la
+    historia: el observador o, si no hay, CC2.
   - **75 por la retención del start**, sólo sin observador (ver abajo).
 
   Cualquier otra salida es una aserción. La clasificación vale para `happy`,
@@ -1264,12 +1264,28 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Camino síncrono (`stop-sync`).** Es el stop de `happy` con un orden fijo:
   la copia privada de CC1 responde al start `started` del stop, y a su
   capabilities con `ref`, sólo cuando Pueue ya no muestra la tarea `Running`.
-  Espera fuera de `control.lock` y como mucho 4 s. Así el mismo `cancel()` lee
-  la prueba del worker y la verifica contra el `Done` de Pueue. La historia
-  exige la salida 0, la verificación en verdadero y que, en ese punto, Pueue
-  mostrara `Done` y PAO proyectara lo mismo. No cambia nada de H1. `m8f`
-  proyecta como `Running` una tarea `Done` ante una capabilities y muere en
-  esta historia.
+  Espera fuera de `control.lock` y termina 2,5 s después de que la petición
+  llegó a `handle` (`SYNC_SECONDS`), así que la respuesta conserva la mitad de
+  los 5 s reales de H1. Así el mismo `cancel()` lee la prueba del worker y la
+  verifica contra el `Done` de Pueue. En cuanto el stop termina, antes de
+  esperar al runner, la historia exige la salida 0, la verificación en
+  verdadero y que, en ese punto, Pueue mostrara `Done` y PAO proyectara lo
+  mismo. Si la espera agotó su tope con la tarea todavía `Running`, deja
+  `sync-expired-*`, y un stop que no salió con 0 cuenta como `not-reached`. No
+  cambia nada de H1. `m8f` proyecta como `Running` una tarea `Done` ante una
+  capabilities: el stop sale con 75 y `m8f` muere en esa exigencia de
+  `stop-sync`, con su mensaje en el log.
+- **Carrera forzada (`stop-race`).** Es el stop de `happy` con el shell de
+  Pueue cambiado en la configuración del caso. Mientras exista la marca
+  `exit-hold`, la tarea sigue `Running` después de que el worker de H1 salió.
+  El stop lee la prueba y la verifica con la tarea todavía `Running`. En cuanto
+  el stop termina, la historia exige que el worker haya terminado dentro de la
+  tarea retenida, la verificación en falso con una proyección fiel de
+  `Running`, y la salida por la carrera. Después quita la marca, y el
+  observador cierra. `m8g` proyecta como `Done` una tarea `Running` ante una
+  capabilities. H1 sigue rechazando la prueba con su propia lectura de Pueue y
+  el stop sale con 75, así que `m8g` muere en la exigencia de fidelidad de
+  `stop-race`.
 - **Candado ocupado.** La corrida negocia con el candado libre, así que queda
   coordinada. Su stop completa la lectura `rack`. Justo después, un gancho de
   la copia privada de `control.py`, que sólo actúa en el proceso del stop, toma
@@ -1328,8 +1344,9 @@ una de dos causas. La primera es que no obtuvo `control.lock` en toda su
 espera. La segunda es que la lectura acotada de Pueue de su observación agotó
 `READ_SECONDS`: el `TimeoutError` de `Pueue.call`, que el adaptador convierte
 en `evidence_missing`, o el `TimeoutExpired` del CLI. Vale para la
-capabilities con la que H1 vuelve a leer la identidad tras una mutación, y
-también cuando una corrida todavía no fija toma ese `unsupported` como ajena a
+capabilities con la que H1 vuelve a leer la identidad tras una mutación (ese
+stop cuenta como `not-reached` sólo después de que la batería acreditó los dos
+130 y que no corrió carga), y también cuando una corrida todavía no fija toma ese `unsupported` como ajena a
 la coordinación y el stop pasa por el camino anterior a CC3. Cualquier otro
 `unsupported` es una aserción. La respuesta temprana `unknown` con `evidence_missing` y la
 reserva `held` sólo cuenta como `not-reached` si la batería prueba que la
@@ -1353,7 +1370,9 @@ con D viva. Antes del alta, con la tarea de verdad ausente, CC1 todavía
 responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
 `m8e` vuelve a la respuesta anterior a CC3-X: con el candado ocupado, la
 capabilities con `ref` responde `unsupported` sin esperar. Muere dentro de
-`stop-busy`, porque el 75 llega antes de los 3 s.
+`stop-busy`, porque el 75 llega antes de los 3 s. `m8f` y `m8g` mueren en las
+exigencias de `stop-sync` y `stop-race` que se comprueban en cuanto el stop
+termina.
 
 Quedan para Hasito, porque la batería las registra pero no las decide:
 

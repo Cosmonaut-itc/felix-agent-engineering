@@ -110,39 +110,46 @@ OBSERVE_HOOK = '''            current = self.project(request, originals, group, 
 # process receives leaves `cap-<ns>-<scope>.recv`, and `.sent` with the reason
 # once CC1 answers (a CC1 killed by H1's deadline never writes it).
 # CC3X_DONE_BEFORE_VERIFY: the stop's started cancel-no-payload and its scoped
-# capabilities answer only once no task of the case's daemon is Running (at
-# most 4 s, outside control.lock), so H1 reads the proof in the same cancel()
-# and verifies it against Pueue's Done. The case's daemon holds only this run.
+# capabilities answer only once no task of the case's daemon is Running, so H1
+# reads the proof in the same cancel() and verifies it against Pueue's Done.
+# The wait runs outside control.lock and ends SYNC_SECONDS after the request
+# reached handle(), so CC1's answer keeps most of H1's real 5 s; past that
+# bound it answers anyway and leaves `sync-expired-<ns>` in CC3X_OBSERVE. The
+# case's daemon holds only this run.
+SYNC_SECONDS = 2.5
 HANDLE_ANCHOR = "    def handle(self, request):\n        c.validate_request(request)\n"
 HANDLE_HOOK = '''    def handle(self, request):
+        began = time.monotonic()
         trace = os.environ.get('CC3X_CAP_TRACE') if request.get('op') == 'capabilities' else None
         sync = os.environ.get('CC3X_DONE_BEFORE_VERIFY')
         if trace:
             mark = Path(trace) / ('cap-%d-%s' % (time.time_ns(), 'scoped' if 'launcher' in request else 'global'))
             mark.with_suffix('.recv').write_text(repr(time.time()))
         if sync and request.get('op') == 'capabilities' and 'launcher' in request:
-            self._cc3x_until_done()
+            self._cc3x_until_done(began)
         response = self._cc3x_handle(request)
         if sync and request.get('op') == 'cancel-no-payload' and response.get('status') == 'started':
-            self._cc3x_until_done()
+            self._cc3x_until_done(began)
         if trace:
             mark.with_suffix('.sent').write_text(json.dumps(dict(at=time.time(), reason=response.get('reason'),
                                                                  seen=_CC3X_SEEN)))
         return response
 
-    def _cc3x_until_done(self):
-        pueue, end = self.engine.pueue, time.monotonic() + 4
+    def _cc3x_until_done(self, began):
+        pueue, end = self.engine.pueue, began + %r
         saved, pueue.deadline = pueue.deadline, None
         try:
-            while time.monotonic() < end and any(next(iter(task['status'])) == 'Running'
-                                                 for task in pueue.status()['tasks'].values()):
+            while any(next(iter(task['status'])) == 'Running' for task in pueue.status()['tasks'].values()):
+                if time.monotonic() >= end:
+                    Path(os.environ['CC3X_OBSERVE'], 'sync-expired-%%d' %% time.time_ns()).touch()
+                    break
                 time.sleep(.05)
         finally:
             pueue.deadline = saved
 
     def _cc3x_handle(self, request):
         c.validate_request(request)
-'''
+''' % SYNC_SECONDS
 # Appended to the same copy: what a capabilities met before its answer. CC1
 # answers `unsupported` when it never gets control.lock within its wait, and
 # also when the observation fails; `seen` tells them apart, with the exception
@@ -246,10 +253,18 @@ MUTANTS = {
             "                    if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):\n",
             "                    if 'launcher' in request and False:\n"),
     # PAO projects a Done task as Running to a scoped capabilities: with
-    # Pueue's Done already shown, stop-sync's verification still fails.
+    # Pueue's Done already shown, the stop keeps the copy with 75, and it dies
+    # in stop-sync's own requirement, as soon as the stop exits.
     'm8f': ('stop-sync', 'client_remote_run.py',
             "        current = dict(identity, state=name, enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n",
             "        current = dict(identity, state='Running' if name == 'Done' and request['op'] == 'capabilities' else name,\n"
+            "                       enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n"),
+    # PAO projects a Running task as Done to a scoped capabilities: H1 still
+    # refuses the proof against Pueue's own record, so the 75 looks like the
+    # race; it dies in stop-race's fidelity requirement (projected == raw).
+    'm8g': ('stop-race', 'client_remote_run.py',
+            "        current = dict(identity, state=name, enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n",
+            "        current = dict(identity, state='Done' if name == 'Running' and request['op'] == 'capabilities' else name,\n"
             "                       enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n"),
 }
 
@@ -543,7 +558,7 @@ class Gate:
 
 
 class Sandbox:
-    def __init__(self, base, name, hasito, *, filtered=True, mutant=None, extra_env=None):
+    def __init__(self, base, name, hasito, *, filtered=True, mutant=None, extra_env=None, exit_hold=False):
         self.root = base / name
         self.root.mkdir(mode=0o700)
         self.name, self.hasito = name, hasito
@@ -561,9 +576,16 @@ class Sandbox:
         for folder in (self.state_dir, self.hook, self.tmp, self.authority, self.library, self.config.parent,
                        self.runs, self.home / 'remote-run/work', self.home / 'remote-run/locks'):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        daemon = dict(compress_state_file=False, env_vars={})
+        if exit_hold:
+            # Pueue's own shell for every task of this case: while the
+            # `exit-hold` mark exists, the task stays Running after its command
+            # (H1's worker) exited, and then ends with that command's code.
+            daemon['shell_command'] = ['/bin/sh', '-c', '{{ pueue_command_string }}\nrc=$?\nwhile [ -e '
+                                       + shlex.quote(str(self.hook / 'exit-hold')) + ' ]; do sleep 0.05; done\nexit $rc']
         self.config.write_text(json.dumps(dict(
             client=dict(edit_mode='toml'),
-            daemon=dict(compress_state_file=False, env_vars={}),
+            daemon=daemon,
             shared=dict(pueue_directory=str(self.state_dir), runtime_directory=str(self.state_dir),
                         pid_path=str(self.pid_file), unix_socket_path=str(self.socket),
                         shared_secret_path=str(self.secret), alias_file=str(self.state_dir / 'aliases.yml'),
@@ -1559,20 +1581,25 @@ def refusal(story, response, cap_trace, **evidence):
     return retention(story, response, capabilities=scoped, **evidence)
 
 
-def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
+def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=False):
     """Own stop of a queued run with `filtered`.
 
     Every story requires the first hold `held`, the start `started` under the
     same action, the finish that closes the reservation, both 130s and no
-    payload. The stop's exit is classified: 0; `race`, a 75 only when, at H1's
-    decision point (client_recover_cancel), CC1 read for that attempt a task
-    that Pueue did not show Done yet and PAO projected exactly that; or
-    `start-retained` without an observer. Any other exit is an assertion.
+    payload. The stop's exit is classified as soon as the stop ends, before
+    the runner ends: 0; `race`, a 75 only when, at H1's decision point
+    (client_recover_cancel), CC1 read for that attempt a task that Pueue
+    still showed Running and PAO projected exactly that; or `start-retained`
+    without an observer. Any other exit is an assertion. A `race` must later
+    be closed by the story's closer.
 
     happy: the stop's first hold answer is `held` while `observe()` plays
     `remote-run wait`. stop-sync: the same stop, but the private CC1 answers
-    the stop's start and scoped capabilities only once Pueue shows Done, so
-    the stop must verify the proof and exit 0. no-observer: the happy stop, but the
+    the stop's start and scoped capabilities only once Pueue shows Done (at
+    most SYNC_SECONDS), so the stop must verify the proof and exit 0; that is
+    required as soon as the stop ends. stop-race: the same stop, but Pueue's
+    shell keeps the task Running after the worker ended, so the stop must
+    exit by the race with a faithful projection of Running. no-observer: the happy stop, but the
     start's frame 3 waits behind the emitter's gate while the runner is killed
     and reaped, so the worker can only begin after the observer is dead; then
     only CC2 ticks remain. stop-retained: the hold's reply is held back past
@@ -1623,6 +1650,10 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
                'stop-busy: the run did not negotiate with the lock free', negotiated=negotiated)
         (sb.hook / 'lock-after-rack').touch()
         hooks = dict(CC3X_LOCK_AFTER_RACK=str(sb.hook))
+    if race:
+        # Pueue's shell keeps the task Running after its command ends until
+        # the story removes this mark (Sandbox exit_hold).
+        (sb.hook / 'exit-hold').touch()
     stopper = sb.h1(run, stop_code(**hooks), asynchronous=True)
 
     def ended():
@@ -1790,6 +1821,86 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
     hold = first_phase(trace, 'hold')
     if hold is None or hold.get('status') != 'held':
         raise withheld('stop: first hold answer', hold, stopped=stopped, trace=trace)
+    # The exit is classified as soon as the stop ends, before the runner ends
+    # or anyone closes. H1's decision point (client_recover_cancel): its last
+    # verdict in this stop, and what CC1 read from Pueue for the scoped
+    # capabilities inside it.
+    verdicts = [e for e in trace if 'recover' in e or 'recover_error' in e]
+    verdict = verdicts[-1] if verdicts else None
+    seen = None
+    if verdict is not None:
+        window = [json.loads(p.read_text()) for p in sb.hook.glob('obs-*.json')]
+        window = sorted((s for s in window if s['ref'] == run.name and verdict['began'] <= s['at'] <= verdict['at']),
+                        key=lambda s: s['at'])
+        seen = window[-1] if window else None
+    start_record = sb.phase_record(action, 'cancel-no-payload')
+    attempt = ((start_record['response'].get('identity') or {}).get('attempt')
+               if start_record and start_record.get('response') else None)
+    # PAO projected for H1 what Pueue showed, for this task and this attempt.
+    faithful = (seen is not None and seen['task_id'] == ident and attempt is not None
+                and seen['attempt'] == attempt and seen['projected'] == seen['raw'])
+    starts = [e for e in trace if e.get('phase') == 'cancel-no-payload']
+    last = trace[-1] if trace else {}
+    start = first_phase(trace, 'cancel-no-payload')
+    # Without an observer the stop may still own the start when the runner
+    # dies; it keeps the copy with 75 only for that RPC, never for another cause.
+    start_kept = (kill_runner and code == 75 and start is not None and
+                  (start.get('status'), start.get('reason'), start.get('reservation')) ==
+                  ('unknown', 'rpc_unresolved', 'held') and raised(trace) == [('ControlUnconfirmed', RETAINED)])
+    if code == 0 and stopped.get('raised') is None and not raised(trace):
+        exit_class = '0'
+    elif (code == 75 and stopped.get('raised') is None and not raised(trace)
+          and len(starts) == 2 and all(e.get('status') == 'started' for e in starts)
+          and 'phase' not in last and (last.get('status'), last.get('error')) == ('unknown', None)
+          and verdict is not None and verdict.get('recover') is False and faithful and seen['raw'] == 'Running'):
+        # The worker finished inside the start's RPC, so the same cancel()
+        # read the proof, and at H1's decision Pueue still showed it Running
+        # while PAO projected exactly that. In a coordinated run only an
+        # observer with a fresh Done publishes the terminal (confirm_cancel):
+        # the stop keeps the copy, and the story's closer publishes the 130.
+        exit_class = 'race'
+    elif start_kept:
+        exit_class = 'start-retained'
+    else:
+        exit_class = None
+    scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
+    # After a mutation H1 rereads the identity (Hasito _queue_mutation); under
+    # load CC1 may refuse that scoped capabilities with its proof. That stop
+    # still owes the 130s and no payload before it counts as not-reached.
+    refused = (exit_class is None and code == 75 and stopped.get('raised') is None
+               and raised(trace) == [('ControlUnconfirmed', BUSY_UNSUPPORTED)]
+               and all(e.get('cause') is None for e in trace if 'raised' in e)
+               and bool(scoped) and refused_by_load(scoped[-1]['sent']))
+    expired = sorted(p.name for p in sb.hook.glob('sync-expired-*'))
+    emit('stop-exit', case=sb.name, stop=code, exit_class=exit_class, refused=refused, sync_expired=expired,
+         verdict=verdict, seen=seen, attempt=attempt, raised=stopped.get('raised'), trace=trace,
+         capabilities=scoped)
+    if sync and not refused:
+        if code != 0 and expired:
+            raise NotReached('stop-sync: Pueue still showed Running when the hook bound ran out '
+                             + json.dumps(dict(expired=expired, trace=trace, seen=seen), sort_keys=True))
+        # With Done already shown at H1's decision, the stop verifies the
+        # proof and publishes the terminal itself.
+        expect(exit_class == '0' and verdict is not None and verdict.get('recover') is True and faithful
+               and seen['raw'] == 'Done', 'stop-sync: the stop did not verify the proof against Done',
+               code=code, verdict=verdict, seen=seen, attempt=attempt, trace=trace)
+    if race:
+        try:
+            if not refused:
+                # Pueue's shell keeps the task Running after H1's worker
+                # exited, so the stop read the proof before Pueue showed Done.
+                task = sb.state(ident)
+                expect(task == 'Running' and bool(list(run.glob('pueue.client-completion-*.json'))),
+                       'stop-race: the stop did not end while the finished worker was held Running', task=task)
+                expect(verdict is not None and verdict.get('recover') is False and faithful
+                       and seen['raw'] == 'Running', "stop-race: PAO did not project what Pueue showed at H1's decision",
+                       verdict=verdict, seen=seen, attempt=attempt, task_id=ident)
+                expect(exit_class == 'race', 'stop-race: the stop did not exit by the race', code=code, trace=trace)
+        finally:
+            (sb.hook / 'exit-hold').unlink()
+    if not refused:
+        expect(exit_class is not None, 'stop exit', code=code, stopped=stopped, trace=trace, verdict=verdict,
+               seen=seen, attempt=attempt)
     try:
         until(lambda: sb.state(ident) in ('Done', 'Absent'), 'worker after stop', 60, assertion=True)
     except AssertionError:
@@ -1819,75 +1930,26 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False):
         closer = 'cc2'
     if observed is None:
         observed = sb.h1(run, 'result = observe()')
-    start = first_phase(trace, 'cancel-no-payload')
-    # Without an observer the stop may still own the start when the runner
-    # dies; it keeps the copy with 75 only for that RPC, never for another cause.
-    start_kept = (kill_runner and code == 75 and start is not None and
-                  (start.get('status'), start.get('reason'), start.get('reservation')) ==
-                  ('unknown', 'rpc_unresolved', 'held') and raised(trace) == [('ControlUnconfirmed', RETAINED)])
-    # H1's decision point (client_recover_cancel): its last verdict in this
-    # stop, and what CC1 read from Pueue for the scoped capabilities inside it.
-    verdicts = [e for e in trace if 'recover' in e or 'recover_error' in e]
-    verdict = verdicts[-1] if verdicts else None
-    seen = None
-    if verdict is not None:
-        window = [json.loads(p.read_text()) for p in sb.hook.glob('obs-*.json')]
-        window = sorted((s for s in window if s['ref'] == run.name and verdict['began'] <= s['at'] <= verdict['at']),
-                        key=lambda s: s['at'])
-        seen = window[-1] if window else None
-    start_record = sb.phase_record(action, 'cancel-no-payload')
-    attempt = ((start_record['response'].get('identity') or {}).get('attempt')
-               if start_record and start_record.get('response') else None)
-    # PAO projected for H1 what Pueue showed, for this task and this attempt.
-    faithful = (seen is not None and seen['task_id'] == ident and attempt is not None
-                and seen['attempt'] == attempt and seen['projected'] == seen['raw'])
-    starts = [e for e in trace if e.get('phase') == 'cancel-no-payload']
-    last = trace[-1] if trace else {}
-    if code == 0 and stopped.get('raised') is None and not raised(trace):
-        exit_class = '0'
-    elif (code == 75 and stopped.get('raised') is None and not raised(trace)
-          and len(starts) == 2 and all(e.get('status') == 'started' for e in starts)
-          and 'phase' not in last and (last.get('status'), last.get('error')) == ('unknown', None)
-          and verdict is not None and verdict.get('recover') is False and faithful and seen['raw'] != 'Done'
-          and closer == ('cc2' if kill_runner else 'h1')):
-        # The worker finished inside the start's RPC, so the same cancel()
-        # read the proof, and at H1's decision Pueue did not show Done yet
-        # while PAO projected exactly that. In a coordinated run only an
-        # observer with a fresh Done publishes the terminal (confirm_cancel):
-        # the stop keeps the copy, and the story's closer publishes the 130.
-        exit_class = 'race'
-    elif start_kept:
-        exit_class = 'start-retained'
-    else:
-        exit_class = None
-    scoped = [cap for cap in capabilities() if cap['scope'] == 'scoped']
+    if exit_class == 'race':
+        # The stop kept the copy, so the 130 is the story's closer's.
+        expect(closer == ('cc2' if kill_runner else 'h1'), 'stop: the race was not closed by the story closer',
+               closer=closer)
     emit('stop', case=sb.name, observer=not kill_runner, retained=retained, busy=busy, sync=sync, first=first,
          stop=code, exit_class=exit_class, hold=hold, verdict=verdict, seen=seen, attempt=attempt,
          raised=stopped.get('raised'), trace=trace, runner=runner_code, result=result, no_payload=no_payload,
          payload_ran=ran, closer=closer, observed=observed and observed.get('code'), capabilities=scoped,
          files=sorted(p.name for p in run.iterdir() if p.name.startswith('pueue.')))
-    if (exit_class is None and code == 75 and stopped.get('raised') is None
-            and raised(trace) == [('ControlUnconfirmed', BUSY_UNSUPPORTED)]
-            and all(e.get('cause') is None for e in trace if 'raised' in e)
-            and scoped and refused_by_load(scoped[-1]['sent'])):
-        # After a mutation H1 rereads the identity (Hasito _queue_mutation);
-        # under load CC1 may refuse that scoped capabilities with its proof.
-        raise NotReached('stop: scoped capabilities refused by load after a mutation '
-                         + json.dumps(dict(trace=trace, capabilities=scoped), sort_keys=True))
-    expect(exit_class is not None, 'stop exit', code=code, stopped=stopped, trace=trace, verdict=verdict,
-           seen=seen, attempt=attempt)
-    if sync:
-        # With Done already shown at H1's decision, the stop verifies the
-        # proof and publishes the terminal itself.
-        expect(exit_class == '0' and verdict is not None and verdict.get('recover') is True and faithful
-               and seen['raw'] == 'Done', 'stop-sync: the stop did not verify the proof against Done',
-               code=code, verdict=verdict, seen=seen, attempt=attempt, trace=trace)
     expect(runner_code == (None if kill_runner else 130), 'runner exit is not 130', code=runner_code)
     expect(isinstance(observed, dict) and observed.get('code') == 130, 'H1 code is not 130', observed=observed)
     # H1's 130 above is the run's; the worker's is Pueue's result, or its own
     # no-payload completion record when the finish already removed the task.
     expect(not ran and (result == {'Failed': 130} or result is None and no_payload),
            'the worker did not exit 130 without payload', result=result, ran=ran, no_payload=no_payload)
+    if refused:
+        # Only now, with both 130s and no payload, the refused stop is a story
+        # that did not reach its instant.
+        raise NotReached('stop: scoped capabilities refused by load after a mutation '
+                         + json.dumps(dict(trace=trace, capabilities=scoped), sort_keys=True))
     return dict(first_stop=first, stop=code, exit_class=exit_class, runner=runner_code, result=result,
                 closer=closer)
 
@@ -1956,10 +2018,11 @@ CASES = {
     'stop-retained': (lambda sb: stop_story(sb, False, True), 'm8d'),
     'stop-busy': (lambda sb: stop_story(sb, False, busy=True), 'm8e'),
     'stop-sync': (lambda sb: stop_story(sb, False, sync=True), 'm8f'),
+    'stop-race': (lambda sb: stop_story(sb, False, race=True), 'm8g'),
 }
 SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
          'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c',
-         'stop-retained': 'c8d', 'stop-busy': 'c8e', 'stop-sync': 'c8f'}
+         'stop-retained': 'c8d', 'stop-busy': 'c8e', 'stop-sync': 'c8f', 'stop-race': 'c8g'}
 SETUP_BY_CASE = {'greeting': False}
 CLEANUP_FAILURES = []  # A survivor fails the run, but never rewrites the case outcome.
 ORDERS = []  # Effect applied first in each late start, 'Start' or 'Pause'; None when indistinct.
@@ -1975,7 +2038,7 @@ def run_once(base, hasito, name, mutant=None, label=None):
     started = time.monotonic()
     try:
         sb = Sandbox(base, label, hasito, filtered=name != 'coordinated', mutant=mutant,
-                     extra_env=ENV_BY_CASE.get(name))
+                     extra_env=ENV_BY_CASE.get(name), exit_hold=name == 'stop-race')
         if SETUP_BY_CASE.get(name, True):
             sb.setup()
         detail = function(sb)
