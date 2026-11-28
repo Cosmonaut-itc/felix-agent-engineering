@@ -30,9 +30,12 @@ REMOTE_RUN = Path(__file__).with_name('client_remote_run.py')
 # CC3-P1: each daemon read of the CC1 turn uses half of CC2's .4 s batch.
 READ_SECONDS = .2
 SEAL_SECONDS = 1.0  # Bounds only the seal wait, never the whole turn.
-# A host read (`control.py rack`) holds control.lock for one Pueue read with
-# its 3 s deadline; a scoped capabilities waits that long before answering
-# unsupported, still inside the 5 s a launcher gives the client.
+# A scoped capabilities waits this long for a busy control.lock before it
+# answers unsupported. A host read (`control.py rack`) keeps the lock for its
+# Pueue read, with a 3 s deadline, and for the generation read after it. The
+# wait is best effort, not a bound on the answer: the authority and Pueue reads
+# that follow have deadlines of their own, and other holders have none. Past
+# the launcher's 5 s, or with unsupported, a coordinated stop keeps the copy.
 CAPABILITY_LOCK_SECONDS = 3.0
 STATUS = {'hold': 'held', 'cancel-no-payload': 'started', 'signal': 'signalled',
           'signal-manual': 'signalled', 'retire-held': 'retired', 'retire-interrupted': 'retired'}
@@ -253,8 +256,10 @@ class ClientActions:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if request['op'] == 'capabilities':
-                    # Unsupported is a fact about the run, never a busy lock:
-                    # only a scoped read that never got the lock reports it.
+                    # A scoped read that gets the lock in time observes under it.
+                    # One that never gets it still answers unsupported: a
+                    # coordinated run keeps its copy with 75, and a run that never
+                    # negotiated keeps its pre-CC3 path until CC7.
                     if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):
                         return self._handle(request)
                     return self.capability(request, identity_allowed=False)

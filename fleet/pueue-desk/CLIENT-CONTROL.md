@@ -414,11 +414,21 @@ CC3-P1»).
 Con `control.lock` ocupado, una fase sin recibo responde `deferred` y
 `lock_busy` sin RPC; si la acción ya tiene una reserva abierta, la respuesta
 la declara `held`. Una capabilities con `ref` espera el candado hasta 3 s
-(`CAPABILITY_LOCK_SECONDS`), lo que una lectura `rack` puede retenerlo con el
-plazo de 3 s de su lectura de Pueue, y observa bajo él. La espera cabe en los
-5 s que el lanzador da al cliente. Sólo si no obtiene el candado responde
-identity null con `unsupported`. Así una lectura breve
-del host no se confunde con una corrida sin evidencia acreditada.
+(`CAPABILITY_LOCK_SECONDS`) y, si lo obtiene, observa bajo él. Así una lectura
+breve del host no se confunde con una corrida sin evidencia acreditada. Una
+lectura `rack` retiene el candado durante su lectura de Pueue, con plazo de
+3 s, y durante la lectura de generación que la sigue; el panel, en cambio,
+sólo espera 1 s (`RACK_LOCK_SECONDS`). Si no obtiene el candado, responde
+identity null con `unsupported`.
+
+La espera es de mejor esfuerzo y no acota la respuesta: tras ella vienen la
+lectura de la autoridad y la de Pueue, cada una con su propio plazo, y otros
+dueños del candado no tienen plazo. Con carga, la respuesta completa puede
+pasar de los 5 s que el lanzador da al cliente. En ese caso, o con
+`unsupported`, una corrida coordinada no queda acreditada: el stop conserva la
+copia con 75 sin mutar nada, y un stop posterior la termina. Una corrida que
+nunca negoció conserva su camino anterior a CC3 hasta CC7. La historia
+`stop-busy` de CC3-X lo prueba con el plazo real de 5 s.
 
 Antes de crear el hijo se confirma intención `unknown` y reserva. El hijo
 espera en stdin hasta confirmar también su PID y nacimiento; no hereda el
@@ -1141,13 +1151,19 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Pueue de cada caso.** Cada caso tiene un envoltorio `pueue` propio, primero
   en el `PATH` de H1, que añade la `--config` del caso y registra cada llamada.
   La copia privada de PAO apunta a ese envoltorio en lugar de las rutas fijas
-  del CLI real; un CLI real que quede en la copia, o en el subárbol de H1, hace
-  fallar el caso como infraestructura. Al final de cada historia la batería
+  del CLI real. Una ruta entre comillas al CLI real que quede en la copia, o en
+  el `pueue.py` de H1, hace fallar el caso como infraestructura; H1 llega al
+  CLI por `PATH`. Al final de cada historia la batería
   exige que H1 y PAO hayan llamado al envoltorio y que ninguna llamada traiga
   su propia `--config`.
 - **Corte.** Ante SIGTERM la batería sale con 143 tras limpiar el caso en
   curso. El daemon privado y los dobles comparten el grupo de procesos de la
-  batería, así que el `killpg` de `remote-run` también los alcanza.
+  batería, así que el `killpg` de `remote-run` también los alcanza. Los
+  workers de Pueue son hijos del daemon y no mueren con él: la carga y la
+  muestra `Running` de E10 llevan en su argv la raíz del caso con barra
+  final, la misma marca que busca la limpieza. E10 comprueba en cada muestra
+  `Running` que la limpieza la ve, y la limpieza registra cada proceso que
+  mata (`cleanup-kill`).
 - **E10.** Corre antes que cualquier otro caso, porque es la precondición de
   X. Mide de la compuerta de CC1 al sello del emisor, con ≥50 RPC por verbo
   (Stash, Start, Kill con señal explícita y Remove), y anota la carga en cada
@@ -1155,12 +1171,20 @@ de `control.py` que instala la batería; los instaladores conservan
   en vuelo, deja vencer el segundo de CC1 y pausa el grupo desde otra conexión
   antes de SIGCONT. Exige que el worker sin carga verifique la aceptación y
   salga con 130 (R3); un worker que no termina tras el start tardío también
-  contradice R3. Registra el orden real que imprime el daemon, y sólo cuenta
-  una observación del orden cuando trae las marcas `Start` y `Pause`. Si
-  alguna repetición contradice R3, la batería sale con `BLOCKED` (código 3)
-  sin correr los demás casos. `--samples` < 50 o `--reps` < 20 exigen
-  `--diagnostic`: la corrida termina con `RESULT diagnostic` y código 4, nunca
-  con 0.
+  contradice R3. Registra el orden que imprime el daemon y acredita el orden
+  de los **efectos** sólo con `Received:A`, `Sending:Success`, `Received:B`,
+  `Sending:Success`. El `Success` de A sale cuando su handler ya terminó, y B
+  se leyó después, así que el efecto de A fue primero. Dos `Received` antes de
+  cualquier respuesta sólo ordenan las lecturas: esa repetición es
+  `indistinct`, no cuenta y se reemplaza, como una `not-reached`. E10 exige
+  20 repeticiones con el orden acreditado. Si alguna repetición contradice
+  R3, la batería sale con `BLOCKED` (código 3) sin correr los demás casos.
+  `--samples` < 50, `--reps` < 20 o `--hold-kill-sample` exigen
+  `--diagnostic`.
+- **Resultado.** Sólo la batería completa, con los tamaños por defecto, puede
+  terminar con `RESULT passed` y código 0. Con `--only`, `--no-mutants`,
+  tamaños reducidos o `--hold-kill-sample`, una corrida verde termina con
+  `RESULT diagnostic` y código 4.
 - **Pérdida y caída.** La respuesta perdida (R1), el daemon caído con el start
   en vuelo (R2, con sello `closed` y sin sello), el reinicio con la reserva
   `held` (R4) y el id reutilizado durante un remove (R6) quedan `unknown` y
@@ -1168,7 +1192,11 @@ de `control.py` que instala la batería; los instaladores conservan
   Mientras la vida original sigue viva, cada tick deja la reserva abierta e
   incierta y sin atribución. Tras el reinicio la tarea vuelve `Queued` con
   `suites` en pausa: el stash no sobrevive. Al final, H1 consulta su fase
-  enviada y la proyecta `unknown` con la reserva `held`. La intervención
+  enviada y la proyecta `unknown` con la reserva `held`; en R2, además, con
+  `startup` tras S3 o S4. En R4, `finish` y `recover` de H1 siguen sin
+  acreditar la cancelación antes del start y también después del `Failed:130`
+  del worker. En R6, la batería comprueba el `created_at` nuevo del id
+  reutilizado con el daemon original vivo antes de los ticks. La intervención
   auditada sigue fuera de esta entrega.
 - **Negociación.** Un doble que se llama `pueued` y saluda con otra versión
   recibe `not-sent`/`unsupported`, sin un byte después del saludo. Con
@@ -1177,10 +1205,14 @@ de `control.py` que instala la batería; los instaladores conservan
 - **Camino feliz.** Con `filtered`, el stop propio de una corrida en fila
   recorre hold, aceptación, start, worker sin carga, 130 y `finish`. La
   primera respuesta del hold es `held` y el stop de H1 sale con 0, sin
-  excepciones. Sin observador, el runner muere con el start en vuelo, ya
-  publicado el claim de su emisor, y CC2 cierra la reserva. Antes del claim,
-  CC1 todavía verifica el start, y la muerte del runner lo rechaza sin RPC. Ahí el stop sale con 0 o, si todavía era dueño de ese
-  start, con 75 sólo por esa causa: el start queda `unknown` con
+  excepciones. Sin observador, el envoltorio retiene la trama 3 del start
+  tras el saludo, con el claim de su emisor ya publicado. La batería mata y
+  recoge al runner, comprueba que la tarea sigue `Stashed` y sin carga, y sólo
+  entonces libera el envío: el worker no puede empezar con el observador vivo.
+  Después CC2 cierra la reserva. Antes del claim, CC1 todavía verifica el
+  start, y la muerte del runner lo rechaza sin RPC. El stop sale con 0 o, si
+  todavía era dueño de ese start, con 75 sólo por esa causa: el start queda
+  `unknown` con
   `rpc_unresolved` y la reserva `held`, y H1 lanza `ControlUnconfirmed` con
   «una RPC del cliente puede seguir en curso». El 130 del worker se acredita con el resultado `Failed:
   130` de Pueue o, si el `finish` ya retiró la tarea, con su registro de
@@ -1193,7 +1225,13 @@ de `control.py` que instala la batería; los instaladores conservan
   su lectura. La capabilities con `ref` del stop caía en ese instante y CC1
   respondía `unsupported` sin esperar; H1 la toma como una corrida no
   acreditada y conserva la copia. Desde CC3-X la capabilities con `ref` espera
-  el candado como la lectura `rack`.
+  el candado hasta 3 s, más que el segundo que espera el panel.
+- **Candado ocupado.** Con el plazo real de 5 s del cliente de H1, la batería
+  toma `control.lock` y lo retiene más allá de los 3 s de CC1. La capabilities
+  con `ref` de H1 no acredita la corrida: responde `unsupported` dentro del
+  plazo o el plazo vence. El stop sale con 75 sólo por `ControlUnconfirmed`, y
+  ni el diario ni la tarea cambian. Con el candado libre, un segundo stop sale
+  con 0 y termina como en el camino feliz.
 - **Stop retenido.** El envoltorio retiene la
   respuesta del hold más allá del segundo de CC1: el hold queda `unknown` con
   `rpc_unresolved` y la reserva `held`, H1 lanza `ControlUnconfirmed` con
@@ -1217,17 +1255,29 @@ instante que prueba: la batería la informa como `not-reached` y la repite en un
 directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Sólo
 cuentan como `not-reached` estas retenciones: `deferred` o `lock_busy`,
 `unknown` con `rpc_unresolved` y la reserva `held`, o un `ControlUnconfirmed`
-de H1 con uno de sus mensajes de retención. Una respuesta de H1 que llega antes
-de la marca del emisor se clasifica igual. Además, cuenta como `not-reached`
-la respuesta temprana `unknown` con `evidence_missing` y la reserva `held`,
-siempre que el despacho de esa fase no tenga claim: el emisor murió antes de
-publicarlo. Cualquier otra respuesta temprana es una aserción. Un stop que sale
+de H1 con uno de sus mensajes de retención y la causa encadenada que le
+corresponde. «Respuesta no confirmada» también envuelve `OSError` y una
+respuesta inválida (`c.Invalid`): sólo cuenta con `TimeoutExpired`, el plazo
+del cliente. Una respuesta de H1 que llega antes de la marca del emisor se
+clasifica igual. La respuesta temprana `unknown` con `evidence_missing` y la
+reserva `held` sólo cuenta como `not-reached` si la batería prueba que la
+preparación se abortó: el emisor del diario está muerto por PID y
+nacimiento; su despacho no tiene claim ni sello; el plan es el que el diario
+nombra para ese despacho, PID y nacimiento; y la reserva sigue abierta e
+incierta con D viva. Esa misma respuesta cubre un enlace roto de los
+originales, así que si falta una prueba es una aserción, como cualquier otra
+respuesta temprana. Un stop que sale
 antes de su hold o de la aceptación se clasifica por la primera respuesta de su
 traza. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
 como muerte.
 
 Cada historia tiene su mutante: `m1b` acredita la respuesta perdida cuando el
-emisor ya murió, `m4` acredita el start tardío, `m5` lee la cola sin sello y
-acredita el remove sobre el id reutilizado, y `m8d` rompe el cotejo de la
-aceptación en el stop retenido.
+emisor ya murió, `m4` acredita el start tardío, y `m8d` rompe el cotejo de la
+aceptación en el stop retenido. `m5` lee la cola sin sello en cuanto el id
+vuelve a estar en la fila: el adaptador proyecta la creación nueva (mismo id,
+`created_at` nuevo) como el `Absent` de la original, y el remove se acredita
+con D viva. Antes del alta, con la tarea de verdad ausente, CC1 todavía
+responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
+`m8e` deja que la capabilities con `ref` observe sin el candado y acredite la
+corrida.
