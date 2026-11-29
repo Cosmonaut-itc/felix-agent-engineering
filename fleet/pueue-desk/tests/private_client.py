@@ -15,10 +15,11 @@ its daemon and workers, also on failure or on SIGTERM (exit 143).
 
 A mutant counts as killed only by an AssertionError of its case; an R3
 contradiction is one. A mutant with a DEATH_POINT is killed only by that
-assertion; another one is `off-point` and runs again. A wait that the story bounds as evidence (`until(...,
-assertion=True)`, `settle`, the runner's exit) fails as an AssertionError
-that carries the journal. A story that never reached its instant (NotReached)
-runs again in a fresh sandbox, three attempts in all. Any other timeout or
+assertion; another one is `off-point` and runs again. A wait that the story
+bounds as evidence (`until(..., assertion=True)`, `settle`, the runner's
+exit) fails as an AssertionError that carries the journal. A story that never
+reached its instant (NotReached) runs again in a fresh sandbox, three attempts
+in all, each under its own label (`.r1`, `.r2`). Any other timeout or
 exception is infrastructure: the mutant stays alive and the run fails.
 
 Only the whole battery at its default sizes prints `RESULT passed` (exit 0).
