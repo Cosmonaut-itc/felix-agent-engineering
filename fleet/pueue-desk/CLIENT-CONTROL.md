@@ -1238,7 +1238,10 @@ de `control.py` que instala la batería; los instaladores conservan
   - **75 por la retención del start**, sólo sin observador (ver abajo).
 
   Cualquier otra salida es una aserción. La clasificación vale para `happy`,
-  `no-observer` y el segundo stop de `stop-retained` y de `stop-busy`.
+  `no-observer`, `stop-sync`, `stop-race` y el segundo stop de
+  `stop-retained` y de `stop-busy`. `stop-sync` admite además sólo el 0, salvo
+  con el tope de su gancho agotado, en que admite sólo la carrera. `stop-race`
+  admite sólo la carrera.
 
   Sin observador, el envoltorio retiene la trama 3 del start
   tras el saludo, con el claim de su emisor ya publicado. La batería mata y
@@ -1265,23 +1268,34 @@ de `control.py` que instala la batería; los instaladores conservan
   la copia privada de CC1 responde al start `started` del stop, y a su
   capabilities con `ref`, sólo cuando Pueue ya no muestra la tarea `Running`.
   Espera fuera de `control.lock` y termina 2,5 s después de que la petición
-  llegó a `handle` (`SYNC_SECONDS`), así que la respuesta conserva la mitad de
-  los 5 s reales de H1. Así el mismo `cancel()` lee la prueba del worker y la
-  verifica contra el `Done` de Pueue. En cuanto el stop termina, antes de
-  esperar al runner, la historia exige la salida 0, la verificación en
-  verdadero y que, en ese punto, Pueue mostrara `Done` y PAO proyectara lo
-  mismo. Si la espera agotó su tope con la tarea todavía `Running`, deja
-  `sync-expired-*`, y un stop que no salió con 0 cuenta como `not-reached`. No
-  cambia nada de H1. `m8f` proyecta como `Running` una tarea `Done` ante una
-  capabilities: el stop sale con 75 y `m8f` muere en esa exigencia de
-  `stop-sync`, con su mensaje en el log.
+  llegó a `handle` (`SYNC_SECONDS`). En la capabilities con `ref`, esa espera
+  va antes del trabajo de CC1, que puede sumar la espera del candado (hasta
+  `CAPABILITY_LOCK_SECONDS`, 3 s) y la lectura acotada de Pueue
+  (`READ_SECONDS`). Con los 5 s reales de H1 la respuesta podría pasarse, así
+  que la batería corre `stop-sync` con el plazo de 10 s de las demás
+  historias. Así el mismo `cancel()` lee la prueba del worker y la verifica
+  contra el `Done` de Pueue. En cuanto el stop termina, antes de esperar al
+  runner, la historia exige, una condición por aserción:
+  - que CC1 observara esa tarea y ese intento en el punto de decisión de H1;
+  - que PAO proyectara lo que Pueue mostraba;
+  - que Pueue mostrara `Done`, la verificación diera verdadero y el stop
+    saliera con 0.
+
+  Si la espera agotó su tope con la tarea todavía `Running`, deja
+  `sync-expired-*`. Un stop que entonces no salió con 0 tiene que salir por la
+  carrera. Cuenta como `not-reached` sólo después de los dos 130 y de
+  comprobar que no corrió carga. No cambia nada de H1. `m8f` proyecta como
+  `Running` una tarea `Done` ante una capabilities. El stop sale con 75 y
+  `m8f` muere en la exigencia de fidelidad de `stop-sync`, con su mensaje en
+  el log.
 - **Carrera forzada (`stop-race`).** Es el stop de `happy` con el shell de
   Pueue cambiado en la configuración del caso. Mientras exista la marca
   `exit-hold`, la tarea sigue `Running` después de que el worker de H1 salió.
   El stop lee la prueba y la verifica con la tarea todavía `Running`. En cuanto
   el stop termina, la historia exige que el worker haya terminado dentro de la
-  tarea retenida, la verificación en falso con una proyección fiel de
-  `Running`, y la salida por la carrera. Después quita la marca, y el
+  tarea retenida y, una condición por aserción, la observación de esa tarea
+  y ese intento, una proyección fiel, la verificación en falso contra
+  `Running` y la salida por la carrera. Después quita la marca, y el
   observador cierra. `m8g` proyecta como `Done` una tarea `Running` ante una
   capabilities. H1 sigue rechazando la prueba con su propia lectura de Pueue y
   el stop sale con 75, así que `m8g` muere en la exigencia de fidelidad de
@@ -1325,7 +1339,11 @@ caso; un superviviente hace fallar la corrida.
 Bajo carga, el segundo de CC1 puede vencer antes del sello en una fase de
 preparación, o el candado puede estar ocupado. Esa historia no llegó al
 instante que prueba: la batería la informa como `not-reached` y la repite en un
-directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Sólo
+directorio nuevo, hasta tres veces por caso y quince reemplazos en E10. Cada
+intento tiene su propio directorio: el reintento lleva la etiqueta del caso o
+del mutante con `.r1` o `.r2`. Al cargar, la batería rechaza dos etiquetas
+posibles iguales y un caso o mutante cuya etiqueta contenga `.r`. `Sandbox`
+crea el directorio sin reutilizarlo, así que una colisión falla. Sólo
 cuentan como `not-reached` estas retenciones: `deferred` o `lock_busy`,
 `unknown` con `rpc_unresolved` y la reserva `held`, o un `ControlUnconfirmed`
 de H1 con uno de sus mensajes de retención y la causa encadenada que le
@@ -1371,8 +1389,9 @@ responde `unknown`/`held`, así que m5 muere en los ticks posteriores al alta.
 `m8e` vuelve a la respuesta anterior a CC3-X: con el candado ocupado, la
 capabilities con `ref` responde `unsupported` sin esperar. Muere dentro de
 `stop-busy`, porque el 75 llega antes de los 3 s. `m8f` y `m8g` mueren en las
-exigencias de `stop-sync` y `stop-race` que se comprueban en cuanto el stop
-termina. Ese punto es obligatorio (`DEATH_POINT`): si uno de los dos falla otra
+exigencias de fidelidad de `stop-sync` y `stop-race`, que se comprueban en
+cuanto el stop termina y sólo comprueban que la proyección coincida con
+Pueue. Ese punto es obligatorio (`DEATH_POINT`): si uno de los dos falla otra
 aserción, el intento queda `off-point`, no cuenta como muerte y se repite en
 un caso nuevo. Por ejemplo, bajo carga, una relectura de identidad rechazada
 deja colgado al runner de `m8f`.

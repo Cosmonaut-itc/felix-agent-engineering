@@ -255,7 +255,8 @@ MUTANTS = {
             "                    if 'launcher' in request and False:\n"),
     # PAO projects a Done task as Running to a scoped capabilities: with
     # Pueue's Done already shown, the stop keeps the copy with 75, and it dies
-    # in stop-sync's own requirement, as soon as the stop exits.
+    # in stop-sync's fidelity requirement (projected == raw) as soon as the
+    # stop exits.
     'm8f': ('stop-sync', 'client_remote_run.py',
             "        current = dict(identity, state=name, enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n",
             "        current = dict(identity, state='Running' if name == 'Done' and request['op'] == 'capabilities' else name,\n"
@@ -268,10 +269,11 @@ MUTANTS = {
             "        current = dict(identity, state='Done' if name == 'Running' and request['op'] == 'capabilities' else name,\n"
             "                       enqueued_at=enqueued, enqueue_at=scheduled, started_at=started)\n"),
 }
-# The assertion where each of these mutants has to die. An attempt that fails
+# The assertion where each of these mutants has to die; each such assertion
+# checks a single condition, so its message names it. An attempt that fails
 # another assertion (under load, for example, a refused identity reread leaves
 # m8f's runner hanging) is `off-point`: it runs again, and does not kill.
-DEATH_POINT = {'m8f': 'stop-sync: the stop did not verify the proof against Done',
+DEATH_POINT = {'m8f': "stop-sync: PAO did not project what Pueue showed at H1's decision",
                'm8g': "stop-race: PAO did not project what Pueue showed at H1's decision"}
 
 SHIM = r'''# CC3-X observer: the installed emitter, unchanged, plus three file marks.
@@ -1842,9 +1844,11 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=Fal
     start_record = sb.phase_record(action, 'cancel-no-payload')
     attempt = ((start_record['response'].get('identity') or {}).get('attempt')
                if start_record and start_record.get('response') else None)
-    # PAO projected for H1 what Pueue showed, for this task and this attempt.
-    faithful = (seen is not None and seen['task_id'] == ident and attempt is not None
-                and seen['attempt'] == attempt and seen['projected'] == seen['raw'])
+    # What CC1 read at H1's decision is this task and this attempt, and PAO
+    # projected for H1 exactly what Pueue showed.
+    identified = (seen is not None and seen['task_id'] == ident and attempt is not None
+                  and seen['attempt'] == attempt)
+    faithful = identified and seen['projected'] == seen['raw']
     starts = [e for e in trace if e.get('phase') == 'cancel-no-payload']
     last = trace[-1] if trace else {}
     start = first_phase(trace, 'cancel-no-payload')
@@ -1881,15 +1885,28 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=Fal
     emit('stop-exit', case=sb.name, stop=code, exit_class=exit_class, refused=refused, sync_expired=expired,
          verdict=verdict, seen=seen, attempt=attempt, raised=stopped.get('raised'), trace=trace,
          capabilities=scoped)
-    if sync and not refused:
-        if code != 0 and expired:
-            raise NotReached('stop-sync: Pueue still showed Running when the hook bound ran out '
-                             + json.dumps(dict(expired=expired, trace=trace, seen=seen), sort_keys=True))
+    # A story that did not reach its instant still owes an admitted exit, both
+    # 130s and no payload; only then is it NotReached (end of the story).
+    short = None
+    if refused:
+        short = 'stop: scoped capabilities refused by load after a mutation ' + json.dumps(
+            dict(trace=trace, capabilities=scoped), sort_keys=True)
+    evidence = dict(code=code, verdict=verdict, seen=seen, attempt=attempt, task_id=ident, trace=trace)
+    if sync and not refused and code != 0 and expired:
+        # The hook answered at its bound with Pueue still Running: the stop
+        # could only exit by the race.
+        expect(exit_class == 'race', 'stop-sync: the stop did not exit by the race after the hook bound',
+               expired=expired, **evidence)
+        short = 'stop-sync: Pueue still showed Running when the hook bound ran out ' + json.dumps(
+            dict(expired=expired, trace=trace, seen=seen), sort_keys=True)
+    elif sync and not refused:
         # With Done already shown at H1's decision, the stop verifies the
-        # proof and publishes the terminal itself.
-        expect(exit_class == '0' and verdict is not None and verdict.get('recover') is True and faithful
-               and seen['raw'] == 'Done', 'stop-sync: the stop did not verify the proof against Done',
-               code=code, verdict=verdict, seen=seen, attempt=attempt, trace=trace)
+        # proof and publishes the terminal itself. One condition per assertion,
+        # so a DEATH_POINT names the condition that failed.
+        expect(identified, "stop-sync: no observation of this attempt at H1's decision", **evidence)
+        expect(faithful, "stop-sync: PAO did not project what Pueue showed at H1's decision", **evidence)
+        expect(seen['raw'] == 'Done' and verdict is not None and verdict.get('recover') is True
+               and exit_class == '0', 'stop-sync: the stop did not verify the proof against Done', **evidence)
     if race:
         try:
             if not refused:
@@ -1898,10 +1915,11 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=Fal
                 task = sb.state(ident)
                 expect(task == 'Running' and bool(list(run.glob('pueue.client-completion-*.json'))),
                        'stop-race: the stop did not end while the finished worker was held Running', task=task)
-                expect(verdict is not None and verdict.get('recover') is False and faithful
-                       and seen['raw'] == 'Running', "stop-race: PAO did not project what Pueue showed at H1's decision",
-                       verdict=verdict, seen=seen, attempt=attempt, task_id=ident)
-                expect(exit_class == 'race', 'stop-race: the stop did not exit by the race', code=code, trace=trace)
+                expect(identified, "stop-race: no observation of this attempt at H1's decision", **evidence)
+                expect(faithful, "stop-race: PAO did not project what Pueue showed at H1's decision", **evidence)
+                expect(seen['raw'] == 'Running' and verdict is not None and verdict.get('recover') is False,
+                       'stop-race: H1 did not refuse the proof against Running', **evidence)
+                expect(exit_class == 'race', 'stop-race: the stop did not exit by the race', **evidence)
         finally:
             (sb.hook / 'exit-hold').unlink()
     if not refused:
@@ -1951,11 +1969,10 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=Fal
     # no-payload completion record when the finish already removed the task.
     expect(not ran and (result == {'Failed': 130} or result is None and no_payload),
            'the worker did not exit 130 without payload', result=result, ran=ran, no_payload=no_payload)
-    if refused:
-        # Only now, with both 130s and no payload, the refused stop is a story
-        # that did not reach its instant.
-        raise NotReached('stop: scoped capabilities refused by load after a mutation '
-                         + json.dumps(dict(trace=trace, capabilities=scoped), sort_keys=True))
+    if short:
+        # Only now, with both 130s and no payload, the stop is a story that
+        # did not reach its instant.
+        raise NotReached(short)
     return dict(first_stop=first, stop=code, exit_class=exit_class, runner=runner_code, result=result,
                 closer=closer)
 
@@ -2029,6 +2046,28 @@ CASES = {
 SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
          'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c',
          'stop-retained': 'c8d', 'stop-busy': 'c8e', 'stop-sync': 'c8f', 'stop-race': 'c8g'}
+ATTEMPTS = 3  # Per case or mutant: the first one and two retries.
+RETRY = '.r'  # Retry label separator; no case or mutant label may contain it.
+
+
+def retry_label(label, attempt):
+    return label + RETRY + str(attempt) if attempt else label
+
+
+def check_labels():
+    """Every sandbox folder the battery can create has its own name: cases,
+    mutants and their retries, E10's `lat` and its `e<NN>` repetitions.
+    Sandbox still creates it without exist_ok, so a clash fails loudly."""
+    bases = list(SHORT.values()) + list(MUTANTS)
+    if any(RETRY in label for label in bases):
+        raise RuntimeError('a case or mutant label contains the retry separator ' + repr(RETRY))
+    labels = [retry_label(label, attempt) for label in bases for attempt in range(ATTEMPTS)] + ['lat']
+    clashes = sorted({label for label in labels if labels.count(label) > 1 or re.fullmatch(r'e\d+', label)})
+    if clashes:
+        raise RuntimeError('sandbox labels clash: ' + ', '.join(clashes))
+
+
+check_labels()
 SETUP_BY_CASE = {'greeting': False}
 CLEANUP_FAILURES = []  # A survivor fails the run, but never rewrites the case outcome.
 ORDERS = []  # Effect applied first in each late start, 'Start' or 'Pause'; None when indistinct.
@@ -2075,13 +2114,13 @@ def run_once(base, hasito, name, mutant=None, label=None):
     return outcome
 
 
-def run_case(base, hasito, name, mutant=None, attempts=3):
+def run_case(base, hasito, name, mutant=None, attempts=ATTEMPTS):
     """A case that a loaded host kept from reaching its instant runs again, in a
     fresh sandbox, and so does a mutant that died off its DEATH_POINT. Every
     attempt is reported; only the last one counts."""
     label = mutant or SHORT[name]
     for attempt in range(attempts):
-        outcome = run_once(base, hasito, name, mutant, label + 'abc'[attempt] if attempt else label)
+        outcome = run_once(base, hasito, name, mutant, retry_label(label, attempt))
         if outcome not in ('not-reached', 'off-point'):
             break
     return outcome
