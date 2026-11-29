@@ -40,7 +40,7 @@ class EncadenarEsperaTests(unittest.TestCase):
 
     def test_tras_avanzar_puede_esperar_de_nuevo_hasta_el_tope(self):
         esperar = Mock(return_value=True)
-        self.assertEqual(len(self.ejecutar("aabb", esperar, tope=4)), 4)
+        self.assertEqual(len(self.ejecutar("aabbb", esperar, tope=4)), 4)
         self.assertEqual(esperar.call_count, 2)
 
 
@@ -264,7 +264,8 @@ class EsperaActivaTests(unittest.TestCase):
                 patch.object(cli, "ARRANQUE", reloj()), \
                 patch.object(cli, "corte_cuota", return_value=None), \
                 patch.object(cli, "intento", intento), patch.object(subprocess, "run", ejecutar), \
-                patch.object(cli, "time", SimpleNamespace(monotonic=reloj, sleep=dormir)), \
+                patch.object(cli, "time", SimpleNamespace(monotonic=reloj, sleep=dormir,
+                                                            time=reloj)), \
                 redirect_stdout(salida):
             self.assertEqual(cli.main(), 0)
         self.assertEqual(reloj.suenos, [20])
