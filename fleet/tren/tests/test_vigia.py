@@ -18,9 +18,9 @@ from test_activo import REPO, cli
 from adaptadores.ejecucion_jale import CANCELAR
 from adaptadores.hasito import ResultadoInvalido
 from adaptadores.jale import EN_CURSO, Jale
-from dominio import (Candidato, Certificado, Congelado, Corriendo, Decision, Diagnosticando,
-                     Efecto, EsperandoCI, Estado, Fallo, Pausa, Reproduccion, ResultadoCI, Tren, clave,
-                     efecto_diagnostico, efecto_reanudar_suite)
+from dominio import (Armado, Candidato, Certificado, Congelado, Corriendo, Decision, Diagnosticando,
+                     Efecto, EsperandoCI, Estado, Fallo, Pausa, Promoviendo, Reproduccion, ResultadoCI,
+                     Terminal, Tren, clave, efecto_diagnostico, efecto_reanudar_suite)
 from instalar import etiqueta
 from observador import GitHubGit
 
@@ -179,10 +179,11 @@ class VigiaTests(unittest.TestCase):
         mtime = self.memoria.stat().st_mtime_ns
         self.guardar()
         self.ejecutar()
-        self.guardar(replace(self.tren, fase=Congelado(self.candidato.B)))
+        self.guardar(replace(self.tren, fase=Terminal("ATERRIZADO")))
         self.ejecutar()
-        self.guardar(self.tren, pausa=Pausa("manual"))
-        self.ejecutar()
+        for tren in (self.tren, replace(self.tren, fase=Armado(self.candidato))):
+            self.guardar(tren, pausa=Pausa("manual"))
+            self.ejecutar()
         self.guardar(self.tren)
         for inscripcion in ("otro/repo activo\n", REPO + " sombra\n"):
             self.inscritos.write_text(inscripcion)
@@ -216,6 +217,40 @@ class VigiaTests(unittest.TestCase):
             self.assertEqual(self.llamadas_launchctl,
                              [["print", self.servicio], ["kickstart", self.servicio]])
             self.assertEqual(self.cuenta(), 1)
+
+    def test_fase_que_avanza_sola_patea_sin_leer_github(self):
+        certificado = Certificado(self.candidato.C, self.candidato.arbol, "", "verde", self.candidato.B)
+        for fase in (Congelado(self.candidato.B), Armado(self.candidato), certificado,
+                     Promoviendo(certificado)):
+            with self.subTest(fase=type(fase).__name__):
+                self.tren = replace(self.tren, fase=fase)
+                self.guardar(self.tren)
+                self.llamadas_launchctl.clear()
+                self.ejecutar("pateo", "paso")
+                self.assertEqual(self.pateos(), [["kickstart", self.servicio]])
+                self.assertEqual(self.cuenta(), 1)
+        self.assertEqual(self.llamadas_gh, [])
+        self.assertFalse((self.directorio / "github-cache.sqlite3").exists())
+
+    def test_fase_que_avanza_sola_respeta_el_tick_vivo_y_el_tope_de_pateos(self):
+        self.tren = replace(self.tren, fase=Armado(self.candidato))
+        self.guardar(self.tren)
+        self.estado_tick = "running"
+        self.ejecutar("tick-vivo", "paso")
+        self.assertFalse(self.memoria.exists())
+        self.estado_tick = "not running"
+        for hora, motivo, cuenta in ((100, "pateo", 1), (119, "espera", 1), (120, "pateo", 2),
+                                     (140, "pateo", 3), (160, "tope", 3)):
+            self.ahora = hora
+            self.ejecutar(motivo, "paso")
+            self.assertEqual(self.cuenta(), cuenta)
+        self.assertEqual(self.pateos(), [["kickstart", self.servicio]] * 3)
+
+    def test_el_ci_y_la_suite_van_antes_que_una_fase_que_avanza_sola(self):
+        otro = Tren("otro", (), Armado(self.candidato))
+        self.guardar(otro, self.tren)
+        self.color = "verde"
+        self.ejecutar("pateo", "ci")
 
     def test_ci_de_otro_tren_no_da_senal(self):
         otro = Tren("otro", (), Certificado(self.candidato.C, self.candidato.arbol, "", "verde"))

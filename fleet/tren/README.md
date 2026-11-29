@@ -331,15 +331,19 @@ disparo de launchd más por paso, y el evento dice por qué. Su payload trae
 | `cuota-ilegible` | `gh api rate_limit` falló o pasó de 10 s. | `clase` del error y `lectura_s` |
 | `programa-cambiado` | Se instaló una versión nueva durante el tick. | |
 | `programa-ilegible` | El programa instalado no pudo leerse al arrancar. | |
+| `tope` | El proceso dio sus ocho ticks y el último todavía hizo avanzar el carril. | `ticks` |
+
+Con `tope`, el proceso sale para no pasar de sus plazos, que cuentan desde su
+arranque. Si el vigía está instalado y el lote quedó en una fase que avanza
+sola, el vigía pide el tick siguiente en su próxima vuelta.
 
 El tick consulta la cuota y el programa también cuando la huella no cambió,
 antes de sondear el CI del candidato, y escribe el mismo evento. El evento no
 cambia la huella ni el estado del carril. `pao-tren estado` lo muestra entre
 sus diez últimos eventos. Si otro carril tiene ocupado el ledger más de 2 s,
-el evento se pierde y el tick termina igual. Un paso que sale con error, una
-huella ilegible y el tope de ocho ticks no escriben evento: el error lo dice
-la línea del tick en `stdout.log`, y el tope se ve como ocho pasos seguidos
-en `events`.
+el evento se pierde y el tick termina igual. Un paso que sale con error y una
+huella ilegible no escriben evento: el error lo dice la línea del tick en
+`stdout.log`.
 
 ### Vigía del lote en vuelo
 
@@ -358,9 +362,19 @@ vuelta con `lectura-fallida`. Si un coordinador muere sin dejar
 `codigo.json`, el tick ordinario recupera la corrida. Tampoco hay señal
 cuando una repetición de diagnóstico reutiliza la salida que otro lote dejó
 en la caché de la base: el vigía sólo mira los registros del lote y esa
-repetición la recoge el tick ordinario. Un repositorio sin inscripción activa,
-en pausa, con una decisión pendiente o sin lote en esas fases se omite en
-silencio.
+repetición la recoge el tick ordinario.
+
+En `Congelado`, `Armado`, `Certificado` y `Promoviendo` el siguiente tick
+avanza el lote sin esperar nada externo. Si no hay un tick vivo, porque agotó
+su cadena o salió con error, el vigía pide el arranque sin leer GitHub ni los
+registros de la suite (señal `paso`). La cuenta de tres arranques es por lote
+y fase: un lote que espera en `Promoviendo` a que el gancho previo al
+aterrizaje lo deje pasar recibe tres ticks de más y después sigue con la
+cadencia de launchd. Si hay otro lote en `EsperandoCI`, `Corriendo` o
+`Diagnosticando`, su señal va primero.
+
+Un repositorio sin inscripción activa, en pausa, con una decisión pendiente o
+sin lote en esas fases se omite en silencio.
 
 El vigía deja trabajar al tick si launchd lo muestra en ejecución. Por la
 misma señal puede pedir hasta tres arranques, separados por al menos 20 s.
