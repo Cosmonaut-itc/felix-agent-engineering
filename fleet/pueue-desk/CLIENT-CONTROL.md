@@ -1379,6 +1379,39 @@ traza. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
 como muerte.
 
+Ninguna historia corre sobre un alta que H1 no coordinó. Con carga, la lectura
+`rack` o la capabilities global de `client_host(for_add=True)` puede vencer el
+plazo del cliente. Entonces H1 hace un alta ordinaria: no escribe
+`pueue.client-add-host.json` ni publica `pueue.client.json`. Si la falla está
+en la segunda negociación, la de `prepare_client_binding`, guarda el id y
+responde «Alta guardada sin vínculo acreditado». Con esa alta, el hold de la
+historia llega a PAO sin vínculo y recibe `unsupported`, como debe. Por eso,
+el alta de cada historia (`enqueue`, y el runner del stop y de `relay`) tiene
+que dejar la marca de host, un `binding@2` con identidad y una respuesta de H1
+sin error. El proceso de H1 registra cada llamada a `client_host` con su valor
+o su excepción y la causa encadenada, porque el alta ordinaria se traga esa
+excepción. Un alta sin coordinar cuenta como `not-reached` sólo si una de esas
+llamadas levantó una retención de carga con el criterio de arriba: «No se pudo
+negociar» o «Respuesta no confirmada» con `TimeoutExpired`, o «no disponible».
+Sin esa causa, o con otra, es una aserción con la respuesta de H1, las
+llamadas y los archivos del alta. El runner se da por asentado cuando publica
+el vínculo, cuando termina, o cuando existe el id sin marca de host o con
+`pueue.client.json` ya escrito. H1 guarda el id antes del vínculo, así que el
+id sin marca fue un alta ordinaria. Si nada de eso pasa en 120 s, el caso es
+infraestructura. Con el perfil `coordinated`, el alta también queda
+coordinada: sólo las fases de `remote-run` responden `unsupported`. El caso `unbound` comprueba la
+clasificación sin cambiar H1 ni PAO: la copia privada de `control.py` hace
+que la lectura `rack` pase del plazo del cliente, y el alta sale `not-reached`
+con `TimeoutExpired`. Luego hace que salga con 1, y el alta sale como aserción
+con `CalledProcessError`.
+
+Estos `not-reached` cuentan contra los mismos topes: tres intentos por caso y
+por mutante, y quince reemplazos en E10. Un caso cuyo último intento no
+llega, un mutante que no muere por aserción o un E10 sin sus 20 repeticiones
+acreditadas dejan la batería en rojo. Así, un PAO roto que deje el alta sin
+coordinar no puede salir verde por esta vía. Sin causa de carga, el alta es
+una aserción. Con ella, la historia no llega y el tope la vuelve fallo.
+
 Cada historia tiene su mutante: `m1b` acredita la respuesta perdida cuando el
 emisor ya murió, `m4` acredita el start tardío, y `m8d` rompe el cotejo de la
 aceptación en el stop retenido. `m5` lee la cola sin sello en cuanto el id
