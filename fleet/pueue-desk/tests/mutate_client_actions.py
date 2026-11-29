@@ -118,6 +118,12 @@ CASES = [
     ('desk view never announces client', 'control.py',
      "client=self.host == 'mini' and client_support(),", 'client=client_support(),',
      'test_generation.DeskGenerationTests.test_desk_view_never_announces_client'),
+    ('scoped capabilities waits for a short host read', 'client_actions.py',
+     "                    if 'launcher' in request and lock_within(lock, CAPABILITY_LOCK_SECONDS):",
+     '                    if False:', T+'test_scoped_capabilities_waits_for_a_short_host_read'),
+    ('scoped capabilities observes only under the lock', 'client_actions.py',
+     '            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)\n            return True',
+     '            return True', T+'test_scoped_capabilities_waits_for_a_short_host_read'),
 ]
 
 

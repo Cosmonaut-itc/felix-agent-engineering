@@ -4,6 +4,33 @@ El [contrato local de clientes CC0](CLIENT-CONTROL.md) define el esquema y
 corpus común para coordinar mutaciones. No instala el coordinador ni cambia
 la ejecución: la compuerta de clientes coordinados sigue apagada hasta CC8.
 
+`tests/private_client.py --run-private` (CC3-X) prueba CC1, CC2, el emisor,
+el adaptador de `remote-run` y el subárbol `scripts/mini` de Hasito contra
+un daemon Pueue 4.0.4 privado. Corre sólo en la Mini y sólo dentro de
+remote-run. Prepara una carpeta compuesta con `git archive` de commits exactos
+y un `arboles.json` con commit, árbol del commit, ruta y árbol del subárbol de
+cada uno:
+
+```text
+git archive <commit-pao>:fleet/pueue-desk > compuesta/pao.tar
+git -C <hasito> archive <commit-hasito>:scripts/mini > compuesta/hasito.tar
+remote-run start --carril normal --dir compuesta --no-git --script guion.sh
+```
+
+El guion extrae `pao.tar` en `pao/` y `hasito.tar` en `hasito/`, y ejecuta
+`/usr/bin/python3 -I -B pao/tests/private_client.py --run-private --hasito
+hasito --arboles arboles.json`. Sale con 0 y `RESULT passed` sólo si corre
+completa, con los tamaños por defecto, todos los casos pasan y todos los
+mutantes mueren por aserción. Sale con 3 (`BLOCKED`) si E10, que corre
+primero, contradice R3, y con 143 ante SIGTERM tras limpiar. `--only CASO` y
+`--no-mutants` acotan una corrida de diagnóstico: si todo lo que corre pasa,
+termina con `RESULT diagnostic` y código 4, nunca con 0. `--samples` < 50,
+`--reps` < 20 y `--hold-kill-sample` exigen además `--diagnostic` y salen
+igual con 4. `--hold-kill-sample` deja a E10 detenido antes de señalar su
+primera muestra `Running`, para que un corte externo caiga con esa muestra
+viva. Que cada subárbol sea el de su commit se coteja fuera de la corrida
+contra `arboles.json`. Véase «Entrega CC3-X» en `CLIENT-CONTROL.md`.
+
 Servicio systemd **de usuario** para Pueue 4.0.4 en WSL, listo para instalar
 tras U10 (NVMe). No instala binarios. El [retiro de deskpolicy](../deskpolicy/)
 se despliega por separado durante el corte coordinado de los clientes a Pueue.
