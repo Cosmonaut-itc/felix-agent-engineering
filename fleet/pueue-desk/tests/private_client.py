@@ -478,17 +478,20 @@ def retention(story, response, **evidence):
 def unbound(story, hosts, **evidence):
     """An add that H1 did not coordinate: no binding@2 beside its host mark, or
     an H1 error. NotReached only when one of that process's client_host calls
-    (HOST_TRACE) raised what not_reached() gives to load: CC1 not reached, its
-    client deadline, or the rack read past it. Any other cause, or none, is an
-    AssertionError with H1's answer. The error keeps its evidence."""
+    (HOST_TRACE) raised a load answer of not_reached() chained to the client
+    deadline (TimeoutExpired): the global capabilities or the rack read past
+    it. A refusal without that cause (unavailable, busy, in flight), any other
+    cause, or none, is an AssertionError with H1's answer: the add carries no
+    CC1 mark to prove load. The error keeps its evidence."""
     try:
         calls = json.loads(hosts.read_text())
     except (OSError, ValueError):
         calls = None
     evidence = dict(hosts=calls, **evidence)
     text = json.dumps(evidence, sort_keys=True, default=str)
-    if any('raised' in call and not_reached(dict(h1_error=call['raised'], h1_message=call['message'],
-                                                 h1_cause=call['cause'])) for call in calls or []):
+    if any('raised' in call and call['cause'] == 'TimeoutExpired'
+           and not_reached(dict(h1_error=call['raised'], h1_message=call['message'], h1_cause=call['cause']))
+           for call in calls or []):
         error = NotReached(f'{story}: add not coordinated, retained by load {text}')
     else:
         error = AssertionError(f'{story}: add not coordinated {text}')

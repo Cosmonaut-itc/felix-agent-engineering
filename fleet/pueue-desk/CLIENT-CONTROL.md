@@ -1393,10 +1393,12 @@ que dejar la marca de host, un `binding@2` con identidad y una respuesta de H1
 sin error. El proceso de H1 registra cada llamada a `client_host` con su valor
 o su excepción y la causa encadenada, porque el alta ordinaria se traga esa
 excepción. Un alta sin coordinar cuenta como `not-reached` sólo si una de esas
-llamadas levantó una retención de carga con el criterio de arriba: «No se pudo
-negociar» o «Respuesta no confirmada» con `TimeoutExpired`, o «no disponible».
-Sin esa causa, o con otra, es una aserción con la respuesta de H1, las
-llamadas y los archivos del alta. El runner se da por asentado cuando publica
+llamadas levantó una retención de carga con el criterio de arriba y con el
+plazo del cliente como causa: «No se pudo negociar» o «Respuesta no
+confirmada» con `TimeoutExpired`. El alta no deja marca de CC1 que pruebe la
+carga, así que «no disponible», «ocupado» o «en curso» sin esa causa, otra
+causa o ninguna son una aserción con la respuesta de H1, las llamadas y los
+archivos del alta. El runner se da por asentado cuando publica
 el vínculo, cuando termina, o cuando existe el id sin marca de host o con
 `pueue.client.json` ya escrito. H1 guarda el id antes del vínculo, así que el
 id sin marca fue un alta ordinaria. Si nada de eso pasa en 120 s, el caso es
