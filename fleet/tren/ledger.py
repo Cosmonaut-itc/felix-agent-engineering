@@ -208,11 +208,13 @@ class Ledger:
             e for e in nuevas if e.entrega.recibo not in recibos))
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=()):
+                     prelanzadas=(), suites_sin_leer=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
             for aviso in prelanzadas:
                 self.evento(estado.repo, "suite-prelanzada-sin-leer", ahora, aviso)
+            for aviso in suites_sin_leer:
+                self.evento(estado.repo, "suite-sin-leer", ahora, aviso)
             # entries es custodia inmutable: la sombra también la importa.
             # La continuación operativa completa vive sólo en su evento.
             for tren in estado.trenes:
@@ -267,14 +269,20 @@ class Ledger:
             self.evento(estado.repo, "operativo", ahora,
                         {"estado": datos(estado), "efectos": datos(efectos), "consumido": consumido})
 
-    def terminales_hasta(self, repo, instante):
-        from dominio import Terminal
+    def estado_operativo_hasta(self, repo, instante):
         fila = self.db.execute("SELECT payload FROM events WHERE repo=? AND tipo='operativo' "
                                "AND instante<=? ORDER BY seq DESC LIMIT 1", (repo, instante)).fetchone()
-        if fila is None:
-            return set()
-        estado = desde_datos(json.loads(fila[0])["estado"])
-        return {tren.id for tren in estado.trenes if isinstance(tren.fase, Terminal)}
+        return inicial(repo) if fila is None else desde_datos(json.loads(fila[0])["estado"])
+
+    def relevos_boat(self, repo):
+        """Vencimiento por lote, o None si su liberación quedó confirmada."""
+        relevos = {}
+        for fila in self.db.execute(
+                "SELECT payload FROM events WHERE repo=? "
+                "AND tipo IN ('relevo-boat', 'relevo-boat-liberado') ORDER BY seq", (repo,)):
+            payload = json.loads(fila[0])
+            relevos[payload["lote"]] = payload.get("hasta")
+        return relevos
 
     def efecto_iniciado(self, repo, clave, evidencia=None):
         """El efecto pasó por iniciar_efecto en algún tick: su IO pudo ocurrir.
@@ -288,6 +296,12 @@ class Ledger:
         if fila is None:
             return False
         return fila[0] != "fallido" or evidencia is None or evidencia()
+
+    def primer_inicio(self, repo, clave):
+        """Secuencia del primer efecto-iniciado de la clave, o None."""
+        return self.db.execute(
+            "SELECT MIN(seq) FROM events WHERE repo=? AND tipo='efecto-iniciado' "
+            "AND json_extract(payload, '$.clave')=?", (repo, clave)).fetchone()[0]
 
     def outbox(self, repo):
         return [dict(r) for r in self.db.execute(
@@ -336,10 +350,12 @@ class Ledger:
                                "ORDER BY rowid LIMIT 1", (repo,)).fetchone()
         return desde_datos(json.loads(fila[0])) if fila else None
 
-    def iniciar_efecto(self, repo, efecto, ahora):
+    def iniciar_efecto(self, repo, efecto, ahora, *, limpiar_resultado=False):
         # Durable antes del IO: tras una muerte se reconcilia antes del paso.
         with self.transaccion():
             self.db.execute("UPDATE outbox SET estado='ejecutando' WHERE clave=?", (efecto.clave,))
+            if limpiar_resultado:
+                self.db.execute("DELETE FROM effect_results WHERE clave=?", (efecto.clave,))
             self.evento(repo, "efecto-iniciado", ahora, {"clave": efecto.clave})
 
     def registrar_efecto(self, repo, efecto, ahora, resultado, completo=False,
@@ -399,6 +415,13 @@ def filas_medicion(repo, directorio=None):
         events = [dict(r) for r in db.execute(
             "SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,))]
     return requests, events
+
+
+def efectos_en_ejecucion(repo):
+    with lectura_medicion(timeout=1.0) as db:
+        return [desde_datos(json.loads(fila[0])) for fila in db.execute(
+            "SELECT e.payload FROM effects e JOIN outbox o ON o.clave=e.clave "
+            "WHERE e.repo=? AND o.estado='ejecutando'", (repo,))]
 
 
 @contextmanager

@@ -288,6 +288,30 @@ Cada tick de la cadena toma y suelta el candado del carril y observa de nuevo.
 `stdout.log` recibe una línea JSON por tick y el proceso sale con el código
 del último. `tick --seco` corre un solo tick.
 
+Las lecturas guardan el ETag, el cuerpo y el enlace siguiente de cada página
+en `github-cache.sqlite3`, junto al ledger. GitHub revalida cada página con
+`If-None-Match`. Un 304 autorizado reutiliza el cuerpo y el enlace guardados
+sin gastar cuota primaria. Al abrir se podan las respuestas sin uso durante
+siete días. El archivo y sus `-wal` y `-shm` quedan en modo 0600, porque
+guardan cuerpos de repositorios privados. Si falla la caché, la lectura sigue
+contra GitHub.
+
+Un límite de GitHub durante el tick o el sondeo de CI corta la cadena con
+salida 75 y emite un JSON como
+`{"error":"limite-github","recurso":"core","reinicio":"2026-01-01T12:00:00+00:00"}`.
+Antes de guardar el paso operativo, el límite deja intactas la fase, la cola
+y las admisiones, sin consumir plazos ni reintentos. Si llega en la relectura
+de CI previa al CAS, queda el paso ya guardado que dejó al tren en
+`Promoviendo`. El CAS se recupera con la misma clave de efecto y el mismo
+intento. Se cancela la preparación del gancho, y el próximo verde abre un
+plazo nuevo. Una cancelación sin confirmar deja una obligación durable que
+retiene el push hasta que se resuelva.
+`reinicio` sale de `Retry-After` cuando GitHub lo envía. Si no, sale de
+`X-RateLimit-Reset`. Un límite secundario con cuota primaria disponible, o
+sin `X-RateLimit-Reset`, espera un minuto.
+La limpieza local previa a observar sigue ocurriendo. Los POST de feedback
+conservan su reintento habitual.
+
 La cadena termina también en dos casos:
 
 - Cambió algún módulo instalado de `fleet/tren` desde que el proceso arrancó.
@@ -296,10 +320,94 @@ La cadena termina también en dos casos:
 - A la cuota de la API de GitHub le quedan menos de 1,000 llamadas, o no se
   pudo leer.
 
+Cuando uno de esos dos casos corta la cadena con un lote vivo y sin pausa, el
+tick escribe un evento `cadena-cortada` en `events`. El lote tarda entonces un
+disparo de launchd más por paso, y el evento dice por qué. Su payload trae
+`motivo` y las fases de los lotes vivos en `fases`:
+
+| `motivo` | Qué pasó | Campos |
+|---|---|---|
+| `cuota-baja` | Quedaban menos de 1,000 llamadas. | `restante` |
+| `cuota-ilegible` | `gh api rate_limit` falló o pasó de 10 s. | `clase` del error y `lectura_s` |
+| `programa-cambiado` | Se instaló una versión nueva durante el tick. | |
+| `programa-ilegible` | El programa instalado no pudo leerse al arrancar. | |
+
+El tick consulta la cuota y el programa también cuando la huella no cambió,
+antes de sondear el CI del candidato, y escribe el mismo evento. El evento no
+cambia la huella ni el estado del carril. `pao-tren estado` lo muestra entre
+sus diez últimos eventos. Si otro carril tiene ocupado el ledger más de 2 s,
+el evento se pierde y el tick termina igual. Un paso que sale con error, una
+huella ilegible y el tope de ocho ticks no escriben evento: el error lo dice
+la línea del tick en `stdout.log`, y el tope se ve como ocho pasos seguidos
+en `events`.
+
+### Vigía del lote en vuelo
+
+Un LaunchAgent opcional ejecuta `pao-tren vigia --repo owner/project` cada
+20 s para adelantar el próximo tick. Lee el ledger sin tomar los candados
+del carril ni del programa. Mientras el lote espera CI, consulta el resultado
+del candidato con el mismo lector que el tick. En `Corriendo` y
+`Diagnosticando`, lee los registros de cada efecto de suite de Jale en
+`ejecutando` sin abrir los candados de las corridas. Hay señal cuando todos
+los registros del efecto tienen un `codigo.json` legible, sin cancelación
+ni salida 75 con pendiente de Boat: la misma regla con que el tick decide
+recoger una salida, también cuando el coordinador publicó `null` porque no
+pudo ejecutar el lanzador. Si existe `completo.json`, se lee el
+intento que indica. Una salida presente que no se puede leer termina la
+vuelta con `lectura-fallida`. Si un coordinador muere sin dejar
+`codigo.json`, el tick ordinario recupera la corrida. Tampoco hay señal
+cuando una repetición de diagnóstico reutiliza la salida que otro lote dejó
+en la caché de la base: el vigía sólo mira los registros del lote y esa
+repetición la recoge el tick ordinario. Un repositorio sin inscripción activa,
+en pausa, con una decisión pendiente o sin lote en esas fases se omite en
+silencio.
+
+El vigía deja trabajar al tick si launchd lo muestra en ejecución. Por la
+misma señal puede pedir hasta tres arranques, separados por al menos 20 s.
+La memoria queda en `pao-tren/vigia/<sha256-del-repo>.json` en el directorio
+de estado. La cuenta se guarda, con su hora, justo antes de pedir el
+arranque: si no se puede guardar, el vigía no arranca nada, y un arranque
+que falla consume su lugar.
+
+Cada vuelta da 15 s en total a `gh` y a la consulta a launchd; pasado ese
+plazo no empieza ninguna lectura. Si la consulta a launchd termina dentro
+del plazo, la cuenta se guarda aunque el plazo venza en ese momento; guardarla
+no tiene límite propio, así que una vuelta puede pasar de 18 s con el disco
+lento. Con la cuenta ya guardada, el arranque se pide siempre, con su propio
+límite de 3 s. La caché
+ETag puede añadir su espera fija de 1 s por operación, y un fallo al
+escribirla no descarta la respuesta de CI ya leída.
+
+```sh
+python3 -I fleet/tren/instalar.py --repo owner/project --activo --vigia --cargar
+python3 -I fleet/tren/instalar.py --repo owner/project --retirar
+```
+
+`--vigia` exige `--activo`. Reinstalar con `--activo` deja el vigía ya
+instalado. Para quitarlo, usa `--retirar`, que retira ambos agentes, y
+vuelve a instalar el tick con `--activo --cargar` si quieres mantenerlo.
+La línea JSON del vigía queda en `pao-tren/launchd/<label>.vigia/stdout.log`
+en el directorio de estado.
+
 ### Instalar una versión nueva
 
-Todos los carriles corren el mismo programa instalado. Instala con el candado
-del programa tomado:
+Todos los carriles corren el mismo programa instalado. Si el tren usa Boat,
+actualiza el checkout y copia el pool nuevo bajo el mismo candado del
+programa. Antes de ejecutar el comando, asigna a `checkout` la ruta
+absoluta del checkout instalado y a `sha` el SHA ya descargado.
+
+```sh
+pao-tren candado -- sh -c '
+  git -C "$1" merge --ff-only "$2" &&
+  "$1/fleet/boat-pool/install.sh"
+' sh "$checkout" "$sha"
+```
+
+El tren está enlazado al checkout. Al completar la instalación, el pool
+nuevo está disponible para el siguiente tick. El instalador recarga
+`vigilar`, que funciona con sus propios candados.
+
+En una instalación del tren sin Boat, usa el comando de avance del checkout.
 
 ```sh
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
@@ -334,13 +442,13 @@ arranque, porque prueba el candado en cuanto termina de cargar.
 
 Cuándo sale 75:
 
-- Con un tren en `EsperandoCI`, el proceso del tick activo vive hasta 100 s
-  de cada 120. Reintenta cada pocos segundos hasta caer en el hueco:
+- Con un tren en `EsperandoCI`, el tick sondea el CI hasta 100 s desde el
+  arranque. Si cierra el lote, espera sus candados hasta el segundo 110
+  como máximo. Reintenta cada pocos segundos hasta caer en el hueco:
   `until pao-tren candado -- <comando>; [ $? -ne 75 ]; do sleep 2; done`.
-- El tick que espera una suite retiene el candado todo ese tiempo, que en
-  Jale ronda los 90 minutos. `candado` no espera ni interrumpe ese tick. Si
-  la cola del host de pruebas está en pausa o retenida, la suite no termina
-  sola y la instalación pide antes resolver esa cola.
+- Un tick activo puede impedir que `pao-tren candado` tome el candado de
+  instalación. Los coordinadores de Jale siguen entre ticks. Si la cola
+  del host de pruebas está en pausa o retenida, la suite no termina sola.
 
 Límites conocidos:
 
@@ -455,8 +563,9 @@ REMOTE_RUN_HOST=desk remote-run start --carril rapido --sha <HEAD40> \
 REMOTE_RUN_HOST=desk remote-run wait <id>
 ```
 
-El guion prueba cada intérprete disponible de los tres solicitados. Las
-fixtures se conservan deliberadamente: el código nuevo no borra archivos.
+El guion prueba cada intérprete disponible de los tres solicitados. Cada
+prueba borra sus fixtures al terminar y el guion borra su directorio aislado al
+salir.
 
 ## Suite y atribución (U4)
 
@@ -924,12 +1033,31 @@ por U16.
 
 ## CI sobre el candidato y salida del carril (U16)
 
+La promoción vuelve a observar el CI del candidato en `Certificado` y
+`Promoviendo`. El verde vigente permite pedir la promoción. Un rojo aplica
+las salidas de CI del lote y un pendiente espera otro tick. El primer
+pendiente abre el plazo `PLAZO_CI` de 60 minutos. Un verde limpia el plazo.
+Al vencer, el tren pausa en `infraestructura` con detalle
+`pre-aterrizaje:ci-sin-resultado`, que admite `reanudar` para reiniciar la
+espera o `abortar`.
+
+El ejecutor reconcilia intentos anteriores y consulta de nuevo el CI del
+mismo candidato justo antes del push CAS, también cuando el repo no usa
+gancho. Si hay gancho, la lectura de CI ocurre después de que éste autorice
+seguir. Si el CI deja de estar verde en esa lectura, el efecto espera otro
+tick sin empujar ni gastar un intento CAS. Si había una preparación del
+gancho, registra su cancelación y abre un plazo nuevo para el gancho cuando
+el CI vuelva a verde y se confirme la cancelación.
+
 `GitHubGit.ci` devuelve `ResultadoCI(estado, rojos)`: tres valores y los
 nombres de checks/statuses rojos, ordenados y sin duplicados. La admisión
-sigue exigiendo verde en cada head; la lectura del candidato consulta su C
-exacto y liga el resultado a `tren_id` y `ci_recibo=github:<C>`. Un rojo de
-otro tren o de otro C no produce partición ni devolución. Al reanudar, el
-recibo incluye además `:tren/<id>-ci-<n>` y sólo acepta esa solicitud.
+sigue exigiendo verde en cada head. La solicitud 0 consulta el CI por SHA de
+C y usa `ci_recibo=github:<C>`. Las solicitudes positivas filtran los
+checks por la ref propia y añaden
+`:tren/<id>-ci-<n>` al recibo. El reductor exige el ID del tren y el recibo
+vigentes. Las entregas liberadas por el aborto de un tren que pudo probar C,
+y las de una absolución que conserva C, piden una ref nueva. Esa marca no
+cuenta como un rearme por rojo.
 
 | Fuente | Conclusión / estado | Lectura |
 |---|---|---|
@@ -941,9 +1069,11 @@ recibo incluye además `:tren/<id>-ci-<n>` y sólo acepta esa solicitud.
 | Check terminado | `cancelled`, `action_required`, `startup_failure`, `stale` | `pendiente` |
 | Check no terminado | cualquiera, incluido `success` prematuro | `pendiente` |
 | Check terminado | conclusión ausente o desconocida | `pendiente` |
-| Commit status | `success` | `verde` |
-| Commit status | `failure` | `rojo` |
-| Commit status | `error`, `pending`, estado desconocido | `pendiente` |
+| Commit status, solicitud 0 | `success` | `verde` |
+| Commit status, solicitud 0 | `failure` | `rojo` |
+| Commit status, solicitud 0 | `error`, `pending`, estado desconocido | `pendiente` |
+| Commit status, solicitud positiva | `success` | Requiere checks verdes en la ref |
+| Commit status, solicitud positiva | Cualquier otro estado | Bloquea el verde |
 
 En modo activo, `success` acredita aprobación; `skipped` y `neutral` son
 conclusiones aceptadas por GitHub, incluso si el check figura en
@@ -951,7 +1081,7 @@ conclusiones aceptadas por GitHub, incluso si el check figura en
 emite su check sigue pendiente. `failure` y `timed_out` informan el resultado
 negativo observado, sin afirmar una causa de producto D5. Una cancelación
 humana o por concurrencia, una intervención requerida, un fallo de arranque,
-evidencia vencida o un status `error` no acreditan un fallo del cambio:
+evidencia vencida o un status `error` en la solicitud 0 no acreditan un fallo del cambio:
 esperan hasta el plazo de infraestructura. Valores desconocidos también
 esperan sin inventar éxito ni culpa.
 
@@ -984,11 +1114,17 @@ La sombra y `tick --seco` mantienen su lectura histórica: únicamente
 La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
 
 - **Verde:** mantiene el camino existente de suite y promoción de C.
-- **Rojo con más de un miembro:** cierra el tren `PARTIDO`, sin comentario,
-  status rojo, consumo de suite especulativa ni escritura en main. En el mismo snapshot libera todas
-  las entregas con `partida=True` y `solo=True`. Los ticks posteriores forman
-  trenes individuales en su orden FIFO, cada uno sobre el main entonces
-  vigente, con candidato, CI y suite propios. No se atribuye el fallo del lote.
+- **Primer rojo con más de un miembro:** cierra el tren `REARMAR` y devuelve
+  sus entregas a la fila con su admisión FIFO y la marca `rearme_ci`. El
+  siguiente lote se arma sobre el main vigente. Si incluye alguna entrega
+  marcada, comienza con la solicitud 1 en su propia ref `tren/<id>-ci-1`.
+  Aunque el SHA de C coincida, sólo cuentan los checks de esa ref, y un
+  commit status puede bloquear el verde de C. Las suites prelanzadas del tren
+  cerrado quedan sin consumir.
+- **Rojo de un lote con alguna entrega ya marcada:** cierra el tren
+  `PARTIDO`, sin atribuir el fallo ni publicar feedback rojo. Devuelve sus
+  entregas a la fila con `partida=True`, `solo=True` y el ID de la partición
+  para probarlas individualmente sobre el main vigente.
 - **Rojo con un miembro:** cierra `DEVUELTO`, resuelve esa entrega y deja
   libre el carril inmediatamente. Un efecto `devolver` de U14 publica un
   comentario marcado con lote, B, C, head y `ci_rojos`, seguido de `failure`
@@ -1005,9 +1141,13 @@ La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
   `desde` comienza a contar en el primer tick de U16.
   Un verde observado sin suite confirmada **no detiene el plazo**: si el CI
   vuelve a pendiente se cuenta desde la entrada original. Una pausa manual
-  tampoco descuenta tiempo. Un recibo durable de suite sí permite recuperar
-  su lanzamiento con el CI verde guardado y salir de `EsperandoCI`, aunque
-  la lectura fresca haya vuelto a pendiente.
+  tampoco descuenta tiempo. La solicitud 0 puede recuperar una suite con el
+  CI verde guardado en su recibo. Las solicitudes positivas requieren CI
+  verde fresco de su ref antes de consumir la suite. Una suite en curso
+  iniciada con el verde vigente mantiene suspendido el plazo. Si ya terminó
+  y espera un verde fresco, el plazo se evalúa de nuevo. El buzón reintenta
+  un fallo de recuperación al siguiente tick y, si la fila sigue fallida,
+  vuelve a evaluar el vencimiento.
 
 `reanudar` conserva el tren y C, reinicia `desde` al consumir el juicio y
 emite `solicitar-ci` con contador/clave nuevos. Publica una ref
@@ -1022,15 +1162,14 @@ la API garantiza `head_branch`, `head_sha` e `id` en cada suite, mientras el
 sólo garantiza `check_suite.id`. Se piden los checks con `filter=all` (el
 default `latest` filtra por `completed_at`), se cruzan por ese id y se exigen C y la ref
 publicada exactos **antes** de elegir el mayor id por nombre. Un check de la
-ref anterior, aunque termine después de reanudar, no sirve. Hasta observar
-checks de la solicitud vigente, la lectura es pendiente y corre el plazo
-nuevo, incluso con `checks_esperados: []`. Los commit statuses no informan
-la ref solicitante: al reanudar no se consumen, ni como verde ni como rojo.
-Un proveedor que sólo publique statuses o no exponga la suite con esa ref
-queda pendiente hasta el plazo; debe publicar checks ligados a la solicitud
-para habilitar la suite. El recibo incluye la ref también en el buzón de
-recuperación; un recibo anterior no autoriza una suite de la nueva solicitud.
-No relanza automáticamente checks fallidos.
+ref anterior, aunque termine después de reanudar, no sirve. Sin checks de
+la solicitud vigente ni evidencia negativa, la lectura es pendiente y
+corre el plazo nuevo, incluso con `checks_esperados: []`. Los commit statuses
+identifican únicamente C. En solicitudes positivas se toma el último
+status de cada contexto. Cualquier estado distinto de `success` bloquea
+el verde hasta que ese contexto publique un `success` o venza el plazo.
+Sólo los checks de la ref pueden dar rojo o acreditar un verde. El buzón
+mantiene el resultado de la suite hasta que el tick observe ese verde fresco.
 `abortar` conserva el comportamiento U15: cierra `ABORTADO`, libera
 la custodia sin rojo y permite readmisión desde el tick siguiente.
 
@@ -1041,14 +1180,19 @@ no existe suite ni diagnóstico que absolver y omitir CI sería un certificado
 falso. El validador exige `EsperandoCI` para `ci-nuevo`; el expediente sólo
 ofrece las decisiones que pasan esa validación.
 
-La marca `partida` pertenece al recibo `(repo, PR, head)` y resiste cada
-readmisión, incluida una retención transitoria, conservando `recibida` y la
-primera `admitida`. Dura hasta resolver la entrega: formar un individual no
-la consume; si se aborta o rearma, vuelve a formar un tren de uno. Un head nuevo
-caduca la entrega anterior por las reglas existentes y **no hereda** la
-marca: no es la entrega que participó en el lote rojo y tendrá su propio
-APTO/dirigida/CI. Los atributos sensible y alto riesgo siguen imponiendo
-viaje individual por su propia política.
+La marca `rearme_ci` pertenece al recibo `(repo, PR, head)` y se borra al
+aterrizar, devolver o rechazar esa entrega. Un CI verde conserva la marca.
+La entrega marcada conserva su admisión FIFO entre el rearme y la solicitud
+de CI del próximo lote, incluso si una retención coincide con otro avance de main.
+La marca `partida` resiste cada readmisión y conserva la primera
+`admitida`. Formar un tren individual, abortarlo o rearmarlo conserva el
+aislamiento. Cuando una entrega de la partición aterriza, se devuelve por
+CI, suite atribuida o expulsión, o se rechaza por caducidad u otra causa,
+las demás entradas no terminales de esa partición recuperan el régimen habitual
+de lotes con su admisión FIFO y su marca de rearme intactas. Un tren activo
+conserva sus miembros hasta cerrar o devolverlos a la fila. Un rearme
+posterior por escritor externo conserva también su admisión FIFO. Sensibles, alto
+riesgo y ventanas siguen su propia política de viaje individual.
 
 El reductor ignora un rojo sin nombres válidos y lo trata como pendiente;
 no parte ni devuelve sin evidencia nominada. El escritor de feedback también
@@ -1060,8 +1204,9 @@ esta devolución por CI se reconcilia además el último status del contexto
 contra el payload y URL antes de repetir un POST tras perder su ACK. Las
 claves y el orden por PR impiden adelantar un `pending` posterior al feedback
 anterior incompleto. Los efectos de trabajo del tren terminal se cancelan
-sin cancelar su feedback. La extensión aditiva omite `partida=False` al
-serializar: custodia y eventos `sombra`, `sombra-doble-camino` y
+sin cancelar su feedback. La extensión aditiva omite `partida=False` y los
+IDs de partición y rearme ausentes. Las partidas históricas sin ID conservan
+su aislamiento. Custodia y eventos `sombra`, `sombra-doble-camino` y
 `admision-entrega` conservan su contrato. `tick --seco` usa la sombra sin
 consumir el CI operativo ni ejecutar efectos.
 
@@ -1117,11 +1262,13 @@ tick bajo el candado del carril, no un timeout por PR. Un fetch que trae otro
 SHA es propio de ese PR y no corta a los demás. El tick siguiente empieza con
 el presupuesto entero.
 
-Sólo el tick activo lee en paralelo, con hasta cuatro hilos, los datos de
-los PR, sus archivos, evidencias y CI. Los cierres siguen el orden de las
-entradas: `merge-base` y `merge-tree` usan el almacén con su presupuesto de
-transporte compartido, y la última lectura del PR comprueba su vigencia
-después de las demás lecturas de esa entrada.
+Sólo el tick activo lee en paralelo, con hasta ocho hilos, los datos de los
+PR, sus archivos, evidencias y CI. Los cierres con git se hacen en serie, en
+el hilo del tick y en el orden de las entradas. `merge-base` y `merge-tree`
+usan el almacén con su presupuesto de transporte compartido. Tras todos los
+cierres, el mismo pool relee los PR que deben confirmar su vigencia. Cada
+relectura ocurre después de las demás lecturas del PR y de su `merge-tree`,
+por lo que sigue detectando un cambio de head durante el cierre.
 
 La sombra, `entregar` y `tick --seco` no reciben almacén: un `GitHubGit` con
 almacén fuera del tick activo es un error. Siguen leyendo `config["git"]`
@@ -1391,8 +1538,24 @@ inscribe ni activa repositorios.
 configurados y sólo puede tener claves `contract` y `e2e`.
 Tras confirmar el estado del tick activo y antes de drenar sus efectos,
 `"boat_pool"` (por omisión `~/.local/bin/boat-pool`) reserva por 30 min los
-modos Boat del lote vivo y libera la reserva al cerrar el lote o pausar el
-carril. Si el drenado produce otra pausa, libera la reserva al guardarla.
+modos Boat del lote vivo. Al observar el cierre de un lote, el tren fija su
+vencimiento de relevo a 300 s, intenta guardarlo y pide el recorte con
+`reservar --vence` aunque falle el registro. Cada tick reintenta los recortes
+vigentes. Boat conserva el menor vencimiento aplicado y deja de contar la
+reserva al alcanzarlo. Si el tren muere después de guardar el cierre y antes
+de guardar el vencimiento y llamar a Boat, el primer tick que recupere el
+cierre fija los 300 s desde ese tick. Si se recupera en el tick siguiente,
+el relevo se desplaza una cadencia.
+
+El tren renueva al vivo aunque falle un recorte. Tras confirmar la reserva
+del vivo, o en pausa, el tick intenta liberar los terminales del relevo. En
+pausa también libera la reserva del vivo, incluida una pausa guardada al
+drenar. Cuando pasa el vencimiento de un relevo, el tren pide liberar su
+reserva hasta confirmarlo o hasta 1800 s después de ese vencimiento. Si
+Boat sigue caído, la reserva larga vence por su TTL de 1800 s desde la
+última renovación. Para actualizar ambos programas, sigue
+[Instalar una versión nueva](#instalar-una-versión-nueva).
+
 `"boat_esperar_s": 180` fija cuánto espera Boat un lugar con prioridad
 `tren` antes de enviar al desk en la misma invocación. Acepta enteros entre
 0 y 7200 y vale 180 por omisión. Las repeticiones filtradas usan el host de
@@ -1416,11 +1579,10 @@ no deja un resultado utilizable (un rechazo del lanzador, un 75 o un recibo
 inválido), el efecto recoge antes el otro intento. Si ese intento deja un
 recibo válido con código distinto de 75, queda en la caché y el intento
 siguiente no lo vuelve a lanzar. El efecto devuelve el resultado del primer
-intento que impide la repetición, en orden de intento. Espera a que termine
-el coordinador local del otro intento antes de devolverlo, como la suite
-espera a los coordinadores de todos sus modos. Esa espera no garantiza que
-el host quede sin tareas de la reproducción: un lanzador que sale por un
-envío sin confirmar puede dejar la suya en la cola.
+intento que impide la repetición, en orden de intento. Mientras algún
+coordinador sigue vivo, el efecto queda en ejecución y el siguiente tick
+vuelve a consultar sus registros. Un lanzador que sale por un envío sin
+confirmar puede dejar su tarea en la cola del host.
 
 ### Checkout del operador
 
@@ -1502,10 +1664,10 @@ contract, una `falla` exige un código distinto de 0.
 Con `prelanzar` habilitado, los modos empiezan al pedir el CI. Cuando
 `iniciar-suite` observa CI verde y miembros admitidos, confirma los registros
 especulativos y recoge las corridas. La confirmación es durable y permite
-recuperar los resultados tras una caída del tick. Una salida 75 que se
-produzca antes del verde ocupa la primera reanudación cuando `iniciar-suite`
-la consume. Cada modo con recibo válido y código distinto de 75 se conserva
-en caché para la reanudación.
+recuperar los resultados tras una caída del tick. Una salida 75 de una
+corrida sin marca de cancelación que se produzca antes del verde ocupa la
+primera reanudación cuando `iniciar-suite` la consume. Cada modo con recibo
+válido y código distinto de 75 se conserva en caché para la reanudación.
 
 Si `solicitar-ci` se reintenta tras la muerte de un tick, vuelve a prelanzar
 sobre el mismo registro, salvo que ese tick ya lea en rojo el CI de esa
@@ -1514,16 +1676,71 @@ una pausa `ci-sin-resultado` se publica otra solicitud y se prelanza, salvo
 que main haya dejado atrás la B del lote, que entonces se rearma.
 
 Si falla el prelanzamiento, `prelanzamiento-fallido` registra el tren y
-el error, y la solicitud de CI se completa. Si el CI sale rojo, un juicio
-aborta el tren o main deja atrás su B antes de confirmar la corrida, `suite-prelanzada-sin-leer`
-registra el modo, la clave de la corrida (si llegó a escribirse) y si ya
-terminó. Cada corrida sigue en el host hasta terminar y su resultado queda
-sin consumir.
-SEN-7331 añadirá la cancelación.
+el error, y la solicitud de CI se completa. Cuando el tren pasa a
+`Terminal`, el tick pide cancelar sus suites y repeticiones vivas, tanto
+confirmadas como especulativas. Cada coordinador lee la solicitud durable
+bajo el candado de su corrida, manda TERM al lanzador que creó y conserva
+el candado hasta que éste sale. La corrida pedida para cancelación queda fuera de los reintentos
+y su salida queda sin consumir. Los eventos `suite-prelanzada-sin-leer` y
+`suite-sin-leer` registran en el mismo paso el modo, la clave (si llegó a
+escribirse), si ya había terminado al observarla, si se pidió cancelar y si
+el candado quedó libre dentro del plazo. Si el cierre se reintenta antes de
+confirmarse en SQLite, el tick recupera las solicitudes de cancelación ya
+escritas, conserva `terminada=false` para esas corridas y vuelve a comprobar
+los candados.
+`cancelacion_confirmada` indica que el lanzador salió y soltó el candado.
+La liberación del recurso en el host depende del lanzador. Los errores de
+cancelación se registran en ese aviso.
 
-Las reproducciones adelantadas también quedan en el host hasta terminar
-si el tren se pausa o termina. El reductor sólo consume su salida si llega
-a pedirlas y el efecto las confirma con los miembros admitidos.
+El tick espera hasta 30 s en total por los candados, con tope en el
+segundo 110 desde el arranque. Si ya alcanzó el tope, pide la cancelación
+y comprueba los candados sin dormir. Si quedan ocupados, el siguiente
+lote puede publicar el CI y conserva en disco el prelanzamiento aplazado.
+El primer tick elegible lo ejecuta cuando los candados se liberan y el
+lote sigue esperando CI con sus miembros admitidos.
+Una pausa por sí sola conserva las repeticiones adelantadas. El reductor
+sólo consume su salida cuando pide la repetición y el efecto la confirma
+con los miembros admitidos.
+
+Boat atrapa TERM, pide la cancelación de la corrida despachada y al salir
+llama a `pool.soltar`. Si el pool no confirma la liberación, el arriendo
+vence por su TTL. En `desktop`, TERM pide cancelar la tarea identificada
+de Pueue. Si Boat ya cayó a `desktop`, la corrida sigue en el desk
+(SEN-7715). `auto` hereda el comportamiento del host que elige. El
+lanzador de `mini` usa transporte SSH directo y carece de cancelación en
+el host. Los coordinadores de la versión anterior sólo leen `cancelar.json`
+en registros prelanzados. Antes de instalar, espera a que salgan las corridas
+vivas o cancélalas a mano.
+
+La suite de Jale libera el candado del carril al final del tick que lanza
+o consulta los coordinadores. Mientras siga vivo algún modo o intento,
+la fila de la outbox queda en `ejecutando`. Cuando hay resultado, el
+siguiente tick lo recoge del registro durable. Con el vigía instalado,
+`Corriendo` y `Diagnosticando` pueden adelantar ese tick en el siguiente
+sondeo de 20 s, sujeto a las guardas del vigía. En `EsperandoCI` (también
+durante la suite inicial) el vigía sólo usa la señal de CI. La cadencia
+ordinaria del tick sigue siendo de 120 s para las recogidas que el vigía
+no adelanta y para las instalaciones sin vigía. En serie, el tick que
+recoge el primer intento de una repetición lanza el segundo.
+
+El plazo de CI deja de aplicar cuando la suite empieza con la solicitud
+vigente. El primer evento `efecto-iniciado` fecha el arranque de la suite.
+El tick inicia una fila `iniciar-suite` pendiente sólo con el lote
+admitido y el verde de la solicitud vigente, aunque la fila venga de otra
+solicitud o de un tick que murió. Con la solicitud N mayor que 0, la suite
+es de N si su primer `efecto-iniciado` sigue al primer `efecto-iniciado`
+del `solicitar-ci` de N. Reiniciar una
+fila `fallido` no cambia la solicitud con la que empezó. Si `juicio
+reanudar` emite otra solicitud, su plazo cuenta desde que se reinicia
+`desde`. El tren retiene el resultado de una suite que empezó con una
+solicitud anterior hasta leer el verde de la vigente. Si el CI sigue
+pendiente al vencer ese plazo, vuelve a pausar con `ci-sin-resultado`.
+
+Si el tren pasa a `Terminal` con una corrida confirmada viva o con salida
+pendiente de leer, el mismo paso emite `suite-sin-leer` con `tren`, `modo`,
+`clave`, `terminada`, `cancelacion_pedida` y `cancelacion_confirmada`. Si
+ocurre un error al cancelar, el aviso incluye `error_cancelacion`. La fila
+de la outbox queda en `cancelado` y el resultado queda sin consumir.
 
 Los logs y recibos durables quedan bajo `pao-tren/jale` en el directorio de
 estado. Un coordinador desacoplado y un candado por corrida permiten recuperar
@@ -1574,4 +1791,6 @@ como error de infraestructura.
 
 La regresión U9 y toda la suite del tren, dividida exhaustivamente entre dos
 procesos aislados para el carril rápido, se verifican en el host de pruebas con
-`bash fleet/tren/tests/remoto-u9.sh --completa`. El guion conserva la evidencia.
+`bash fleet/tren/tests/remoto-u9.sh --completa`. El guion imprime los logs de
+los dos procesos y borra sus fixtures al salir; las rutas `EVIDENCIA` que
+imprime ya no existen cuando termina.

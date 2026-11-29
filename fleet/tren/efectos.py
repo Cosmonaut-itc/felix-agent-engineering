@@ -12,10 +12,12 @@ from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      BloqueoPrevia, EsperaPrevia,
                      Observacion, Promoviendo, RamaOcupada, admision_entrada,
                      clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
-                     intento_suite, rama_ci, recibo_ci)
+                     intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
 from git_ops import FalloGit, Publicado
 from adaptadores.hasito import ResultadoInvalido
+from adaptadores.jale import EN_CURSO
+from observador import LimiteGitHub
 from operador import FalloSnapshot
 
 
@@ -30,6 +32,21 @@ class Ejecucion:
     observacion: Observacion
     completo: bool
     aviso: Optional[dict] = None
+    en_curso: bool = False
+
+
+def lote_admitido(estado, tren, observacion):
+    vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
+    entradas = {e.entrega.recibo: e for e in estado.entradas}
+    return all(isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
+               for r in tren.recibos)
+
+
+def suite_autorizada(estado, tren, observacion):
+    """iniciar-suite sólo lanza con el lote admitido y el verde de la solicitud vigente."""
+    return (lote_admitido(estado, tren, observacion) and observacion.ci_candidato == "verde" and
+            (not tren.fase.solicitud or (observacion.tren_id == tren.id and
+                                         observacion.ci_recibo == recibo_ci(tren))))
 
 
 def aviso_prelanzamiento(tren, exc):
@@ -37,6 +54,19 @@ def aviso_prelanzamiento(tren, exc):
     motivo = (exc.resultado.codigo if isinstance(exc, ResultadoInvalido) else
               str(exc) if isinstance(exc, FalloSnapshot) else clase)
     return {"tren": tren, "motivo": motivo, "clase": clase}
+
+
+def prelanzar_ci(adaptador, tren, observacion):
+    prelanzar = getattr(adaptador, "prelanzar", None)
+    fase = tren.fase
+    # El rojo de una solicitud anterior no cuenta al publicar otra.
+    rojo = (isinstance(fase, EsperandoCI) and observacion.ci_candidato == "rojo" and
+            observacion.tren_id == tren.id and observacion.ci_recibo == recibo_ci(tren))
+    if prelanzar is not None and not rojo:
+        try:
+            prelanzar(fase.candidato, tren.id)
+        except (ResultadoInvalido, FalloSnapshot, OSError, subprocess.SubprocessError) as exc:
+            return aviso_prelanzamiento(tren.id, exc)
 
 
 def pedidos_adelantados(fase, git, adaptador, tren):
@@ -63,7 +93,7 @@ def pedidos_adelantados(fase, git, adaptador, tren):
         yield solicitud, commit
 
 
-def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
+def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None):
     """Repetible sobre la misma instantánea; los leases hacen converger el IO.
 
     Devuelve Ejecucion; sólo completo=True permite cerrar el efecto del outbox.
@@ -78,10 +108,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
                      resultado_suite=None, repeticion=None, reproduccion_id="",
                      suite=None, suite_intento=0)
     if efecto.tipo in ("iniciar-suite", "reanudar-suite", "repetir", "armar-subconjunto"):
-        vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
-        entradas = {e.entrega.recibo: e for e in estado.entradas}
-        admitidos = all(isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
-                        for r in tren.recibos)
+        admitidos = lote_admitido(estado, tren, observacion)
         if efecto.tipo == "armar-subconjunto" and isinstance(fase, Diagnosticando):
             if fase.pendiente is None or efecto != efecto_diagnostico(tren, fase):
                 raise ValueError("subconjunto obsoleto")
@@ -108,24 +135,27 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
                 if efecto != Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,)):
                     raise ValueError("suite obsoleta")
                 recibo = adaptador.suite(fase.candidato, tren.id,
-                    permitir_lanzar=admitidos and (not fase.solicitud or
-                    (observacion.tren_id == tren.id and observacion.ci_recibo == recibo_ci(tren))) and
-                    observacion.ci_candidato == "verde")
+                    permitir_lanzar=suite_autorizada(estado, tren, observacion))
+                if recibo is EN_CURSO:
+                    return Ejecucion(limpia, False, en_curso=True)
                 if recibo is None:
                     return Ejecucion(limpia, False)
                 ruta, resultado = recibo
-                # Consumir la suite requiere haber acreditado CI verde sobre C.
-                # Al recuperar se conserva esa evidencia.
-                return Ejecucion(replace(limpia, suite=ruta, resultado_suite=resultado,
-                    ci_candidato="verde", ci_recibo=recibo_ci(tren) if fase.solicitud else
-                    observacion.ci_recibo if observacion.ci_candidato == "verde"
-                    else recibo_ci(tren)), True)
+                llegada = replace(limpia, suite=ruta, resultado_suite=resultado)
+                # La solicitud inicial conserva el contrato histórico de recuperación.
+                if not fase.solicitud:
+                    llegada = replace(llegada, ci_candidato="verde",
+                        ci_recibo=observacion.ci_recibo if observacion.ci_candidato == "verde"
+                        else recibo_ci(tren))
+                return Ejecucion(llegada, True)
             if efecto.tipo == "reanudar-suite" and isinstance(fase, Corriendo):
                 esperado = efecto_reanudar_suite(tren, fase)
                 if efecto != esperado or fase.esperar_hasta is not None:
                     raise ValueError("reanudación obsoleta")
                 recibo = adaptador.suite(fase.candidato, tren.id,
                     intento_suite(fase), fase.reanudar, **opciones)
+                if recibo is EN_CURSO:
+                    return Ejecucion(limpia, False, en_curso=True)
                 if recibo is None:
                     return Ejecucion(limpia, False)
                 ruta, resultado = recibo
@@ -151,6 +181,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
                 resultado = adaptador.repetir(fase.candidato, fase.suite, s, commit,
                                           tren.id, intento_suite(fase), fase.reanudar,
                                           **opciones)
+                if resultado is EN_CURSO:
+                    return Ejecucion(limpia, False, aviso, en_curso=True)
                 if resultado is None:
                     return Ejecucion(limpia, False, aviso)
                 return Ejecucion(replace(limpia, repeticion=resultado, reproduccion_id=s.id,
@@ -175,17 +207,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
                                     ci_candidato="pendiente", suite=None), True)
         if not isinstance(resultado, Publicado):
             raise EfectoFallido(resultado)
-        aviso = None
-        prelanzar = getattr(adaptador, "prelanzar", None)
-        # Un reintento que ya lee rojo para esta solicitud no adelanta trabajo
-        # que nadie consumirá. El rojo de una solicitud anterior no cuenta.
-        rojo = (isinstance(fase, EsperandoCI) and observacion.ci_candidato == "rojo" and
-                observacion.tren_id == tren.id and observacion.ci_recibo == recibo_ci(tren))
-        if prelanzar is not None and not rojo:
-            try:
-                prelanzar(fase.candidato, tren.id)
-            except (ResultadoInvalido, FalloSnapshot, OSError, subprocess.SubprocessError) as exc:
-                aviso = aviso_prelanzamiento(tren.id, exc)
+        aviso = prelanzar_ci(adaptador, tren, observacion)
         return Ejecucion(replace(limpia, ci_candidato="pendiente", suite=None), True, aviso)
     if efecto.tipo == "promover" and isinstance(fase, Promoviendo):
         if efecto != efecto_promover(tren.id, fase.intentos):
@@ -206,17 +228,44 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None):
         # siendo seguro por el lease, y su lectura posterior decide el resultado.
         lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
         if isinstance(lectura, (EnBase, Incierto)):
-            if previo is not None and previo.necesario(tren, observacion):
-                if isinstance(lectura, Incierto):
-                    if (previo.operador is not None and previo.operador.checkout is not None
-                            and "pre_aterrizaje" in previo.config):
-                        raise FalloSnapshot("main-no-disponible")
-                    lectura = BloqueoPrevia(cert.B, cert.C, "base-incierta")
-                else:
-                    lectura = git.promover(cert.B, cert.C, cert.arbol, heads,
-                        antes_push=lambda: previo.verificar(estado, tren, observacion, efecto))
+            requiere_previa = previo is not None and previo.necesario(tren, observacion)
+
+            def antes_push():
+                if requiere_previa:
+                    impedimento = previo.verificar(estado, tren, observacion, efecto)
+                    if impedimento is not None:
+                        return impedimento
+                try:
+                    candidato_ci = leer_ci(estado) if leer_ci is not None else None
+                except LimiteGitHub:
+                    if requiere_previa:
+                        previo.resolver(estado, tren, None)
+                    raise
+                if candidato_ci is None or candidato_ci[0] != tren or candidato_ci[1].estado != "verde":
+                    if requiere_previa:
+                        # El próximo verde abre otro plazo para el gancho.
+                        previo.resolver(estado, tren, None)
+                    return EsperaPrevia(cert.B, cert.C)
+                if requiere_previa:
+                    # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
+                    ventana = previo.ventana(tren, observacion)
+                    if ventana != "seguir":
+                        return (EsperaPrevia(cert.B, cert.C) if ventana == "esperar" else
+                                BloqueoPrevia(cert.B, cert.C, ventana))
+                return None
+
+            if lectura_ci(tren, observacion) != "verde":
+                if isinstance(lectura, EnBase):
+                    if previo is not None:
+                        previo.resolver(estado, tren, lectura)
+                    lectura = EsperaPrevia(cert.B, cert.C)
+            elif requiere_previa and isinstance(lectura, Incierto):
+                if (previo.operador is not None and previo.operador.checkout is not None
+                        and "pre_aterrizaje" in previo.config):
+                    raise FalloSnapshot("main-no-disponible")
+                lectura = BloqueoPrevia(cert.B, cert.C, "base-incierta")
             else:
-                lectura = git.promover(cert.B, cert.C, cert.arbol, heads)
+                lectura = git.promover(cert.B, cert.C, cert.arbol, heads, antes_push=antes_push)
         if previo is not None:
             lectura = previo.resolver(estado, tren, lectura)
         return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos),

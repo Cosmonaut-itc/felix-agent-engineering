@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Entrega durable, planificación en sombra y tick de repos inscritos activos."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from datetime import datetime, timezone
 import importlib
 import json
 import os
@@ -17,13 +18,14 @@ ARRANQUE = time.monotonic()
 
 # Script location is trusted, independent of cwd, including python -I invocations.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dominio import (Admitido, Decision, Entrada, Entrega, Estado, Observacion,
+from cache_github import CacheGitHub
+from dominio import (Admitido, Decision, Entrada, Entrega, Estado, Observacion, Terminal,
                      admision_entrada, datos, paso)
 from inscripcion import activacion, modo
 from ledger import (CandadoOcupado, Ledger, candado_programa, directorio_estado, filas_medicion,
                     lectura_medicion)
 from medicion import decision_json, instante_iso, medir
-from observador import ERRORES_LECTURA, GitHubGit, configuracion, sha
+from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion, sha
 from sombra import paso_sombra
 
 
@@ -98,6 +100,8 @@ def parser():
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
     fases.add_argument("--hasta", required=True, type=texto_iso)
+    vigia = comandos.add_parser("vigia")
+    vigia.add_argument("--repo", required=True, type=repositorio)
     panel = comandos.add_parser("panel", help="proyectar el ledger como tren-host@1")
     alcance = panel.add_mutually_exclusive_group(required=True)
     alcance.add_argument("--repo", type=repositorio)
@@ -137,6 +141,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         from fases import medir_fases
         from ledger import filas_fases
         return 0, medir_fases(*filas_fases(args.repo), args.repo, args.desde, args.hasta)
+    if args.comando == "vigia":
+        from vigia import vigilar
+        return 0, vigilar(args.repo, estado_para_espera, inicio=ARRANQUE)
     if args.comando == "panel":
         from panel import publicar
         return 0, publicar(args.repo, ahora)
@@ -154,6 +161,7 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
     if args.comando in ("juicio", "pausa") and plazo is None:
         return 2, {"error": "PAO_TREN_PLAZO_CANDADO_S inválido: segundos, número no negativo"}
     ledger = Ledger()
+    recursos = ExitStack()
     ahora = time.time() if ahora is None else ahora
     try:
         if args.comando in ("juicio", "pausa"):
@@ -196,9 +204,10 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 try:
                     if observador is None:
                         ruta = args.config or ledger.directorio / "config.json"
-                        observador = GitHubGit(configuracion(ruta, args.repo), sombra=True)
+                        observador = GitHubGit(configuracion(ruta, args.repo), sombra=True,
+                            cache=recursos.enter_context(CacheGitHub(ledger.directorio)))
                     observacion = observador.observar(estado, ahora)
-                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                except (*ERRORES_LECTURA, LimiteGitHub):
                     # Custodia durable aun sin observación; no inventa admisión.
                     observacion = Observacion(ahora, "", ())
                 vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
@@ -233,6 +242,7 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 if activacion(args.repo) != "activo":
                     return 2, {"error": "tick activo requiere inscripción activa"}
                 from adaptadores import seleccionar
+                from adaptadores.jale import Jale
                 from git_ops import GitTren, identidad_commits
                 from operativo import tick
                 if observador is None or git is None:
@@ -245,18 +255,22 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                         remoto, identidad=identidad_commits(config))
                     # Admisión y armado comparten el bare del tren: el tick
                     # siguiente ve el C aterrizado sin sincronizar config["git"].
-                    PARALELAS_TICK_ACTIVO = 4
+                    PARALELAS_TICK_ACTIVO = 8
                     observador = observador or GitHubGit(config, activo=True, almacen=git,
-                                                        paralelas=PARALELAS_TICK_ACTIVO)
+                        paralelas=PARALELAS_TICK_ACTIVO,
+                        cache=recursos.enter_context(CacheGitHub(ledger.directorio)))
                     if adaptador is None:
                         adaptador = seleccionar(config, git)
+                if isinstance(adaptador, Jale):
+                    adaptador.limite_cancelacion = getattr(args, "limite_cancelacion", None)
                 return 0, tick(ledger, args.repo, observador, ahora, git, adaptador, frontera,
                                escritor)
             doble_camino = modo(args.repo) == "sombra"
             estado = ledger.estado(args.repo, sombra=True, doble_camino=doble_camino)
             if observador is None:
                 ruta = args.config or ledger.directorio / "config.json"
-                observador = GitHubGit(configuracion(ruta, args.repo), sombra=doble_camino)
+                observador = GitHubGit(configuracion(ruta, args.repo), sombra=doble_camino,
+                    cache=recursos.enter_context(CacheGitHub(ledger.directorio)))
             observacion = observador.observar(estado, ahora)
             reductor = paso_sombra if doble_camino else paso
             nuevo, efectos = reductor(estado, observacion)
@@ -273,11 +287,12 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         print(f"{TICK_EN_CURSO}; no se registró nada ({detalle})", file=sys.stderr, flush=True)
         return 75, {"candado": "ocupado", "registrado": False}
     finally:
+        recursos.close()
         ledger.close()
 
 
 TICK_EN_CURSO = "pao-tren: tick en curso"
-# Un tick sin suite tarda de 20 a 60 s; la suite retiene el candado de 25 a 90 min.
+# El candado cubre el tick y sus llamadas de IO. Los coordinadores de Jale siguen fuera del tick.
 PLAZO_CANDADO_S = 90
 
 
@@ -296,7 +311,11 @@ def plazo_candado():
 ENCADENADOS = 8
 CUOTA_MINIMA = 1000
 PLAZO_ESPERA_CI_S = 100
+# Reserva 10 s del intervalo de launchd para cerrar el paso y sus efectos.
+PLAZO_TICK_CANCELACION_S = 110
 INTERVALO_SONDEO_CI_S = 20
+# Anotar un corte es diagnóstico: no espera los 30 s del ledger si otro carril escribe.
+PLAZO_ANOTAR_S = 2
 # Quien instala conserva el candado este tiempo: cubre el arranque de un proceso.
 GRACIA_INSTALACION_S = 5
 PEREZOSOS = ("adaptadores.hasito", "adaptadores.jale", "atribucion", "feedback", "git_ops",
@@ -335,14 +354,42 @@ def programa():
         return None
 
 
-def cuota(ejecutar=subprocess.run):
-    """La cadena no gasta la cuota de GitHub que comparten las demás sesiones."""
+def corte_cuota(ejecutar=subprocess.run, reloj=time.monotonic):
+    """La cadena no gasta la cuota de GitHub que comparten las demás sesiones.
+
+    Devuelve None si la cuota alcanza; si no, el motivo que corta la cadena.
+    """
+    inicio = reloj()
     try:
         salida = ejecutar(["gh", "api", "rate_limit", "--jq", ".resources.core.remaining"],
                           check=True, capture_output=True, text=True, timeout=10).stdout
-        return int(salida) >= CUOTA_MINIMA
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+        restante = int(salida)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        # Sólo la clase: el error de un subproceso trae argv y salida.
+        return {"motivo": "cuota-ilegible", "clase": type(exc).__name__,
+                "lectura_s": round(reloj() - inicio, 1)}
+    return None if restante >= CUOTA_MINIMA else {"motivo": "cuota-baja", "restante": restante}
+
+
+def anotar_corte(repo, corte):
+    """Deja en el ledger por qué el tick no encadenó, si hay un lote vivo y sin pausa."""
+    try:
+        # mode=rw no crea el ledger: un repo sin estado no lo abre.
+        ruta = (directorio_estado() / "ledger.sqlite3").resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(ruta, uri=True, isolation_level=None,
+                                     timeout=PLAZO_ANOTAR_S)) as db:
+            # Ledger() prepara el esquema con su propio plazo; aquí sólo se lee y se anexa.
+            ledger = Ledger.__new__(Ledger)
+            ledger.db = db
+            with ledger.transaccion():
+                estado = ledger.estado(repo, operativo=True)
+                fases = [type(t.fase).__name__ for t in estado.trenes
+                         if not isinstance(t.fase, Terminal)]
+                if estado.pausa is None and fases:
+                    ledger.evento(repo, "cadena-cortada", time.time(), {**corte, "fases": fases})
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+        # Anotar es diagnóstico: un fallo aquí no cambia el resultado del tick.
+        pass
 
 
 def estado_para_espera(repo):
@@ -410,9 +457,16 @@ def error_entrada(exc):
     return 2, {"error": "entrada u observación inválida", "clase": type(exc).__name__}
 
 
+def error_limite(exc):
+    reinicio = datetime.fromtimestamp(exc.reinicio, timezone.utc).isoformat()
+    return 75, {"error": "limite-github", "recurso": exc.recurso, "reinicio": reinicio}
+
+
 def intento(args, instalando=False):
     try:
         return ejecutar(args, instalando=instalando)
+    except LimiteGitHub as exc:
+        return error_limite(exc)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         return error_entrada(exc)
     except sqlite3.Error:
@@ -421,19 +475,25 @@ def intento(args, instalando=False):
 
 def ticks(args):
     if args.seco:
-        return [intento(args)]
+        yield intento(args)
+        return
     inicial = programa()
     # Instalar durante un tick no debe mezclar versiones a medio paso.
     for modulo in PEREZOSOS:
         importlib.import_module(modulo)
     limite = ARRANQUE + PLAZO_ESPERA_CI_S
+    args.limite_cancelacion = ARRANQUE + PLAZO_TICK_CANCELACION_S
 
     def vigente():
         return inicial is not None and programa() == inicial
 
     def seguir():
         # La cuota tarda; el programa se compara justo antes del siguiente tick.
-        return inicial is not None and cuota() and vigente()
+        corte = ({"motivo": "programa-ilegible"} if inicial is None else
+                 corte_cuota() or (None if vigente() else {"motivo": "programa-cambiado"}))
+        if corte is not None:
+            anotar_corte(args.repo, corte)
+        return corte is None
 
     def gh(argv, *, timeout, **opciones):
         restante = limite - time.monotonic()
@@ -444,15 +504,22 @@ def ticks(args):
     def esperar():
         if time.monotonic() + INTERVALO_SONDEO_CI_S > limite or not seguir():
             return False
-        try:
-            ruta = args.config or directorio_estado() / "config.json"
-            observador = GitHubGit(configuracion(ruta, args.repo), ejecutar=gh, activo=True)
-        except ERRORES_LECTURA:
-            return False
-        return esperar_ci(args.repo, limite, estado_para_espera, observador.ci_candidato,
-                          vigente, time.sleep, time.monotonic)
+        directorio = directorio_estado()
+        with CacheGitHub(directorio) as cache:
+            try:
+                ruta = args.config or directorio / "config.json"
+                observador = GitHubGit(configuracion(ruta, args.repo), ejecutar=gh, activo=True,
+                                        cache=cache)
+            except ERRORES_LECTURA:
+                return False
+            return esperar_ci(args.repo, limite, estado_para_espera, observador.ci_candidato,
+                              vigente, time.sleep, time.monotonic)
 
-    return encadenar(lambda: intento(args), lambda: huella(args.repo), seguir, esperar=esperar)
+    try:
+        yield from encadenar(lambda: intento(args), lambda: huella(args.repo), seguir,
+                              esperar=esperar)
+    except LimiteGitHub as exc:
+        yield error_limite(exc)
 
 
 def emitir(pasos):
@@ -464,6 +531,9 @@ def emitir(pasos):
 
 def main():
     args = parser().parse_args()
+    if args.comando == "vigia":
+        codigo, resultado = intento(args)
+        return codigo if resultado is None else emitir([(codigo, resultado)])
     if args.comando != "tick":
         return emitir([intento(args)])
     with ExitStack() as pila:

@@ -11,8 +11,8 @@ import time
 from typing import Protocol
 from urllib.parse import urlparse
 
-from dominio import (Diagnosticando, EsperandoCI, Observacion, Rechazado, ResultadoCI, Terminal,
-                     VistaPR, rama_ci, recibo_ci)
+from dominio import (Certificado, Diagnosticando, EsperandoCI, Observacion, Promoviendo, Rechazado,
+                     ResultadoCI, Terminal, VistaPR, certificado_de, recibo_ci)
 from git_ops import FalloGit, identidad_commits
 from preaterrizaje import autorizaciones
 
@@ -31,6 +31,55 @@ STATUS_CI = {"success": "verde", "failure": "rojo", "error": "pendiente",
 PRESUPUESTO_TRANSPORTE_S = 120
 ERRORES_LECTURA = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 SIN_LEER = object()
+
+
+class LimiteGitHub(Exception):
+    def __init__(self, recurso, reinicio):
+        super().__init__(recurso, reinicio)
+        self.recurso = recurso
+        self.reinicio = reinicio
+
+
+def segundos(valor):
+    try:
+        numero = int(valor)
+        if 0 <= numero <= 253402300799:
+            return numero
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def limite_http(codigo, cabeceras, mensaje):
+    if codigo not in (403, 429):
+        return None
+    agotado = cabeceras.get("x-ratelimit-remaining") == "0"
+    if codigo == 403 and not (agotado or "retry-after" in cabeceras or "rate limit" in mensaje):
+        return None
+    recurso = cabeceras.get("x-ratelimit-resource", "core")
+    if recurso not in ("core", "graphql"):
+        recurso = "core"
+    if "secondary rate limit" in mensaje or (not agotado and
+            ("retry-after" in cabeceras or codigo == 429)):
+        recurso = "secondary"
+    reinicio = segundos(cabeceras.get("x-ratelimit-reset"))
+    espera = segundos(cabeceras.get("retry-after"))
+    if espera is not None:
+        reinicio = min(int(time.time()) + espera, 253402300799)
+    elif reinicio is None or (recurso == "secondary" and not agotado):
+        # GitHub indica esperar al menos un minuto si el límite secundario no da plazo.
+        reinicio = int(time.time()) + 60
+    return LimiteGitHub(recurso, reinicio)
+
+
+def siguiente_pagina(link):
+    siguiente = re.search(r'<([^>]+)>\s*;\s*rel="next"', link)
+    if siguiente is not None:
+        url = urlparse(siguiente[1])
+        if url.scheme == "https" and url.netloc == "api.github.com" and url.path:
+            return url._replace(scheme="", netloc="", fragment="").geturl().lstrip("/")
+        raise ValueError("página siguiente inválida")
+    return None
 
 
 class Observador(Protocol):
@@ -78,7 +127,7 @@ def sha(valor):
 
 class GitHubGit:
     def __init__(self, config, ejecutar=None, sombra=False, activo=False, almacen=None,
-                 paralelas=1):
+                 paralelas=1, cache=None):
         # La sombra y --seco nunca traen objetos: sólo el tick activo recibe almacén.
         if almacen is not None and (sombra or not activo):
             raise ValueError("almacén sólo para el tick activo")
@@ -88,6 +137,7 @@ class GitHubGit:
         self.activo = activo
         self.almacen = almacen
         self.paralelas = paralelas
+        self.cache = cache
         self._autorizados_observacion = SIN_LEER
         self.reloj = time.monotonic
         self.reiniciar_transporte()
@@ -102,11 +152,72 @@ class GitHubGit:
                             timeout=60).stdout
 
     def api(self, endpoint, paginado=False):
+        if self.cache is not None:
+            paginas = []
+            while endpoint is not None:
+                valor, siguiente = self._pagina(endpoint)
+                if not paginado:
+                    return valor
+                paginas.append(valor)
+                endpoint = siguiente
+            return paginas
         args = ["gh", "api", "--method", "GET", endpoint]
         if paginado:
             args += ["--paginate", "--slurp"]
-        valor = json.loads(self.comando(args))
-        return valor
+        try:
+            return json.loads(self.comando(args))
+        except subprocess.CalledProcessError as exc:
+            mensaje = (exc.stderr or "").lower()
+            estado = re.search(r"\bhttp (403|429)\b", mensaje)
+            if estado is None or (estado[1] == "403" and "rate limit" not in mensaje):
+                raise
+            if "secondary rate limit" in mensaje:
+                raise LimiteGitHub("secondary", int(time.time()) + 60) from None
+            reinicio = None
+            try:
+                recursos = json.loads(self.comando(
+                    ["gh", "api", "--method", "GET", "rate_limit"]))["resources"]
+                reinicio = segundos(recursos["core"]["reset"])
+            except ERRORES_LECTURA:
+                pass
+            raise LimiteGitHub("core", reinicio if reinicio is not None else
+                              int(time.time()) + 60) from None
+
+    def _pagina(self, endpoint):
+        args = ["gh", "api", "--method", "GET", endpoint, "-i"]
+        fila = self.cache.leer(endpoint)
+        if fila is not None:
+            try:
+                anterior = json.loads(fila[1])
+            except ValueError:
+                fila = None
+        try:
+            salida = self.comando(args + ["-H", "If-None-Match: " + fila[0]] if fila else args)
+            error = None
+        except subprocess.CalledProcessError as exc:
+            salida, error = exc.output or "", exc
+        bloque, separador, cuerpo = salida.replace("\r\n", "\n").partition("\n\n")
+        estado, _, encabezados = bloque.partition("\n")
+        match = re.fullmatch(r"HTTP/\S+ (\d{3})(?: .*)?", estado)
+        if match is not None and separador:
+            codigo = int(match[1])
+            cabeceras = {k.lower(): v.strip() for k, _, v in
+                         (linea.partition(":") for linea in encabezados.splitlines())}
+            if codigo == 200 and error is None:
+                valor = json.loads(cuerpo)
+                siguiente = siguiente_pagina(cabeceras.get("link", ""))
+                self.cache.guardar(endpoint, cabeceras.get("etag"), cuerpo, siguiente)
+                return valor, siguiente
+            if codigo == 304 and fila is not None:
+                self.cache.tocar(endpoint, fila[0])
+                return anterior, fila[2]
+            stderr = (error.stderr or "") if error else ""
+            limite = limite_http(codigo, cabeceras, (cuerpo + "\n" + stderr).lower())
+            if limite is not None:
+                raise limite from None
+        if error is not None:
+            raise error
+        raise subprocess.CalledProcessError(1, args, output=salida)
 
     def git(self, *args):
         return self.comando(["git", "-C", self.config["git"], *args]).strip()
@@ -222,8 +333,7 @@ class GitHubGit:
         # Status API returns newest first. A newer pending status supersedes green.
         ultimos = {}
         for status in statuses:
-            # Los commit statuses no identifican la ref que los solicitó.
-            if rama is not None:
+            if rama is not None and (self.sombra or not self.activo):
                 continue
             # D6 despierta al dueño; no es CI. Tras caducar, el head actual
             # debe poder reentregarse sin que nuestro aviso lo retenga solo.
@@ -250,20 +360,27 @@ class GitHubGit:
             if (valores[n] == "rojo" and c.get("conclusion") == "failure" and
                     (c.get("app") or {}).get("slug") == "github-actions"):
                 valores[n] = self.fallo_actions(repo, head, c)
-        estados = {n: STATUS_CI.get(s, "pendiente") for n, s in ultimos.items()}
+        # Un status identifica C por SHA. Sólo los checks deciden el rojo de la ref.
+        estados = ({n: STATUS_CI.get(s, "pendiente") for n, s in ultimos.items()}
+                   if rama is None else
+                   {n: "pendiente" for n, s in ultimos.items() if s != "success"})
         rojos = tuple(sorted({n for n, v in list(valores.items()) + list(estados.items())
                               if v == "rojo"}))
         # Un esperado ausente impide verde, pero no oculta un rojo presente.
         if rojos:
             return ResultadoCI("rojo", rojos)
-        if faltan or (not checks and not ultimos and (esperados != [] or rama is not None)):
+        if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
                            and all(v == "verde" for v in estados.values()) else "pendiente")
 
     def vista(self, entrega):
         vista, cerrar = self._leer_vista(entrega)
-        return cerrar(self._autorizados_observacion) if cerrar else vista
+        if cerrar is not None:
+            vista, releer = cerrar(self._autorizados_observacion)
+            if releer is not None:
+                return releer()
+        return vista
 
     def _leer_vista(self, entrega, paralela=False):
         repo, pr = entrega.repo, entrega.pr
@@ -328,7 +445,7 @@ class GitHubGit:
             if ci is SIN_LEER:
                 ci = self.ci(repo, head).estado
             if ci is None:
-                return replace(vista, completa=False)
+                return replace(vista, completa=False), None
             vista = replace(vista,
                 apto=apto.get("veredicto") == "APTO" and apto.get("head") == head,
                 hallazgos=apto.get("hallazgos_abiertos")
@@ -344,12 +461,18 @@ class GitHubGit:
                 verificado=apto.get("verificado") == "Verificado" and apto.get("head") == head,
                 autorizado=head in autorizados,
                 ventana=autorizados.get(head) if self.activo else None)
-            # Re-read after all reads; a concurrent push cannot use stale evidence.
-            final = self.api("repos/{}/pulls/{}".format(repo, pr))
-            if final["head"]["sha"] != head:
+            return vista, partial(self._releer_vista, vista, repo, base, payload["state"])
+        except (FalloGit, *ERRORES_LECTURA):
+            return replace(vista, completa=False), None
+
+    def _releer_vista(self, vista, repo, base, estado):
+        # Después de las demás lecturas y de merge-tree, comprueba si hubo un push.
+        try:
+            final = self.api("repos/{}/pulls/{}".format(repo, vista.pr))
+            if final["head"]["sha"] != vista.head:
                 return replace(vista, head=final["head"]["sha"], completa=False)
             if (final["base"]["sha"] != base or final["base"]["ref"] != vista.base
-                    or final["state"] != payload["state"]):
+                    or final["state"] != estado):
                 return replace(vista, completa=False)
             return vista
         except (FalloGit, *ERRORES_LECTURA):
@@ -374,13 +497,15 @@ class GitHubGit:
         return next((t for t in estado.trenes if isinstance(t.fase, EsperandoCI)), None)
 
     def ci_candidato(self, estado):
-        tren = self.tren_en_ci(estado)
+        tren = next((t for t in estado.trenes
+                     if isinstance(t.fase, (EsperandoCI, Certificado, Promoviendo))), None)
         if tren is None:
             return None
-        # GitHub no conoce un C aún no publicado: CI pendiente.
+        cert = certificado_de(tren.fase)
+        commit = cert.C if cert is not None else tren.fase.candidato.C
+        _, _, rama = recibo_ci(tren).partition(":tren/")
         try:
-            ci = self.ci(estado.repo, tren.fase.candidato.C,
-                         "tren/" + rama_ci(tren) if tren.fase.solicitud else None)
+            ci = self.ci(estado.repo, commit, "tren/" + rama if rama else None)
         except ERRORES_LECTURA:
             ci = ResultadoCI("pendiente")
         return tren, ci
@@ -411,7 +536,12 @@ class GitHubGit:
         if self.paralelas > 1:
             with ThreadPoolExecutor(max_workers=self.paralelas) as pool:
                 lecturas = list(pool.map(self._leer_entrega, entregas))
-            vistas = [cerrar(autorizados) if cerrar else vista for vista, cerrar in lecturas]
+                cierres = [cerrar(autorizados) if cerrar is not None else (vista, None)
+                           for vista, cerrar in lecturas]
+                relecturas = [pool.submit(releer) if releer is not None else None
+                              for _, releer in cierres]
+                vistas = [futuro.result() if futuro is not None else vista
+                          for (vista, _), futuro in zip(cierres, relecturas)]
         else:
             vistas = []
             # El camino serial sigue pasando por el método público vista.

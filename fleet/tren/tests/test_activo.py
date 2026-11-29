@@ -1,6 +1,6 @@
 """U13: procesos reales, origen local, gh/lanzador falsos; sólo en host de pruebas.
 
-No se retiran fixtures. Los fallos de muerte usan os._exit, no excepciones
+Los fallos de muerte usan os._exit, no excepciones
 que pudieran limpiar o confirmar accidentalmente una transacción.
 """
 from dataclasses import replace
@@ -23,6 +23,7 @@ from dominio import (Armado, Candidato, Certificado, Congelado,
                      Corriendo, Efecto, Entrada, EsperandoCI, Promoviendo, Retenido,
                      Terminal, clave, datos, desde_datos)
 from adaptadores.hasito import Hasito
+from coordinadores import ejecutar_tick
 from git_ops import GitTren
 from feedback import EscritorGitHub
 from ledger import Ledger
@@ -68,6 +69,22 @@ class Contexto:
         main = self.git_texto(self.config["remoto"], "rev-parse", "main")
         if "/git/ref/heads/main" in endpoint:
             valor = {"object": {"sha": main}}
+        elif "/check-suites?" in endpoint or (
+                "/check-runs?" in endpoint and "&filter=all" in endpoint):
+            head = endpoint.split("/")[4]
+            ramas = self.git_texto(self.config["remoto"], "for-each-ref", "--points-at", head,
+                                  "--format=%(refname:short)", "refs/heads/tren/").splitlines()
+            suites = [{"id": n, "head_sha": head, "head_branch": rama}
+                      for n, rama in enumerate(ramas, 1)]
+            if "/check-suites?" in endpoint:
+                valor = [{"check_suites": suites}]
+            else:
+                if (self.raiz / "fallo-ci").exists():
+                    raise subprocess.CalledProcessError(1, argv, stderr="dato privado")
+                pendiente = (self.raiz / "ci-pendiente").exists()
+                valor = [{"check_runs": [{"id": s["id"], "name": "check", "head_sha": head,
+                    "check_suite": {"id": s["id"]}, "status": "in_progress" if pendiente else "completed",
+                    "conclusion": None if pendiente else "success"} for s in suites]}]
         elif "/check-runs?" in endpoint:
             fallo = self.raiz / "fallo-ci"
             if fallo.exists():
@@ -96,6 +113,9 @@ class Contexto:
                      "changed_files": 1, "labels": [], "mergeable": True}
             if (self.raiz / ("pr-cerrado-" + str(pr))).exists():
                 valor["state"] = "closed"
+        if "-i" in argv:
+            pagina = valor[0] if isinstance(valor, list) else valor
+            return subprocess.CompletedProcess(argv, 0, "HTTP/2.0 200 OK\n\n" + json.dumps(pagina), "")
         return subprocess.CompletedProcess(argv, 0, json.dumps(valor), "")
 
     def feedback_gh(self, argv, **kwargs):
@@ -184,8 +204,8 @@ class Contexto:
 
     def tick(self, ahora=100, frontera=None):
         args = cli.parser().parse_args(["tick", "--repo", REPO])
-        return cli.ejecutar(args, self.observador, ahora, self.git, self.hasito, frontera,
-                            self.escritor)
+        return ejecutar_tick(cli.ejecutar, args, self.observador, ahora, self.git,
+                             adaptador=self.hasito, frontera=frontera, escritor=self.escritor)
 
 
 class ActivoTests(unittest.TestCase):
