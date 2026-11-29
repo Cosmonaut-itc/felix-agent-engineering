@@ -19,8 +19,10 @@ assertion; another one is `off-point` and runs again. A wait that the story
 bounds as evidence (`until(..., assertion=True)`, `settle`, the runner's
 exit) fails as an AssertionError that carries the journal. A story that never
 reached its instant (NotReached) runs again in a fresh sandbox, three attempts
-in all, each under its own label (`.r1`, `.r2`). Any other timeout or
-exception is infrastructure: the mutant stays alive and the run fails.
+in all, each under its own label (`.r1`, `.r2`). A story runs only on an add
+that H1 coordinated (unbound()): one that load left ordinary is NotReached,
+any other is an assertion. Any other timeout or exception is infrastructure:
+the mutant stays alive and the run fails.
 
 Only the whole battery at its default sizes prints `RESULT passed` (exit 0).
 --only, --no-mutants, reduced sizes or --hold-kill-sample make a green run
@@ -892,10 +894,9 @@ class Sandbox:
         return value['value'] if value['ok'] else dict(h1_error=value['error'], h1_message=value['message'],
                                                        h1_cause=value['cause'])
 
-    def enqueue(self, carril='normal', payload_seconds=0, pause=True, coordinated=True, ref=REF, env=None):
+    def enqueue(self, carril='normal', payload_seconds=0, pause=True, ref=REF, env=None):
         """H1's add of a new run. A story runs only on an add that H1
-        coordinated (unbound() otherwise); `coordinated=False` is the
-        `coordinated` profile, whose add is ordinary by design."""
+        coordinated, also under the `coordinated` profile; unbound() otherwise."""
         if pause:
             self.cli('pause', '-g', 'suites')
         run, hosts = self.new_run(carril, payload_seconds, ref), self.hosts()
@@ -903,7 +904,7 @@ class Sandbox:
                         'with result_control():\n    result = encolar(queue_group())', env=env)
         if not (run / 'pueue.id').exists():
             raise RuntimeError(f'H1 enqueue did not publish an id: {value}')
-        if coordinated and (self.bound(run) is None or isinstance(value, dict) and 'h1_error' in value):
+        if self.bound(run) is None or isinstance(value, dict) and 'h1_error' in value:
             raise unbound('enqueue', hosts, response=value, files=self.add_files(run))
         return run, int((run / 'pueue.id').read_text())
 
@@ -1634,8 +1635,7 @@ def case_greeting(sb):
 
 def case_coordinated(sb):
     """Without `filtered`, every mutating phase of remote-run is unsupported."""
-    run, ident = sb.enqueue(coordinated=False)
-    expect(not sb.host_mark(run), 'coordinated: H1 negotiated the add', files=sb.add_files(run))
+    run, ident = sb.enqueue()
     scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
     expect(scoped['identity'] is None and scoped['reason'] == 'unsupported', 'coordinated scoped capabilities',
            reason=scoped['reason'])
