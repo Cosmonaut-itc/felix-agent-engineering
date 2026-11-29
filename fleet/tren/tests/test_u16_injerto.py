@@ -43,11 +43,15 @@ class RegresionesTests(u16.ContextoCI):
     def test_rojo_presente_decide_aunque_falte_un_esperado(self):
         antes = self.individual()
         c = antes.trenes[0].fase.candidato.C
+        sin_ausente = dict(self.contexto.config)
         self.contexto.config['checks_esperados'] = ['gate de integración', 'ausente']
         self.ci_en(lambda head: 'failure' if head == c else None)
         self.contexto.tick(1000)
-        # SEN-8296: el primer rojo rearma al individual y el del lote rearmado lo devuelve.
+        # SEN-8296: el rojo decidió sin esperar al ausente; el primero rearma al individual.
         self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        # El esperado ausente también retendría el head del PR: el rearmado no volvería a viajar.
+        self.contexto.config.clear()
+        self.contexto.config.update(sin_ausente)
         self.contexto.tick(self.ci_del_lote_rearmado(1020))
         self.verificar_devolucion(antes.trenes[0].fase.candidato)
 
