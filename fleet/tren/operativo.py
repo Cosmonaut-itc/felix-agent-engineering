@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import time
 
-from dominio import (MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
+from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      recibo_ci, reiniciar_plazo_tras_pausa)
@@ -277,6 +277,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     ci_antes_del_cas = None
 
+    def marcar_infraestructura(estado, tren):
+        # Un fallo de IO de un efecto del lote no es evidencia contra sus PRs.
+        if tren.infraestructura_en_fase or not isinstance(tren.fase, FASES_CON_PLAZO_DE_PROGRESO):
+            return estado
+        estado = actualizar_tren(estado, replace(tren, infraestructura_en_fase=True))
+        ledger.guardar_paso(estado, (), ahora)
+        return estado
+
     def drenar(estado, observacion, recuperacion=False):
         nonlocal ci_antes_del_cas
         completados = set()
@@ -378,9 +386,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 frontera("efecto-ejecutado", efecto)
             except EfectoFallido as exc:
                 resultado, completo = {"error": datos(exc.resultado)}, False
-                if efecto.tipo in EFECTOS_SUITE and not tren.infraestructura_en_fase:
-                    estado = actualizar_tren(estado, replace(tren, infraestructura_en_fase=True))
-                    ledger.guardar_paso(estado, (), ahora)
+                estado = marcar_infraestructura(estado, tren)
             except FalloSnapshot as exc:
                 detalle = str(exc)
                 if estado.pausa is None:
@@ -393,6 +399,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     StopIteration, subprocess.SubprocessError) as exc:
                 # Nada de argv, stderr, tokens ni rutas privadas en los errores.
                 resultado, completo = {"error": {"clase": type(exc).__name__}}, False
+                if not feedback and isinstance(exc, (FalloGit, OSError, subprocess.SubprocessError)):
+                    estado = marcar_infraestructura(estado, tren)
             frontera("antes-registrar", efecto)
             ledger.registrar_efecto(repo, efecto, ahora, resultado, completo,
                                     sin_consumo=feedback)
