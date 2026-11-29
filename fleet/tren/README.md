@@ -1252,18 +1252,24 @@ La sombra y `tick --seco` mantienen su lectura histórica: únicamente
 La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
 
 - **Verde:** mantiene el camino existente de suite y promoción de C.
-- **Primer rojo con más de un miembro:** cierra el tren `REARMAR` y devuelve
-  sus entregas a la fila con su admisión FIFO y la marca `rearme_ci`. El
+- **Primer rojo, con uno o más miembros:** si ninguna entrega del lote tiene
+  `rearme_ci`, cierra el tren `REARMAR` y devuelve
+  sus entregas a la fila con su admisión FIFO y la marca `rearme_ci`, sin
+  `devolver` ni `failure`. Un rojo de infraestructura no cuesta un head nuevo,
+  aunque el PR viaje solo (SEN-8296). Una entrega `solo` vuelve a viajar sola,
+  sin marcarse `partida`. El rearme no cuenta como atasco ni como
+  relegación. Rige igual en `EsperandoCI`, `Certificado` y `Promoviendo`. El
   siguiente lote se arma sobre el main vigente. Si incluye alguna entrega
   marcada, comienza con la solicitud 1 en su propia ref `tren/<id>-ci-1`.
   Aunque el SHA de C coincida, sólo cuentan los checks de esa ref, y un
   commit status puede bloquear el verde de C. Las suites prelanzadas del tren
   cerrado quedan sin consumir.
-- **Rojo de un lote con alguna entrega ya marcada:** cierra el tren
+- **Rojo de un lote de varios miembros con alguna entrega ya marcada:** cierra el tren
   `PARTIDO`, sin atribuir el fallo ni publicar feedback rojo. Devuelve sus
   entregas a la fila con `partida=True`, `solo=True` y el ID de la partición
   para probarlas individualmente sobre el main vigente.
-- **Rojo con un miembro:** cierra `DEVUELTO`, resuelve esa entrega y deja
+- **Rojo con un miembro ya marcado:** el segundo rojo, o el primero de una
+  entrega que ya pasó por un rearme o una partición, cierra `DEVUELTO`, resuelve esa entrega y deja
   libre el carril inmediatamente. Un efecto `devolver` de U14 publica un
   comentario marcado con lote, B, C, head y `ci_rojos`, seguido de `failure`
   enlazado al comentario. No inventa unidad ni comando de reproducción de

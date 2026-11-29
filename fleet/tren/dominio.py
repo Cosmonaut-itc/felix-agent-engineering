@@ -877,9 +877,11 @@ def lectura_ci(tren, observacion):
 
 
 def cerrar_por_ci_rojo(estado, tren, B, C, rojos):
+    # El primer rojo puede ser de infraestructura: también un lote de un solo
+    # PR rearma una vez antes de devolverlo.
+    if not any(e.rearme_ci for e in estado.entradas if e.entrega.recibo in tren.recibos):
+        return rearmar(estado, tren, temprano=True, rojo_ci=True), ()
     if len(tren.recibos) > 1:
-        if not any(e.rearme_ci for e in estado.entradas if e.entrega.recibo in tren.recibos):
-            return rearmar(estado, tren, temprano=True, rojo_ci=True), ()
         estado = cambiar_fase(estado, tren, Terminal("PARTIDO"))
         return replace(estado, entradas=tuple(
             replace(e, tren=None, solo=True, partida=True, particion=tren.id)
