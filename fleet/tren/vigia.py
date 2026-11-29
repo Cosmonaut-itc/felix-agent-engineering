@@ -1,4 +1,4 @@
-"""Adelanta el tick cuando el candidato o la suite dejan de esperar."""
+"""Adelanta el tick cuando el candidato o la suite dejan de esperar, o cuando el lote avanza solo."""
 import errno
 import hashlib
 import json
@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from cache_github import CacheGitHub
-from dominio import Corriendo, Diagnosticando, EsperandoCI, clave
+from dominio import (Armado, Certificado, Congelado, Corriendo, Diagnosticando, EsperandoCI,
+                     Promoviendo, clave)
 from inscripcion import activacion
 from instalar import atomico, etiqueta
 from ledger import directorio_estado, efectos_en_ejecucion
@@ -20,6 +21,9 @@ from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion
 INTERVALO_S = 20
 PLAZO_S = 15
 TOPE_PATEOS = 3
+# El siguiente tick las avanza sin esperar nada externo. Si el tick agotó su cadena
+# o salió con error, sólo launchd lo vuelve a lanzar.
+FASES_DE_PASO = (Congelado, Armado, Certificado, Promoviendo)
 
 
 class LecturaCIFallida(Exception):
@@ -107,30 +111,32 @@ def vigilar(repo, leer_estado, *, inicio=None, ejecutar_gh=None, launchctl=None)
         estado = leer_estado(repo)
         if estado is None:
             return None
-        tren = next((t for t in estado.trenes if isinstance(t.fase, EsperandoCI)), None) or next(
-            (t for t in estado.trenes if isinstance(t.fase, (Corriendo, Diagnosticando))), None)
+        tren = next((t for clases in (EsperandoCI, (Corriendo, Diagnosticando), FASES_DE_PASO)
+                     for t in estado.trenes if isinstance(t.fase, clases)), None)
         if tren is None:
             return None
 
         fase = tren.fase
         salida.update(tren=tren.id, fase=type(fase).__name__)
-        config = configuracion(directorio / "config.json", repo)
-        if isinstance(fase, EsperandoCI):
+        if isinstance(fase, FASES_DE_PASO):
+            clase, firma = "paso", ("paso",)
+        elif isinstance(fase, EsperandoCI):
+            config = configuracion(directorio / "config.json", repo)
             with CacheGitHub(directorio) as cache:
                 observador = GitHubVigia(config, activo=True, cache=cache,
                                          ejecutar=lambda argv, **kw: acotado(ejecutar_gh, argv, **kw))
                 resultado = observador.ci_candidato(estado)
             if resultado is None or resultado[0].id != tren.id or resultado[1].estado == "pendiente":
                 return dict(salida, vigia="sin-señal")
-            clase, detalle, solicitud = "ci", resultado[1].estado, fase.solicitud
+            clase, firma = "ci", (fase.candidato.C, fase.solicitud, "ci", resultado[1].estado)
         else:
-            detalle = suites_listas(repo, tren, config)
+            detalle = suites_listas(repo, tren, configuracion(directorio / "config.json", repo))
             if not detalle:
                 return dict(salida, vigia="sin-señal")
-            clase, solicitud = "suite", fase.ci
+            clase, firma = "suite", (fase.candidato.C, fase.ci, "suite", detalle)
 
         salida["señal"] = clase
-        llave = clave(tren.id, salida["fase"], fase.candidato.C, solicitud, clase, detalle)
+        llave = clave(tren.id, salida["fase"], *firma)
         memoria = directorio / "vigia" / (hashlib.sha256(repo.encode("utf-8")).hexdigest() + ".json")
         pateos, ultimo = leer_memoria(memoria, llave)
         if pateos >= TOPE_PATEOS:
