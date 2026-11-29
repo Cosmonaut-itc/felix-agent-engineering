@@ -1273,6 +1273,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     def test_suite_libre_muerte_despues_de_lanzar(self):
         self.suite_lenta()
         self.ruta_contexto.write_text(json.dumps(self.config))
+        # En macOS pause() regresa cuando termina un hijo; el bucle deja vivo al tick hasta el kill.
         codigo = """import signal
 from adaptadores import seleccionar
 from test_activo import Contexto
@@ -1281,7 +1282,8 @@ c.hasito = seleccionar(c.config, c.git)
 def morir(punto, efecto):
     if punto == 'efecto-ejecutado' and efecto.tipo == 'iniciar-suite':
         (c.raiz / 'tick-en-frontera').touch()
-        signal.pause()
+        while True:
+            signal.pause()
 c.tick(2000, morir)
 """
         with self.hijo(codigo) as hijo:
