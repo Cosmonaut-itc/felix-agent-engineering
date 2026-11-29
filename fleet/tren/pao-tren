@@ -457,17 +457,23 @@ def esperar_ci(repo, limite, leer, sondear, vigente, dormir, reloj):
     return False
 
 
-def encadenar(un_tick, huella, seguir, tope=ENCADENADOS, esperar=lambda: False):
+def encadenar(un_tick, huella, seguir, tope=ENCADENADOS, esperar=lambda: False,
+              al_tope=lambda: None):
     """Repite el tick si avanzó el carril o si el CI del candidato ya respondió."""
     antes = huella()
     tras_espera = False
     for restantes in range(tope - 1, -1, -1):
         codigo, resultado = un_tick()
         yield codigo, resultado
-        if codigo != 0 or not restantes:
+        if codigo != 0:
             return
         despues = huella()
         if antes is None or despues is None:
+            return
+        if not restantes:
+            # El último tick avanzó: lo que corta la cadena es el tope, no el carril.
+            if despues != antes:
+                al_tope()
             return
         if despues == antes:
             if tras_espera or not esperar():
@@ -545,7 +551,8 @@ def ticks(args):
 
     try:
         yield from encadenar(lambda: intento(args), lambda: huella(args.repo), seguir,
-                              esperar=esperar)
+                              esperar=esperar, al_tope=lambda: anotar_corte(
+                                  args.repo, {"motivo": "tope", "ticks": ENCADENADOS}))
     except LimiteGitHub as exc:
         yield error_limite(exc)
 
