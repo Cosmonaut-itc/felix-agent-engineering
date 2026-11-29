@@ -40,7 +40,7 @@ class EncadenarEsperaTests(unittest.TestCase):
 
     def test_tras_avanzar_puede_esperar_de_nuevo_hasta_el_tope(self):
         esperar = Mock(return_value=True)
-        self.assertEqual(len(self.ejecutar("aabb", esperar, tope=4)), 4)
+        self.assertEqual(len(self.ejecutar("aabbb", esperar, tope=4)), 4)
         self.assertEqual(esperar.call_count, 2)
 
 

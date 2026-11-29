@@ -22,7 +22,7 @@ cli = activo.cli
 REPO = activo.REPO
 
 
-def cadena(huellas, codigos=None, seguir=lambda: True, tope=cli.ENCADENADOS):
+def cadena(huellas, codigos=None, seguir=lambda: True, tope=cli.ENCADENADOS, **opciones):
     """Corre una cadena sobre huellas dadas; devuelve los ticks que ejecutó."""
     huellas, llamados = iter(huellas), []
 
@@ -30,7 +30,7 @@ def cadena(huellas, codigos=None, seguir=lambda: True, tope=cli.ENCADENADOS):
         llamados.append(len(llamados))
         return (codigos[len(llamados) - 1] if codigos else 0), {"tick": len(llamados)}
 
-    return list(cli.encadenar(un_tick, lambda: next(huellas), seguir, tope)), llamados
+    return list(cli.encadenar(un_tick, lambda: next(huellas), seguir, tope, **opciones)), llamados
 
 
 class EncadenarTests(unittest.TestCase):
@@ -67,6 +67,18 @@ class EncadenarTests(unittest.TestCase):
         consultas = []
         cadena(itertools.count(), seguir=lambda: consultas.append(1) or True, tope=3)
         self.assertEqual(len(consultas), 2)
+
+    def test_el_tope_avisa_solo_si_el_ultimo_tick_avanzo(self):
+        for huellas, ticks, avisos in ((itertools.count(), 3, 1), ("abcc", 3, 0), ("abb", 2, 0)):
+            with self.subTest(huellas=huellas):
+                avisado = []
+                corridos, _ = cadena(huellas, tope=3, al_tope=lambda: avisado.append(1))
+                self.assertEqual((len(corridos), len(avisado)), (ticks, avisos))
+
+    def test_un_tick_fallido_en_el_tope_no_avisa(self):
+        avisado = []
+        cadena(itertools.count(), codigos=[0, 0, 2], tope=3, al_tope=lambda: avisado.append(1))
+        self.assertEqual(avisado, [])
 
 
 class CuotaTests(unittest.TestCase):
@@ -159,6 +171,12 @@ class MainTests(unittest.TestCase):
                                 [(0, {"n": 1}), (0, {"n": 2})], seguir=False)
         self.assertEqual(lineas, [{"n": 1}])
         self.assertEqual(self.cortes, [(REPO, self.SIN_CUOTA)])
+
+    def test_el_tope_agotado_con_avance_queda_anotado(self):
+        _, lineas = self.correr(["tick", "--repo", REPO], itertools.count(),
+                                [(0, {"n": n}) for n in range(cli.ENCADENADOS + 1)])
+        self.assertEqual(len(lineas), cli.ENCADENADOS)
+        self.assertEqual(self.cortes, [(REPO, {"motivo": "tope", "ticks": cli.ENCADENADOS})])
 
     def test_una_instalacion_durante_la_consulta_de_cuota_corta(self):
         instalado = ["igual"]
