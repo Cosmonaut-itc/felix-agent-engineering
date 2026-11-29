@@ -76,9 +76,15 @@ while not (hook / 'lock-release').exists() and time.monotonic() < end:
 # In the private copy only, and only for a process whose environment names the
 # hook: the `rack` read answers after its lock is free, and before H1 sees that
 # answer, the holder owns control.lock. The mark makes it fire once.
+# Case `unbound` only: the `rack` read outlives H1's client deadline
+# (CC3X_RACK_SLEEP seconds), or exits 1 without an answer (CC3X_RACK_FAIL).
 RACK_ANCHOR = ("        print(json.dumps(response, allow_nan=False))\n        return\n"
                "    with locked(directory, create=args.command != 'preparar'):\n")
-RACK_HOOK = '''        if os.environ.get('CC3X_LOCK_AFTER_RACK'):
+RACK_HOOK = '''        if os.environ.get('CC3X_RACK_SLEEP'):
+            time.sleep(float(os.environ['CC3X_RACK_SLEEP']))
+        if os.environ.get('CC3X_RACK_FAIL'):
+            sys.exit(1)
+        if os.environ.get('CC3X_LOCK_AFTER_RACK'):
             _hook = Path(os.environ['CC3X_LOCK_AFTER_RACK'])
             try:
                 (_hook / 'lock-after-rack').rename(_hook / 'lock-after-rack.used')
@@ -337,6 +343,43 @@ except Exception as error:
     print("H1-RESULT " + json.dumps(dict(ok=False, error=type(error).__name__, message=str(error),
                                          cause=error.__cause__ and type(error.__cause__).__name__)))
 '''
+# Every client_host call of an H1 process, with its value or its exception and
+# chained cause, rewritten to `path` after each call. H1's add turns a failed
+# negotiation into an ordinary add without a binding (Hasito pueue.py
+# encolar), so this record is where its cause survives.
+HOST_TRACE = r'''
+def _cc3x_trace_hosts(module, path):
+    import json, os, time
+    inner, calls = module['client_host'], []
+    def record(**entry):
+        calls.append(dict(at=time.time(), **entry))
+        with open(path + '.tmp', 'w') as stream:
+            stream.write(json.dumps(calls, default=repr))
+        os.replace(path + '.tmp', path)
+    def traced(*args, **kwargs):
+        try:
+            value = inner(*args, **kwargs)
+        except BaseException as error:
+            record(raised=type(error).__name__, message=str(error),
+                   cause=error.__cause__ and type(error.__cause__).__name__)
+            raise
+        record(value=value)
+        return value
+    module['client_host'] = traced
+'''
+# `pueue.py <args>` as H1's own __main__ with client_host traced: H1's
+# definitions run, then the trace, then H1's unchanged main block.
+TRACED_RUN = HOST_TRACE + r'''
+import sys
+_cc3x_path, sys.argv = sys.argv[1], ['pueue.py'] + sys.argv[2:]
+_cc3x_head, _cc3x_main, _cc3x_tail = open('pueue.py').read().rpartition("\nif __name__ == '__main__':\n")
+if not _cc3x_main:
+    raise SystemExit('H1 without its main block')
+__file__ = 'pueue.py'
+exec(compile(_cc3x_head, 'pueue.py', 'exec'))
+_cc3x_trace_hosts(globals(), _cc3x_path)
+exec(compile(_cc3x_main.lstrip('\n') + _cc3x_tail, 'pueue.py', 'exec'))
+'''
 # `pueue.py stop` with every cancel() answer, every coordinated mutation and
 # every client_recover_cancel verdict recorded. The exit codes are the ones
 # H1's __main__ gives to the same exceptions.
@@ -428,6 +471,27 @@ def retention(story, response, **evidence):
     if not_reached(response):
         return NotReached(f'{story}: retained by load {text}')
     return AssertionError(f'{story}: {text}')
+
+
+def unbound(story, hosts, **evidence):
+    """An add that H1 did not coordinate: no binding@2 beside its host mark, or
+    an H1 error. NotReached only when one of that process's client_host calls
+    (HOST_TRACE) raised what not_reached() gives to load: CC1 not reached, its
+    client deadline, or the rack read past it. Any other cause, or none, is an
+    AssertionError with H1's answer. The error keeps its evidence."""
+    try:
+        calls = json.loads(hosts.read_text())
+    except (OSError, ValueError):
+        calls = None
+    evidence = dict(hosts=calls, **evidence)
+    text = json.dumps(evidence, sort_keys=True, default=str)
+    if any('raised' in call and not_reached(dict(h1_error=call['raised'], h1_message=call['message'],
+                                                 h1_cause=call['cause'])) for call in calls or []):
+        error = NotReached(f'{story}: add not coordinated, retained by load {text}')
+    else:
+        error = AssertionError(f'{story}: add not coordinated {text}')
+    error.evidence = evidence
+    return error
 
 
 def expect(condition, explanation, error=AssertionError, **evidence):
@@ -797,12 +861,12 @@ class Sandbox:
                                           reason=v.get('reconcile_reason')) for a, v in held.items()})
 
     # H1 ------------------------------------------------------------------------
-    def new_run(self, carril='normal', payload_seconds=0):
-        run = self.runs / REF
+    def new_run(self, carril='normal', payload_seconds=0, ref=REF):
+        run = self.runs / ref
         run.mkdir(mode=0o700)
         shutil.copyfile(str(self.hasito / 'pueue.py'), str(run / 'pueue.py'))
         (run / 'pueue.py').chmod(0o644)
-        mirror = self.home / 'remote-run/work' / REF
+        mirror = self.home / 'remote-run/work' / ref
         mirror.mkdir(mode=0o700)
         (run / 'meta').write_text(f'mirror={mirror}\n')
         (run / 'carril').write_text(carril + '\n')
@@ -828,14 +892,70 @@ class Sandbox:
         return value['value'] if value['ok'] else dict(h1_error=value['error'], h1_message=value['message'],
                                                        h1_cause=value['cause'])
 
-    def enqueue(self, carril='normal', payload_seconds=0, pause=True):
+    def enqueue(self, carril='normal', payload_seconds=0, pause=True, coordinated=True, ref=REF, env=None):
+        """H1's add of a new run. A story runs only on an add that H1
+        coordinated (unbound() otherwise); `coordinated=False` is the
+        `coordinated` profile, whose add is ordinary by design."""
         if pause:
             self.cli('pause', '-g', 'suites')
-        run = self.new_run(carril, payload_seconds)
-        value = self.h1(run, 'with result_control():\n    result = encolar(queue_group())')
+        run, hosts = self.new_run(carril, payload_seconds, ref), self.hosts()
+        value = self.h1(run, HOST_TRACE + f'_cc3x_trace_hosts(encolar.__globals__, {str(hosts)!r})\n'
+                        'with result_control():\n    result = encolar(queue_group())', env=env)
         if not (run / 'pueue.id').exists():
             raise RuntimeError(f'H1 enqueue did not publish an id: {value}')
+        if coordinated and (self.bound(run) is None or isinstance(value, dict) and 'h1_error' in value):
+            raise unbound('enqueue', hosts, response=value, files=self.add_files(run))
         return run, int((run / 'pueue.id').read_text())
+
+    def hosts(self):
+        return self.root / ('hosts-%d.json' % time.time_ns())
+
+    @staticmethod
+    def host_mark(run):
+        """H1's client_add_host(): the generation an add negotiated."""
+        return (run / 'pueue.client-add-host.json').exists() or (run / 'pueue.client-host.json').exists()
+
+    @classmethod
+    def bound(cls, run):
+        """The binding@2 that H1 published for an add it coordinated, or None."""
+        if not cls.host_mark(run):
+            return None
+        try:
+            binding = json.loads((run / 'pueue.client.json').read_bytes())
+        except (OSError, ValueError):
+            return None
+        return binding if binding.get('schema') == 'remote-run-client-binding@2' and binding.get('identity') else None
+
+    @staticmethod
+    def add_files(run):
+        files = {}
+        for name in ('pueue.client-add-host.json', 'pueue.client-add.json', 'pueue.client.json'):
+            try:
+                value = json.loads((run / name).read_bytes())
+                files[name] = dict(schema=value.get('schema'), reason=value.get('reason'))
+            except FileNotFoundError:
+                files[name] = None
+            except (OSError, ValueError, AttributeError) as error:
+                files[name] = type(error).__name__
+        return files
+
+    def runner(self, run, story):
+        """`pueue.py run` with client_host traced, returned once its add
+        settled with a binding@2; unbound() for any other add. H1 saves the id
+        before the binding, so an id without the host mark was an ordinary add,
+        and a published binding is final."""
+        hosts = self.hosts()
+        proc = self.command(run, 'run', traced=hosts)
+
+        def settled():
+            if self.bound(run) is not None or proc.poll() is not None:
+                return True
+            return (run / 'pueue.id').exists() and (not self.host_mark(run) or (run / 'pueue.client.json').exists())
+        until(settled, f'{story}: H1 add', 120)
+        if self.bound(run) is None:
+            raise unbound(story, hosts, runner=proc.poll(), runner_log=self.command_log('run'),
+                          files=self.add_files(run))
+        return proc
 
     def phase(self, run, op, action, mode='own', asynchronous=False, env=None):
         code = f'result = coordinated_mutation({op!r}, dict(ref=Path.cwd().name, action_id={action!r}), {mode!r})'
@@ -856,10 +976,11 @@ class Sandbox:
             raise refusal('hold before the story', response, trace)
         return response
 
-    def command(self, run, *args, **options):
+    def command(self, run, *args, traced=None, **options):
         # Output goes beside the case, never into the run directory H1 reads.
+        script = ['-c', TRACED_RUN, str(traced)] if traced else ['pueue.py']
         with (self.root / ('command-%s.log' % args[0])).open('ab') as log:
-            proc = subprocess.Popen([PYTHON, '-I', '-B', 'pueue.py', *args], cwd=str(run), env=self.env,
+            proc = subprocess.Popen([PYTHON, '-I', '-B', *script, *args], cwd=str(run), env=self.env,
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, **options)
         self.procs.append(proc)
         return proc
@@ -1513,7 +1634,8 @@ def case_greeting(sb):
 
 def case_coordinated(sb):
     """Without `filtered`, every mutating phase of remote-run is unsupported."""
-    run, ident = sb.enqueue()
+    run, ident = sb.enqueue(coordinated=False)
+    expect(not sb.host_mark(run), 'coordinated: H1 negotiated the add', files=sb.add_files(run))
     scoped = sb.client(dict(schema='pueue-client-control@1', op='capabilities', launcher='remote-run', ref=REF))
     expect(scoped['identity'] is None and scoped['reason'] == 'unsupported', 'coordinated scoped capabilities',
            reason=scoped['reason'])
@@ -1623,8 +1745,7 @@ def stop_story(sb, kill_runner, retained=False, busy=False, sync=False, race=Fal
     user's second stop goes through CC1 like the happy path."""
     run = sb.new_run()
     sb.cli('pause', '-g', 'suites')
-    runner = sb.command(run, 'run')
-    until(lambda: (run / 'pueue.client-add.json').exists() and (run / 'pueue.id').exists(), 'H1 binding', 60)
+    runner = sb.runner(run, 'stop')
     ident = int((run / 'pueue.id').read_text())
     trace_path = sb.root / 'stop-trace.json'
     if retained:
@@ -1986,13 +2107,7 @@ def case_relay(sb):
     exists, so it never binds the successor and the binding names the original leg."""
     sb.cli('pause', '-g', 'suites')
     run = sb.new_run('rapido', 30)
-    runner = sb.command(run, 'run')
-    def bound():
-        try:
-            return (run / 'pueue.id').exists() and json.loads((run / 'pueue.client.json').read_bytes())['identity']
-        except (OSError, ValueError, KeyError):
-            return None
-    until(bound, 'rapidas binding', 60)
+    runner = sb.runner(run, 'relay')
     ident = int((run / 'pueue.id').read_text())
     binding = (run / 'pueue.client.json').read_bytes()
     original = json.loads(binding)['identity']
@@ -2027,6 +2142,39 @@ def case_relay(sb):
     return dict(scoped=scoped['reason'], hold=reply['reason'], state=original['state'])
 
 
+def case_unbound(sb):
+    """The battery's own check of unbound(), with H1 and PAO unchanged: the
+    private control.py copy makes H1's add ordinary, without a binding. Its
+    `rack` read outlives H1's client deadline, which is load: enqueue is
+    NotReached with H1's TimeoutExpired. It exits 1, which is not: enqueue is
+    an AssertionError with H1's answer."""
+    found = {}
+    for ref, env, expected in (
+            (REF, dict(CC3X_RACK_SLEEP='3', REMOTE_RUN_TEST_CLIENT_RPC_SECONDS='1'), NotReached),
+            ('20000101-000000-aabbcd', dict(CC3X_RACK_FAIL='1'), AssertionError)):
+        try:
+            sb.enqueue(ref=ref, env=env)
+        except (NotReached, AssertionError) as error:
+            evidence = getattr(error, 'evidence', None)
+            if expected is AssertionError and isinstance(error, NotReached):
+                # The host's own load ran the failing read past its deadline.
+                raise NotReached('unbound: the failing rack read met load ' + str(error)) from None
+            expect(isinstance(error, expected) and evidence is not None, 'unbound: classified otherwise',
+                   env=env, error=type(error).__name__, detail=str(error)[:600])
+            found[expected.__name__] = evidence
+        else:
+            raise AssertionError('unbound: a story ran on a forced ordinary add ' + json.dumps(env))
+    for name, cause in (('NotReached', 'TimeoutExpired'), ('AssertionError', 'CalledProcessError')):
+        evidence = found[name]
+        expect(not isinstance(evidence['response'], dict) or 'h1_error' not in evidence['response'],
+               'unbound: H1 refused the ordinary add', evidence=evidence)
+        expect(evidence['files']['pueue.client-add-host.json'] is None and evidence['files']['pueue.client.json'] is None,
+               'unbound: the add was not ordinary', evidence=evidence)
+        expect([(call.get('raised'), call.get('cause')) for call in evidence['hosts'] or []]
+               == [('ControlUnconfirmed', cause)], 'unbound: H1 negotiated otherwise', evidence=evidence)
+    return found
+
+
 CASES = {
     'lost': (case_lost, 'm1'),
     'crash-closed': (lambda sb: crash_start(sb, True), 'm2a'),
@@ -2043,10 +2191,11 @@ CASES = {
     'stop-busy': (lambda sb: stop_story(sb, False, busy=True), 'm8e'),
     'stop-sync': (lambda sb: stop_story(sb, False, sync=True), 'm8f'),
     'stop-race': (lambda sb: stop_story(sb, False, race=True), 'm8g'),
+    'unbound': (case_unbound, None),
 }
 SHORT = {'lost': 'c1', 'crash-closed': 'c2a', 'crash-silent': 'c2b', 'restart': 'c3', 'late-start': 'c4',
          'reuse': 'c5', 'greeting': 'c6', 'coordinated': 'c7', 'happy': 'c8a', 'no-observer': 'c8b', 'relay': 'c8c',
-         'stop-retained': 'c8d', 'stop-busy': 'c8e', 'stop-sync': 'c8f', 'stop-race': 'c8g'}
+         'stop-retained': 'c8d', 'stop-busy': 'c8e', 'stop-sync': 'c8f', 'stop-race': 'c8g', 'unbound': 'c9'}
 ATTEMPTS = 3  # Per case or mutant: the first one and two retries.
 RETRY = '.r'  # Retry label separator; no case or mutant label may contain it.
 
