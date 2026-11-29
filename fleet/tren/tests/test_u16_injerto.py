@@ -46,7 +46,9 @@ class RegresionesTests(u16.ContextoCI):
         self.contexto.config['checks_esperados'] = ['gate de integración', 'ausente']
         self.ci_en(lambda head: 'failure' if head == c else None)
         self.contexto.tick(1000)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('DEVUELTO'))
+        # SEN-8296: el primer rojo rearma al individual y el del lote rearmado lo devuelve.
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.contexto.tick(self.ci_del_lote_rearmado(1020))
         self.verificar_devolucion(antes.trenes[0].fase.candidato)
 
     def partir_y_formar_uno(self):

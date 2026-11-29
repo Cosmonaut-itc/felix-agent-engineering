@@ -385,5 +385,17 @@ class CITrasAbortarTests(fixtures.CasosCI):
         self.assertEqual(len(tren.recibos), 1)
         self.nueva(datos, tren, "failure")
         self.contexto.tick(ahora)
+        # SEN-8296: el primer rojo propio rearma al individual; el de su lote rearmado lo devuelve.
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.posts("/comments"), [])
+        nuevo = self.siguiente_hasta(lambda e: isinstance(e.trenes[-1].fase, EsperandoCI),
+                                     ahora + 1).trenes[-1]
+        self.assertEqual((nuevo.fase.candidato.C, nuevo.fase.solicitud), (datos["head"], 1))
+        datos["checks"].append(dict(check("failure", suite=3, identidad=3), head_sha=datos["head"]))
+        datos["suites"].append({"id": 3, "head_sha": datos["head"],
+                                "head_branch": "tren/" + nuevo.id + "-ci-1"})
+        self.guardar_ci(datos)
+        self.contexto.tick(ahora + 100)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal("DEVUELTO"))
+        self.assertEqual(len(self.posts("/comments")), 1)
         self.assertFalse(self.estado().entradas[0].ci_ref_nueva)

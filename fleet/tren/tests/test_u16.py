@@ -92,11 +92,13 @@ class ContextoCI(unittest.TestCase):
         candidato = antes.trenes[0].fase.candidato
         self.ci_en(lambda head: 'failure' if head == candidato.C else None)
         self.contexto.tick(1000)
+        # SEN-8296: el primer rojo también rearma al individual; el segundo lo devuelve.
+        self.contexto.tick(self.ci_del_lote_rearmado(1020))
         return antes, candidato
 
     def verificar_devolucion(self, candidato):
         final = self.estado()
-        self.assertEqual(final.trenes[0].fase, Terminal('DEVUELTO'))
+        self.assertEqual(final.trenes[-1].fase, Terminal('DEVUELTO'))
         self.assertEqual(final.entradas[0].terminal, Terminal('DEVUELTO'))
         self.assertIsNone(final.pausa)
         comentarios = self.posts('/comments')
@@ -156,7 +158,8 @@ class RegresionesTests(ContextoCI):
 
     def test_uno_rojo_devuelve_una_vez_y_libera_el_carril(self):
         _, candidato = self.devolver_uno()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('DEVUELTO'))
+        self.assertEqual([t.fase for t in self.estado().trenes],
+                         [Terminal('REARMAR'), Terminal('DEVUELTO')])
         for n in range(3):
             self.contexto.tick(1100 + n)
         self.verificar_devolucion(candidato)
@@ -168,7 +171,7 @@ class RegresionesTests(ContextoCI):
         self.contexto.observador.vista = lambda entrega: replace(original(entrega),
             sensible=True, autorizado=True) if entrega.pr == pr else original(entrega)
         self.contexto.tick(1200)
-        self.assertEqual(len(self.estado().trenes), 2)
+        self.assertEqual(len(self.estado().trenes), 3)
         self.assertEqual(self.estado().trenes[-1].recibos, (self.estado().entradas[1].entrega.recibo,))
 
     def test_pendiente_59_60_relega_y_verde_del_lote_nuevo_aterriza(self):
@@ -375,11 +378,12 @@ class RecuperacionTests(ContextoCI):
     def morir(self, punto, individual):
         antes = self.individual() if individual else self.hasta_fase(EsperandoCI)
         candidato = antes.trenes[0].fase.candidato
-        ahora = 1000
+        # SEN-8296: también el individual rearma en su primer rojo; el hijo muere en el segundo.
+        self.ci_en(lambda head: 'failure' if head == candidato.C else None)
+        self.contexto.tick(1000)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        ahora = self.ci_del_lote_rearmado(1020)
         if not individual:
-            self.ci_en(lambda head: 'failure' if head == candidato.C else None)
-            self.contexto.tick(ahora)
-            ahora = self.ci_del_lote_rearmado(1020)
             # El proceso padre vuelve a la lectura verde para recuperar la fila.
             self.ci_en(lambda head: 'success')
         codigo = '''

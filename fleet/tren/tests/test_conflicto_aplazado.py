@@ -28,6 +28,13 @@ def ci_rojo(nuevo, obs):
                               ci_rojos=("unit",), ci_recibo=recibo_ci(tren)))[0]
 
 
+def ya_rearmado(estado_, pr):
+    """SEN-8296: el siguiente rojo de CI es el segundo y devuelve al individual."""
+    return replace(estado_, entradas=tuple(
+        replace(e, rearme_ci="lote-anterior") if e.entrega.pr == pr else e
+        for e in estado_.entradas))
+
+
 class ConflictoAplazadoTests(unittest.TestCase):
     def test_al_salir_el_prefijo_recupera_fifo_sobre_la_misma_base(self):
         obs = observacion(2)
@@ -39,7 +46,8 @@ class ConflictoAplazadoTests(unittest.TestCase):
         aplazado = desde_datos(datos(aplazado))
 
         obs = observacion(3, ahora=200)
-        devuelto = ci_rojo(aplazado, obs)
+        self.assertEqual(ci_rojo(aplazado, obs).trenes[-1].fase, Terminal("REARMAR"))
+        devuelto = ci_rojo(ya_rearmado(aplazado, 1), obs)
         self.assertEqual(devuelto.trenes[-1].fase, Terminal("DEVUELTO"))
         siguiente, _ = paso(devuelto, replace(obs, ahora=300))
         self.assertEqual(siguiente.trenes[-1].fase, Congelado(BASE))

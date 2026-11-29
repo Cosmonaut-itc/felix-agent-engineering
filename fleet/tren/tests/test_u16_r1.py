@@ -301,6 +301,17 @@ class RegresionesTests(CasosCI):
         self.assertEqual(self.estado().trenes[0].fase.desde, ahora)
         self.nueva(datos, antes.trenes[0], 'failure')
         self.contexto.tick(ahora + 3599)
+        # SEN-8296: el primer rojo vigente rearma al individual sin feedback rojo.
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.posts('/comments'), [])
+        nuevo = self.siguiente_hasta(lambda e: isinstance(e.trenes[-1].fase, EsperandoCI),
+                                     ahora + 3600).trenes[-1]
+        self.assertEqual(nuevo.fase.solicitud, 1)
+        c = datos['head']
+        datos['checks'].append(dict(check('failure', suite=3, identidad=3), head_sha=c))
+        datos['suites'].append({'id': 3, 'head_sha': c, 'head_branch': 'tren/' + nuevo.id + '-ci-1'})
+        self.guardar_ci(datos)
+        self.contexto.tick(ahora + 3700)
         self.verificar_devolucion(antes.trenes[0].fase.candidato)
 
     def test_verde_anterior_no_lanza_suite_y_verde_vigente_si(self):

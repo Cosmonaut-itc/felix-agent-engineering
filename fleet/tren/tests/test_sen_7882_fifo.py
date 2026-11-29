@@ -3,7 +3,7 @@ from dataclasses import replace
 import unittest
 
 from test_tren import entrega, estado, observacion, vista
-from test_conflicto_aplazado import ci_rojo, conflicto
+from test_conflicto_aplazado import ci_rojo, conflicto, ya_rearmado
 from dominio import (Aterrizado, Candidato, Certificado, Completo, EsperandoCI,
                      Promoviendo, Terminal, paso, recibo_ci)
 
@@ -73,7 +73,7 @@ class FifoCertificadoTests(unittest.TestCase):
         obs = observacion(2)
         inicial, _ = paso(estado(4), obs)
         aplazado, _ = paso(inicial, conflicto(obs, inicial.trenes[-1], 2))
-        devuelto = ci_rojo(aplazado, replace(obs, ahora=200))
+        devuelto = ci_rojo(ya_rearmado(aplazado, 1), replace(obs, ahora=200))
         self.assertEqual(devuelto.trenes[-1].fase, Terminal("DEVUELTO"))
         obs = observacion(3, ahora=300)
         lote, _ = paso(devuelto, obs)
@@ -97,7 +97,11 @@ class FifoCertificadoTests(unittest.TestCase):
         obs = observacion()
         lote, _ = paso(estado(2), obs)
         _, certificado, lectura = self.certificar(lote, replace(obs, ahora=120))
-        devuelto, _ = paso(certificado, replace(lectura, ahora=200, ci_candidato="rojo",
-                                               ci_rojos=("unit",), prs=(vista(ci="pendiente"),)))
+        rojo = replace(lectura, ahora=200, ci_candidato="rojo", ci_rojos=("unit",),
+                       prs=(vista(ci="pendiente"),))
+        rearmado, _ = paso(certificado, rojo)
+        self.assertEqual(rearmado.trenes[-1].fase, Terminal("REARMAR"))
+        self.assertIsNone(rearmado.entradas[0].terminal)
+        devuelto, _ = paso(ya_rearmado(certificado, 1), rojo)
         self.assertEqual(devuelto.trenes[-1].fase, Terminal("DEVUELTO"))
         self.comprobar_lote(devuelto, observacion(2, ahora=300), (2,))

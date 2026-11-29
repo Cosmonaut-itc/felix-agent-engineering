@@ -77,10 +77,10 @@ with open({str(self.log)!r}, 'a') as log:
             shlex.join((sys.executable, '-I', '-B', str(programa))) + ' "$@"\n')
         binario.chmod(0o700)
 
-    def guardar(self, fase, pausa=None, entregas=None):
+    def guardar(self, fase, pausa=None, entregas=None, rearme_ci=None):
         entregas = entregas if entregas is not None else (self.entrega,)
         tren = Tren('lote-prueba', tuple(e.recibo for e in entregas), fase)
-        entradas = tuple(Entrada(e, i, Admitido(), i, tren=tren.id)
+        entradas = tuple(Entrada(e, i, Admitido(), i, tren=tren.id, rearme_ci=rearme_ci)
                          for i, e in enumerate(entregas, 1))
         self.registro.guardar_paso(Estado(REPO, entradas, (tren,), pausa), (), 1)
         return tren
@@ -250,8 +250,12 @@ with open({str(self.log)!r}, 'a') as log:
                 self.assertEqual(self.estado().trenes[0].fase, fase)
                 self.assertEqual(self.llamadas()[-1][0], self.liberacion(tren.id, 10000)[0])
 
+    def guardar_rearmado(self):
+        # SEN-8296: sólo el segundo rojo de CI devuelve un lote de un solo PR.
+        return self.guardar(EsperandoCI(CANDIDATO, 1), rearme_ci='lote-anterior')
+
     def test_devuelto_por_ci_rojo_acorta_la_reserva(self):
-        tren = self.guardar(EsperandoCI(CANDIDATO, 1))
+        tren = self.guardar_rearmado()
         self.ver_ci(tren, 'rojo')
         self.tick()
         self.assertEqual(self.estado().trenes[0].fase, Terminal('DEVUELTO'))
@@ -655,7 +659,7 @@ with open({str(self.log)!r}, 'a') as log:
 
     def test_fallo_al_acortar_reintenta_con_el_vencimiento_original(self):
         pool, inicio = self.preparar_pool()
-        tren = self.guardar(EsperandoCI(CANDIDATO, 1))
+        tren = self.guardar_rearmado()
         with patch('operativo.subprocess', self.proceso_pool(pool)):
             self.tick()
             self.assertEqual(self.reservas_pool(pool), {tren.id})
@@ -804,7 +808,7 @@ with open({str(self.log)!r}, 'a') as log:
 
     def comprobar_cierre_sin_sucesor(self, viejo, pausar):
         pool, inicio = self.preparar_pool()
-        tren = self.guardar(EsperandoCI(CANDIDATO, 1))
+        tren = self.guardar_rearmado()
         proceso = self.proceso_pool_viejo(pool) if viejo else self.proceso_pool(pool)
         with patch('operativo.subprocess', proceso):
             self.tick(100)
