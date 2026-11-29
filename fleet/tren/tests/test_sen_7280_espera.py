@@ -264,7 +264,8 @@ class EsperaActivaTests(unittest.TestCase):
                 patch.object(cli, "ARRANQUE", reloj()), \
                 patch.object(cli, "corte_cuota", return_value=None), \
                 patch.object(cli, "intento", intento), patch.object(subprocess, "run", ejecutar), \
-                patch.object(cli, "time", SimpleNamespace(monotonic=reloj, sleep=dormir)), \
+                patch.object(cli, "time", SimpleNamespace(monotonic=reloj, sleep=dormir,
+                                                            time=reloj)), \
                 redirect_stdout(salida):
             self.assertEqual(cli.main(), 0)
         self.assertEqual(reloj.suenos, [20])
