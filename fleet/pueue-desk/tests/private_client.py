@@ -974,8 +974,28 @@ class Sandbox:
         trace.mkdir()
         response = self.phase(run, 'hold', action, mode, env=dict(CC3X_CAP_TRACE=str(trace)))
         if not (isinstance(response, dict) and response.get('status') == 'held'):
-            raise refusal('hold before the story', response, trace)
+            if self.unclaimed(response):
+                raise NotReached('hold before the story: the emitter died before its claim ' +
+                                 json.dumps(dict(response=response, preparation=self.preparation(response)),
+                                            sort_keys=True, default=str))
+            raise refusal('hold before the story', response, trace, preparation=self.preparation(response))
         return response
+
+    def preparation(self, response):
+        """What unclaimed() reads, for the log of a hold answer it classifies."""
+        if not isinstance(response, dict):
+            return None
+        try:
+            record = self.phase_record(response.get('action_id'), response.get('phase'))
+            process = record and record.get('process')
+            found = dict(process=process, reservation=self.reservation(response.get('action_id')))
+            if process:
+                folder = self.folder(record)
+                found.update(files=sorted(path.name for path in folder.iterdir()) if folder.is_dir() else None,
+                             emitter_dead=emitter_dead(process['pid'], process['birth']))
+            return found
+        except Exception as error:
+            return dict(unreadable=repr(error))
 
     def command(self, run, *args, traced=None, **options):
         # Output goes beside the case, never into the run directory H1 reads.

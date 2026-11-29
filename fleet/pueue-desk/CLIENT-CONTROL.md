@@ -1373,7 +1373,9 @@ nacimiento; su despacho no tiene claim ni sello; el plan es el que el diario
 nombra para ese despacho, PID y nacimiento; y la reserva sigue abierta e
 incierta con D viva. Esa misma respuesta cubre un enlace roto de los
 originales, así que si falta una prueba es una aserción, como cualquier otra
-respuesta temprana. Un stop que sale
+respuesta temprana. El hold con que se prepara una historia aplica esa
+misma prueba, y su log guarda lo que leyó: el proceso del diario, la reserva,
+los archivos del despacho y si el emisor murió. Un stop que sale
 antes de su hold o de la aceptación se clasifica por la primera respuesta de su
 traza. El log guarda la respuesta completa de cada `not-reached`. Un
 caso que nunca llega cuenta como fallo, y un mutante que nunca llega no cuenta
