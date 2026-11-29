@@ -40,6 +40,7 @@ class Lote:
     fin: float
     miembros: Tuple[int, ...]
     resultado: str = "EN CURSO"
+    motivo_relegado: str = ""
 
 
 def estado_admision(entrada):
@@ -61,9 +62,16 @@ def proyectar(events, repo, hasta, pr_de, recibo_de):
     lotes = {}
     pausas = Historial()
     levantadas = []
+    relegados = {}
     for fila in events:
         instante = fila["instante"]
-        if fila["repo"] != repo or fila["tipo"] != "operativo" or instante >= hasta:
+        if fila["repo"] != repo or instante >= hasta:
+            continue
+        if fila["tipo"] == "lote-relegado":
+            payload = json.loads(fila["payload"])
+            relegados[payload["tren"]] = payload["motivo"]
+            continue
+        if fila["tipo"] != "operativo":
             continue
         estado = json.loads(fila["payload"])["estado"]
         pausa = estado.get("pausa")
@@ -88,6 +96,7 @@ def proyectar(events, repo, hasta, pr_de, recibo_de):
                 if fase["_tipo"] == "Terminal":
                     lote.fin = instante
                     lote.resultado = fase["resultado"]
+                    lote.motivo_relegado = relegados.get(ident, "")
     return admisiones, tuple(lotes.values()), pausas, levantadas
 
 
@@ -133,7 +142,9 @@ def causa_carril(pausa, activos):
     if any(lote.resultado in VERDES for lote in activos):
         return "lote verde (trabajo útil)"
     if activos:
-        return "lote fallido: " + activos[0].resultado
+        lote = activos[0]
+        causa = "lote fallido: " + lote.resultado
+        return causa + " (" + lote.motivo_relegado + ")" if lote.motivo_relegado else causa
     return "carril libre"
 
 

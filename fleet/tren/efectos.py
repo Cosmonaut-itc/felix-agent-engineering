@@ -10,7 +10,7 @@ from typing import Optional
 from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      Corriendo, Diagnosticando, Efecto, EnBase, EsperandoCI, Incierto,
                      BloqueoPrevia, EsperaPrevia,
-                     Observacion, Promoviendo, RamaOcupada, admision_entrada,
+                     Observacion, Promoviendo, RamaOcupada, ResultadoCI, admision_entrada,
                      clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
                      intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
@@ -62,7 +62,7 @@ def prelanzar_ci(adaptador, tren, observacion):
     # El rojo de una solicitud anterior no cuenta al publicar otra.
     rojo = (isinstance(fase, EsperandoCI) and observacion.ci_candidato == "rojo" and
             observacion.tren_id == tren.id and observacion.ci_recibo == recibo_ci(tren))
-    if prelanzar is not None and not rojo:
+    if prelanzar is not None and not rojo and lectura_ci(tren, observacion) != "ilegible":
         try:
             prelanzar(fase.candidato, tren.id)
         except (ResultadoInvalido, FalloSnapshot, OSError, subprocess.SubprocessError) as exc:
@@ -93,7 +93,8 @@ def pedidos_adelantados(fase, git, adaptador, tren):
         yield solicitud, commit
 
 
-def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None):
+def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None,
+             solo_recibos=False):
     """Repetible sobre la misma instantánea; los leases hacen converger el IO.
 
     Devuelve Ejecucion; sólo completo=True permite cerrar el efecto del outbox.
@@ -108,11 +109,11 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                      resultado_suite=None, repeticion=None, reproduccion_id="",
                      suite=None, suite_intento=0)
     if efecto.tipo in ("iniciar-suite", "reanudar-suite", "repetir", "armar-subconjunto"):
-        admitidos = lote_admitido(estado, tren, observacion)
+        permitir_lanzar = not solo_recibos and lote_admitido(estado, tren, observacion)
         if efecto.tipo == "armar-subconjunto" and isinstance(fase, Diagnosticando):
             if fase.pendiente is None or efecto != efecto_diagnostico(tren, fase):
                 raise ValueError("subconjunto obsoleto")
-            if not admitidos:
+            if not permitir_lanzar:
                 return Ejecucion(limpia, False)
             miembros = tuple((pr, head) for pr, head, _ in fase.candidato.eslabones
                              if pr in fase.pendiente.prs)
@@ -124,18 +125,24 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 return Ejecucion(replace(llegada, conflicto_cadena=resultado), True)
             raise EfectoFallido(resultado)
         if adaptador is None:
-            if not admitidos:
+            if not permitir_lanzar:
                 return Ejecucion(limpia, False)
             raise ValueError("falta adaptador de suite")
         try:
-            opciones = {"permitir_lanzar": admitidos}
-            if isinstance(fase, (Corriendo, Diagnosticando)) and fase.reenganches:
-                opciones["reenganche"] = (fase.reenganches, fase.registro_reenganche)
+            opciones = {"permitir_lanzar": permitir_lanzar}
+            if solo_recibos:
+                opciones["solo_recibos"] = True
+            if isinstance(fase, (Corriendo, Diagnosticando)):
+                if fase.reenganches:
+                    opciones["reenganche"] = (fase.reenganches, fase.registro_reenganche)
+                if fase.registro_absuelto:
+                    opciones["registro_absuelto"] = fase.registro_absuelto
             if efecto.tipo == "iniciar-suite" and isinstance(fase, EsperandoCI):
                 if efecto != Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,)):
                     raise ValueError("suite obsoleta")
-                recibo = adaptador.suite(fase.candidato, tren.id,
-                    permitir_lanzar=suite_autorizada(estado, tren, observacion))
+                opciones["permitir_lanzar"] = not solo_recibos and suite_autorizada(
+                    estado, tren, observacion)
+                recibo = adaptador.suite(fase.candidato, tren.id, **opciones)
                 if recibo is EN_CURSO:
                     return Ejecucion(limpia, False, en_curso=True)
                 if recibo is None:
@@ -170,7 +177,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                           if s.objetivo == "B" else fase.subconjunto.C)
                 aviso = None
                 adelantar = getattr(adaptador, "adelantar_repeticiones", None)
-                if (admitidos and not estado.pausa and adelantar is not None and
+                if (permitir_lanzar and not estado.pausa and adelantar is not None and
                         getattr(adaptador, "repeticiones_paralelas", 1) > 1):
                     try:
                         pedidos = tuple(pedidos_adelantados(fase, git, adaptador, tren.id))
@@ -188,6 +195,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 return Ejecucion(replace(limpia, repeticion=resultado, reproduccion_id=s.id,
                                          suite_intento=intento_suite(fase)), True, aviso)
         except ResultadoInvalido as exc:
+            if solo_recibos and isinstance(exc.__cause__, OSError):
+                raise exc.__cause__
             raise EfectoFallido(exc.resultado) from None
         raise ValueError("efecto de suite incompatible con fase")
     if efecto.tipo == "armar-candidato" and isinstance(fase, Congelado):
@@ -245,13 +254,15 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     if requiere_previa:
                         # El próximo verde abre otro plazo para el gancho.
                         previo.resolver(estado, tren, None)
-                    return EsperaPrevia(cert.B, cert.C)
+                    ci = (candidato_ci[1] if candidato_ci and candidato_ci[0] == tren
+                          else ResultadoCI("ilegible"))
+                    return EsperaPrevia(cert.B, cert.C, ci)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)
                     if ventana != "seguir":
-                        return (EsperaPrevia(cert.B, cert.C) if ventana == "esperar" else
-                                BloqueoPrevia(cert.B, cert.C, ventana))
+                        return (EsperaPrevia(cert.B, cert.C, candidato_ci[1]) if ventana == "esperar" else
+                                BloqueoPrevia(cert.B, cert.C, ventana, candidato_ci[1]))
                 return None
 
             if lectura_ci(tren, observacion) != "verde":

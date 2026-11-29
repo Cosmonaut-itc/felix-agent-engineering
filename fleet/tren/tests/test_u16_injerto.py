@@ -3,6 +3,7 @@ from dataclasses import replace
 import json
 import unittest
 
+import test_activo as activo
 import test_u16 as u16
 from dominio import (Certificado, Efecto, EsperandoCI, Pausa, Promoviendo,
                      Terminal, datos, desde_datos, paso)
@@ -42,10 +43,16 @@ class RegresionesTests(u16.ContextoCI):
     def test_rojo_presente_decide_aunque_falte_un_esperado(self):
         antes = self.individual()
         c = antes.trenes[0].fase.candidato.C
+        sin_ausente = dict(self.contexto.config)
         self.contexto.config['checks_esperados'] = ['gate de integración', 'ausente']
         self.ci_en(lambda head: 'failure' if head == c else None)
         self.contexto.tick(1000)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('DEVUELTO'))
+        # SEN-8296: el rojo decidió sin esperar al ausente; el primero rearma al individual.
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        # El esperado ausente también retendría el head del PR: el rearmado no volvería a viajar.
+        self.contexto.config.clear()
+        self.contexto.config.update(sin_ausente)
+        self.contexto.tick(self.ci_del_lote_rearmado(1020))
         self.verificar_devolucion(antes.trenes[0].fase.candidato)
 
     def partir_y_formar_uno(self):
@@ -73,10 +80,9 @@ class RegresionesTests(u16.ContextoCI):
     def test_partida_dura_tras_formar_y_abortar_un_individual(self):
         antes = self.partir_y_formar_uno()
         solo = self.siguiente_hasta(lambda e: isinstance(e.trenes[-1].fase, EsperandoCI), 1200)
-        c = solo.trenes[-1].fase.candidato.C
-        self.ci_en(lambda head: 'pending' if head == c else None)
-        self.contexto.tick(solo.trenes[-1].fase.desde + 3600)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(solo, pausa=Pausa('infraestructura', detalle='ci-sin-resultado')),
+                                (), solo.trenes[-1].fase.desde + 3600)
         self.juicio('abortar')
         self.contexto.tick(8000)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal('ABORTADO'))
@@ -135,23 +141,46 @@ class RelojTests(u16.ContextoCI):
         self.assertIsInstance(verde.trenes[0].fase, EsperandoCI)
         pendiente = replace(obs, ahora=fase.desde + 3600, ci_candidato='pendiente')
         despues, efectos = paso(verde, pendiente)
-        self.assertEqual(despues.pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(efectos, ())
+        self.assertIsNone(despues.pausa)
+        self.assertEqual(despues.trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(efectos[-1].tipo, 'lote-relegado')
+        self.assertEqual(json.loads(efectos[-1].datos[1])['motivo'], 'ci-sin-resultado')
 
-    def test_pausa_manual_no_reinicia_el_reloj(self):
+    def test_levantar_pausa_manual_reinicia_el_reloj_del_ci(self):
         antes = self.hasta_fase(EsperandoCI)
         fase = antes.trenes[0].fase
         self.ci_en(lambda head: 'pending' if head == fase.candidato.C else None)
-        self.assertEqual(self.cli('pausa', '--motivo', 'inspección')[0], 0)
+        opciones = ['pausa', '--repo', u16.REPO]
+        args = activo.cli.parser().parse_args(opciones + ['--motivo', 'inspección'])
+        self.assertEqual(activo.cli.ejecutar(args, ahora=fase.desde + 50)[0], 0)
         self.contexto.tick(fase.desde + 100)
         self.assertEqual(self.estado().pausa.motivo, 'manual')
         self.contexto.tick(fase.desde + 3600)
         self.assertEqual(self.estado().trenes[0].fase.desde, fase.desde)
-        self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'continuar')[0], 0)
-        self.contexto.tick(fase.desde + 3601)
-        self.contexto.tick(fase.desde + 3602)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(self.estado().trenes[0].fase.desde, fase.desde)
+        args = activo.cli.parser().parse_args(opciones + ['--levantar', '--motivo', 'continuar'])
+        self.assertEqual(activo.cli.ejecutar(args, ahora=fase.desde + 3600)[0], 0)
+        levantada = fase.desde + 3601
+        self.contexto.tick(levantada)
+        self.contexto.tick(levantada + 3599)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase.desde, levantada)
+        self.contexto.tick(levantada + 3600)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+
+    def test_vencimiento_de_pausa_manual_reinicia_el_plazo_del_ci(self):
+        fase = self.hasta_fase(EsperandoCI).trenes[0].fase
+        self.ci_en(lambda head: 'pending' if head == fase.candidato.C else None)
+        args = activo.cli.parser().parse_args(['pausa', '--repo', u16.REPO,
+            '--minutos', '120', '--motivo', 'mantenimiento'])
+        self.assertEqual(activo.cli.ejecutar(args, ahora=fase.desde + 1)[0], 0)
+        self.contexto.tick(fase.desde + 2)
+        vence = self.estado().pausa.hasta
+        self.contexto.tick(vence)
+        tren = self.estado().trenes[0]
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual((tren.fase.desde, tren.fase_desde), (vence, vence))
+        self.contexto.tick(vence + 3600)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
 
     def test_recibo_suite_guardado_se_recupera_aunque_ci_vuelva_pendiente(self):
         antes = self.hasta_fase(EsperandoCI)

@@ -25,7 +25,7 @@ from atribucion import planificar
 from coordinadores import coordinadores_pendientes, ejecutar_tick
 from dominio import (Armado, Certificado, Corriendo, Diagnosticando, Efecto, EscritorExterno,
                      EsperandoCI, Pausa, Promoviendo, ResultadoCI, Terminal, Tren, clave,
-                     efecto_promover, efecto_reanudar_suite)
+                     efecto_promover, efecto_reanudar_suite, rama_ci)
 from efectos import EfectoFallido, ejecutar
 from git_ops import ErrorGit, Publicado, RamaOcupada
 from ledger import Ledger
@@ -356,9 +356,7 @@ class TickActivoTests(Productor, unittest.TestCase):
     def test_reanudar_el_ci_prelanza_aunque_la_solicitud_anterior_lea_rojo(self):
         self.configurar(False)
         tren, _ = self.hasta(EsperandoCI)
-        self.reloj = count(4000)
-        self.tick()
-        self.assertEqual(self.estado().pausa.detalle, 'ci-sin-resultado')
+        self.pausa_historica_de_ci()
         self.configurar(True)
         self.ci = 'rojo'
         anterior = self.contexto.observador.ci
@@ -426,6 +424,12 @@ class TickActivoTests(Productor, unittest.TestCase):
     def abortar(self, tren):
         self.cli('juicio', '--tren', tren.id, '--decision', 'abortar', '--motivo', 'prueba')
 
+    def pausa_historica_de_ci(self):
+        self.reloj = count(4000)
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(self.estado(), pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), next(self.reloj))
+
     def instalar_lanzador_cancelable(self):
         productor = self.raiz / 'cancelable.py'
         productor.write_text(LANZADOR_CANCELABLE)
@@ -455,19 +459,38 @@ class TickActivoTests(Productor, unittest.TestCase):
             ledger.guardar_paso(replace(actual, trenes=(replace(tren, fase=fase),), pausa=pausa),
                                 efectos, next(self.reloj))
 
-    def lote_con_prelanzadas(self):
+    def provocar_primer_rojo(self):
+        self.configurar(False)
+        anterior, _ = self.hasta(EsperandoCI)
+        self.ci = 'rojo'
+        self.tick()
+        [rearmado] = self.estado().trenes
+        self.assertEqual((rearmado.id, rearmado.fase), (anterior.id, Terminal('REARMAR')))
+        self.ci = 'pendiente'
+        return anterior
+
+    def lote_para_cierre_rojo(self, cierre, *, prelanzar):
+        anterior = self.provocar_primer_rojo() if cierre == 'PARTIDO' else None
+        self.configurar(prelanzar)
+        tren, _ = self.hasta(EsperandoCI, -1)
+        if anterior is not None:
+            self.assertNotEqual(tren.id, anterior.id)
+            self.assertEqual(tren.recibos, anterior.recibos)
+            self.assertEqual(tren.fase.solicitud, 1)
+        return tren
+
+    def lote_con_prelanzadas(self, cierre='REARMAR'):
         self.instalar_lanzador_cancelable()
-        tren, _ = self.hasta(EsperandoCI)
+        tren = self.lote_para_cierre_rojo(cierre, prelanzar=True)
         registros = self.registros_de_suite(tren)
         for registro in registros:
             self.esperar_archivo(registro / 'listo')
             self.assertTrue(lanzamiento_activo(registro / 'candado'))
         return tren, registros
 
-    def lote_con_confirmadas(self, intento=0):
+    def lote_con_confirmadas(self, intento=0, *, cierre='REARMAR'):
         self.instalar_lanzador_cancelable()
-        self.configurar(False)
-        tren, _ = self.hasta(EsperandoCI)
+        tren = self.lote_para_cierre_rojo(cierre, prelanzar=False)
         if intento:
             fase = Corriendo(tren.fase.candidato, 'suite.json', reanudaciones=intento)
             efecto = efecto_reanudar_suite(tren, fase)
@@ -525,11 +548,18 @@ class TickActivoTests(Productor, unittest.TestCase):
             self.assertEqual(json.loads((registro / 'predecesoras-activas.json').read_text()), [])
 
     @coordinadores_pendientes()
+    def test_partido_cancela_y_suelta_antes_de_prelanzar_sucesor(self):
+        self.comprobar_cierre_con_prelanzadas('PARTIDO')
+
+    @coordinadores_pendientes()
     def test_rearme_cancela_y_suelta_antes_de_prelanzar_sucesor(self):
-        tren, registros = self.lote_con_prelanzadas()
+        self.comprobar_cierre_con_prelanzadas('REARMAR')
+
+    def comprobar_cierre_con_prelanzadas(self, cierre):
+        tren, registros = self.lote_con_prelanzadas(cierre)
         self.ci = 'rojo'
         self.tick()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal(cierre))
         self.assert_canceladas(registros)
         self.assert_avisos_cancelacion(tren, 2, True)
         adaptador = Jale(self.lanzador, prelanzar=True)
@@ -540,13 +570,23 @@ class TickActivoTests(Productor, unittest.TestCase):
         self.assert_sucesor_sin_candados(self.esperar_sucesor_ci(tren))
 
     @coordinadores_pendientes()
+    def test_partido_aplaza_con_candado_y_prelanza_en_el_tick_siguiente_a_la_salida(self):
+        self.comprobar_aplazamiento_por_candado('PARTIDO')
+
+    @coordinadores_pendientes()
     def test_rearme_aplaza_con_candado_y_prelanza_en_el_tick_siguiente_a_la_salida(self):
-        tren, registros = self.lote_con_prelanzadas()
+        self.comprobar_aplazamiento_por_candado('REARMAR')
+
+    def comprobar_aplazamiento_por_candado(self, cierre):
+        tren, registros = self.lote_con_prelanzadas(cierre)
+        # El PARTIDO llega tras un rearme, que publica un candidato más.
+        publicaciones = {'REARMAR': 1, 'PARTIDO': 2}[cierre]
+        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')), publicaciones)
         (self.raiz / 'retener-cancelacion').touch()
         self.ci = 'rojo'
         with patch('adaptadores.jale.PLAZO_CANCELACION_S', .5):
             self.tick()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal(cierre))
         self.assert_avisos_cancelacion(tren, 2, False)
         for registro in registros:
             self.esperar_archivo(registro / 'term')
@@ -558,7 +598,8 @@ class TickActivoTests(Productor, unittest.TestCase):
         (self.raiz / 'predecesor.json').write_text(json.dumps(list(map(str, registros))))
         sucesor = self.esperar_sucesor_ci(tren)
         self.assertTrue(all(not r.exists() for r in self.registros_de_suite(sucesor)))
-        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')), 2)
+        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')),
+                         publicaciones + 1)
         (self.raiz / 'salir').touch()
         for registro in registros:
             self.esperar_candado_libre(registro)
@@ -566,7 +607,8 @@ class TickActivoTests(Productor, unittest.TestCase):
         self.assertFalse(adaptador.suite_con_coordinador(tren.id))
         self.tick()
         self.assert_sucesor_sin_candados(sucesor)
-        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')), 2)
+        self.assertEqual(sum(':refs/heads/tren/' in p for p in self.lineas('pushes.log')),
+                         publicaciones + 1)
 
     def abortar_con_head_cambiado(self, tren):
         (self.raiz / 'pr-cerrado-1').touch()
@@ -578,7 +620,7 @@ class TickActivoTests(Productor, unittest.TestCase):
         with patch('adaptadores.jale.PLAZO_CANCELACION_S', 3), \
              patch('adaptadores.jale.leer_salida') as leer:
             self.tick()
-            self.assertEqual(self.estado().trenes[0].fase, Terminal(estado))
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal(estado))
             self.assert_canceladas(registros)
             self.assert_sucesor_sin_candados(self.esperar_sucesor_ci(tren))
             leer.assert_not_called()
@@ -592,6 +634,12 @@ class TickActivoTests(Productor, unittest.TestCase):
         tren, registros, efecto = self.lote_con_confirmadas()
         self.abortar_con_head_cambiado(tren)
         self.comprobar_cierre_con_confirmadas(tren, registros, efecto, 'ABORTADO')
+
+    @coordinadores_pendientes()
+    def test_partido_cancela_confirmadas_antes_de_prelanzar_sucesor(self):
+        tren, registros, efecto = self.lote_con_confirmadas(cierre='PARTIDO')
+        self.ci = 'rojo'
+        self.comprobar_cierre_con_confirmadas(tren, registros, efecto, 'PARTIDO')
 
     @coordinadores_pendientes()
     def test_rearme_cancela_confirmadas_antes_de_prelanzar_sucesor(self):
@@ -709,20 +757,28 @@ class TickActivoTests(Productor, unittest.TestCase):
 
     @coordinadores_pendientes()
     def test_sondeo_rojo_tardio_recorta_la_espera_de_cancelacion(self):
-        tren, registros = self.lote_con_prelanzadas()
+        self.comprobar_sondeo_rojo_tardio('PARTIDO')
+
+    @coordinadores_pendientes()
+    def test_sondeo_rojo_tardio_recorta_la_espera_de_cancelacion_al_rearmar(self):
+        self.comprobar_sondeo_rojo_tardio('REARMAR')
+
+    def comprobar_sondeo_rojo_tardio(self, cierre):
+        tren, registros = self.lote_con_prelanzadas(cierre)
         (self.raiz / 'retener-cancelacion').touch()
         (self.raiz / 'predecesor.json').write_text(json.dumps(list(map(str, registros))))
         cli = activo.cli
         args = cli.parser().parse_args(['tick', '--repo', REPO, '--config', str(self.privada)])
         segundos = 0
         ci_original = self.contexto.observador.ci
+        rama_vigente = 'tren/' + rama_ci(tren) if tren.fase.solicitud else None
 
         def dormir(duracion):
             nonlocal segundos
             segundos += duracion
 
         def ci(repo, commit, rama=None):
-            if commit == tren.fase.candidato.C and rama is None:
+            if commit == tren.fase.candidato.C and rama == rama_vigente:
                 if segundos == 80:
                     dormir(11)  # El cuarto sondeo devuelve rojo a los 91 s.
                 if segundos >= 91:
@@ -743,8 +799,8 @@ class TickActivoTests(Productor, unittest.TestCase):
 
         self.assertTrue(all(codigo == 0 for codigo, _ in pasos), pasos)
         self.assertLess(segundos, 120, f'el tick terminó a los {segundos:g} s')
-        predecesor, sucesor = self.estado().trenes
-        self.assertEqual(predecesor.fase, Terminal('REARMAR'))
+        predecesor, sucesor = self.estado().trenes[-2:]
+        self.assertEqual(predecesor.fase, Terminal(cierre))
         self.assertIsInstance(sucesor.fase, EsperandoCI)
         self.assert_avisos_cancelacion(tren, 2, False)
         for registro in registros:
@@ -782,8 +838,7 @@ class TickActivoTests(Productor, unittest.TestCase):
     def test_juicio_aborta_prelanzadas_y_una_salida_de_transporte_no_reintenta(self):
         tren, registros = self.lote_con_prelanzadas()
         (self.raiz / 'codigo-cancelacion').write_text('255')
-        self.reloj = count(4000)
-        self.tick()
+        self.pausa_historica_de_ci()
         self.abortar(tren)
         self.tick()
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ABORTADO'))
@@ -882,7 +937,13 @@ class TickActivoTests(Productor, unittest.TestCase):
         self.assert_outbox_cancelado(efecto)
 
     def test_coordinador_ausente_deja_marca_y_registra_el_error(self):
-        tren, _ = self.hasta(EsperandoCI)
+        self.comprobar_coordinador_ausente('PARTIDO')
+
+    def test_coordinador_ausente_deja_marca_y_registra_el_error_al_rearmar(self):
+        self.comprobar_coordinador_ausente('REARMAR')
+
+    def comprobar_coordinador_ausente(self, cierre):
+        tren = self.lote_para_cierre_rojo(cierre, prelanzar=True)
         registros = self.registros_de_suite(tren)
         for registro in registros:
             self.esperar_archivo(registro / 'codigo.json')
@@ -890,14 +951,21 @@ class TickActivoTests(Productor, unittest.TestCase):
             (registro / 'codigo.json').rename(registro / 'codigo-anterior.json')
         self.ci = 'rojo'
         self.tick()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal(cierre))
         avisos = self.eventos('suite-prelanzada-sin-leer')
         self.assertEqual([a['error_cancelacion'] for a in avisos], ['coordinador-ausente'] * 2)
         self.assertTrue(all((r / 'cancelar.json').exists() for r in registros))
 
     @coordinadores_pendientes()
     def test_error_de_permiso_al_cancelar_no_frena_el_cierre_ni_el_otro_modo(self):
-        tren, registros = self.lote_con_prelanzadas()
+        self.comprobar_error_de_permiso_al_cancelar('PARTIDO')
+
+    @coordinadores_pendientes()
+    def test_error_de_permiso_al_cancelar_no_frena_el_cierre_ni_el_otro_modo_al_rearmar(self):
+        self.comprobar_error_de_permiso_al_cancelar('REARMAR')
+
+    def comprobar_error_de_permiso_al_cancelar(self, cierre):
+        _, registros = self.lote_con_prelanzadas(cierre)
         bloqueado, otro = registros
 
         def guardar_sin_permiso(ruta, valor):
@@ -909,7 +977,7 @@ class TickActivoTests(Productor, unittest.TestCase):
         with patch('adaptadores.jale.guardar', side_effect=guardar_sin_permiso), \
                 patch('adaptadores.jale.PLAZO_CANCELACION_S', .5):
             self.tick()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal(cierre))
         avisos = {a['modo']: a for a in self.eventos('suite-prelanzada-sin-leer')}
         self.assertEqual(avisos['contract']['error_cancelacion'], 'PermissionError')
         self.assertFalse(avisos['contract']['cancelacion_pedida'])
@@ -918,8 +986,7 @@ class TickActivoTests(Productor, unittest.TestCase):
 
     def test_aborto_por_juicio_registra_los_modos_sin_leer(self):
         tren, _ = self.hasta(EsperandoCI)
-        self.reloj = count(4000)
-        self.tick()
+        self.pausa_historica_de_ci()
         self.abortar(tren)
         self.assert_sin_leer_por_modo(tren)
 

@@ -6,17 +6,97 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 import test_activo as activo
 from dominio import (Armado, Certificado, ConflictoCadena, Congelado, Corriendo,
-                     Diagnosticando, EsperandoCI, Pausa, Reproduccion,
-                     Terminal, clave, datos)
+                     Diagnosticando, EsperandoCI, Motivo, Pausa, Reproduccion,
+                     ResultadoCI, Retenido, Terminal, VentanaAutorizada, clave, datos, rama_ci)
 from juicios import politica, tren_pausado
 
 REPO = activo.REPO
 
 
 class JuicioTests(unittest.TestCase):
+    def test_ventana_vence_despues_del_verde(self):
+        for pr in (2, 3):
+            (self.raiz / f"apto-{pr}.json").write_text("{}")
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        observer = self.contexto.observador
+        lectura_real, observacion_real = observer.ci, observer.observar
+        final, preliminar, lecturas = "pendiente", "verde", 0
+        reloj, fin = 2000, 5520
+        vencer_tras_verde = False
+
+        def observar(estado, ahora):
+            observacion = observacion_real(estado, ahora)
+            vistas = tuple(replace(v, ventana=VentanaAutorizada(1000, fin))
+                           if v.pr == 1 else v for v in observacion.prs)
+            return replace(observacion, prs=vistas)
+
+        def ci(repo, commit, ref=None):
+            nonlocal lecturas, reloj
+            if commit != cert.C:
+                return lectura_real(repo, commit, ref)
+            lecturas += 1
+            if vencer_tras_verde and lecturas == 2:
+                reloj = fin
+            return ResultadoCI(preliminar if lecturas == 1 else final)
+
+        def tick(instante):
+            nonlocal lecturas, reloj
+            lecturas, reloj = 0, instante
+            self.contexto.tick(instante)
+            estado = self.estado()
+            reloj_ci = estado.trenes[0].fase.certificado
+            motivo = estado.pausa.detalle if estado.pausa else None
+
+            self.assertEqual(self.remoto(), cert.B)
+            return reloj_ci, motivo
+
+        with patch.object(observer, "observar", side_effect=observar), \
+                patch.object(observer, "ci", side_effect=ci), \
+                patch("preaterrizaje.time.time", side_effect=lambda: reloj):
+            tick(2000)
+            final = "ilegible"
+            tick(5500)
+            final = "verde"
+            vencer_tras_verde = True
+            tras_verde, bloqueo = tick(5510)
+            self.assertEqual(lecturas, 2)
+            self.assertEqual(bloqueo, "pre-aterrizaje:ventana-vencida")
+            vencer_tras_verde = False
+            fin = 20000
+            preliminar = final = "pendiente"
+            self.juicio("reanudar")
+            tick(5530)
+            tick(5531)
+            _, pausa = tick(5631)
+        self.assertEqual((tras_verde.ci_pendiente_desde, tras_verde.ci_ilegible_desde, pausa),
+                         (None, None, None))
+
+    def test_conflicto_con_ci_ilegible_y_reanudacion_del_mismo_c(self):
+        tren = self.hasta_fase(Armado).trenes[0]
+        C = tren.fase.candidato.C
+        ref = "refs/heads/tren/" + rama_ci(tren)
+        self.comando(self.origen, "update-ref", ref, self.B)
+        self.contexto.tick(410)
+        ci = self.contexto.observador.ci
+
+        def consulta(repo, commit, ref_ci=None):
+            if commit == C and self.contexto.git.leer_ref(ref) != C:
+                raise subprocess.TimeoutExpired("gh", 1)
+            return ci(repo, commit, ref_ci)
+
+        with patch.object(self.contexto.observador, "ci", side_effect=consulta):
+            self.contexto.tick(530)
+            self.assertEqual(self.estado().pausa, Pausa("rama-tren-ocupada"))
+            self.comando(self.origen, "update-ref", "-d", ref)
+            self.juicio("reanudar")
+            self.contexto.tick(650)
+            self.contexto.tick(770)
+        self.assertEqual(self.remoto(ref), C)
+
     setUp = activo.ActivoTests.setUp
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit
@@ -28,7 +108,10 @@ class JuicioTests(unittest.TestCase):
     lineas = activo.ActivoTests.lineas
     hijo = activo.ActivoTests.hijo
 
-    def cli(self, *argv):
+    def cli(self, *argv, ahora=None):
+        if ahora is not None:
+            args = activo.cli.parser().parse_args([argv[0], "--repo", REPO, *argv[1:]])
+            return activo.cli.ejecutar(args, ahora=ahora)
         proc = subprocess.run([sys.executable, "-I", str(activo.RAIZ / "pao-tren"),
                                argv[0], "--repo", REPO, *argv[1:]],
                               capture_output=True, text=True, timeout=30)
@@ -45,9 +128,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(codigo, 0, resultado)
         return resultado["decision"]
 
-    def hasta_pausa(self):
+    def hasta_pausa(self, inicio=5000):
         for n in range(30):
-            self.contexto.tick(5000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             if self.estado().pausa:
                 return self.estado()
         self.fail("no se pausó: " + str(datos(self.estado())))
@@ -60,9 +143,9 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(self.remoto(), self.B)
         return estado
 
-    def aterrizar_ultimo(self):
+    def aterrizar_ultimo(self, inicio=10000):
         for n in range(30):
-            self.contexto.tick(10000 + n * 120)
+            self.contexto.tick(inicio + n * 120)
             estado = self.estado()
             self.assertIsNone(estado.pausa, datos(estado.pausa))
             if estado.trenes[-1].fase == Terminal("ATERRIZADO"):
@@ -266,18 +349,18 @@ class JuicioTests(unittest.TestCase):
                 raise Muerte()
         with self.assertRaises(Muerte):
             self.contexto.tick(100, detener)
-        self.assertEqual(self.cli("pausa", "--motivo", "mantenimiento")[0], 0)
+        self.assertEqual(self.cli("pausa", "--motivo", "mantenimiento", ahora=150)[0], 0)
         self.contexto.tick(200)
-        self.assertEqual(self.estado().pausa, Pausa("manual", detalle="mantenimiento"))
+        self.assertEqual(replace(self.estado().pausa, hasta=None), Pausa("manual", detalle="mantenimiento"))
         self.assertEqual(self.lineas("pushes.log"), [])
         self.assertEqual(self.lineas("trabajos.log"), [])
         self.assertEqual(len(self.posts("/statuses/")), 3)
         for n in range(3):
             self.contexto.tick(300 + n)
         self.assertEqual(self.lineas("pushes.log"), [])
-        expediente = self.cli("estado", "--juicio")[1]["juicio"]
+        expediente = self.cli("estado", "--juicio", ahora=303)[1]["juicio"]
         self.assertEqual([a["decision"] for a in expediente["admitidas"]], ["levantar"])
-        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "terminado")[0], 0)
+        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "terminado", ahora=450)[0], 0)
         self.contexto.tick(500)
         self.assertIsNone(self.estado().pausa)
         self.aterrizar_ultimo()
@@ -287,11 +370,11 @@ class JuicioTests(unittest.TestCase):
         # Suite ejecutada, resultado aún no consumido.
         self.contexto.tick(2000)
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
-        self.assertEqual(self.cli("pausa", "--motivo", "revisión")[0], 0)
+        self.assertEqual(self.cli("pausa", "--motivo", "revisión", ahora=2100)[0], 0)
         self.contexto.tick(2200)
         self.assertIsNotNone(self.estado().pausa)
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "seguir")[0], 0)
+        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "seguir", ahora=2300)[0], 0)
         self.contexto.tick(2400)
         self.aterrizar_ultimo()
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
@@ -306,12 +389,12 @@ class JuicioTests(unittest.TestCase):
         with self.assertRaises(Muerte):
             self.contexto.tick(2000, detener)
         self.assertEqual(self.lineas("trabajos.log"), [])
-        self.assertEqual(self.cli("pausa", "--motivo", "esperar")[0], 0)
+        self.assertEqual(self.cli("pausa", "--motivo", "esperar", ahora=2050)[0], 0)
         self.contexto.tick(2100)
         self.contexto.tick(2200)
         self.assertEqual(self.lineas("trabajos.log"), [])
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "seguir")[0], 0)
+        self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "seguir", ahora=2250)[0], 0)
         self.contexto.tick(2300)
         self.aterrizar_ultimo()
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
@@ -334,19 +417,86 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(len(self.posts("/comments")), 1)
         self.assertEqual(self.decisiones()[0]["estado"], "aplicada")
 
-    def test_conflicto_en_cadena_solo_expulsa_pr_en_conflicto(self):
-        original = self.contexto.git.armar
-        self.contexto.git.armar = lambda base, miembros: ConflictoCadena(2, ("archivo",))
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "conflicto-en-cadena")
-        tren = self.estado().trenes[0].id
+    def pausa_vieja_por_conflicto(self):
+        estado = self.hasta_fase(Congelado)
+        tren = estado.trenes[0].id
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, pausa=Pausa("conflicto-en-cadena", pr=2,
+                                archivos=("archivo",))), (), 5000, consumido=clave("armar", tren))
+        return tren
+
+    def test_pausa_vieja_por_conflicto_solo_expulsa_pr_en_conflicto(self):
+        tren = self.pausa_vieja_por_conflicto()
         self.assertEqual(self.cli("juicio", "--tren", tren, "--decision", "expulsar",
                                   "--pr", "1", "--motivo", "prueba")[0], 2)
         self.juicio("expulsar", 2)
-        self.contexto.git.armar = original
         self.contexto.tick(8000)
         self.aterrizar_ultimo()
         self.assertEqual(len(self.posts("/comments")), 1)
         self.assertIn("conflicto-en-cadena", self.posts("/comments")[0]["payload"]["body"])
+
+    def test_pausa_vieja_por_conflicto_permite_abortar(self):
+        self.pausa_vieja_por_conflicto()
+        self.juicio("abortar")
+        self.contexto.tick(8000)
+        final = self.estado()
+        self.assertIsNone(final.pausa)
+        self.assertEqual(final.trenes[0].fase, Terminal("ABORTADO"))
+        self.assertTrue(all(e.tren is None and e.terminal is None for e in final.entradas))
+        self.assertEqual(self.posts("/comments"), [])
+        self.assertEqual(self.decisiones()[0]["estado"], "aplicada")
+
+    def test_conflicto_comenta_una_vez_aunque_pierda_el_ack_y_cambie_el_lote(self):
+        original = self.contexto.git.armar
+        def armar(base, miembros):
+            if any(pr == 2 for pr, _ in miembros):
+                return ConflictoCadena(2, ("archivo",))
+            return original(base, miembros)
+        self.contexto.git.armar = armar
+        inicial = self.hasta_fase(Congelado)
+
+        class Muerte(Exception):
+            pass
+        def detener(nombre, efecto):
+            if nombre == "comentario-publicado" and efecto.tipo == "avisar-conflicto-en-cadena":
+                raise Muerte()
+        with self.assertRaises(Muerte):
+            self.contexto.tick(5000, detener)
+        comentario, = self.posts("/comments")
+        self.assertTrue(comentario["endpoint"].endswith("/issues/2/comments"))
+        for texto in ("#1", "archivo", "reintentará en otro lote"):
+            self.assertIn(texto, comentario["payload"]["body"])
+        self.contexto.tick(6000)
+        # El superviviente nació al aplicar el conflicto en 5000. Debe pedir
+        # su CI dentro de su propio plazo para que el caso compruebe su aterrizaje.
+        self.aterrizar_ultimo(inicio=6120)
+        # Tras aterrizar #1, #2 pasa a ser el primero de un lote sobre otra base.
+        self.contexto.tick(15000)
+        self.contexto.tick(15120)
+        final = self.estado()
+        self.assertIsNone(final.pausa)
+        self.assertEqual(final.trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.posts("/comments"), [comentario])
+        with self.ledger() as ledger:
+            eventos = [json.loads(r[0]) for r in ledger.db.execute(
+                "SELECT payload FROM events WHERE tipo='conflicto-en-cadena-aplazado' ORDER BY seq")]
+        self.assertEqual(eventos, [
+            dict(lote=inicial.trenes[0].id, pr=2, archivos=["archivo"], anteriores=[1]),
+            dict(lote=final.trenes[-1].id, pr=2, archivos=["archivo"], anteriores=[]),
+        ])
+
+        vista = self.contexto.observador.vista
+        def vista_con_conflicto(entrega):
+            actual = vista(entrega)
+            return replace(actual, conflicto=True) if entrega.pr == 2 else actual
+        self.contexto.observador.vista = vista_con_conflicto
+        for ahora in (15240, 15360, 15480):
+            self.contexto.tick(ahora)
+        self.assertEqual(self.estado().entradas[1].admision, Retenido(Motivo.CONFLICTO))
+        primero, rebase = self.posts("/comments")
+        self.assertEqual(primero, comentario)
+        self.assertEqual(rebase["endpoint"], comentario["endpoint"])
+        self.assertIn("Haz rebase sobre `main`", rebase["payload"]["body"])
 
     def test_reanudar_candidato_incorrecto_repite_armado_no_certifica(self):
         original = self.contexto.git.armar
@@ -365,12 +515,14 @@ class JuicioTests(unittest.TestCase):
         tren = self.estado().trenes[0]
         ref = "refs/heads/tren/" + tren.id
         self.comando(self.origen, "update-ref", ref, self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        # El primer intento de publicación debe ocurrir mientras vive el lote.
+        self.assertEqual(self.hasta_pausa(inicio=tren.fase_desde + 300).pausa.motivo,
+                         "rama-tren-ocupada")
         self.juicio("reanudar")
         self.contexto.tick(8000)
         self.assertEqual(self.remoto(ref), self.B)
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "rama-tren-ocupada")
+        self.assertEqual(self.hasta_pausa(inicio=8001).pausa.motivo, "rama-tren-ocupada")
         # Intervención explícita que arregla la rama; el tren jamás la fuerza.
         intervencion = self.contexto.git.git("push", str(self.origen), tren.fase.candidato.C + ":" + ref)
         self.assertEqual(intervencion.returncode, 0, intervencion.stderr)
@@ -392,7 +544,7 @@ class JuicioTests(unittest.TestCase):
                            if json.loads(r[0])["tipo"] == "promover"]
         self.assertEqual(len(promociones), 4)
 
-    def test_reanudar_infraestructura_otorga_un_intento_nuevo_sin_certificado(self):
+    def test_reanudar_pausa_historica_otorga_un_intento_y_otro_75_relega(self):
         (self.raiz / "suite-75").write_text("75")
         lanzador = self.contexto.lanzador
         def siempre_75(argv, **kwargs):
@@ -408,20 +560,21 @@ class JuicioTests(unittest.TestCase):
             ruta.write_text(json.dumps(payload))
             return subprocess.CompletedProcess(argv, 75, "SUITE veredicto=75 resultado=" + str(ruta) + "\n", "")
         self.contexto.hasito.runner = siempre_75
-        for n in range(15):
-            estado = self.estado()
-            espera = estado.trenes[0].fase.esperar_hasta if estado.trenes and isinstance(
-                estado.trenes[0].fase, Corriendo) else None
-            self.contexto.tick(espera if espera is not None else 10000 + n * 4000)
-            if self.estado().pausa:
-                break
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        estado = self.hasta_fase(Corriendo)
+        tren = estado.trenes[0]
+        fase = replace(tren.fase, reanudaciones=3, esperar_hasta=None)
+        pausa = Pausa("infraestructura", detalle="tres-reanudaciones-agotadas")
+        ahora = tren.fase_desde + 1
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, trenes=(replace(tren, fase=fase),), pausa=pausa),
+                                (), ahora)
         self.juicio("reanudar")
-        self.contexto.tick(80000)
+        self.contexto.tick(ahora + 1)
         self.assertEqual(self.estado().trenes[0].fase.reanudaciones, 4)
         self.assertEqual(self.remoto(), self.B)
-        self.contexto.tick(81000)
-        self.assertEqual(self.estado().pausa.motivo, "infraestructura")
+        self.contexto.tick(ahora + 2)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("RELEGADO"))
 
     def test_infraestructura_de_diagnostico_respeta_presupuesto_d5(self):
         estado = self.rojo()
@@ -440,30 +593,29 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual([a["decision"] for a in self.cli("estado", "--juicio")[1]["juicio"]["admitidas"]],
                          ["absolver", "abortar"])
 
-    def test_head_cambiado_se_expulsa_sin_usar_su_suite_para_sobrevivientes(self):
+    def test_head_cambiado_sale_sin_juicio_ni_usar_su_suite_para_sobrevivientes(self):
         self.hasta_fase(Armado)
         nuevo = self.commit({"comun": "base\n", "nuevo": "head\n"}, (self.miembros[0][1],))
         self.push(nuevo, "refs/pull/1/head")
         self.contexto.config["miembros"][0][1] = nuevo
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "head-cambiado-en-tren")
-        self.juicio("expulsar", 1)
-        self.contexto.tick(8000)
         self.aterrizar_ultimo()
         self.assertEqual(self.estado().entradas[0].terminal, Terminal("DEVUELTO"))
         self.assertNotEqual(self.comando(self.origen, "merge-base", nuevo, self.remoto()), nuevo)
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
+        self.assertEqual(self.decisiones(), [])
 
-    def test_expulsar_head_cambiado_despues_del_certificado_conserva_base(self):
+    def test_head_cambiado_despues_del_certificado_sale_sin_juicio_y_conserva_base(self):
         self.hasta_fase(Certificado)
         nuevo = self.commit({"comun": "base\n", "nuevo": "head\n"}, (self.miembros[0][1],))
         self.push(nuevo, "refs/pull/1/head")
         self.contexto.config["miembros"][0][1] = nuevo
-        self.assertEqual(self.hasta_pausa().pausa.motivo, "head-cambiado-en-tren")
-        self.juicio("expulsar", 1)
         self.contexto.tick(8000)
+        self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.estado().trenes[-1].fase, Congelado(self.B))
+        self.assertEqual(self.remoto(), self.B)
         self.aterrizar_ultimo()
         self.assertEqual(len(self.lineas("trabajos.log")), 2)
+        self.assertEqual(self.decisiones(), [])
 
     def test_tabla_cierra_detalles_desconocidos_y_certificado_sin_base(self):
         self.hasta_fase(Certificado)

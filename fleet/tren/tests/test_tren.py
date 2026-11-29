@@ -200,10 +200,14 @@ class DominioTests(Aislado):
         self.assertFalse(nuevo.trenes)
         self.assertFalse(efectos)
 
-    def test_caducidad_en_tren_pausa(self):
+    def test_caducidad_en_tren_sale_sin_pausa(self):
         nuevo, _ = paso(estado(3), observacion(3))
-        nuevo, _ = paso(nuevo, replace(observacion(3), prs=(vista(1, head="c" * 40), vista(2), vista(3))))
-        self.assertEqual(nuevo.pausa, Pausa("head-cambiado-en-tren"))
+        nuevo, efectos = paso(nuevo, replace(observacion(3), prs=(vista(1, head="c" * 40), vista(2), vista(3))))
+        self.assertIsNone(nuevo.pausa)
+        self.assertEqual(nuevo.trenes[0].fase, Terminal("DEVUELTO"))
+        self.assertEqual(nuevo.trenes[-1].recibos, (entrega(2).recibo, entrega(3).recibo))
+        self.assertEqual(nuevo.trenes[-1].fase, Congelado(BASE))
+        self.assertEqual([e.tipo for e in efectos][:2], ["avisar-head-cambiado", "armar-candidato"])
 
     def test_fases_hasta_corriendo_y_claves_estables(self):
         nuevo, _ = paso(estado(3), observacion(3))
@@ -462,6 +466,14 @@ class RearmeCITests(unittest.TestCase):
         self.assertTrue(all("particion" not in e and "rearme_ci" not in e for e in snapshot["entradas"]))
         obs = observacion(3)
         lote, _ = paso(desde_datos(snapshot), obs)
+        espera, _ = self.armar(lote, obs)
+        # SEN-8296: sin rearme_ci, el primer rojo del individual rearma sin perder el aislamiento.
+        rearmado, efectos = self.ci(espera, obs)
+        self.assertEqual(rearmado.trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(efectos, ())
+        self.assertTrue(all(e.partida and e.solo and e.tren is None for e in rearmado.entradas))
+        lote, _ = paso(rearmado, obs)
+        self.assertEqual(lote.trenes[-1].recibos, (entrega(1).recibo,))
         espera, _ = self.armar(lote, obs)
         devuelto, efectos = self.ci(espera, obs)
         self.assertEqual(devuelto.trenes[-1].fase, Terminal("DEVUELTO"))

@@ -1,4 +1,5 @@
 """CI de C en la promoción con remoto Git y transporte GitHub de prueba."""
+from dataclasses import replace
 import subprocess
 import sys
 from unittest.mock import patch
@@ -6,7 +7,8 @@ from unittest.mock import patch
 from test_activo import REPO, cli
 import test_u16_r1 as fixtures
 from test_u16_r1 import ContextoR1, check, status
-from dominio import Certificado, EsperandoCI, Incierto, PLAZO_CI, Pausa, Promoviendo, ResultadoCI, Terminal
+from dominio import (Certificado, Congelado, EsperandoCI, Incierto, PLAZO_CI, Pausa,
+                     Promoviendo, ResultadoCI, Terminal)
 
 
 class PromocionCITests(fixtures.CasosCI):
@@ -172,13 +174,14 @@ class PromocionCITests(fixtures.CasosCI):
         self.contexto.tick(1022 + PLAZO_CI - 1)
         self.assertIsNone(self.estado().pausa)
         self.contexto.tick(1022 + PLAZO_CI)
-        self.assertEqual(self.estado().pausa, Pausa(
-            "infraestructura", detalle="pre-aterrizaje:ci-sin-resultado"))
+        self.assertIsNone(self.estado().pausa)
+        anterior = self.estado().trenes[-1]
+        self.assertEqual(anterior.fase, Terminal("RELEGADO"))
         self.assertEqual(self.remoto(), self.B)
-        self.juicio("reanudar")
         self.contexto.tick(1023 + PLAZO_CI)
         self.assertIsNone(self.estado().pausa)
-        self.assertIsInstance(self.estado().trenes[-1].fase, Certificado)
+        self.assertIsInstance(self.estado().trenes[-1].fase, Congelado)
+        self.assertNotEqual(self.estado().trenes[-1].id, anterior.id)
         self.assertEqual(self.remoto(), self.B)
 
     def test_recupera_suite_de_solicitud_cero_sin_autorizar_el_push(self):
@@ -331,12 +334,8 @@ class PromocionCITests(fixtures.CasosCI):
         self.contexto.tick(1023)
         self.assertEqual(self.estado().trenes[-1].recibos, antes.trenes[-1].recibos)
 
-    def test_base_movida_con_ci_verde_conserva_el_camino_de_escritor_externo(self):
-        _, nuevo_main = self.mover_main_certificado("success")
-        self.assertIsInstance(self.estado().trenes[-1].fase, Promoviendo)
-        self.contexto.tick(1023)
-        self.assertEqual(self.estado().pausa, Pausa("escritor-externo", main=nuevo_main))
-        self.assertEqual(self.remoto(), nuevo_main)
+    def test_base_movida_rearma_certificado_con_ci_verde_con_fifo(self):
+        self.comprobar_rearme_certificado("success")
 
 
 class CITrasAbortarTests(fixtures.CasosCI):
@@ -350,8 +349,9 @@ class CITrasAbortarTests(fixtures.CasosCI):
         self.guardar_ci(datos)
         self.contexto = ContextoR1(self.ruta_contexto)
         vence = viejo.fase.desde + PLAZO_CI
-        self.contexto.tick(vence)
-        self.assertEqual(self.estado().pausa.detalle, "ci-sin-resultado")
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(inicio, pausa=Pausa(
+                "infraestructura", detalle="ci-sin-resultado")), (), vence)
         self.juicio("abortar")
         self.contexto.tick(vence + 1)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal("ABORTADO"))
@@ -385,5 +385,17 @@ class CITrasAbortarTests(fixtures.CasosCI):
         self.assertEqual(len(tren.recibos), 1)
         self.nueva(datos, tren, "failure")
         self.contexto.tick(ahora)
+        # SEN-8296: el primer rojo propio rearma al individual; el de su lote rearmado lo devuelve.
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.posts("/comments"), [])
+        nuevo = self.siguiente_hasta(lambda e: isinstance(e.trenes[-1].fase, EsperandoCI),
+                                     ahora + 1).trenes[-1]
+        self.assertEqual((nuevo.fase.candidato.C, nuevo.fase.solicitud), (datos["head"], 1))
+        datos["checks"].append(dict(check("failure", suite=3, identidad=3), head_sha=datos["head"]))
+        datos["suites"].append({"id": 3, "head_sha": datos["head"],
+                                "head_branch": "tren/" + nuevo.id + "-ci-1"})
+        self.guardar_ci(datos)
+        self.contexto.tick(ahora + 100)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal("DEVUELTO"))
+        self.assertEqual(len(self.posts("/comments")), 1)
         self.assertFalse(self.estado().entradas[0].ci_ref_nueva)

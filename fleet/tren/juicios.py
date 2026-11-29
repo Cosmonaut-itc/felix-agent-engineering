@@ -3,11 +3,12 @@ from dataclasses import replace
 import json
 import shlex
 
-from dominio import (Armado, Congelado, Corriendo, Diagnosticando,
-                     Efecto, EsperandoCI, Pausa, Promoviendo, Rechazado, Terminal, Tren,
+from dominio import (LIMITE_RELEGACIONES_SIN_ATRIBUCION, MAX_MINUTOS_PAUSA, Armado, Congelado, Corriendo, Diagnosticando,
+                     Efecto, EsperandoCI, Hueco, Pausa, Promoviendo, Rechazado, Terminal, Tren,
                      argv_reproduccion, cambiar_fase, cambiar_plazo_ci_promocion, certificado_de,
                      clave, datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
-                     efectos_status, lectura_ci, parte_publica, separar_devueltos)
+                     efectos_status, lectura_ci, nuevo_intento_lanzador, reenganchar_lanzador,
+                     parte_publica, relegar, separar_devueltos)
 
 
 # Motivo/detalle -> decisión -> operación. Los prefijos terminan en ':' y
@@ -18,21 +19,25 @@ POLITICA = {
     ("certificado-sin-base", ""): {"abortar": "abortar"},
     ("escritor-externo", ""): {"reanudar": "continuar"},
     ("infraestructura", "tres-reanudaciones-agotadas"):
-        {"reanudar": "infraestructura", "absolver": "suite-nueva", "abortar": "abortar"},
+        {"reanudar": "infraestructura", "absolver": "suite-nueva", "abortar": "abortar",
+         "automatica": "relegar"},
+    ("infraestructura", "recibo-malformado"):
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
     ("infraestructura", "lanzador-rechazo"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "corrida-interrumpida"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "cobertura-parcial-boat"):
-        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "salida-sin-recibo"):
-        {"reanudar": "reenganchar", "absolver": "lanzador-nuevo", "abortar": "abortar"},
+        {"reanudar": "reenganchar", "absolver": "lanzador-nuevo", "abortar": "abortar",
+         "automatica": "relegar"},
     ("infraestructura", "checkout-operador:"):
         {"reanudar": "continuar", "abortar": "abortar"},
     ("infraestructura", "ci-sin-resultado"):
-        {"reanudar": "ci-nuevo", "abortar": "abortar"},
+        {"reanudar": "ci-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "pre-aterrizaje:ci-sin-resultado"):
-        {"reanudar": "reiniciar-ci-promocion", "abortar": "abortar"},
+        {"reanudar": "reiniciar-ci-promocion", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "pre-aterrizaje:"):
         {"reanudar": "promover", "abortar": "abortar"},
     ("infraestructura", "cancelacion-pre-aterrizaje"):
@@ -78,6 +83,15 @@ def politica(pausa):
                  pausa.detalle.startswith(detalle) and len(pausa.detalle) > len(detalle)), {})
 
 
+def resolver_pausa_automatica(estado):
+    pausa = estado.pausa
+    if pausa and pausa.relegable and politica(pausa).get("automatica") == "relegar":
+        tren = tren_pausado(estado)
+        if tren is not None:
+            return relegar(estado, tren, pausa.detalle, pausa.archivos)
+    return estado, ()
+
+
 def candidato_de(tren):
     return getattr(tren.fase, "candidato", None) if tren else None
 
@@ -88,12 +102,42 @@ def base_y_commit(tren):
     return getattr(evidencia, "B", ""), getattr(evidencia, "C", "")
 
 
+def juicio_de_retencion(estado, decision):
+    return (decision.tren is None and decision.pr is not None and
+            dict(estado.relegaciones_sin_atribucion).get(decision.pr, 0)
+            >= LIMITE_RELEGACIONES_SIN_ATRIBUCION)
+
+
 def error_decision(estado, decision, pausa_id):
     """También valida el CLI; el reductor repite la validación al consumir."""
     if decision.repo != estado.repo or not decision.motivo.strip():
         return "repo-o-motivo-invalido"
-    if decision.pausa_id != pausa_id or decision.pausa != estado.pausa:
+    accion = decision.decision
+    ahora = decision.instante
+    if accion in ("pausar", "abrir-hueco"):
+        minutos = decision.minutos
+        if minutos is not None and (type(minutos) is not int or not 1 <= minutos <= MAX_MINUTOS_PAUSA):
+            return "minutos-invalidos"
+    if accion in ("abrir-hueco", "cerrar-hueco"):
+        if decision.tren is not None or decision.pr is not None:
+            return "alcance-invalido"
+        vigente = estado.promocion_retenida(ahora)
+        if accion == "abrir-hueco":
+            if any(isinstance(t.fase, Promoviendo) for t in estado.trenes):
+                return "push-a-main-en-curso"
+            return "hueco-ya-abierto" if vigente else ""
+        return "" if vigente else "hueco-no-vigente"
+    pausa = estado.pausa
+    if accion == "levantar" and pausa and pausa.hasta is not None and ahora >= pausa.hasta:
         return "pausa-no-vigente"
+    if (accion == "levantar" and pausa and pausa.motivo == "manual" and
+            decision.pausa and decision.pausa.hasta is None):
+        # Una decisión anterior al vencimiento añadido conserva su identidad.
+        pausa = replace(pausa, hasta=None)
+    if decision.pausa_id != pausa_id or decision.pausa != pausa:
+        return "pausa-no-vigente"
+    if juicio_de_retencion(estado, decision):
+        return "" if decision.decision in ("reanudar", "absolver", "expulsar") else "decision-no-admitida"
     if decision.decision == "pausar":
         return "carril-ya-pausado" if estado.pausa else (
             "alcance-invalido" if decision.tren is not None or decision.pr is not None else "")
@@ -101,7 +145,7 @@ def error_decision(estado, decision, pausa_id):
     if decision.tren != (tren.id if tren else None):
         return "tren-no-corresponde"
     operacion = politica(estado.pausa).get(decision.decision)
-    if operacion is None:
+    if operacion is None or decision.decision == "automatica":
         return "decision-no-admitida"
     if tren is None and operacion != "continuar":
         return "tren-no-vigente"
@@ -162,8 +206,36 @@ def resolver(estado, observacion):
         (decision.id, "rechazada" if error else "aplicada", error))
     if error:
         return estado, (resultado,)
+    if juicio_de_retencion(estado, decision):
+        cuentas = tuple(par for par in estado.relegaciones_sin_atribucion if par[0] != decision.pr)
+        estado = replace(estado, relegaciones_sin_atribucion=cuentas)
+        if decision.decision != "expulsar":
+            return estado, (resultado,)
+        entradas = []
+        efectos = [resultado]
+        for entrada in estado.entradas:
+            entrega = entrada.entrega
+            if entrega.pr == decision.pr and entrada.tren is None and not isinstance(entrada.admision, Rechazado):
+                lote = next(t for t in reversed(estado.trenes) if t.fase == Terminal("RELEGADO")
+                            and any(e.entrega.pr == entrega.pr and e.entrega.recibo in t.recibos
+                                    for e in estado.entradas))
+                payload = {"lote": lote.id, "B": entrada.relegada_en_base, "C": "",
+                           "pr": entrega.pr, "head": entrega.head, "fallos": [],
+                           "juicio": {"motivo": decision.motivo, "pausa": None}}
+                efectos.append(Efecto(clave("devolver", lote.id, entrega.recibo), "devolver",
+                               (lote.id, entrega.recibo, json.dumps(payload, sort_keys=True))))
+                entrada = replace(entrada, tren=lote.id, terminal=Terminal("DEVUELTO"),
+                                  rearme_ci=None, ci_ref_nueva=False)
+            entradas.append(entrada)
+        return replace(estado, entradas=tuple(entradas)), tuple(efectos)
     if decision.decision == "pausar":
-        return replace(estado, pausa=Pausa("manual", detalle=decision.motivo)), (resultado,)
+        pausa = Pausa("manual", detalle=decision.motivo, hasta=decision.vencimiento(observacion.ahora))
+        return replace(estado, pausa=pausa), (resultado,)
+    if decision.decision == "abrir-hueco":
+        hueco = Hueco(decision.vencimiento(observacion.ahora), decision.motivo)
+        return replace(estado, hueco=hueco), (resultado,)
+    if decision.decision == "cerrar-hueco":
+        return replace(estado, hueco=None), (resultado,)
     tren = tren_pausado(estado)
     # El detalle manual es texto humano; no es una clave de política.
     operacion = politica(estado.pausa)[decision.decision]
@@ -207,7 +279,7 @@ def resolver(estado, observacion):
         estado, efectos = separar_devueltos(estado, tren, base, {decision.pr}, (efecto,))
     elif operacion == "ci-nuevo":
         fase = replace(tren.fase, desde=observacion.ahora,
-                       solicitud=tren.fase.solicitud + 1)
+                       solicitud=tren.fase.solicitud + 1, suite_solicitada=False)
         estado = cambiar_fase(estado, tren, fase)
         efectos = (Efecto(clave("ci", tren.id, fase.solicitud),
                           "solicitar-ci", (tren.id,)),)
@@ -218,11 +290,11 @@ def resolver(estado, observacion):
         efectos = (Efecto(clave(tipo, tren.id, decision.id), tipo, (tren.id,)),)
     elif operacion in ("lanzador-nuevo", "reenganchar"):
         if operacion == "reenganchar":
-            fase = replace(tren.fase, reenganches=tren.fase.reenganches + 1,
-                           registro_reenganche=decision.pausa.archivos[0])
+            fase = reenganchar_lanzador(tren.fase, decision.pausa.archivos[0])
         else:
-            fase = replace(tren.fase, reintentos_lanzador=tren.fase.reintentos_lanzador + 1,
-                           reenganches=0, registro_reenganche="")
+            registro_absuelto = (next(iter(decision.pausa.archivos), "")
+                                 if decision.decision == "absolver" else "")
+            fase = nuevo_intento_lanzador(tren.fase, registro_absuelto)
         estado = cambiar_fase(estado, tren, fase)
         efectos = ((efecto_reanudar_suite(tren, fase),) if isinstance(fase, Corriendo)
                    else (efecto_diagnostico(tren, fase),))
@@ -246,7 +318,7 @@ def resolver(estado, observacion):
     return estado, (resultado,) + efectos
 
 
-def expediente(ledger, repo):
+def expediente(ledger, repo, ahora=0):
     """Proyección local del expediente; nunca lee recibos ni consulta GitHub."""
     from dominio import Decision
     estado = ledger.estado(repo, operativo=True)
@@ -258,7 +330,7 @@ def expediente(ledger, repo):
         prs = [e.pr for e in miembros] if accion == "expulsar" else [None]
         for pr in prs:
             decision = Decision("expediente", repo, tren.id if tren else None,
-                                accion, pr, "<motivo>", 0, pausa_id, estado.pausa)
+                                accion, pr, "<motivo>", ahora, pausa_id, estado.pausa)
             if error_decision(estado, decision, pausa_id):
                 continue
             argv = ["pao-tren", "pausa" if accion == "levantar" else "juicio", "--repo", repo]

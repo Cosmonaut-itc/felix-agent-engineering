@@ -1,5 +1,6 @@
 """SEN-7032: Git real, lanzadores de prueba y tick activo."""
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -15,15 +16,206 @@ import test_activo as activo
 from test_jale import FALLO, PRODUCTOR, esperar_resultado
 import test_juicio as juicio_fixtures
 from adaptadores import seleccionar
-from adaptadores.jale import EN_CURSO
+from adaptadores.jale import EN_CURSO, guardar
 from coordinadores import coordinadores_pendientes, esperar_coordinadores
 from dominio import (PLAZO_CI, Certificado, Congelado, Corriendo, Diagnosticando, Efecto, EsperandoCI,
                      Motivo, Pausa, Promoviendo, Reproduccion, ResultadoCI, Retenido, Terminal,
                      clave, desde_datos, recibo_ci)
+from git_ops import FalloGit
 from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
 class SnapshotTests(unittest.TestCase):
+    @patch("preaterrizaje.Previo.llamar", autospec=True, side_effect=lambda previo, registro, accion:
+           "cancelado" if accion == "cancelar" else "seguir")
+    def dos_salidas_sobre_un_pr(self, plan, codigo, _gancho):
+        self.gancho()
+        self.config["costo_suite_sana_s"] = 300
+        self.plan([plan, {}, plan])
+        aptos = {pr: self.raiz / f"apto-{pr}.json" for pr, _ in self.miembros}
+        originales = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+        for pr in (2, 3):
+            aptos[pr].write_text("{}")
+
+        def tick(hora):
+            self.contexto.tick(hora)
+            return self.estado()
+
+        def hasta(hora, predicado):
+            for _ in range(15):
+                estado = tick(hora)
+                if predicado(estado.trenes[-1].fase):
+                    return hora, estado
+                hora += 120
+            self.fail("no converge: " + repr(estado.trenes[-1].fase))
+
+        hora = 100
+        previos = set()
+        for numero in (1, 2):
+            hora, estado = hasta(hora, lambda fase: isinstance(fase, EsperandoCI))
+            tren = estado.trenes[-1]
+            pr, = (e.entrega.pr for e in estado.entradas if e.entrega.recibo in tren.recibos)
+            self.assertEqual(pr, 1)
+            lote = tren.id
+            tick(hora + 60)
+            registros = set(self.solicitudes())
+            self.assertEqual(len(registros), 2 * numero - 1)
+            nuevos = registros - previos
+            solicitud, = nuevos
+            registro = solicitud.parent
+            self.esperar(registro / "codigo.json")
+            self.assertEqual(json.loads((registro / "codigo.json").read_text()), codigo)
+            hora = tren.fase_desde + PLAZO_CI + 601
+            estado = tick(hora)
+
+            if plan.get("malformado"):
+                self.assertEqual(estado.pausa.detalle, "recibo-malformado")
+                self.assertEqual(tick(hora + PLAZO_CI).pausa, estado.pausa)
+                entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+                self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco), (0, None))
+                self.assertEqual(set(self.solicitudes()), registros)
+                return
+            if not isinstance(estado.trenes[-1].fase, Terminal):
+                estado = tick(hora + 120)
+            entrada = next(e for e in estado.entradas if e.entrega.pr == 1)
+            posts = [json.loads(linea)["payload"] for linea in self.lineas("posts.log")]
+            fallos = [p for p in posts if p.get("state") == "failure"]
+
+            self.assertEqual(estado.trenes[-1].id, lote)
+            self.assertEqual(estado.trenes[-1].fase, Terminal("RELEGADO"))
+            self.assertEqual((entrada.relegaciones, entrada.ultimo_atasco, fallos), (0, None, []))
+            self.assertEqual(sum("El tren relegó" in p.get("body", "") for p in posts), numero)
+            if numero == 1:
+                aptos[2].write_text(originales[2])
+                hora, otro = hasta(hora + 240, lambda fase: fase == Terminal("ATERRIZADO"))
+                self.assertEqual(tuple(e.entrega.pr for e in otro.entradas
+                                       if e.entrega.recibo in otro.trenes[-1].recibos), (2,))
+
+                previos = set(self.solicitudes())
+                hora += 120
+
+    def test_75_canonico(self):
+        self.dos_salidas_sobre_un_pr({"codigo": 75, "estados": ["no-corrida"]}, 75)
+
+    def test_recibo_malformado(self):
+        self.dos_salidas_sobre_un_pr({"malformado": True}, 0)
+
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
+    def test_recibo_de_diagnostico_al_vencer_renueva_el_plazo(self):
+        _, segundo = self.repeticion_serie_con_segundo_vivo()
+        tren = self.estado().trenes[0]
+        (self.raiz / "seguir-2").touch()
+        self.esperar(segundo / "codigo.json")
+        ahora = tren.fase_desde + PLAZO_CI + 2 * self.config["costo_suite_sana_s"] + 1
+        self.contexto.tick(ahora)
+        nuevo = self.estado().trenes[0]
+        self.assertIsInstance(nuevo.fase, Diagnosticando)
+        self.assertEqual(len(nuevo.fase.evidencias), 1)
+        self.assertEqual(nuevo.fase.pendiente.objetivo, "B")
+        self.assertEqual(nuevo.fase_desde, ahora)
+
+    def test_primer_pendiente_legible_tras_timeouts_no_devuelve(self):
+        self.verificar_verde_tardio('ejecutando')
+        tren = self.estado().trenes[-1]
+        ci = self.contexto.observador.ci
+        inicio = 10000
+        ahora = inicio + 3 * PLAZO_CI + 1
+
+        def consulta(repo, commit, ref=None):
+            if commit != tren.fase.C:
+                return ci(repo, commit, ref)
+            if instante < ahora:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ResultadoCI('pendiente')
+
+        with patch.object(self.contexto.observador, 'ci', side_effect=consulta):
+            for instante in (inicio, inicio + PLAZO_CI // 2, inicio + 3 * PLAZO_CI, ahora):
+                self.contexto.tick(instante)
+        self.assertEqual(self.estado().trenes[-1].fase, replace(tren.fase, ci_pendiente_desde=ahora))
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def test_main_y_ci_ilegibles_recuperan_el_mismo_push(self):
+        self.gancho()
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+        leer_ref = self.contexto.git.leer_ref
+        lecturas = 0
+
+        def consulta(repo, sha, ref=None):
+            nonlocal lecturas
+            if sha == cert.C:
+                lecturas += 1
+                if lecturas > 1:
+                    raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, sha, ref)
+
+        def ref_incierta(ref):
+            if ref == 'refs/heads/main':
+                raise FalloGit('main-no-disponible')
+            return leer_ref(ref)
+
+        fin = 1000 + 3 * PLAZO_CI
+        pushes = self.pushes_a_main()
+        with patch('preaterrizaje.Previo.llamar', autospec=True, side_effect=lambda p, r, accion:
+                   'cancelado' if accion == 'cancelar' else 'seguir'):
+            with patch.object(self.contexto.observador, 'ci', side_effect=consulta):
+                self.contexto.tick(1000)
+                self.assertEqual(lecturas, 2)
+                with patch.object(self.contexto.git, 'leer_ref', side_effect=ref_incierta):
+                    for ahora in (1001, fin):
+                        self.contexto.tick(ahora)
+                        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+                self.assertEqual(self.remoto(), cert.B)
+                self.assertEqual(self.pushes_a_main(), pushes)
+            self.contexto.tick(fin + 1)
+            self.contexto.tick(fin + 2)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
+        self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.pushes_a_main(), pushes + 1)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def test_levantar_pausa_con_espera_previa_conserva_la_promocion(self):
+        self.gancho()
+        cert = self.hasta_fase(Certificado).trenes[0].fase
+        ci = self.contexto.observador.ci
+        lecturas = 0
+        cancelar = False
+
+        def consulta(repo, sha, ref=None):
+            nonlocal lecturas
+            if sha == cert.C:
+                lecturas += 1
+                if lecturas > 1:
+                    raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, sha, ref)
+
+        def gancho(previo, registro, accion):
+            if accion == 'cancelar':
+                return 'cancelado' if cancelar else 'timeout'
+            return 'seguir'
+
+        pushes = self.pushes_a_main()
+        with patch.object(self.contexto.observador, 'ci', side_effect=consulta), \
+             patch('preaterrizaje.Previo.llamar', autospec=True, side_effect=gancho):
+            self.contexto.tick(1000)
+            self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
+            self.contexto.tick(1120)
+            self.assertEqual(self.estado().pausa.motivo, 'manual')
+            self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo', ahora=1200)[0], 0)
+            fin = 1000 + 3 * PLAZO_CI
+            self.contexto.tick(fin)
+            self.assertIsNone(self.estado().pausa)
+            with self.ledger() as ledger:
+                self.assertTrue(any('"EsperaPrevia"' in (f['resultado'] or '')
+                                    for f in ledger.outbox(activo.REPO)))
+            cancelar = True
+            self.contexto.tick(fin + 1)
+        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+        self.assertEqual(self.remoto(), cert.B)
+        self.assertEqual(self.pushes_a_main(), pushes)
+
     comando = activo.ActivoTests.comando
     commit = activo.ActivoTests.commit
     push = activo.ActivoTests.push
@@ -387,10 +579,341 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
             self.assertEqual(fila['estado'], 'resultado')
             self.contexto.tick(fase.desde + PLAZO_CI)
         estado = self.estado()
-        self.assertEqual(estado.pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
-        self.assertEqual(estado.trenes[0].fase, fase)
-        self.assertEqual(self.filas_suite()[0][0], fila)
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'], 'ci-sin-resultado')
+        self.assertFalse(self.filas_suite())
         self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
+
+    @coordinadores_pendientes()
+    def test_ci_nuevo_vencido_relega_y_cancela_el_coordinador_anterior(self):
+        self.suite_lenta()
+        self.contexto.tick(2000)
+        registro = self.coordinador_vivo()
+        estado = self.estado()
+        tren = estado.trenes[0]
+        self.lector_ci_vigente(tren)
+        with self.ledger() as ledger:
+            # La pausa histórica permite publicar otra solicitud con la suite vieja viva.
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), 2001)
+        self.juicio('reanudar')
+        self.contexto.tick(2002)
+        fase = self.estado().trenes[0].fase
+        self.assertEqual((fase.solicitud, fase.desde), (1, 2002))
+        self.coordinador_vivo(registro=registro)
+
+        self.contexto.tick(fase.desde + PLAZO_CI)
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'], 'ci-sin-resultado')
+        self.assertTrue((registro / 'cancelar.json').exists())
+        self.assertFalse(lanzamiento_activo(registro / 'candado'))
+        aviso, = self.eventos_suite('suite-sin-leer')
+        self.assertTrue(aviso['cancelacion_confirmada'])
+        self.assertFalse(self.filas_suite())
+        self.assertEqual(self.pushes_a_main(), 0)
+
+    def test_suite_verde_durable_despues_del_plazo_certifica_sin_devolver(self):
+        self.verificar_verde_tardio('ejecutando')
+
+    def test_verde_prelanzado_sin_fila_certifica_el_mismo_c(self):
+        self.verificar_verde_tardio('ausente')
+
+    def test_verde_prelanzado_con_fila_pendiente_certifica_el_mismo_c(self):
+        self.verificar_verde_tardio('pendiente')
+
+    def test_espacio_insuficiente_al_materializar_suite_reintenta_la_lectura(self):
+        def escribir(ruta, valor):
+            if ruta.name == 'suite.json':
+                raise OSError(errno.ENOSPC, 'sin espacio')
+            return guardar(ruta, valor)
+        self.verificar_verde_tardio('ausente', fallo_lectura=patch(
+            'adaptadores.jale.guardar', side_effect=escribir))
+
+    def test_timeout_del_ci_numerado_reintenta_la_lectura(self):
+        self.verificar_timeout_ci('ausente')
+
+    def test_timeout_con_fila_conserva_su_resultado_sin_consumir(self):
+        self.verificar_timeout_ci('ejecutando')
+
+    def test_timeout_al_vencer_ci_con_suite_durable_recupera_el_mismo_c(self):
+        self.verificar_timeout_ci('ejecutando', plazo_ci=True)
+
+    def test_timeout_al_vencer_ci_de_promocion_espera_el_verde_vigente(self):
+        self.verificar_timeout_de_promocion(recupera=True)
+
+    def test_timeout_persistente_de_promocion_con_atasco_previo_no_publica_failure(self):
+        self.verificar_timeout_de_promocion(recupera=False)
+
+    def verificar_timeout_de_promocion(self, *, recupera):
+        self.verificar_verde_tardio('ejecutando')
+        tren = self.estado().trenes[-1]
+        entrada = next(e for e in self.estado().entradas if e.entrega.recibo in tren.recibos)
+        self.assertEqual(entrada.relegaciones, 1)
+        ci = self.contexto.observador.ci
+        def pendiente(repo, commit, ref=None):
+            return ResultadoCI('pendiente') if commit == tren.fase.C else ci(repo, commit, ref)
+
+        inicio = 10000
+        with patch.object(self.contexto.observador, 'ci', side_effect=pendiente):
+            self.contexto.tick(inicio)
+        cert = self.estado().trenes[-1].fase
+        self.assertEqual(cert.ci_pendiente_desde, inicio)
+        pushes = self.pushes_a_main()
+        def timeout(repo, commit, ref=None):
+            if commit == cert.C:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, commit, ref)
+
+        with patch.object(self.contexto.observador, 'ci', side_effect=timeout):
+            self.contexto.tick(inicio + PLAZO_CI)
+            suspendido = replace(cert, ci_ilegible_desde=inicio + PLAZO_CI)
+            self.assertEqual(self.estado().trenes[-1].fase, suspendido)
+            if not recupera:
+                self.contexto.tick(inicio + 2 * PLAZO_CI + 1)
+                self.assertEqual(self.estado().trenes[-1].fase, suspendido)
+                despues = next(e for e in self.estado().entradas if e.entrega == entrada.entrega)
+                self.assertEqual((despues.ultimo_atasco, despues.relegaciones),
+                                 (entrada.ultimo_atasco, entrada.relegaciones))
+        self.assertEqual(self.pushes_a_main(), pushes)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+        ahora = inicio + (PLAZO_CI if recupera else 2 * PLAZO_CI + 1)
+        with patch('preaterrizaje.Previo.llamar', return_value='seguir'):
+            self.contexto.tick(ahora + 1)
+            self.assertEqual(self.estado().trenes[-1].fase.certificado.C, cert.C)
+            self.contexto.tick(ahora + 2)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal('ATERRIZADO'))
+        self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.pushes_a_main(), pushes + 1)
+
+    def verificar_timeout_ci(self, fila, *, plazo_ci=False):
+        ci = self.contexto.observador.ci
+
+        def leer(repo, commit, ref=None):
+            if ref:
+                raise subprocess.TimeoutExpired('gh', 1)
+            return ci(repo, commit, ref)
+        self.verificar_verde_tardio(fila, fallo_lectura=patch.object(
+            self.contexto.observador, 'ci', side_effect=leer), plazo_ci=plazo_ci)
+
+    @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    @coordinadores_pendientes()
+    def verificar_verde_tardio(self, fila_esperada, _gancho, *, fallo_lectura=None, plazo_ci=False):
+        self.addCleanup((self.raiz / 'seguir').touch)
+        self.gancho()
+        # Un atasco individual, un aterrizaje ajeno y otro intento del primer PR.
+        self.plan([{}, {'esperar': True, 'plazo': 8}])
+        aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
+        guardados = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+
+        def habilitar(pr):
+            for numero, ruta in aptos.items():
+                ruta.write_text(guardados[numero] if numero == pr else '{}')
+
+        def hasta_fase(clase, inicio, terminal=None):
+            for n in range(25):
+                self.contexto.tick(inicio + n * 5)
+                tren = self.estado().trenes[-1]
+                if isinstance(tren.fase, clase) and (terminal is None or tren.fase == terminal):
+                    return tren
+            self.fail(f'fase no alcanzada: {clase.__name__}, último lote: {tren.fase}')
+
+        pr, otro = sorted(aptos)[:2]
+        habilitar(pr)
+        primero = hasta_fase(EsperandoCI, 100)
+        ci = self.contexto.observador.ci
+        def pendiente(repo, commit, ref=None):
+            return ResultadoCI('pendiente') if commit == primero.fase.candidato.C else ci(repo, commit, ref)
+        with patch.object(self.contexto.observador, 'ci', side_effect=pendiente):
+            relegado = hasta_fase(Terminal, primero.fase.desde + PLAZO_CI, Terminal('RELEGADO'))
+
+        habilitar(otro)
+        hasta_fase(EsperandoCI, 4000)
+        self.contexto.tick(4200)
+        intermedio, = (p.parent for p in self.solicitudes())
+        self.esperar(intermedio / 'codigo.json')
+        aterrizado = hasta_fase(Terminal, 4205, Terminal('ATERRIZADO'))
+        self.assertNotEqual(aterrizado.recibos, relegado.recibos)
+
+        habilitar(pr)
+        if fila_esperada != 'ejecutando':
+            self.prelanzar()
+        tren = hasta_fase(EsperandoCI, 4400)
+        self.assertEqual(tren.recibos, relegado.recibos)
+        if fila_esperada == 'ejecutando':
+            self.contexto.tick(4600)
+        self.esperar(self.raiz / 'listo')
+        registro, = (p.parent for p in self.solicitudes() if p.parent != intermedio)
+        self.coordinador_vivo(registro=registro)
+        vence = tren.fase.desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        if plazo_ci:
+            vence = tren.fase.desde + PLAZO_CI
+        if fila_esperada == 'ejecutando':
+            self.contexto.tick(vence - 1)
+        elif fila_esperada == 'pendiente':
+            class Muerte(Exception):
+                pass
+
+            def morir(punto, efecto):
+                if punto == 'paso-guardado':
+                    raise Muerte
+
+            with self.assertRaises(Muerte):
+                self.contexto.tick(vence - 1, morir)
+        self.coordinador_vivo(registro=registro)
+        (self.raiz / 'seguir').touch()
+        self.esperar(registro / 'codigo.json')
+        self.assertEqual([fila['estado'] for fila, _ in self.filas_suite()],
+                         [] if fila_esperada == 'ausente' else [fila_esperada])
+        self.assertEqual(json.loads((registro / 'codigo.json').read_text()), 0)
+        self.assertIn('RECIBO jale-recibo@1', (registro / 'corrida.log').read_text())
+        invocaciones = self.lineas('invocaciones.jsonl')
+
+        progreso = self.estado().trenes[-1].fase_desde + PLAZO_CI + 2 * self.estado().costo_suite_sana_s
+        if plazo_ci:
+            self.assertLess(vence + 2, progreso)
+        else:
+            vence = progreso
+        if fallo_lectura:
+            with fallo_lectura:
+                self.contexto.tick(vence + 1)
+            self.assertEqual(self.estado().trenes[-1].id, tren.id)
+            self.assertIsInstance(self.estado().trenes[-1].fase, EsperandoCI)
+            if fila_esperada == 'ejecutando':
+                self.assertEqual([f['estado'] for f, _ in self.filas_suite()], ['resultado'])
+            self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.contexto.tick(vence + 2)
+        estado = self.estado()
+        self.assertIsInstance(estado.trenes[-1].fase, Certificado)
+        self.assertEqual(estado.trenes[-1].fase.C, tren.fase.candidato.C)
+        if fallo_lectura:
+            self.assertIsNone(estado.trenes[-1].ancla_margen_ci)
+        self.assertIsNone(next(e.terminal for e in estado.entradas if e.entrega.pr == pr))
+        self.assertFalse(self.filas_suite())
+        if fila_esperada != 'ejecutando':
+            self.assertTrue((registro / 'prelanzada.json').exists())
+            self.assertFalse((registro / 'confirmada.json').exists())
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def verificar_salida_tardia(self, plan, codigo):
+        self.config['costo_suite_sana_s'] = 300
+        self.plan([plan])
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        self.contexto.tick(400)
+        registro = self.solicitudes()[0].parent
+        self.esperar(registro / 'codigo.json')
+        self.assertEqual(json.loads((registro / 'codigo.json').read_text()), codigo)
+        if codigo == 127:
+            self.assertNotIn('RECIBO', (registro / 'corrida.log').read_text())
+        invocaciones = self.lineas('invocaciones.jsonl')
+        self.contexto.tick(self.estado().trenes[0].fase_desde + PLAZO_CI + 601)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        if codigo == 127:
+            self.assertTrue(all(e.ultimo_atasco is None for e in self.estado().entradas))
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+        self.assertEqual(self.solicitudes(), [registro / 'solicitud.json'])
+        self.assertFalse(list(registro.glob('codigo-reenganche-*.json')))
+
+    def test_127_tardio_no_reengancha(self):
+        self.verificar_salida_tardia({'transportes': 30, 'codigo_transporte': 127}, 127)
+
+    def test_75_tardio_no_reanuda(self):
+        self.verificar_salida_tardia({'consultas_75': 1}, 75)
+
+    def test_rojo_tardio_no_repite(self):
+        self.verificar_salida_tardia({'estados': ['falla']}, 1)
+
+    def test_vencimiento_sin_fila_ni_recibo_relega_sin_lanzar(self):
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        self.contexto.tick(tren.fase.desde + PLAZO_CI + 601)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertFalse(self.solicitudes())
+        self.assertFalse(self.lineas('invocaciones.jsonl'))
+
+    @patch('preaterrizaje.Previo.llamar', return_value='seguir')
+    def test_dos_lecturas_inciertas_agotadas_con_aterrizaje_no_devuelven(self, _gancho):
+        self.gancho()
+        self.config['costo_suite_sana_s'] = 300
+        aptos = {pr: self.raiz / f'apto-{pr}.json' for pr, _ in self.miembros}
+        guardados = {pr: ruta.read_text() for pr, ruta in aptos.items()}
+        pr, otro = sorted(aptos)[:2]
+        ahora = 100
+        for numero in (pr, otro, pr):
+            for miembro, ruta in aptos.items():
+                ruta.write_text(guardados[miembro] if miembro == numero else '{}')
+            for _ in range(10):
+                self.contexto.tick(ahora)
+                ahora += 5
+                tren = self.estado().trenes[-1]
+                if isinstance(tren.fase, EsperandoCI):
+                    break
+            self.assertIsInstance(tren.fase, EsperandoCI)
+            if numero == otro:
+                self.contexto.tick(ahora)
+                self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+                for _ in range(10):
+                    ahora += 5
+                    self.contexto.tick(ahora)
+                    if self.estado().trenes[-1].fase == Terminal('ATERRIZADO'):
+                        break
+                self.assertEqual(self.estado().trenes[-1].fase, Terminal('ATERRIZADO'))
+                ahora += 5
+                continue
+            vence = tren.fase_desde + PLAZO_CI + 600
+            ci = self.contexto.observador.ci
+            def leer(repo, commit, ref=None):
+                if commit == tren.fase.candidato.C:
+                    raise subprocess.TimeoutExpired('gh', 1)
+                return ci(repo, commit, ref)
+            invocaciones = self.lineas('invocaciones.jsonl')
+            with patch.object(self.contexto.observador, 'ci', side_effect=leer):
+                self.contexto.tick(vence + 1)
+                self.assertEqual(self.estado().trenes[-1], replace(tren,
+                    fase=replace(tren.fase, desde=None), ancla_margen_ci=tren.fase.desde))
+                ahora = vence + PLAZO_CI + 1
+                self.contexto.tick(ahora)
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal('RELEGADO'))
+            self.assertEqual(self.eventos_suite('lote-relegado')[-1]['motivo'],
+                             'plazo-progreso:lectura-incierta')
+            entrada = next(e for e in self.estado().entradas if e.entrega.pr == pr)
+            self.assertEqual(entrada.relegaciones, 0)
+            self.assertIsNone(entrada.ultimo_atasco)
+            self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
+            ahora += 5
+        self.assertFalse(any(p['payload']['state'] == 'failure'
+                             for p in juicio_fixtures.JuicioTests.posts(self, '/statuses/')))
+
+    def test_recuperar_suite_marcada_de_lote_vencido_no_despacha(self):
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+
+        class Muerte(Exception):
+            pass
+
+        def morir(punto, efecto):
+            if punto == 'antes-ejecutar' and efecto.tipo == 'iniciar-suite':
+                raise Muerte()
+
+        with self.assertRaises(Muerte):
+            self.contexto.tick(tren.fase.desde + 1, morir)
+        (fila, _), = self.filas_suite()
+        self.assertEqual(fila['estado'], 'ejecutando')
+        self.assertFalse(self.solicitudes())
+
+        adaptador = type(self.contexto.hasito)
+        with patch.object(adaptador, 'suite', autospec=True, side_effect=adaptador.suite) as suite:
+            self.contexto.tick(self.estado().trenes[0].fase_desde + PLAZO_CI + 601)
+        suite.assert_called_once()
+        self.assertFalse(suite.call_args.kwargs['permitir_lanzar'])
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('RELEGADO'))
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.eventos_suite('lote-relegado')[0]['motivo'],
+                         'plazo-progreso:EsperandoCI')
+        self.assertFalse(self.filas_suite())
+        self.assertFalse(self.solicitudes())
 
     def lector_ci_vigente(self, tren):
         rama = 'tren/' + tren.id + '-ci-1'
@@ -430,8 +953,9 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         tren = self.estado().trenes[0]
         rama, lectura = self.lector_ci_vigente(tren)
         ahora = tren.fase.desde + PLAZO_CI
-        self.contexto.tick(ahora)
-        self.assertEqual(self.estado().pausa, Pausa('infraestructura', detalle='ci-sin-resultado'))
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(self.estado(), pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (), ahora)
         self.juicio('reanudar')
         self.contexto.tick(ahora + 1)
         fase = self.estado().trenes[0].fase
@@ -444,7 +968,8 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         self.contexto.tick(fase.desde + PLAZO_CI)
         estado = self.estado()
         self.assertIsNone(estado.pausa)
-        self.assertEqual(estado.trenes[0].fase, fase)
+        self.assertEqual(estado.trenes[0], replace(tren, fase=replace(fase, suite_solicitada=True),
+                                                  fase_desde=ahora + 2))
         self.coordinador_vivo(registro=registro)
         fila, _ = self.filas_suite()[0]
         self.assertEqual((fila['estado'], fila['resultado']), ('ejecutando', None))
@@ -628,6 +1153,23 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
     @coordinadores_pendientes(esperar='*/contract/*/candado')
     def test_suite_libre_repeticion_en_paralelo(self):
         self.verificar_repeticion_lenta(2)
+
+    @coordinadores_pendientes(esperar='*/contract/*/candado')
+    def test_repeticiones_de_c_y_base_durables_al_vencer_certifican(self):
+        self.lanzar_repeticion_lenta(2)
+        tren = self.estado().trenes[0]
+        registros = [p.parent for p in self.solicitudes() if p.parent.parent.name in ('1', '2')]
+        self.assertEqual(len(registros), 4)
+        for n in ('1', '2'):
+            (self.raiz / ('seguir-' + n)).touch()
+        for registro in registros:
+            self.esperar(registro / 'codigo.json')
+        invocaciones = self.lineas('invocaciones.jsonl')
+        self.contexto.tick(tren.fase_desde + PLAZO_CI + 201)
+        certificado = self.estado().trenes[0].fase
+        self.assertIsInstance(certificado, Certificado)
+        self.assertEqual(certificado.C, tren.fase.candidato.C)
+        self.assertEqual(self.lineas('invocaciones.jsonl'), invocaciones)
 
     def repeticion_serie_con_segundo_vivo(self):
         primero, segundo = self.lanzar_repeticion_lenta(1)
@@ -814,11 +1356,16 @@ c.tick(2000, morir)
         self.assertFalse(self.lineas('gancho.log'))
 
     def test_objeto_inexistente_pausa_y_reanuda(self):
-        self.hasta_fase(EsperandoCI)
+        tren = self.hasta_fase(EsperandoCI).trenes[0]
+        ahora = tren.fase.desde + 120
         lectura = self.contexto.git.leer_ref
         with patch.object(self.contexto.git, 'leer_ref',
                           side_effect=lambda ref: 'f' * 40 if ref == 'refs/heads/main' else lectura(ref)):
-            pausa = self.hasta_pausa().pausa
+            self.contexto.tick(ahora)
+        pausado = self.estado()
+        pausa = pausado.pausa
+        self.assertEqual(pausado.trenes, (replace(tren, fase=replace(tren.fase, suite_solicitada=True),
+                                                  fase_desde=ahora),))
         self.assertEqual(pausa.detalle, 'checkout-operador:sha-no-disponible')
         self.assertFalse(self.solicitudes())
         with self.ledger() as ledger:
@@ -829,18 +1376,30 @@ c.tick(2000, morir)
             self.assertEqual(json.loads(eventos[1][1])['resultado']['error']['codigo'],
                              'checkout-operador')
         self.juicio('reanudar')
-        self.hasta_fase(Certificado)
+        reanudado = ahora + 12 * 3600
+        self.contexto.tick(reanudado)
+        retomado = self.estado().trenes[0]
+        self.assertEqual(retomado.id, tren.id)
+        self.assertEqual((retomado.fase_desde, retomado.fase.desde), (reanudado, reanudado))
+        for n in range(1, 15):
+            self.contexto.tick(reanudado + n * 120)
+            estado = self.estado()
+            self.assertEqual([lote.id for lote in estado.trenes], [tren.id])
+            self.assertIsNone(estado.pausa)
+            if isinstance(estado.trenes[0].fase, Certificado):
+                break
+        self.assertIsInstance(estado.trenes[0].fase, Certificado)
         self.comprobar_snapshot(self.argv(), self.nuevo)
 
     def test_pausa_manual_persiste(self):
         self.hasta_fase(EsperandoCI)
-        self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
+        self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento', ahora=890)[0], 0)
         with patch.object(self.contexto.git, 'leer_ref', return_value='f' * 40):
             self.contexto.tick(900)
             self.contexto.tick(910)
-        self.assertEqual(self.estado().pausa, Pausa('manual', detalle='mantenimiento'))
+        self.assertEqual(replace(self.estado().pausa, hasta=None), Pausa('manual', detalle='mantenimiento'))
         self.assertFalse(self.solicitudes())
-        self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo')[0], 0)
+        self.assertEqual(self.cli('pausa', '--levantar', '--motivo', 'listo', ahora=920)[0], 0)
         self.hasta_fase(Certificado)
         self.comprobar_snapshot(self.argv(), self.nuevo)
 
@@ -870,7 +1429,7 @@ c.tick(2000, morir)
         (arbol / 'modulo').write_text('tocado')
         self.assertEqual(self.cli('pausa', '--motivo', 'mantenimiento')[0], 0)
         self.contexto.tick(4000)
-        self.assertEqual(self.estado().pausa, Pausa('manual', detalle='mantenimiento'))
+        self.assertEqual(replace(self.estado().pausa, hasta=None), Pausa('manual', detalle='mantenimiento'))
         self.assertEqual(self.lineas('gancho.log'), ['verificar nuevo'])
         codigo, estado = self.cli('estado')
         self.assertEqual(codigo, 0)
@@ -1021,12 +1580,13 @@ for n in range(15):
 
     def test_main_avanza_en_pausa_y_reanudar_no_pide_ci_ni_lanza(self):
         self.prelanzar()
-        self.hasta_fase(EsperandoCI)
-        pendiente = self.raiz / 'ci-pendiente'
-        pendiente.touch()
-        self.assertEqual(self.hasta_pausa().pausa.detalle, 'ci-sin-resultado')
+        estado = self.hasta_fase(EsperandoCI)
+        self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(estado, pausa=Pausa(
+                'infraestructura', detalle='ci-sin-resultado')), (),
+                estado.trenes[0].fase.desde + PLAZO_CI)
         # Con el CI verde, sólo la B vieja impide publicar y prelanzar.
-        pendiente.unlink()
         ramas, lanzamientos = self.ramas_ci(), self.lineas('lanzamientos.jsonl')
         tercero = self.version('tercero', self.nuevo)
         self.push(tercero, 'refs/heads/main')
@@ -1186,7 +1746,7 @@ for n in range(15):
         self.assertEqual(ultimo, anterior)
         self.assertEqual(self.argv(peticion), anterior)
 
-    def test_cambio_posterior_del_lanzador_rechaza_64_y_reanuda_desde_snapshot_nuevo(self):
+    def test_cambio_posterior_del_lanzador_relega_64_y_reingresa_desde_snapshot_nuevo(self):
         seguir = self.raiz / 'seguir'
         mas_nuevo = self.version('tercero', self.nuevo)
         # Publica el cambio al ejecutar, después de fijar y registrar S.
@@ -1202,11 +1762,16 @@ for n in range(15):
         )
         con_guardia = self.version('guardia', self.nuevo, extra=comprobar)
         self.push(con_guardia, 'refs/heads/main')
-        self.assertEqual(self.hasta_pausa().pausa.detalle, 'lanzador-rechazo')
+        relegado = self.hasta_fase(Terminal)
+        self.assertEqual(relegado.trenes[0].fase, Terminal('RELEGADO'))
         primera = self.solicitudes()[0]
         self.comprobar_snapshot(self.argv(primera), con_guardia)
-        self.juicio('reanudar')
-        self.hasta_fase(Certificado)
+        for n in range(15):
+            self.contexto.tick(2000 + n * 120)
+            if isinstance(self.estado().trenes[-1].fase, Certificado):
+                break
+        else:
+            self.fail('el lote nuevo no certificó')
         segunda = next(r for r in self.solicitudes() if r != primera)
         self.comprobar_snapshot(self.argv(segunda), mas_nuevo)
 

@@ -10,19 +10,22 @@ import shlex
 import subprocess
 
 from adaptadores.jale import HOSTS, MODOS
-from dominio import LANZADOR_JALE, Rechazado, argv_repetir_publico
+from dominio import LANZADOR_JALE, Rechazado, argv_repetir_publico, clave
 from observador import sha
 
 
 STATUS_SOLO = {"avisar-en-tren": ("pending", "En el tren; lote {}"),
                "avisar-aterrizaje": ("success", "Aterrizado; lote {}")}
-FEEDBACK = frozenset(("devolver", "avisar-caducidad")) | frozenset(STATUS_SOLO)
+AVISOS_CONFLICTO = frozenset(("avisar-conflicto-en-cadena", "avisar-conflicto-main"))
+FEEDBACK = (frozenset(("devolver", "avisar-caducidad", "avisar-relegacion",
+                       "avisar-head-cambiado")) |
+            frozenset(STATUS_SOLO) | AVISOS_CONFLICTO)
 CONTEXTO = "pao-tren/resultado"
 
 
 def pr_feedback(efecto, estado):
     """Ordenar por dueño, incluso si la caducidad aún no conoce su head."""
-    recibo = efecto.datos[0 if efecto.tipo == "avisar-caducidad" else 1]
+    recibo = efecto.datos[0 if efecto.tipo in ("avisar-caducidad", "avisar-conflicto-main") else 1]
     return next(e.entrega.pr for e in estado.entradas if e.entrega.recibo == recibo)
 
 
@@ -57,6 +60,10 @@ def comando_publico(fallo):
                                            commit, "<resultado.json>", "<worktree-en-" + commit + ">"))
 
 
+def atasco_publico(atasco):
+    return {k: atasco[k] for k in ("lote", "B", "C", "motivo", "referencia") if atasco[k]}
+
+
 class EscritorGitHub:
     def __init__(self, ejecutar=None):
         self.ejecutar = ejecutar or subprocess.run
@@ -83,6 +90,35 @@ class EscritorGitHub:
         return self.api(endpoint, {"body": marcador + "\n" + texto})["html_url"]
 
     def ejecutar_feedback(self, efecto, estado, frontera):
+        if efecto.tipo in AVISOS_CONFLICTO:
+            return self.avisar_conflicto(efecto, estado, frontera)
+        if efecto.tipo == "avisar-relegacion":
+            _, recibo, payload = efecto.datos
+            entrega = next(e.entrega for e in estado.entradas if e.entrega.recibo == recibo)
+            aviso = json.loads(payload)
+            detalle = json.dumps(atasco_publico(aviso), sort_keys=True, indent=2)
+            mensaje = ("El tren relegó esta entrega. La infraestructura falló dos veces con este PR. Queda retenida "
+                       "hasta que se emita un juicio." if aviso.get("requiere_juicio") else
+                       "El tren relegó esta entrega y volverá a intentarla. No hace falta hacer nada.")
+            texto = mensaje + "\n\n" + "\n".join("    " + linea for linea in detalle.splitlines())
+            url = self.comentario(estado.repo, entrega.pr, efecto.clave, texto)
+            frontera("comentario-publicado", efecto)
+            return {"comentario_url": url, "status_sha": None}
+        if efecto.tipo == "avisar-head-cambiado":
+            _, recibo, payload = efecto.datos
+            entrega = next(e.entrega for e in estado.entradas if e.entrega.recibo == recibo)
+            aviso = json.loads(payload)
+            detalle = json.dumps({k: aviso[k] for k in ("lote", "B", "C", "head") if aviso[k]},
+                                 sort_keys=True, indent=2)
+            texto = ("El head de esta entrega cambió mientras estaba en un lote del tren, así que "
+                     "el tren la sacó del lote sin contarlo como fallo del PR. Si el lote tenía "
+                     "otras entregas, siguió sin ella. Para volver a la fila hay que entregar "
+                     "el head nuevo.\n\n"
+                     + "\n".join("    " + linea for linea in detalle.splitlines()))
+            url = self.comentario(estado.repo, entrega.pr, efecto.clave, texto)
+            frontera("comentario-publicado", efecto)
+            return {"comentario_url": url, "status_sha": None}
+
         def status(head, payload, url=None, reconciliar=False):
             if head is not None:
                 publicado = False
@@ -123,15 +159,21 @@ class EscritorGitHub:
                         isinstance(n, str) and n.strip() for n in nombres):
                     raise ValueError("CI rojo sin nombres de checks válidos")
                 publico["ci_rojos"] = nombres
+            if payload.get("motivo") == "atasco-reincidente":
+                publico["motivo"] = payload["motivo"]
+                publico["atascos"] = [atasco_publico(a) for a in payload["atascos"]]
             detalle = json.dumps(publico, ensure_ascii=True, sort_keys=True, indent=2)
             texto = ("Entrega devuelta por CI rojo sobre el candidato individual.\n\n"
                      if "ci_rojos" in payload else
                      "Entrega devuelta por juicio.\n\n" if "juicio" in payload else
+                     "Entrega devuelta por un atasco reincidente.\n\n" if "atascos" in publico else
                      "Entrega devuelta por fallos atribuidos al PR.\n\n") + "\n".join(
                 "    " + linea for linea in detalle.splitlines())
             descripcion = "Entrega devuelta; detalle y reproducción en el comentario"
             if "ci_rojos" in payload:
                 descripcion = "CI rojo sobre candidato individual; checks en el comentario"
+            if "atascos" in publico:
+                descripcion = "Atasco reincidente; detalle en el comentario"
         elif efecto.tipo == "avisar-caducidad":
             entrada = next(e for e in estado.entradas if e.entrega.recibo == efecto.datos[0])
             if not isinstance(entrada.admision, Rechazado):
@@ -158,4 +200,26 @@ class EscritorGitHub:
                     raise ValueError("head vigente inválido")
         return status(head, {"state": "failure", "context": CONTEXTO,
                              "description": descripcion, "target_url": url}, url,
-                      reconciliar=efecto.tipo == "devolver" and "ci_rojos" in payload)
+                      reconciliar=efecto.tipo == "devolver" and (
+                          "ci_rojos" in payload or payload.get("motivo") == "atasco-reincidente"))
+
+    def avisar_conflicto(self, efecto, estado, frontera):
+        if efecto.tipo == "avisar-conflicto-en-cadena":
+            _, recibo, detalle = efecto.datos
+            payload = json.loads(detalle)
+            anteriores = ", ".join("#{}".format(pr) for pr in payload["anteriores"])
+            contra = "los PR anteriores del lote (" + anteriores + ")" if anteriores else "`main`"
+            archivos = "\n".join("    " + json.dumps(ruta, ensure_ascii=False)
+                                 for ruta in payload["archivos"])
+            texto = ("El tren aplazó esta entrega por un conflicto con {}. "
+                     "El tren la reintentará en otro lote.\n\n"
+                     "Archivos en conflicto:\n\n{}").format(contra, archivos or "Sin detalle de Git.")
+        else:
+            recibo, = efecto.datos
+            texto = ("El tren retuvo esta entrega por un conflicto con `main`. "
+                     "Haz rebase sobre `main`, resuelve los conflictos y vuelve a entregar el nuevo head.")
+        entrega = next(e.entrega for e in estado.entradas if e.entrega.recibo == recibo)
+        # El evento es por lote; el marcador del comentario es por entrega.
+        url = self.comentario(estado.repo, entrega.pr, clave(efecto.tipo, recibo), texto)
+        frontera("comentario-publicado", efecto)
+        return {"comentario_url": url, "status_sha": None}

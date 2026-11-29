@@ -208,9 +208,13 @@ class Ledger:
             e for e in nuevas if e.entrega.recibo not in recibos))
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=(), suites_sin_leer=()):
+                     prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
+            for lote, hasta in cierres_sin_relevo:
+                self.evento(estado.repo, "relevo-boat", ahora, {"lote": lote, "hasta": hasta})
+            for tipo, motivo, hasta in vencimientos:
+                self.evento(estado.repo, tipo, ahora, {"motivo": motivo, "hasta": hasta})
             for aviso in prelanzadas:
                 self.evento(estado.repo, "suite-prelanzada-sin-leer", ahora, aviso)
             for aviso in suites_sin_leer:
@@ -224,6 +228,18 @@ class Ledger:
             for efecto in efectos:
                 if efecto.tipo == "registrar-absolucion":
                     self.evento(estado.repo, EVENTO_ABSOLUCION, ahora, json.loads(efecto.datos[1]))
+                    continue
+                if efecto.tipo == "avisar-conflicto-en-cadena":
+                    self.evento(estado.repo, "conflicto-en-cadena-aplazado", ahora,
+                                json.loads(efecto.datos[2]))
+                if efecto.tipo == "registrar-relanzamiento-automatico":
+                    tren_id, numero, limite, detalle, evidencia = efecto.datos
+                    self.evento(estado.repo, "relanzamiento-automatico", ahora, {
+                        "tren": tren_id, "numero": int(numero), "limite": int(limite),
+                        "detalle": detalle, "evidencia": evidencia})
+                    continue
+                if efecto.tipo in ("lote-relegado", "atasco-sin-aterrizaje"):
+                    self.evento(estado.repo, efecto.tipo, ahora, json.loads(efecto.datos[1]))
                     continue
                 if efecto.tipo == "resolver-juicio":
                     identificador, resultado, motivo = efecto.datos
@@ -312,7 +328,6 @@ class Ledger:
     def pausa_id(self, repo, estado=None):
         """Identidad de la aparición de una pausa, aun si se repite su texto.
 
-        No añade campos al contrato de Estado/Pausa ni a eventos de sombra.
         Una sucesión de ticks pausados conserva la primera secuencia.
         """
         from juicios import tren_pausado
@@ -321,9 +336,12 @@ class Ledger:
             return ""
         def firma(e):
             tren = tren_pausado(e)
-            return (e.pausa, tren.id if tren else None)
+            pausa = e.pausa
+            if pausa and pausa.motivo == "manual":
+                pausa = replace(pausa, hasta=None)
+            return (pausa, tren.id if tren else None)
         actual = firma(estado)
-        identificador = clave("pausa-inicial", repo, datos(estado.pausa))
+        identificador = clave("pausa-inicial", repo, datos(actual[0]))
         for fila in self.db.execute(
                 "SELECT seq, payload FROM events WHERE repo=? AND tipo='operativo' ORDER BY seq DESC",
                 (repo,)):
@@ -431,7 +449,8 @@ def filas_latencia(repo, hasta, directorio=None):
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
             (repo, hasta))
         events = db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo='operativo' AND instante < ? ORDER BY seq",
+            "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
+            "AND instante < ? ORDER BY seq",
             (repo, hasta))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",

@@ -43,19 +43,22 @@ class RegresionesTests(ContextoInjerto):
             nuevo = self.commit({"comun": "base\n", "nuevo": str(pr)}, (head,))
             self.push(nuevo, "refs/pull/{}/head".format(pr))
             self.contexto.config["miembros"][indice][1] = nuevo
-        antes = self.hasta_pausa()
-        self.assertEqual(antes.pausa.motivo, "head-cambiado-en-tren")
-        self.assertTrue(all(isinstance(e.admision, Rechazado) for e in antes.entradas[:2]))
-        self.juicio("expulsar", 1)
-        self.contexto.tick(8000)
+        # U9: los dos heads cambiados salen juntos en el mismo tick, sin pausa ni juicio.
+        antes = self.estado()
+        self.contexto.tick(5000)
         despues = self.estado()
+        self.assertIsNone(despues.pausa)
+        self.assertTrue(all(isinstance(e.admision, Rechazado) for e in despues.entradas[:2]))
         self.assertEqual(despues.trenes[-1].recibos, (antes.entradas[2].entrega.recibo,))
-        self.assertEqual(despues.entradas[1], antes.entradas[1])
         self.assertEqual(despues.trenes[0].fase, Terminal("DEVUELTO"))
-        self.aterrizar_ultimo()
+        # El lote rearmado nace en 5000: aterrizar antes de su plazo de progreso.
+        self.aterrizar_ultimo(5120)
+        self.assertEqual(len(self.estado().trenes), 2)
+        self.assertEqual(self.decisiones(), [])
+        # Las salidas avisan sin failure: sólo el pending y el success del sobreviviente.
         self.assertEqual([p["payload"]["state"] for p in self.posts("/statuses/")],
-                         ["pending"] * 3 + ["failure"] * 3 + ["pending", "success"])
-        self.assertEqual(len(self.posts("/comments")), 3)  # dos caducidades y la expulsión
+                         ["pending"] * 3 + ["pending", "success"])
+        self.assertEqual(len(self.posts("/comments")), 2)  # un aviso por cada salida
         self.assertEqual(len(self.lineas("trabajos.log")), 1)
         self.comando(self.origen, "merge-base", "--is-ancestor", self.miembros[2][1], self.remoto())
         for _, head in self.miembros[:2]:
@@ -249,9 +252,9 @@ class TablaTests(unittest.TestCase):
                     detalles = {literal_o_prefijo(detalle)}
                 esperadas.update((motivo, valor) for valor in detalles)
         self.assertTrue({"etapa-1", "necesita-juicio", "infraestructura"} <= {m for m, _ in esperadas})
-        # Ya no se emite desde el reductor, pero los diarios antiguos aún
-        # necesitan una salida documentada sin perder su obligación durable.
-        historicas = {("infraestructura", "cancelacion-pre-aterrizaje")}
+        # Los diarios antiguos aún necesitan una salida documentada.
+        historicas = {("infraestructura", "cancelacion-pre-aterrizaje"),
+                      ("conflicto-en-cadena", "")}
         self.assertEqual(set(POLITICA), esperadas | historicas | {("manual", "")})
         readme = (activo.RAIZ / "README.md").read_text()
         for motivo, detalle in sorted(esperadas | historicas):

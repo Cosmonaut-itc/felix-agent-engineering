@@ -281,27 +281,27 @@ class GitHubGit:
             job = re.fullmatch(r"/" + re.escape(repo) +
                                r"/actions/runs/\d+/job/(\d+)", url.path)
             if url.scheme != "https" or url.netloc != "github.com" or not job:
-                return "pendiente"
+                return None
             datos = self.api("repos/{}/actions/jobs/{}".format(repo, job[1]))
             if (datos["head_sha"] != head or datos["check_run_url"] !=
                     "https://api.github.com/repos/{}/check-runs/{}".format(repo, check["id"])):
-                return "pendiente"
+                return None
             pasos = sorted(datos["steps"], key=lambda p: p["number"])
             if not pasos:
-                return "pendiente"
+                return None
             workflow_iniciado = False
             for p in pasos:
                 if p["status"] != "completed" or p["conclusion"] is None:
-                    return "pendiente"
+                    return None
                 if p["name"] in ("Set up job", "Set up runner"):
                     if p["conclusion"] == "failure" and not workflow_iniciado:
                         # Los fallos sintéticos posteriores no prueban ejecución.
-                        return "pendiente"
+                        return "infraestructura"
                 elif p["name"] != "Complete job" and p["conclusion"] != "skipped":
                     workflow_iniciado = True
-            return "rojo" if workflow_iniciado else "pendiente"
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            return "pendiente"
+            return "rojo" if workflow_iniciado else "infraestructura"
+        except ERRORES_LECTURA:
+            return None
 
     def ci(self, repo, head, rama=None):
         # --slurp retains every page of both APIs, including >100 checks/statuses.
@@ -369,6 +369,11 @@ class GitHubGit:
         # Un esperado ausente impide verde, pero no oculta un rojo presente.
         if rojos:
             return ResultadoCI("rojo", rojos)
+        if None in valores.values():
+            return ResultadoCI("pendiente", ilegible=True)
+        if "infraestructura" in valores.values() or any(
+                c.get("conclusion") == "startup_failure" for c in checks.values()):
+            return ResultadoCI("pendiente", infraestructura=True)
         if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
@@ -505,9 +510,13 @@ class GitHubGit:
         commit = cert.C if cert is not None else tren.fase.candidato.C
         _, _, rama = recibo_ci(tren).partition(":tren/")
         try:
-            ci = self.ci(estado.repo, commit, "tren/" + rama if rama else None)
+            ci = self.ci(estado.repo, commit, "tren/" + rama) if rama else self.ci(estado.repo, commit)
         except ERRORES_LECTURA:
-            ci = ResultadoCI("pendiente")
+            ci = ResultadoCI("ilegible")
+        if ci.ilegible:
+            ci = ResultadoCI("ilegible")
+        elif ci.infraestructura:
+            ci = ResultadoCI("infraestructura")
         return tren, ci
 
     def observar(self, estado, ahora):
@@ -563,8 +572,7 @@ class GitHubGit:
             if candidato is not None:
                 tren, ci = candidato
                 observacion = replace(observacion, tren_id=tren.id, ci_candidato=ci.estado,
-                                      ci_rojos=ci.rojos,
-                                      ci_recibo=recibo_ci(tren))
+                                      ci_rojos=ci.rojos, ci_recibo=recibo_ci(tren))
             if self.almacen is not None and not estado.pausa:
                 diagnostico = next((t.fase for t in estado.trenes
                                     if isinstance(t.fase, Diagnosticando)), None)
