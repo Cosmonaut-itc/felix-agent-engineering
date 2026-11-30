@@ -1685,7 +1685,8 @@ class Pool:
                   or (created is not None and creation_start(created) < end
                       and (start <= now or creation_midnight(created) == start))]
         for name, first_event, periods in registrations:
-            first_registration = min((p.created if p.created is not None else p.prepared
+            # Con el reloj de Boat adelantado, el registro propio cae antes de createdAt.
+            first_registration = min((p.prepared if p.created is None else min(p.created, p.prepared)
                                       for p in periods), default=math.inf)
             if start < until and first_event < min(first_registration, until) and start < first_registration:
                 errors.append(f'{name}: diario histórico sin ID de Boat')
