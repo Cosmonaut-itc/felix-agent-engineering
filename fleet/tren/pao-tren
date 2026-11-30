@@ -112,6 +112,10 @@ def parser():
     latencia.add_argument("--desde", required=True, type=instante_iso)
     latencia.add_argument("--hasta", type=instante_iso)
     latencia.add_argument("--prs", type=Path, help="JSON de gh pr list con number,mergedAt,state")
+    pausas = comandos.add_parser("pausas", help="pausas por causa y quién las resolvió")
+    pausas.add_argument("--repo", required=True, type=repositorio)
+    pausas.add_argument("--desde", required=True, type=instante_iso)
+    pausas.add_argument("--hasta", type=instante_iso)
     fases = comandos.add_parser("fases")
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
@@ -154,6 +158,11 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 raise ValueError("--prs requiere un arreglo JSON")
         with filas_latencia(args.repo, hasta) as filas:
             return 0, medir_latencia(*filas, args.repo, args.desde, hasta, prs)
+    if args.comando == "pausas":
+        from ledger import filas_pausas
+        from pausas import medir_pausas
+        hasta = args.hasta if args.hasta is not None else (time.time() if ahora is None else ahora)
+        return 0, medir_pausas(*filas_pausas(args.repo, args.desde, hasta), args.repo, args.desde, hasta)
     if args.comando == "fases":
         from fases import medir_fases
         from ledger import filas_fases
