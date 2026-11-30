@@ -3730,6 +3730,7 @@ class Harness(unittest.TestCase):
             (sick_reply('Docker caído'), 'salida-ilegible'),
             ((0, b'{"veredicto": "sana", "ms": true}'), 'salida-ilegible'),
             ((0, b' ' * (pool.PROBE_OUTPUT_MAX + 1)), 'salida-ilegible'),
+            ((0, b'[' * 60000), 'salida-ilegible'),
         ):
             with self.subTest(cause=cause):
                 self.probe_replies[NAME] = reply
@@ -3803,6 +3804,34 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.run_cli('despertar', '--repo', REPO)[0], 0)
         self.assertEqual([route for route, _ in self.resume_posts()], [f'/sandboxes/{other}/resume'])
 
+    def test_reserva_no_cuenta_la_capacidad_de_una_vm_enferma(self):
+        other = 'vm-otra'
+        self.add_vm(other, fake_id('efgh2345'))
+        self.enable_probe()
+        self.sicken()
+        self.reserve(classes='contract')
+        with self.resume_clock({}):
+            self.assert_reservation_blocked(*self.args('ajena', 'contract', '--prioridad', 'suite', '--esperar', '0.5'))
+        self.assertEqual(self.get_grant('tren', 'contract', '--prioridad', 'tren')['vm'], other)
+
+    def test_marca_sin_sonda_activa_no_cuenta(self):
+        self.enable_probe()
+        self.sicken()
+        for mode in ('sombra', None):
+            with self.subTest(mode=mode):
+                if mode is None:
+                    del self.config['sondas']
+                else:
+                    self.enable_probe(mode)
+                lease = self.get_grant(f'sin-activa-{mode}')
+                self.assertEqual(lease['vm'], NAME)
+                self.assertEqual(self.run_cli('soltar', lease['arriendo'])[0], 0)
+                code, output, stderr = self.run_cli('estado', '--json')
+                self.assertEqual(code, 0, stderr)
+                self.assertNotIn('enferma', json.loads(output)['vms'][0])
+        self.enable_probe()
+        self.assert_unavailable('enferma', *self.args('activa-otra-vez'))
+
     def test_estado_muestra_la_vm_enferma(self):
         self.enable_probe()
         self.sicken()
@@ -3831,7 +3860,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.probe_calls[0][0][:len(probe['sondar'])], probe['sondar'])
         for change in ({'modo': 'apagada'}, {'sondar': ['python3', 'boat-pilot.py', 'sondar']},
                        {'sondar': []}, {'preparar': ['boat-pilot.py', 'prepare']},
-                       {'plazo_s': 29}, {'plazo_s': 601}, {'plazo_s': 150.0}):
+                       {'plazo_s': 29}, {'plazo_s': 601}, {'plazo_s': 150.0}, {'plazo': 60}):
             with self.subTest(change=change):
                 self.config['sondas'] = {REPO: {**probe, **change}}
                 self.api.calls.clear()
@@ -3851,6 +3880,29 @@ class Harness(unittest.TestCase):
             ['/bin/sh', '-c', '(sleep 1; touch "$0") & printf x; wait', str(witness)], 0.3), (None, b''))
         time.sleep(1.5)
         self.assertFalse(witness.exists())
+
+    def test_run_probe_no_acumula_mas_del_tope(self):
+        code, output = pool.run_probe(['/bin/sh', '-c', 'head -c 4194304 /dev/zero'], 10)
+        self.assertEqual((code, len(output)), (0, pool.PROBE_OUTPUT_MAX + 1))
+        self.assertEqual(pool.read_verdict(code, output), ('indeterminada', 'salida-ilegible'))
+
+    def test_senal_a_pedir_termina_el_grupo_de_la_sonda(self):
+        script = ('import signal, sys; signal.signal(signal.SIGINT, signal.default_int_handler); '
+                  'sys.path.insert(0, sys.argv[1]); import pool; '
+                  'pool.run_probe(["/bin/sh", "-c", "(sleep 2; touch \\"$1\\") & echo $$ > \\"$0\\"; wait", '
+                  'sys.argv[2], sys.argv[3]], 60)')
+        for number in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=number):
+                started, witness = self.base / f'sonda-{number}', self.base / f'testigo-{number}'
+                child = subprocess.Popen([sys.executable, '-IB', '-c', script, str(ROOT), str(started), str(witness)])
+                deadline = time.monotonic() + 10
+                while not (started.exists() and started.read_text().endswith('\n')):
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                child.send_signal(number)
+                self.assertEqual(child.wait(timeout=10), 128 + number)
+                time.sleep(3)
+                self.assertFalse(witness.exists())
 
     def test_grep_operaciones_prohibidas(self):
         forbidden = re.compile(

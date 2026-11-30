@@ -16,6 +16,7 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import socket
 import subprocess
@@ -60,9 +61,10 @@ LOCK_WAIT = 10
 INCIERTO = 1.0
 UNREADABLE_POWER_EVENT = object()
 PROBE_MODES = ('sombra', 'activa')
+PROBE_KEYS = {'modo', 'sondar', 'preparar', 'plazo_s'}
 PROBE_TIMEOUT = 150
 PROBE_TIMEOUT_RANGE = (30, 600)
-PROBE_BUSY_MAX = 40
+PROBE_BUSY_MAX = 15
 PROBE_REUSE = 300
 PROBE_OUTPUT_MAX = 64 * 1024
 PROBE_CAUSE = re.compile(r'[a-z0-9-]{1,64}')
@@ -338,6 +340,8 @@ def read_probes(entries, repos):
     for repo, data in entries.items():
         if repo not in repos:
             raise ValueError('sonda de un repositorio sin VMs')
+        if not set(data) <= PROBE_KEYS:
+            raise ValueError('clave de sonda desconocida')
         if data['modo'] not in PROBE_MODES:
             raise ValueError('modo de sonda inválido')
         timeout = integer(data.get('plazo_s', PROBE_TIMEOUT), PROBE_TIMEOUT_RANGE[0])
@@ -349,20 +353,48 @@ def read_probes(entries, repos):
     return probes
 
 
+def stop_probe(number, frame):
+    raise SystemExit(128 + number)
+
+
 def run_probe(argv, timeout):
+    deadline = time.monotonic() + timeout
     environment = {key: value for key, value in os.environ.items()
                    if key in PROBE_ENVIRONMENT or key.startswith('XDG_')}
     environment['LC_ALL'] = 'C'
-    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          cwd='/', env=environment, start_new_session=True) as process:
-        try:
-            output, _ = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            return None, b''
-    return process.returncode, output
+    handlers = {}
+    try:
+        # Una señal a `pedir` termina también el grupo de la sonda, que puede estar reparando la VM.
+        for number in (signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                handlers[number] = signal.signal(number, stop_probe)
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd='/', env=environment, start_new_session=True) as process:
+            output = bytearray()
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        if selector.select(remaining):
+                            chunk = os.read(process.stdout.fileno(), 65536)
+                            if not chunk:
+                                break
+                            output += chunk[:PROBE_OUTPUT_MAX + 1 - len(output)]
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except BaseException as error:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if isinstance(error, subprocess.TimeoutExpired):
+                    return None, b''
+                raise
+        return process.returncode, bytes(output)
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
 
 
 def read_verdict(code, output):
@@ -379,7 +411,7 @@ def read_verdict(code, output):
             return 'sana', ''
         if data['veredicto'] == 'enferma' and PROBE_CAUSE.fullmatch(label(data['causa'])):
             return 'enferma', data['causa']
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, RecursionError):
         pass
     return 'indeterminada', 'salida-ilegible'
 
@@ -398,6 +430,7 @@ class VM:
     id: str = ''
     prepared: float = 0
     apt: bool = False
+    probing: bool = False
     recorded_ids: set = field(default_factory=set)
     _power_event: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -556,6 +589,8 @@ class VM:
                 and sum(lease['clase'] == kind for lease in leases) < self.classes.get(kind, self.places))
 
     def sick(self):
+        if not self.probing:
+            return None
         try:
             mark = read_json(self.path / 'enferma.json')
             label(mark['causa'])
@@ -684,6 +719,8 @@ class Pool:
             self.vms[name] = VM(name, label(data['repo']), data['tipo'], places,
                                 classes, weights, idle, state / 'vms' / name, self.prohibited)
         self.probes = read_probes(config.get('sondas', {}), {vm.repo for vm in self.vms.values()})
+        for vm in self.vms.values():
+            vm.probing = vm.repo in self.probes and self.probes[vm.repo].mode == 'activa'
 
     def candidates(self, *, name=None, repo=None):
         if name is not None:
@@ -1047,7 +1084,7 @@ class Pool:
         capacity = []
         for vm in self.candidates(repo=repo):
             leases = vm.lease_snapshot(now)
-            if vm.apt:
+            if vm.apt and vm.sick() is None:
                 capacity.append((vm, leases))
             for lease in leases:
                 if lease.get('prioridad') == 'tren' and lease.get('repo') == repo:

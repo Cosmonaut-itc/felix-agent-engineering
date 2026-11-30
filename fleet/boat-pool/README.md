@@ -260,14 +260,19 @@ comprueba la VM antes de concederla (véase
 - `plazo_s` acota la sonda que puede reparar la VM: de 30 a 600 s, 150 por
   omisión.
 
+Una clave distinta de `modo`, `sondar`, `preparar` y `plazo_s` invalida la
+configuración, igual que cualquier otro error de `pool.json`.
+
 `pedir` sondea cuando la VM está lista y el turno puede conceder, con el
 candado de la VM tomado. No sondea los turnos `preparar`. Agrega
 `--vm NOMBRE --id ID` al comando. Si la VM no tiene arriendos vivos, agrega
-`--reparar` y usa `plazo_s`. Si tiene arriendos vivos, el plazo baja a 40 s
-para no retener el candado más que el plazo del latido del lanzador. El
+`--reparar` y usa `plazo_s`. Si tiene arriendos vivos, el plazo baja a 15 s.
+Así el candado de la VM, que también cubre hasta cuatro llamadas de 10 s a
+Boat y al aviso, queda por debajo de los 60 s del latido del lanzador. El
 comando corre desde `/`, sin stdin, con un entorno de `PATH`, `HOME`,
 `TMPDIR`, `XDG_*` y `LC_ALL=C`. Al vencer el plazo, el pool mata su grupo de
-procesos. Un veredicto `sana` vale 300 s dentro del mismo pedido.
+procesos. También lo mata si `pedir` recibe SIGTERM o SIGINT mientras la
+sonda corre. Un veredicto `sana` vale 300 s dentro del mismo pedido.
 
 La sonda sale con 0 e imprime una línea JSON:
 `{"veredicto": "sana", "ms": N}` o
@@ -281,10 +286,12 @@ Cada sonda agrega al diario de la VM el evento `sonda` con `veredicto`,
 `activa`, una VM enferma recibe la marca `vms/<nombre>/enferma.json` y el
 evento `enferma`. `pedir` prueba la siguiente candidata. Si ninguna está
 sana, sale con 75 y la causa `enferma`. La marca deja la VM fuera de
-`pedir` y de los despertares por reserva, y `estado` la muestra con la
-línea `enferma`. Sólo un turno `preparar` puede obtenerla. La marca vale
-mientras coincidan el ID de la VM y no haya una preparación posterior a su
-`desde`. Nadie la borra.
+`pedir`, de los despertares por reserva y de los lugares que cuenta una
+reserva del tren, y `estado` la muestra con la línea `enferma`. Sólo un
+turno `preparar` puede obtenerla. La marca vale mientras coincidan el ID de
+la VM y no haya una preparación posterior a su `desde`, y sólo mientras el
+repositorio tenga su sonda en modo `activa`. Nadie la borra: al volver a
+`sombra` o quitar `sondas`, el pool la ignora.
 
 `medir_sonda.py` resume las sondas registradas: percentiles de `ms` con y
 sin `--reparar`, veredictos, causas de `indeterminada` y los falsos
