@@ -7,8 +7,8 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+import test_activo as activo  # Pone fleet/tren en sys.path: va antes que los módulos del tren.
 import operador
-import test_activo as activo
 import test_juicio as juicio_fixtures
 from adaptadores import seleccionar
 from dominio import Certificado
@@ -286,6 +286,17 @@ class RecreacionCheckoutTests(unittest.TestCase):
         self.comando(self.principal, 'worktree', 'lock', '--reason', 'externo', str(self.operador))
         with self.snapshots() as snapshots:
             self.assertTrue(snapshots.checkout_valido(self.operador.resolve(), self.principal))
+
+    def test_ocupante_ajeno_sobre_un_registro_initializing_pausa_sin_desbloquearlo(self):
+        self.comando(self.principal, 'worktree', 'lock', '--reason', 'initializing', str(self.operador))
+        shutil.rmtree(self.operador)
+        self.operador.mkdir()
+        (self.operador / 'notas.txt').write_text('de otra persona')
+        self.assertEqual(self.hasta_pausa().pausa.detalle, 'checkout-operador:checkout-ocupado')
+        self.assertEqual([p.name for p in self.operador.iterdir()], ['notas.txt'])
+        self.assertIn('locked initializing',
+                      self.comando(self.principal, 'worktree', 'list', '--porcelain'))
+        self.assertEqual(self.juicios(), [])
 
     def test_otro_candado_sigue_pausando_aunque_sea_parecido(self):
         self.comando(self.principal, 'worktree', 'lock', '--reason', 'initializing ajeno',

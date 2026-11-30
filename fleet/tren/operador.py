@@ -122,8 +122,8 @@ class Snapshots:
         Sin `repo_operador` no hace nada y el fallo sigue su camino de siempre.
         Nunca borra un ocupante ni corre `worktree prune`: el repositorio es
         compartido. Un registro huérfano de esta ruta lo sustituye `add --force`.
-        Un `add` anterior del propio tren que murió a medias (`locked
-        initializing`) se descarta como los snapshots incompletos.
+        Un `add` que murió a medias (`locked initializing`) se descarta como los
+        snapshots incompletos; nada distingue el del tren de uno manual en curso.
         """
         if self.repo_operador is None:
             return
@@ -136,18 +136,19 @@ class Snapshots:
             return
         registro = self.registro_worktree(principal, ruta)
         incompleto = registro is not None and "locked initializing" in registro
-        if not incompleto:
-            try:
-                ruta.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                # Sólo un directorio vacío cuenta como libre.
-                if not ruta.is_dir() or any(ruta.iterdir()):
-                    raise FalloSnapshot("checkout-ocupado")
-            if registro is not None and any(c == "locked" or c.startswith("locked ")
-                                            for c in registro):
-                raise FalloSnapshot("registro-bloqueado")
+        try:
+            ruta.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            # Sólo un directorio vacío cuenta como libre; tras un `add` interrumpido, también
+            # el worktree a medias que dejó, reconocible por su `.git` de archivo.
+            if not ruta.is_dir() or (any(ruta.iterdir()) and not (
+                    incompleto and (ruta / ".git").is_file())):
+                raise FalloSnapshot("checkout-ocupado")
+        if not incompleto and registro is not None and any(
+                c == "locked" or c.startswith("locked ") for c in registro):
+            raise FalloSnapshot("registro-bloqueado")
         ahora = time.time() if self.ahora is None else self.ahora
         if self.ledger.juicios_automaticos(
                 self.repo, CAUSA_CHECKOUT, ahora - VENTANA_RECREACIONES_S) >= LIMITE_RECREACIONES:

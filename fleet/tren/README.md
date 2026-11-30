@@ -1789,11 +1789,17 @@ repositorio. Si el checkout no es válido, hace esto:
 
 - Un symlink en la ruta configurada, colgante o no, es un ocupante: el tren
   no lo sigue ni lo sustituye y pausa en `checkout-operador:checkout-ocupado`.
-- Un `worktree add` anterior del propio tren que murió a medias deja el
-  registro con `locked initializing`. El checkout no cuenta como válido. El
-  tick desbloquea ese registro, lo quita con `worktree remove --force` y
-  recrea el checkout con todas las comprobaciones. Sólo lo hace con ese
-  motivo exacto y sólo en el registro de esta ruta.
+- Un `worktree add` que murió a medias deja el registro con
+  `locked initializing`. El checkout no cuenta como válido. El tick
+  desbloquea ese registro, lo quita con `worktree remove --force` y recrea el
+  checkout con todas las comprobaciones. Sólo lo hace con ese motivo exacto,
+  sólo en el registro de esta ruta y sólo si la ruta está vacía o contiene el
+  worktree a medias (su `.git` es un archivo); con otro contenido pausa en
+  `checkout-operador:checkout-ocupado` sin desbloquear nada. Se pierde lo que
+  hubiera dentro de ese worktree a medias, también lo no versionado. Git no
+  distingue el `add` del tren de uno manual en curso en la misma ruta: si
+  coinciden, fallan los dos y el tren pausa; tras `reanudar`, el tick lo
+  recrea. No recrees el checkout a mano mientras el tick corre.
 
 - Ruta ausente o directorio vacío: trae el SHA de `main` al repositorio
   principal, igual que `traer`, y corre `git worktree add --detach <ruta> <SHA>`.
