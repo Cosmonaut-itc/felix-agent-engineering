@@ -57,7 +57,8 @@ class Mundo:
         self.commit("semilla")
         git(self.trabajo, "push", "-q", "origin", "main")
 
-    def migracion(self, carpeta, idx, nombre, when=None, prev=None, snapshot=True, id_=None):
+    def migracion(self, carpeta, idx, nombre, when=None, prev=None, snapshot=True, id_=None, numero=None):
+        """`numero` es el prefijo del tag y del snapshot; por omisión igual al idx (sin desfase)."""
         base = self.trabajo / carpeta
         (base / "meta").mkdir(parents=True, exist_ok=True)
         diario = base / "meta/_journal.json"
@@ -65,16 +66,17 @@ class Mundo:
                  else {"version": "7", "dialect": "postgresql", "entries": []})
         previo = CERO
         for entrada in datos["entries"]:
-            ruta = base / f"meta/{entrada['idx']:04d}_snapshot.json"
+            ruta = base / f"meta/{entrada['tag'][:4]}_snapshot.json"
             if ruta.exists():
                 previo = json.loads(ruta.read_text())["id"]
-        tag = f"{idx:04d}_{nombre}"
+        numero = idx if numero is None else numero
+        tag = f"{numero:04d}_{nombre}"
         datos["entries"].append({"idx": idx, "version": "7", "breakpoints": True, "tag": tag,
                                  "when": 1000 + 10 * idx if when is None else when})
         diario.write_text(json.dumps(datos, indent=2))
         (base / f"{tag}.sql").write_text(f"-- {tag}\n")
         if snapshot:
-            (base / f"meta/{idx:04d}_snapshot.json").write_text(json.dumps(
+            (base / f"meta/{numero:04d}_snapshot.json").write_text(json.dumps(
                 {"id": id_ or f"id-{tag}", "prevId": previo if prev is None else prev}))
         return tag
 
@@ -462,6 +464,153 @@ class VentanasTests(Base):
                 ventanas.bloque({"ventanas": malo})
         with self.assertRaises(ValueError):
             ventanas.bloque({})
+
+
+class CorreccionTests(Base):
+    """Hallazgos de la revisión del PR 274: cada prueba falla sobre 532d84e7 y pasa después."""
+
+    def desfasar(self):
+        """Main con una migración manual: idx 3 con tag `0004_…`, el prefijo uno por delante del idx."""
+        self.mundo.rama("manual")
+        self.mundo.migracion(self.carpetas[0], 3, "manual", numero=4)
+        self.mundo.commit("manual")
+        self.mundo.aterrizar("manual")
+
+    def motivos(self):
+        return sorted(e["motivo"] for _, e in self.eventos("ventana-negada"))
+
+    def test_a_w1_journal_desfasado_sigue_el_prefijo_del_tag_y_no_el_idx(self):
+        self.desfasar()
+        convencion = self.pr_con_alta("a", idx=4, numero=5)
+        codigo, plan = self.correr([(1, convencion, None)], seco=True)
+        self.assertEqual((codigo, plan["plan"]), (0, {convencion: 1}))
+        # drizzle-kit nombra el tag con el idx: `0004_x` repite el prefijo que main ya ocupa.
+        repetido = self.pr_con_alta("b", idx=4, numero=4)
+        saltado = self.pr_con_alta("c", idx=4, numero=6)
+        mal_idx = self.pr_con_alta("d", idx=5, numero=5)
+        encadenado = self.pr_con_alta("e", idx=4, numero=5, prev="otro")
+        self.correr([(2, repetido, None), (3, saltado, None), (4, mal_idx, None), (5, encadenado, None)])
+        self.assertEqual(self.motivos(), ["idx-no-consecutivo:0005_d", "snapshot-mal-encadenado:0005",
+                                          "tag-no-consecutivo:0004_b", "tag-no-consecutivo:0006_c"])
+        self.assertEqual(self.heads_autorizados(), [])
+
+    def test_a_w1_el_aviso_propone_un_prefijo_que_main_no_ocupa(self):
+        self.desfasar()
+        propio = self.pr_con_alta("b", idx=4, numero=5)
+        self.mundo.migracion(self.carpetas[0], 5, "b2", numero=6)
+        propio = self.mundo.commit("b2")
+        self.pr_con_alta("a", idx=4, numero=5)
+        self.mundo.aterrizar("a")
+        self.correr([(7, propio, None)])
+        (_, _, _, texto), = self.escritor.llamadas
+        self.assertIn("`0005_b` pasa a `0006_b`", texto)
+        self.assertIn("`0006_b2` pasa a `0007_b2`", texto)
+        self.assertIn("`0005_a`", texto)
+
+    def test_a_w2_un_renombre_cuenta_la_ruta_vieja_en_sensibles(self):
+        self.mundo.rama("ci")
+        self.mundo.archivo(".github/ci.yml", "paso: " + "x" * 200 + "\n")
+        self.mundo.commit("ci")
+        self.mundo.aterrizar("ci")
+        self.pr_con_alta("a")
+        (self.mundo.trabajo / "docs").mkdir()
+        git(self.mundo.trabajo, "mv", ".github/ci.yml", "docs/ci.yml")
+        movido = self.mundo.commit("mueve el workflow")
+        codigo, plan = self.correr([(1, movido, None)])
+        self.assertEqual((codigo, plan["plan"]), (0, {}))
+        self.assertEqual(self.motivos(), ["sensible-sin-ok-de-felix:ci"])
+        self.assertEqual(self.heads_autorizados(), [])
+
+    def test_b_w1_un_head_cubierto_recibe_el_aviso_cuando_otro_pr_aterriza_primero(self):
+        propio = self.pr_con_alta("b")
+        self.correr([(2, propio, None)])
+        ventana = self.heads_autorizados()
+        self.assertEqual(len(ventana), 1)
+        self.pr_con_alta("a")
+        self.mundo.aterrizar("a")
+        codigo, plan = self.correr([(2, propio, None)], reloj=AHORA + 3600)
+        self.assertEqual((codigo, plan["plan"]), (0, {}))
+        (repo, pr, _, texto), = self.escritor.llamadas
+        self.assertEqual((repo, pr), (REPO, 2))
+        self.assertIn("`0003_b` pasa a `0004_b`", texto)
+        self.assertEqual(self.motivos(), ["journal-no-sincronizado-con-main"])
+        # Ni se planea nada ni se le quita la ventana que ya tenía.
+        self.assertEqual(self.heads_autorizados(), ventana)
+        self.assertEqual([t for t, _ in self.eventos("ventana-dada")], ["ventana-dada"])
+        # Una pasada repetida no avisa otra vez.
+        self.correr([(2, propio, None)], reloj=AHORA + 7200)
+        self.assertEqual((len(self.escritor.llamadas), len(self.motivos())), (1, 1))
+
+    def malformados(self):
+        """Heads con datos que lanzan TypeError, AttributeError o IndexError al revisarlos."""
+        carpeta, trabajo = self.carpetas[0], self.mundo.trabajo
+        cuando = self.pr_con_alta("cuando", when="2")
+        self.mundo.rama("nulo")
+        (trabajo / carpeta / "meta/_journal.json").write_text('{"entries": null}')
+        nulo = self.mundo.commit("nulo")
+        self.mundo.rama("tag")
+        self.mundo.migracion(carpeta, 3, "tag")
+        diario = trabajo / carpeta / "meta/_journal.json"
+        datos = json.loads(diario.read_text())
+        datos["entries"][-1]["tag"] = 5
+        diario.write_text(json.dumps(datos))
+        tag = self.mundo.commit("tag")
+        return cuando, nulo, tag
+
+    def test_b_w2_un_journal_mal_formado_niega_ese_head_y_no_corta_la_pasada(self):
+        bueno = self.pr_con_alta("bueno")
+        cuando, nulo, tag = self.malformados()
+        codigo, plan = self.correr([(1, bueno, None), (2, cuando, None), (3, nulo, None), (4, tag, None)])
+        self.assertEqual((codigo, plan["plan"], plan["hechos"]), (0, {bueno: 1}, [bueno]))
+        self.assertEqual(self.motivos(), ["lectura-fallida:AttributeError", "lectura-fallida:TypeError",
+                                          "lectura-fallida:TypeError"])
+        self.assertEqual(self.escritor.llamadas, [])
+
+    def test_a_n1_un_repo_que_falla_no_corta_a_los_demas(self):
+        args = argparse.Namespace(repo=[REPO, "example/otro"], seco=True, config=self.config)
+        with patch.object(ventanas, "pasada", side_effect=[TypeError("journal"), (0, {"repo": "example/otro"})]):
+            codigo, salida = ventanas.ejecutar(args, ahora=AHORA)
+        self.assertEqual(codigo, 2)
+        self.assertEqual(salida["repos"], [{"repo": REPO, "error": "ventanas-fallidas", "clase": "TypeError"},
+                                           {"repo": "example/otro"}])
+
+    def test_a_n3_dos_repos_en_el_mismo_segundo_no_se_pisan_el_respaldo(self):
+        config = json.loads(self.config.read_text())
+        config["repos"]["example/otro"] = json.loads(json.dumps(config["repos"][REPO]))
+        self.config.write_text(json.dumps(config))
+        original = self.config.read_bytes()
+        for repo, head in ((REPO, "a" * 40), ("example/otro", "b" * 40), (REPO, "c" * 40)):
+            plan = ventanas.Plan("m" * 40, {head: 1}, set(), {}, [])
+            self.assertEqual(ventanas.escribir_config(self.config, repo, plan, AHORA, 3600)[0], [head])
+        respaldos = self.respaldos()
+        self.assertEqual(len(respaldos), 3)
+        # La copia del primer repo sigue siendo la config original, no la del segundo.
+        self.assertEqual(sum(r.read_bytes() == original for r in respaldos), 1)
+
+    def test_b_n3_con_el_candado_ocupado_el_aviso_ya_salio_y_el_reintento_no_lo_duplica(self):
+        propio = self.pr_con_alta("b")
+        self.pr_con_alta("a")
+        self.mundo.aterrizar("a")
+        publicados = []
+
+        def gh(argv, **opciones):
+            if "--input" in argv:
+                publicados.append(json.loads(opciones["input"]))
+                salida = {"html_url": "https://example.test/c"}
+            else:
+                salida = [[{"body": c["body"], "html_url": "https://example.test/c"} for c in publicados]]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(salida), "")
+        escritor = EscritorGitHub(gh)
+        self.mundo.rama("bueno2")
+        self.mundo.migracion(self.carpetas[0], 4, "bueno2")
+        bueno = self.mundo.commit("bueno2")
+        vivas = [(1, bueno, None), (2, propio, None)]
+        with candado_programa(exclusivo=False):
+            codigo, resultado = self.correr(vivas, escritor=escritor, plazo_candado_s=0)
+        self.assertEqual((codigo, resultado["candado"], len(publicados)), (75, "ocupado", 1))
+        self.assertEqual((self.heads_autorizados(), self.eventos()), ([], []))
+        codigo, resultado = self.correr(vivas, escritor=escritor)
+        self.assertEqual((codigo, resultado["hechos"], len(publicados)), (0, [bueno], 1))
 
 
 class EquivalenciaTests(Base):
