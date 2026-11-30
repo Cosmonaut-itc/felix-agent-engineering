@@ -1,5 +1,7 @@
 """Guardia del tren: ledger temporal, agente, juicio y aviso falsos; sin red ni launchd."""
-from contextlib import closing, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
+from dataclasses import replace
+import fcntl
 import io
 import json
 import os
@@ -10,21 +12,30 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_activo import REPO, cli
+from test_tren import estado as estado_tren, observacion
 import guardia
-from dominio import (Candidato, Corriendo, Decision, Entrada, Entrega, Estado, Motivo, Pausa,
-                     Retenido, Tren)
-from ledger import Ledger
+from dominio import (Candidato, Corriendo, Decision, Diagnosticando, Entrada, Entrega, Estado, Fallo,
+                     Motivo, Pausa, Retenido, Tren, clave, paso)
+from feedback import EscritorGitHub
+from ledger import Ledger, lectura_medicion
 
 T0 = 1_800_000_000.0
 MIN = 60
 CANDIDATO = Candidato("a" * 40, (), "b" * 40, "c" * 40)
+OTRO_CANDIDATO = Candidato("a" * 40, (), "e" * 40, "f" * 40)
 UNIDAD = "apps/api/src/routes/x.contract.test.ts"
+CAUSA = "necesita-juicio:confirmacion-candidato:" + UNIDAD
+REGLA = "necesita-juicio:confirmacion-candidato:"
 CONFIRMACION = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD)
+OTRA = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD + "-2")
 MODELO = "claude-sonnet-5-5"
+REPO2 = REPO + "-b"
+LIBRE = "SECRETO leído de un archivo local del usuario"
 
 
 def entrega(pr=5, head="d" * 40):
@@ -50,16 +61,26 @@ class GuardiaBase(unittest.TestCase):
         self.respuesta = None
         self.mientras = None
         self.aviso_falla = False
+        # El tick aplica el juicio en cuanto se registra; los casos de verificación lo dejan pendiente.
+        self.estado_juicio = "aplicada"
+        self.codigos_juicio = []
+        # Lo que tarda el agente según el reloj monotónico de la guardia.
+        self.mono = 0.0
+        self.tarda = 0.0
 
-    def configurar(self, **ajustes):
+    def config_base(self, **ajustes):
         config = {"git": str(self.raiz), "sensibles": {"ci": ["a"], "gobierno": ["b"], "lockfiles": ["c"]}}
         if ajustes:
             config["guardia"] = ajustes
-        (self.directorio / "config.json").write_text(json.dumps({"repos": {REPO: config}}))
+        return config
 
-    def sembrar(self, instante, pausa, *, con_tren=True, entradas=(), relegaciones=(), recibos=()):
-        tren = Tren("lote-1", tuple(recibos), Corriendo(CANDIDATO, ""))
-        estado = Estado(REPO, entradas=tuple(entradas), trenes=(tren,) if con_tren else (),
+    def configurar(self, **ajustes):
+        (self.directorio / "config.json").write_text(json.dumps({"repos": {REPO: self.config_base(**ajustes)}}))
+
+    def sembrar(self, instante, pausa, *, repo=REPO, candidato=CANDIDATO, con_tren=True, entradas=(),
+                relegaciones=(), recibos=()):
+        tren = Tren("lote-1", tuple(recibos), Corriendo(candidato, ""))
+        estado = Estado(repo, entradas=tuple(entradas), trenes=(tren,) if con_tren else (),
                         pausa=pausa, relegaciones_sin_atribucion=tuple(relegaciones))
         with closing(Ledger()) as ledger:
             ledger.guardar_paso(estado, (), instante)
@@ -70,6 +91,14 @@ class GuardiaBase(unittest.TestCase):
         self.sembrar(T0 + (minutos - 1) * MIN, pausa, **opciones)
         return T0 + minutos * MIN
 
+    def seguir(self, desde, hasta, pausa=CONFIRMACION, cada=5, **opciones):
+        """Una pasada cada `cada` min con su tick, sin saltos que parezcan un reposo."""
+        minuto = desde
+        while minuto <= hasta:
+            self.sembrar(T0 + minuto * MIN, pausa, **opciones)
+            self.pasar(T0 + minuto * MIN + 30)
+            minuto += cada
+
     def notificar(self, mensaje):
         if self.aviso_falla:
             raise OSError("sin notificaciones")
@@ -77,17 +106,41 @@ class GuardiaBase(unittest.TestCase):
 
     def lanzar(self, argv, plazo, cwd):
         self.lanzamientos.append((argv, plazo, cwd))
+        self.mono += self.tarda
         if self.mientras:
             self.mientras()
         return self.respuesta() if callable(self.respuesta) else self.respuesta
 
     def juicio(self, argv):
         self.juicios.append(argv)
-        return 0, {"estado": "pendiente"}
+        if self.codigos_juicio:
+            codigo = self.codigos_juicio.pop(0)
+            if codigo:
+                return codigo, ({"candado": "ocupado", "registrado": False} if codigo == 75
+                                else {"error": "pausa-no-vigente"})
+        valores = dict(zip(argv[1::2], argv[2::2]))
+        identificador = f"j{len(self.juicios)}"
+        decision = Decision(identificador, REPO, valores.get("--tren"), valores["--decision"],
+                            int(valores["--pr"]) if "--pr" in valores else None, valores["--motivo"],
+                            T0, "pausa", None)
+        with closing(Ledger()) as ledger:
+            ledger.registrar_decision(decision)
+        if self.estado_juicio != "pendiente":
+            self.resolver(identificador, self.estado_juicio)
+        return 0, {"decision": {"id": identificador}, "estado": "pendiente"}
+
+    def resolver(self, identificador, estado, motivo=""):
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            db.execute("UPDATE decisions SET estado=?, resultado=? WHERE id=?",
+                       (estado, json.dumps({"motivo": motivo, "instante": T0}), identificador))
+            db.commit()
 
     def pasar(self, ahora, **opciones):
-        return guardia.pasada(ahora=ahora, notificar=self.notificar, lanzar=self.lanzar,
-                              juicio=self.juicio, **opciones)
+        reloj = types.SimpleNamespace(monotonic=lambda: self.mono, time=time.time,
+                                      strftime=time.strftime, localtime=time.localtime)
+        with patch.object(guardia, "time", reloj):
+            return guardia.pasada(ahora=ahora, notificar=self.notificar, lanzar=self.lanzar,
+                                  juicio=self.juicio, **opciones)
 
     def casos(self, reporte):
         return [caso for repo in reporte["guardia"] for caso in repo.get("casos", [])]
@@ -99,6 +152,21 @@ class GuardiaBase(unittest.TestCase):
 
     def estado_guardia(self):
         return json.loads((self.directorio / "guardia" / (REPO.replace("/", "__") + ".json")).read_text())
+
+    def registro_local(self):
+        ruta = self.directorio / "guardia" / (REPO.replace("/", "__") + ".jsonl")
+        return [json.loads(linea) for linea in ruta.read_text().splitlines()]
+
+    @contextmanager
+    def candado_del_tick(self):
+        with (self.directorio / (clave("repo", REPO) + ".lock")).open("a") as archivo:
+            fcntl.flock(archivo, fcntl.LOCK_EX)
+            yield
+
+    @staticmethod
+    def plantilla(decision, minutos, causa=CAUSA, regla=REGLA):
+        return (f"Guardia ({MODELO}); causa {causa}; {minutos} min; decisión {decision}; "
+                f"playbook {regla}")
 
     @staticmethod
     def propuesta(decision="absolver", pr=None, motivo="2/2 en C y 2/2 en B", tren="lote-1", repo=REPO):
@@ -150,8 +218,7 @@ class CuandoActuaTests(GuardiaBase):
         self.assertEqual((caso["accion"], caso["resultado"], caso["minutos"]), ("lanzar", "juicio-ejecutado", 25))
         self.assertEqual(self.juicios, [[
             "juicio", "--repo", REPO, "--tren", "lote-1", "--decision", "absolver", "--motivo",
-            f"Guardia ({MODELO}, necesita-juicio:confirmacion-candidato:{UNIDAD}, 25 min): "
-            "pasa 2/2 en C y 2/2 en B"]])
+            self.plantilla("absolver", 25)]])
         self.assertEqual(self.avisos, [])
         argv, plazo, _ = self.lanzamientos[0]
         self.assertEqual((argv[0], plazo), ("claude", 900))
@@ -173,10 +240,9 @@ class CuandoActuaTests(GuardiaBase):
     def test_otra_pausa_es_otro_episodio(self):
         self.respuesta = self.propuesta()
         self.pasar(self.pausar(25))
-        otra = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD + "-2")
-        self.sembrar(T0 + 30 * MIN, None)
-        self.sembrar(T0 + 31 * MIN, otra)
-        self.sembrar(T0 + 55 * MIN, otra)
+        self.sembrar(T0 + 30 * MIN, None, candidato=OTRO_CANDIDATO)
+        self.sembrar(T0 + 31 * MIN, OTRA, candidato=OTRO_CANDIDATO)
+        self.sembrar(T0 + 55 * MIN, OTRA, candidato=OTRO_CANDIDATO)
         self.pasar(T0 + 56 * MIN)
         self.assertEqual(len(self.lanzamientos), 2)
 
@@ -246,6 +312,8 @@ class PropuestasTests(GuardiaBase):
         self.assertEqual(caso["resultado"], "juicio-ejecutado")
         self.assertEqual(self.juicios[0][:9], ["juicio", "--repo", REPO, "--tren", "lote-1",
                                               "--decision", "expulsar", "--pr", "5"])
+        self.assertEqual(self.juicios[0][-1], self.plantilla(
+            "expulsar", 25, "head-cambiado-en-tren", "head-cambiado-en-tren"))
         # Un PR que no es del lote se rechaza.
         self.setUp()
         caso = self.lanzar_con(self.propuesta("expulsar", pr=99), pausa,
@@ -300,8 +368,7 @@ class PropuestasTests(GuardiaBase):
                 self.assertEqual(self.juicios, [])
 
     def test_si_el_episodio_cambia_mientras_el_agente_trabaja_no_se_ejecuta(self):
-        otra = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD + "-otra")
-        self.mientras = lambda: self.sembrar(T0 + 25 * MIN + 30, otra)
+        self.mientras = lambda: self.sembrar(T0 + 25 * MIN + 30, OTRA)
         caso = self.lanzar_con(self.propuesta())
         self.assertEqual(caso["resultado"], "episodio-cambio")
         self.assertEqual((self.juicios, self.avisos), ([], []))
@@ -323,7 +390,7 @@ class PropuestasTests(GuardiaBase):
         self.pasar(ahora + 2 * MIN)
         self.assertEqual((len(self.lanzamientos), len(self.avisos)), (1, 1))
 
-    def test_juicio_lanzado_antes_de_morir_no_se_repite(self):
+    def test_juicio_lanzado_antes_de_morir_no_se_repite_y_avisa_si_no_hay_registro(self):
         # El estado conserva «juicio-lanzado» si el proceso murió con el juicio en vuelo.
         def muere(argv):
             raise KeyboardInterrupt
@@ -334,14 +401,21 @@ class PropuestasTests(GuardiaBase):
             self.pasar(ahora)
         self.assertEqual(list(self.estado_guardia()["episodios"].values())[0]["resultado"], "juicio-lanzado")
         self.sembrar(ahora + MIN, CONFIRMACION)
-        self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN))[0]["accion"], "atendido")
+        self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN))[0]["accion"], "verificando")
+        self.assertEqual((len(self.lanzamientos), self.avisos), (1, []))
+        # Sin rastro del juicio en el ledger tras 15 min, avisa: no queda atendido en silencio.
+        self.seguir(32, 47, cada=5)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("no hay registro del juicio", self.avisos[0])
         self.assertEqual(len(self.lanzamientos), 1)
 
     def test_causa_sin_decision_delegable_avisa_sin_despertar_al_agente(self):
         for pausa in (Pausa("necesita-juicio", detalle="verde-incoherente"),
                       Pausa("infraestructura", detalle="pre-aterrizaje:gancho-pausar"),
                       Pausa("infraestructura", detalle="recibo-malformado"),
-                      Pausa("conflicto-en-cadena", pr=5)):
+                      Pausa("conflicto-en-cadena", pr=5),
+                      Pausa("candidato-no-corresponde"), Pausa("escritor-externo"),
+                      Pausa("certificado-sin-base")):
             with self.subTest(pausa=pausa):
                 self.setUp()
                 self.respuesta = self.propuesta()
@@ -362,21 +436,60 @@ class PropuestasTests(GuardiaBase):
         self.assertEqual(self.avisos, [])
 
 
-class TopesYTickTests(GuardiaBase):
-    def test_tope_diario_avisa_una_vez_y_deja_de_lanzar(self):
-        self.configurar(max_diario=1)
-        self.respuesta = self.propuesta()
-        self.pasar(self.pausar(25))
-        otra = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD + "-2")
-        self.sembrar(T0 + 30 * MIN, otra)
-        self.sembrar(T0 + 54 * MIN, otra)
-        self.assertEqual(self.casos(self.pasar(T0 + 55 * MIN))[0]["accion"], "tope")
-        self.assertEqual(len(self.lanzamientos), 1)
-        self.assertEqual(len(self.avisos), 1)
-        self.assertIn("1 lanzamientos hoy", self.avisos[0])
-        self.sembrar(T0 + 59 * MIN, otra)
-        self.pasar(T0 + 60 * MIN)
+class AvisoFallidoTests(GuardiaBase):
+    """A1/W1: si el agente ya respondió y el aviso falla, la pasada siguiente sólo repite el aviso."""
+
+    def reintentar_aviso(self, ahora):
+        self.aviso_falla = False
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        return self.casos(self.pasar(ahora + 2 * MIN))
+
+    def test_agente_que_escala_con_el_aviso_caido_no_se_relanza(self):
+        self.aviso_falla = True
+        self.respuesta = self.escalada("falta el log")
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        caso, = self.reintentar_aviso(ahora)
+        self.assertEqual((caso["accion"], caso["resultado"]), ("avisar", "escalo"))
         self.assertEqual((len(self.lanzamientos), len(self.avisos)), (1, 1))
+        self.assertIn("falta el log", self.avisos[0])
+
+    def test_propuesta_fuera_de_la_lista_con_el_aviso_caido_no_ejecuta_un_juicio_despues(self):
+        self.aviso_falla = True
+        respuestas = [self.propuesta("abortar"), self.propuesta()]
+        self.respuesta = lambda: respuestas.pop(0)
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        caso, = self.reintentar_aviso(ahora)
+        self.assertEqual(caso["resultado"], "fuera-de-lista")
+        self.assertEqual((len(self.lanzamientos), self.juicios, len(self.avisos)), (1, [], 1))
+
+    def test_juicio_rechazado_con_el_aviso_caido_no_repite_el_juicio(self):
+        self.aviso_falla = True
+        self.codigos_juicio = [2]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        caso, = self.reintentar_aviso(ahora)
+        self.assertEqual(caso["resultado"], "juicio-rechazado")
+        self.assertEqual((len(self.lanzamientos), len(self.juicios), len(self.avisos)), (1, 1, 1))
+
+    def test_error_del_agente_sigue_teniendo_su_segundo_intento(self):
+        self.aviso_falla = True
+        self.respuesta = (3, "")
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(len(self.lanzamientos), 2)
+        # Agotados los dos intentos del agente, la tercera pasada sólo avisa.
+        self.sembrar(ahora + 3 * MIN, CONFIRMACION)
+        self.pasar(ahora + 4 * MIN)
+        self.assertEqual(len(self.lanzamientos), 2)
+
+
+class TickParadoTests(GuardiaBase):
+    """W2 y N2: un tick largo con el candado tomado no es un tick parado."""
 
     def test_tick_parado_avisa_directo_una_sola_vez(self):
         self.respuesta = self.propuesta()
@@ -387,6 +500,298 @@ class TopesYTickTests(GuardiaBase):
         self.assertEqual(self.avisos, [f"{REPO}: el tick lleva 20 min sin correr."])
         self.pasar(T0 + 25 * MIN)
         self.assertEqual((len(self.avisos), self.lanzamientos, self.juicios), (1, [], []))
+
+    def test_tick_largo_con_el_candado_tomado_no_avisa(self):
+        self.sembrar(T0, CONFIRMACION)
+        with self.candado_del_tick():
+            reporte = self.pasar(T0 + 40 * MIN)
+        self.assertEqual(reporte["guardia"][0]["omitido"], "tick-en-curso")
+        self.assertEqual(self.avisos, [])
+
+    def test_tick_con_el_candado_tomado_mas_de_tres_horas_esta_atorado(self):
+        self.sembrar(T0, CONFIRMACION)
+        with self.candado_del_tick():
+            caso, = self.casos(self.pasar(T0 + 4 * 3600))
+        self.assertEqual((caso["tipo"], caso["causa"]), ("tick", "tick-atorado"))
+        self.assertEqual(self.avisos, [f"{REPO}: el tick conserva el candado hace 240 min sin terminar."])
+
+    def test_estado_del_tick_segun_hueco_candado_y_reposo(self):
+        ultimo = T0
+        casos = [(5, False, False, "vivo"), (20, True, False, "en-curso"), (20, False, False, "parado"),
+                 (20, False, True, "reposo"), (200, True, False, "atorado"), (200, False, False, "parado")]
+        for minutos, con_candado, reposo, esperado in casos:
+            with self.subTest(minutos=minutos, candado=con_candado, reposo=reposo):
+                if con_candado:
+                    with self.candado_del_tick():
+                        resultado = guardia.estado_tick(REPO, ultimo, ultimo + minutos * MIN, reposo)
+                else:
+                    resultado = guardia.estado_tick(REPO, ultimo, ultimo + minutos * MIN, reposo)
+                self.assertEqual(resultado, esperado)
+
+    def test_probar_el_candado_no_lo_crea_ni_lo_deja_tomado(self):
+        ruta = self.directorio / (clave("repo", REPO) + ".lock")
+        self.assertFalse(guardia.candado_tomado(REPO))
+        self.assertFalse(ruta.exists())
+        with self.candado_del_tick():
+            self.assertTrue(guardia.candado_tomado(REPO))
+        self.assertFalse(guardia.candado_tomado(REPO))
+
+    def test_tick_que_se_para_mientras_trabaja_el_agente_avisa_y_no_ejecuta_el_juicio(self):
+        self.respuesta = self.propuesta()
+        self.tarda = 20 * MIN
+        ahora = self.pausar(25)
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "tick-detenido")
+        self.assertEqual(self.juicios, [])
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("el tick dejó de correr", self.avisos[0])
+        # Vuelve el tick con la misma pausa: no queda «atendido» sin que nadie haya avisado.
+        self.sembrar(ahora + 30 * MIN, CONFIRMACION)
+        self.pasar(ahora + 31 * MIN)
+        self.assertEqual(len(self.lanzamientos), 1)
+
+    def test_tick_en_curso_mientras_trabaja_el_agente_no_impide_el_juicio(self):
+        self.respuesta = self.propuesta()
+        self.tarda = 20 * MIN
+        ahora = self.pausar(25)
+        with self.candado_del_tick():
+            caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "juicio-ejecutado")
+        self.assertEqual((len(self.juicios), self.avisos), (1, []))
+
+    def test_episodio_que_cambia_con_el_tick_vivo_se_evalua_por_su_cuenta(self):
+        self.respuesta = self.propuesta()
+        self.mientras = lambda: self.sembrar(T0 + 25 * MIN + 30, OTRA)
+        ahora = self.pausar(25)
+        self.assertEqual(self.casos(self.pasar(ahora))[0]["resultado"], "episodio-cambio")
+        self.mientras = None
+        self.sembrar(T0 + 46 * MIN, OTRA)
+        caso, = self.casos(self.pasar(T0 + 47 * MIN))
+        self.assertEqual((caso["accion"], caso["resultado"]), ("lanzar", "juicio-ejecutado"))
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 1))
+
+
+class JuicioPendienteDeCandadoTests(GuardiaBase):
+    """W5: el código 75 no es un rechazo; se reintenta sólo el juicio."""
+
+    def test_candado_ocupado_reintenta_el_mismo_juicio_sin_relanzar_al_agente(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "juicio-pendiente")
+        self.assertEqual(self.avisos, [])
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        caso, = self.casos(self.pasar(ahora + 2 * MIN))
+        self.assertEqual((caso["accion"], caso["resultado"]), ("reintentar", "juicio-ejecutado"))
+        self.assertEqual(len(self.lanzamientos), 1)
+        self.assertEqual(len(self.juicios), 2)
+        self.assertEqual(self.juicios[0], self.juicios[1])
+        self.assertEqual(self.avisos, [])
+
+    def test_tres_intentos_con_el_candado_ocupado_avisan(self):
+        self.codigos_juicio = [75, 75, 75]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        for vuelta in (1, 2):
+            self.sembrar(ahora + vuelta * MIN, CONFIRMACION)
+            self.pasar(ahora + (vuelta + 1) * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 3))
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("siguió ocupado en 3 intentos", self.avisos[0])
+        self.sembrar(ahora + 3 * MIN, CONFIRMACION)
+        self.pasar(ahora + 4 * MIN)
+        self.assertEqual((len(self.juicios), len(self.avisos)), (3, 1))
+
+    def test_si_el_episodio_ya_no_es_vigente_no_se_reintenta_el_juicio(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        self.sembrar(ahora + MIN, None, candidato=OTRO_CANDIDATO)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(len(self.juicios), 1)
+
+
+class VerificacionDelJuicioTests(GuardiaBase):
+    """N4: tras ejecutar el juicio, una pasada posterior comprueba que el tick lo aplicó."""
+
+    def lanzar_pendiente(self):
+        self.estado_juicio = "pendiente"
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        return ahora
+
+    def test_juicio_aplicado_cierra_el_episodio(self):
+        ahora = self.lanzar_pendiente()
+        self.resolver("j1", "aplicada")
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado", "juicio-aplicado"])
+        self.assertEqual(self.avisos, [])
+        self.assertTrue(list(self.estado_guardia()["episodios"].values())[0]["cerrado"])
+
+    def test_juicio_rechazado_por_el_tick_avisa(self):
+        ahora = self.lanzar_pendiente()
+        self.resolver("j1", "rechazada", "pausa-no-vigente")
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("el tick rechazó el juicio: pausa-no-vigente", self.avisos[0])
+        self.pasar(ahora + 3 * MIN)
+        self.assertEqual((len(self.avisos), len(self.lanzamientos), len(self.juicios)), (1, 1, 1))
+
+    def test_juicio_que_el_tick_no_aplica_en_quince_minutos_avisa(self):
+        ahora = self.lanzar_pendiente()
+        self.seguir(26, 41)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("no aplicó el juicio en 15 min", self.avisos[0])
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+
+    def test_tras_un_reposo_el_plazo_de_verificacion_empieza_de_nuevo(self):
+        ahora = self.lanzar_pendiente()
+        self.sembrar(T0 + 64 * MIN, CONFIRMACION)
+        self.pasar(T0 + 65 * MIN)
+        self.sembrar(T0 + 69 * MIN, CONFIRMACION)
+        self.pasar(T0 + 70 * MIN)
+        self.assertEqual(self.avisos, [])
+
+
+class FrenoDeBucleTests(GuardiaBase):
+    """A3/W4: la guardia cuenta sus propios absolver por candidato; el agente no cuenta nada."""
+
+    def segunda_pausa(self, instante=0, **opciones):
+        self.sembrar(T0 + instante + 30 * MIN, None, **opciones)
+        self.sembrar(T0 + instante + 31 * MIN, OTRA, **opciones)
+        self.sembrar(T0 + instante + 55 * MIN, OTRA, **opciones)
+        return self.casos(self.pasar(T0 + instante + 56 * MIN))
+
+    def test_segundo_absolver_sobre_el_mismo_candidato_escala_sin_lanzar_al_agente(self):
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        caso, = self.segunda_pausa()
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("ya se absolvió", self.avisos[0])
+
+    def test_si_cambia_c_cuenta_por_el_conjunto_de_prs(self):
+        miembro = entrega()
+        union = dict(entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25, **union))
+        caso, = self.segunda_pausa(candidato=OTRO_CANDIDATO, **union)
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+
+    def test_otro_candidato_y_otros_prs_no_activan_el_freno(self):
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        caso, = self.segunda_pausa(candidato=OTRO_CANDIDATO)
+        self.assertEqual(caso["accion"], "lanzar")
+        self.assertEqual(len(self.lanzamientos), 2)
+
+    def test_pasadas_24_horas_el_freno_se_suelta(self):
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        caso, = self.segunda_pausa(instante=25 * 3600)
+        self.assertEqual(caso["accion"], "lanzar")
+        self.assertEqual(len(self.lanzamientos), 2)
+
+    def test_otras_decisiones_no_cuentan_como_absolucion(self):
+        miembro = entrega()
+        union = dict(entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))
+        self.respuesta = self.propuesta("expulsar", pr=5)
+        self.pasar(self.pausar(25, **union))
+        self.assertEqual(self.estado_guardia()["absoluciones"], [])
+        self.respuesta = self.propuesta()
+        caso, = self.segunda_pausa(**union)
+        self.assertEqual(caso["accion"], "lanzar")
+
+
+class SinLanzarEnBaldeTests(GuardiaBase):
+    """N6: sin decisión permitida y admitida, no se lanza al agente."""
+
+    def test_causa_con_decision_permitida_pero_no_admitida_avisa_sin_lanzar(self):
+        self.respuesta = self.propuesta("expulsar", pr=5)
+        # Sin miembros en el lote no hay a quién expulsar.
+        caso, = self.casos(self.pasar(self.pausar(25, Pausa("head-cambiado-en-tren"))))
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((self.lanzamientos, self.juicios), ([], []))
+        self.assertIn("Ninguna decisión permitida está admitida ahora", self.avisos[0])
+
+    def test_ci_sin_resultado_sin_tren_avisa_sin_lanzar(self):
+        self.respuesta = self.propuesta("abortar")
+        pausa = Pausa("infraestructura", detalle="ci-sin-resultado")
+        caso, = self.casos(self.pasar(self.pausar(25, pausa, con_tren=False)))
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((self.lanzamientos, self.juicios), ([], []))
+        self.assertIn("Ninguna decisión permitida está admitida ahora", self.avisos[0])
+
+
+class MotivoPublicoTests(GuardiaBase):
+    """A4: nada del texto libre del agente llega al ledger ni a GitHub."""
+
+    def test_el_motivo_del_juicio_es_una_plantilla_fija(self):
+        self.respuesta = self.propuesta(motivo=LIBRE)
+        self.pasar(self.pausar(25))
+        self.assertEqual(self.juicios[0][-1], self.plantilla("absolver", 25))
+        self.assertNotIn(LIBRE, json.dumps(self.juicios))
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            registrado = "\n".join(p for p, in db.execute("SELECT payload FROM events"))
+        self.assertNotIn(LIBRE, registrado)
+
+    def test_el_texto_libre_solo_queda_en_el_jsonl_y_el_estado_y_recortado(self):
+        self.respuesta = self.propuesta(motivo=LIBRE + " " + "x" * 900)
+        self.pasar(self.pausar(25))
+        linea, = self.registro_local()
+        self.assertIn(LIBRE, linea["detalle"])
+        self.assertLessEqual(len(linea["detalle"]), 500)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertIn(LIBRE, episodio["detalle"])
+        self.assertLessEqual(len(episodio["detalle"]), 500)
+        self.assertNotIn("detalle", self.eventos()[0][1])
+
+    def test_el_comentario_del_pr_publica_la_plantilla_y_no_el_texto_del_agente(self):
+        miembro = entrega()
+        self.respuesta = self.propuesta("expulsar", pr=5, motivo=LIBRE)
+        self.casos(self.pasar(self.pausar(25, Pausa("head-cambiado-en-tren"),
+                                          entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))))
+        motivo = self.juicios[0][-1]
+        inicial = estado_tren()
+        candidato = Candidato("b" * 40, (), "c" * 40, "e" * 40)
+        fallo = Fallo("apps/api/src/a.contract.test.ts", "abc", "solo-candidato", "contract", "contract", "jale")
+        tren = Tren("lote", (inicial.entradas[0].entrega.recibo,), Diagnosticando(candidato, (fallo,)))
+        pausa = Pausa("necesita-juicio", detalle="sin-costo-de-suite-sana")
+        decision = Decision("decision", inicial.repo, tren.id, "expulsar", 1, motivo, 100, "pausa", pausa)
+        nuevo, efectos = paso(replace(inicial, trenes=(tren,), pausa=pausa),
+                              observacion(decision=decision, pausa_id="pausa"))
+        escritor = EscritorGitHub()
+        escritor.api = Mock(side_effect=[[], {"html_url": "https://github.com/example/comment"}, {}])
+        escritor.ejecutar_feedback(next(e for e in efectos if e.tipo == "devolver"), nuevo, lambda *_: None)
+        cuerpo = escritor.api.call_args_list[1].args[1]["body"]
+        self.assertNotIn(LIBRE, cuerpo)
+        self.assertEqual(json.loads(cuerpo.split("\n", 3)[3])["juicio"]["motivo"], motivo)
+        self.assertEqual(motivo, self.plantilla("expulsar", 25, "head-cambiado-en-tren",
+                                                "head-cambiado-en-tren"))
+
+
+class TopesYTickTests(GuardiaBase):
+    def test_tope_diario_avisa_una_vez_y_deja_de_lanzar(self):
+        self.configurar(max_diario=1)
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        self.sembrar(T0 + 30 * MIN, OTRA, candidato=OTRO_CANDIDATO)
+        self.sembrar(T0 + 54 * MIN, OTRA, candidato=OTRO_CANDIDATO)
+        self.assertEqual(self.casos(self.pasar(T0 + 55 * MIN))[0]["accion"], "tope")
+        self.assertEqual(len(self.lanzamientos), 1)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("1 lanzamientos hoy", self.avisos[0])
+        self.sembrar(T0 + 59 * MIN, OTRA, candidato=OTRO_CANDIDATO)
+        self.pasar(T0 + 60 * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.avisos)), (1, 1))
 
     def test_tras_un_reposo_de_la_maquina_no_avisa_que_el_tick_esta_parado(self):
         self.sembrar(T0, CONFIRMACION)
@@ -407,7 +812,8 @@ class TopesYTickTests(GuardiaBase):
 
     def test_configuracion_invalida_no_frena_la_pasada_ni_despierta_al_agente(self):
         for ajustes in ({"minutos": 0}, {"max_diario": "8"}, {"agente": []}, {"otro": 1},
-                        {"modelo": ""}, {"plazo_agente_s": 5}):
+                        {"modelo": ""}, {"plazo_agente_s": 5}, {"presupuesto_usd": 0},
+                        {"presupuesto_usd": "1"}, {"presupuesto_usd": True}, {"presupuesto_usd": 99}):
             with self.subTest(ajustes=ajustes):
                 self.configurar(**ajustes)
                 self.respuesta = self.propuesta()
@@ -420,11 +826,128 @@ class TopesYTickTests(GuardiaBase):
         self.assertEqual(self.pasar(T0)["error"], "config-ilegible")
 
     def test_una_pasada_en_curso_deja_pasar_a_la_otra(self):
-        import fcntl
         (self.directorio / "guardia").mkdir()
         with (self.directorio / "guardia" / "pasada.lock").open("a") as candado:
             fcntl.flock(candado, fcntl.LOCK_EX)
             self.assertEqual(self.pasar(T0)["omitido"], "pasada-en-curso")
+
+    def test_cada_repo_toma_la_hora_de_nuevo(self):
+        config = {"repos": {REPO: self.config_base(), REPO2: self.config_base()}}
+        (self.directorio / "config.json").write_text(json.dumps(config))
+        self.inscritos.write_text(f"{REPO} activo\n{REPO2} activo\n")
+        self.respuesta = self.escalada()
+        self.sembrar(T0, CONFIRMACION)
+        self.sembrar(T0 + 24 * MIN, CONFIRMACION)
+        self.sembrar(T0, CONFIRMACION, repo=REPO2)
+        self.sembrar(T0 + 39 * MIN, CONFIRMACION, repo=REPO2)
+        self.hora = T0 + 25 * MIN
+        # El agente del primer repo tarda 15 min en el reloj de pared.
+        self.mientras = lambda: setattr(self, "hora", self.hora + 15 * MIN)
+        reporte = self.pasar(lambda: self.hora)
+        minutos = {r["repo"]: r["casos"][0]["minutos"] for r in reporte["guardia"]}
+        self.assertEqual(minutos, {REPO: 25, REPO2: 40})
+
+
+class LecturasAcotadasTests(GuardiaBase):
+    def test_la_identidad_del_episodio_es_la_del_ledger(self):
+        self.sembrar(T0 - 5 * MIN, None)
+        ahora = self.pausar(25)
+        with closing(Ledger()) as ledger:
+            esperado = ledger.pausa_id(REPO)
+        rachas = {}
+        caso, = guardia.leer(REPO, ahora, rachas)["casos"]
+        self.assertEqual(caso["clave"], esperado)
+        # Con el caché de la pasada anterior la identidad no cambia.
+        self.sembrar(T0 + 25 * MIN, CONFIRMACION)
+        caso, = guardia.leer(REPO, ahora + MIN, rachas)["casos"]
+        self.assertEqual(caso["clave"], esperado)
+
+    def test_la_racha_incremental_solo_lee_los_snapshots_nuevos(self):
+        self.pausar(25)
+        lecturas = []
+
+        def cumple(payload):
+            lecturas.append(payload)
+            return '"necesita-juicio"' in payload
+
+        with lectura_medicion() as db:
+            primera = guardia.racha(db, REPO, cumple)
+        self.assertEqual(len(lecturas), 2)
+        self.sembrar(T0 + 26 * MIN, CONFIRMACION)
+        self.sembrar(T0 + 27 * MIN, CONFIRMACION)
+        lecturas.clear()
+        with lectura_medicion() as db:
+            segunda = guardia.racha(db, REPO, cumple, primera)
+        self.assertEqual(len(lecturas), 2)
+        self.assertEqual((segunda["origen"], segunda["instante"]), (primera["origen"], primera["instante"]))
+        self.assertGreater(segunda["seq"], primera["seq"])
+        # Sin nada nuevo no lee nada.
+        lecturas.clear()
+        with lectura_medicion() as db:
+            tercera = guardia.racha(db, REPO, cumple, segunda)
+        self.assertEqual((lecturas, tercera), ([], segunda))
+
+    def test_si_la_racha_se_rompe_se_recorre_de_nuevo(self):
+        self.pausar(25)
+        cumple = lambda payload: '"necesita-juicio"' in payload
+        with lectura_medicion() as db:
+            previa = guardia.racha(db, REPO, cumple)
+        self.sembrar(T0 + 26 * MIN, None)
+        self.sembrar(T0 + 27 * MIN, CONFIRMACION)
+        with lectura_medicion() as db:
+            con_caché = guardia.racha(db, REPO, cumple, previa)
+            desde_cero = guardia.racha(db, REPO, cumple)
+        self.assertEqual(con_caché, desde_cero)
+        self.assertEqual(con_caché["instante"], T0 + 27 * MIN)
+        with lectura_medicion() as db:
+            vacia = guardia.racha(db, REPO, lambda payload: False)
+            self.assertIsNone(vacia["origen"])
+            self.assertEqual(guardia.racha(db, REPO, cumple, vacia), desde_cero)
+
+    def test_ninguna_consulta_de_la_pasada_recorre_todos_los_snapshots(self):
+        sentencias = []
+
+        @contextmanager
+        def trazada(*args, **kwargs):
+            with lectura_medicion(*args, **kwargs) as db:
+                db.set_trace_callback(sentencias.append)
+                yield db
+
+        ahora = self.pausar(25)
+        with patch.object(guardia, "lectura_medicion", trazada):
+            self.pasar(ahora)
+            self.sembrar(T0 + 25 * MIN, CONFIRMACION)
+            self.pasar(ahora + MIN)
+        operativas = [s for s in sentencias if "tipo='operativo'" in s]
+        self.assertGreaterEqual(len(operativas), 2)
+        for sentencia in operativas:
+            self.assertIn("LIMIT", sentencia)
+
+    def test_la_racha_de_la_retencion_tambien_se_guarda_en_el_estado(self):
+        miembro = entrega(7, "e" * 40)
+        opciones = dict(con_tren=False, relegaciones=((7, 2),),
+                        entradas=(Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA)),))
+        self.respuesta = self.escalada()
+        self.sembrar(T0, None, **opciones)
+        self.sembrar(T0 + 24 * MIN, None, **opciones)
+        self.pasar(T0 + 25 * MIN)
+        self.assertEqual(sorted(self.estado_guardia()["rachas"]), ["retencion:7"])
+
+    def test_poda_expedientes_y_jsonl_de_mas_de_catorce_dias(self):
+        expedientes = self.directorio / "guardia" / "expedientes"
+        expedientes.mkdir(parents=True)
+        prefijo = REPO.replace("/", "__")
+        viejo, reciente, ajeno = (expedientes / f"{prefijo}-viejo-1.json", expedientes / f"{prefijo}-nuevo-1.json",
+                                  expedientes / "otro__repo-viejo-1.json")
+        for ruta, dias in ((viejo, 15), (reciente, 1), (ajeno, 15)):
+            ruta.write_text("{}")
+            os.utime(ruta, (T0 - dias * 86400, T0 - dias * 86400))
+        jsonl = self.directorio / "guardia" / (prefijo + ".jsonl")
+        jsonl.write_text(json.dumps({"instante": T0 - 15 * 86400, "n": 1}) + "\n"
+                         + json.dumps({"instante": T0 - 86400, "n": 2}) + "\n")
+        self.pasar(T0)
+        self.assertEqual((viejo.exists(), reciente.exists(), ajeno.exists()), (False, True, True))
+        self.assertEqual([json.loads(l)["n"] for l in jsonl.read_text().splitlines()], [2])
 
 
 class RetencionTests(GuardiaBase):
@@ -445,9 +968,11 @@ class RetencionTests(GuardiaBase):
                                                               "juicio-ejecutado"))
         self.assertEqual(self.juicios[0][:7], ["juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7"])
         self.assertNotIn("--tren", self.juicios[0])
+        self.assertEqual(self.juicios[0][-1], self.plantilla(
+            "reanudar", 25, "retencion:infraestructura-reincidente", "retencion:infraestructura-reincidente"))
 
-    def test_en_la_retencion_el_agente_no_puede_abortar_ni_tocar_otro_pr(self):
-        for decision, pr in (("abortar", "7"), ("reanudar", "8"), ("absolver", "7")):
+    def test_en_la_retencion_el_agente_no_puede_abortar_expulsar_ni_tocar_otro_pr(self):
+        for decision, pr in (("abortar", "7"), ("reanudar", "8"), ("absolver", "7"), ("expulsar", "7")):
             with self.subTest(decision=decision, pr=pr):
                 self.setUp()
                 ahora = self.preparar()
@@ -467,11 +992,15 @@ class RetencionTests(GuardiaBase):
 
 
 class AgenteTests(GuardiaBase):
-    def test_argv_por_defecto_es_de_solo_lectura_y_nombra_modelo_y_playbook(self):
+    def argv_seco(self, **ajustes):
+        if ajustes:
+            self.configurar(**ajustes)
         self.respuesta = self.propuesta()
-        reporte = self.pasar(self.pausar(25), seco=True)
-        caso, = self.casos(reporte)
-        argv = caso["argv"]
+        caso, = self.casos(self.pasar(self.pausar(25), seco=True))
+        return caso, caso["argv"]
+
+    def test_argv_por_defecto_es_de_solo_lectura_y_nombra_modelo_y_playbook(self):
+        caso, argv = self.argv_seco()
         self.assertEqual((caso["accion"], argv[:2]), ("lanzar", ["claude", "-p"]))
         self.assertEqual(argv[argv.index("--model") + 1], MODELO)
         permisos = argv[argv.index("--allowedTools") + 1]
@@ -482,6 +1011,23 @@ class AgenteTests(GuardiaBase):
         self.assertIn(str(guardia.PLAYBOOK), permisos)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
         self.assertEqual(caso["permitidas"], ["absolver", "expulsar"])
+
+    def test_agente_sin_configuracion_del_usuario_con_tope_de_gasto_y_sin_escrituras(self):
+        _, argv = self.argv_seco()
+        self.assertIn("--safe-mode", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "1.5")
+        permisos = argv[argv.index("--allowedTools") + 1]
+        self.assertNotIn("pao-tren panel", permisos)
+        for lectura in ("estado", "pausas", "latencia"):
+            self.assertIn(f"Bash(pao-tren {lectura} *)", permisos)
+        bloqueadas = argv[argv.index("--disallowedTools") + 1]
+        self.assertIn("--no-index", bloqueadas)
+        self.assertIn("--output", bloqueadas)
+
+    def test_presupuesto_por_lanzamiento_es_configurable(self):
+        _, argv = self.argv_seco(presupuesto_usd=3)
+        self.assertEqual(argv[argv.index("--max-budget-usd") + 1], "3")
 
     def test_seco_no_lanza_no_avisa_ni_escribe_estado(self):
         self.respuesta = self.propuesta()
@@ -577,24 +1123,39 @@ class PlaybookTests(unittest.TestCase):
             llave = re.search(r"^Llave: `([^`]+)`", bloque, flags=re.M)
             permitidas = re.search(r"^Permitidas: (.+)$", bloque, flags=re.M)
             if llave:
-                resultado[llave.group(1)] = tuple(p.strip() for p in permitidas.group(1).split(","))
+                resultado[llave.group(1)] = (bloque, tuple(p.strip() for p in permitidas.group(1).split(",")))
         return resultado
 
     def test_playbook_y_permitidas_dicen_lo_mismo(self):
-        self.assertEqual(self.secciones(), {k: v for k, v in guardia.PERMITIDAS.items()})
+        self.assertEqual({k: v[1] for k, v in self.secciones().items()}, dict(guardia.PERMITIDAS))
 
-    def test_cada_seccion_cita_al_menos_un_precedente_con_fecha(self):
-        texto = guardia.PLAYBOOK.read_text(encoding="utf-8")
-        for bloque in re.split(r"^## ", texto, flags=re.M)[1:]:
-            if "Llave:" in bloque:
-                self.assertRegex(bloque, r"\b2026-11-\d\d\b", bloque.splitlines()[0])
+    def test_cada_decision_permitida_cita_un_juicio_real_con_fecha_y_decision(self):
+        for llave, (bloque, decisiones) in self.secciones().items():
+            self.assertNotIn("Sin precedente", bloque, llave)
+            for decision in decisiones:
+                self.assertRegex(bloque, r"2026-11-\d\d: «[^»]{20,}»\. " + decision + r"\.",
+                                 f"{llave}: falta un precedente de {decision}")
+
+    def test_la_prueba_de_precedentes_rechaza_una_cita_que_no_es_un_juicio(self):
+        falso = "Sin precedente en el ledger al 2026-11-30.\n"
+        self.assertNotRegex(falso, r"2026-11-\d\d: «[^»]{20,}»\. absolver\.")
+
+    def test_sin_precedente_real_no_se_delega(self):
+        for llave in ("candidato-no-corresponde", "escritor-externo", "certificado-sin-base"):
+            self.assertEqual(guardia.permitidas(llave), (), llave)
+            self.assertNotIn(llave, self.secciones())
+        self.assertNotIn("expulsar", guardia.permitidas("necesita-juicio:presupuesto-agotado:u"))
+        self.assertEqual(guardia.permitidas("retencion:infraestructura-reincidente"), ("reanudar",))
 
     def test_causas_con_regla_o_sin_precedente_no_delegan(self):
         for llave in ("necesita-juicio:verde-incoherente", "necesita-juicio:suite-incompleta",
                       "necesita-juicio:intermitente-reincidente:" + UNIDAD,
                       "infraestructura:tres-reanudaciones-agotadas",
                       "infraestructura:pre-aterrizaje:gancho-pausar",
-                      "infraestructura:pre-aterrizaje:gancho-error", "conflicto-en-cadena",
+                      "infraestructura:pre-aterrizaje:gancho-error",
+                      "infraestructura:checkout-operador:checkout-ocupado",
+                      "infraestructura:checkout-operador:registro-bloqueado",
+                      "infraestructura:checkout-operador:recreacion-reincidente", "conflicto-en-cadena",
                       "manual", "etapa-1", "rama-tren-ocupada", "promocion-rechazada"):
             self.assertEqual(guardia.permitidas(llave), (), llave)
 
@@ -603,6 +1164,15 @@ class PlaybookTests(unittest.TestCase):
                          ("absolver", "expulsar"))
         self.assertEqual(guardia.permitidas("necesita-juicio:confirmacion-base:" + UNIDAD), ("absolver",))
         self.assertEqual(guardia.permitidas("infraestructura:checkout-operador:git-del-operador"), ("reanudar",))
+
+    def test_playbook_y_readme_documentan_el_freno_el_tope_y_el_limite_del_permiso(self):
+        playbook = guardia.PLAYBOOK.read_text(encoding="utf-8")
+        readme = (guardia.PLAYBOOK.parent / "README.md").read_text(encoding="utf-8")
+        self.assertIn("Freno de bucle", playbook)
+        self.assertIn("No uses `pao-tren panel`", playbook)
+        self.assertIn("pao-tren estado|pausas|latencia", playbook)
+        for texto in ("**Freno de bucle.**", "dontAsk", "no acotan nada", "--safe-mode", "presupuesto_usd"):
+            self.assertIn(texto, readme)
 
 
 if __name__ == "__main__":

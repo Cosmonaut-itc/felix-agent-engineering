@@ -318,12 +318,16 @@ def resolver(estado, observacion):
     return estado, (resultado,) + efectos
 
 
-def expediente(ledger, repo, ahora=0):
-    """Proyección local del expediente; nunca lee recibos ni consulta GitHub."""
+def expediente(ledger, repo, ahora=0, estado=None, pausa_id=None):
+    """Proyección local del expediente; nunca lee recibos ni consulta GitHub.
+
+    Quien ya leyó el estado o la identidad de la pausa puede pasarlos y ahorrar la relectura.
+    """
     from dominio import Decision
-    estado = ledger.estado(repo, operativo=True)
+    estado = estado or ledger.estado(repo, operativo=True)
     tren = tren_pausado(estado)
-    pausa_id = ledger.pausa_id(repo, estado)
+    if pausa_id is None:
+        pausa_id = ledger.pausa_id(repo, estado)
     admitidas = []
     miembros = [e.entrega for e in estado.entradas if tren and e.entrega.recibo in tren.recibos]
     for accion in politica(estado.pausa):
@@ -349,9 +353,11 @@ def expediente(ledger, repo, ahora=0):
     miembros = [e.entrega for e in estado.entradas
                 if contexto and e.entrega.recibo in contexto.recibos]
     if contexto:
+        # El LIKE descarta sin leer los resultados (los pesados) de los efectos de otros trenes.
         for fila in ledger.db.execute(
                 "SELECT e.payload, r.payload AS resultado FROM effects e JOIN effect_results r "
-                "ON e.clave=r.clave WHERE e.repo=? ORDER BY e.rowid", (repo,)):
+                "ON e.clave=r.clave WHERE e.repo=? AND e.payload LIKE ? ORDER BY e.rowid",
+                (repo, "%" + json.dumps(contexto.id) + "%")):
             efecto = json.loads(fila["payload"])
             resultado = json.loads(fila["resultado"])
             if efecto["datos"] and efecto["datos"][0] == contexto.id and (

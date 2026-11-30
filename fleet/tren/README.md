@@ -509,54 +509,97 @@ python3 -I fleet/tren/instalar.py --guardia --retirar
 `--guardia` instala una sola unidad, `local.pao.tren.guardia`, cada 300 s. No
 lleva `--repo`: recorre los repos de `config.json` con inscripción activa. Un
 repo en sombra o sin inscripción se omite. Lee el ledger sin candado y no
-toma el candado de ningún carril.
+toma el candado de ningún carril. Falla si `claude` no está en el `PATH` que
+le daría a la unidad.
 
 **Cuándo actúa.** Una pausa que `politica` no resuelve sola, o un PR retenido
 por `infraestructura-reincidente`, y que lleva más de `guardia.minutos`
 detenida (20 por defecto, contados desde el primer tick con esa pausa).
 La pausa `manual` y `etapa-1` son de Felix y no cuentan. Una pausa con regla
 automática que sigue ahí tras tres veces ese plazo es una regla sin efecto:
-avisa sin despertar al agente. Si el último tick tiene más de 15 min, avisa
-directo («tick parado»). Tras un reposo de la máquina (un hueco de más de
-10 min entre pasadas) no avisa por esa causa, porque nadie corrió.
+avisa sin despertar al agente.
+
+**Tick parado.** Un tick largo que espera un efecto de suite puede pasar más
+de 15 min sin escribir un snapshot, pero conserva el candado del repo. Con el
+último snapshot de más de 15 min, la guardia prueba ese candado sin esperarlo:
+si está tomado, el tick sigue vivo y no avisa; si lleva tomado más de 3 h sin
+terminar, avisa «tick atorado»; si no está tomado, avisa «tick parado». Tras un
+reposo de la máquina (un hueco de más de 10 min entre pasadas) no avisa por esa
+causa, porque nadie corrió. En los 34 huecos de más de 15 min de Jale en 7
+días, 32 traen efectos en curso: antes avisaban los 34, ahora quedan 2.
 
 **El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
 herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail`
-y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|panel|latencia`,
+y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|pausas|latencia`,
 `sqlite3 -readonly -safe` y `git log|show|diff|rev-parse` en los checkouts del
-repo. Puedes cambiarlo con `guardia.agente`, una lista de argumentos donde
-`{playbook}`, `{expediente}`, `{repo}` y `{causa}` se sustituyen. El argv por
-defecto no se probó contra un `claude` real al escribirlo: corre
-`pao-tren guardia --seco` y revisa el argv antes de cargarla.
+repo. Arranca con `--safe-mode` y `--setting-sources project`: no hereda el
+`CLAUDE.md`, la memoria, los hooks, los plugins ni los permisos del usuario.
+Cada lanzamiento tiene un tope de gasto, `guardia.presupuesto_usd` (1.5 por
+defecto, `--max-budget-usd`). Puedes cambiar el comando con `guardia.agente`, una
+lista de argumentos donde `{playbook}`, `{expediente}`, `{repo}` y `{causa}` se
+sustituyen. El argv por defecto no se probó contra un `claude` real al
+escribirlo: corre `pao-tren guardia --seco` y revisa el argv antes de cargarla.
+
+**Qué acota al agente.** Con `--permission-mode dontAsk`, Claude Code aprueba
+solo sus comandos de lectura (`cat`, `tail`, `git` de lectura) sobre cualquier
+ruta: las reglas de `cat` y `tail` del argv no acotan nada. El agente puede
+leer cualquier archivo del usuario. La defensa es otra: nada de su texto libre
+sale del equipo. El `--motivo` del juicio lleva una plantilla fija (guardia,
+modelo, causa, minutos, decisión y sección del playbook) y es lo único que el
+ledger y el comentario del PR en GitHub reciben. El motivo libre del agente
+vive en el JSONL y en el estado locales, recortado a 400 caracteres.
+Tampoco puede escribir: se bloquean `--output` y `git diff --no-index`, y
+`pao-tren panel` no está permitido porque escribe un cursor.
 
 El agente propone: su última línea es `{"accion": "juicio"|"escalar", "motivo",
 "comando"}`. La guardia ejecuta `pao-tren juicio` sólo si la decisión está en la
 lista de la causa (`PERMITIDAS` en `guardia.py` y la línea «Permitidas» de cada
 sección del playbook) y en las `admitidas` del expediente. Reconstruye el
-comando y sólo conserva decisión, PR y motivo; el CLI revalida todo bajo el
-candado del repo. Antes de ejecutarlo comprueba que el episodio siga siendo el
-mismo. Una causa que el playbook no lista no se resuelve: se avisa.
+comando y sólo conserva decisión y PR; el CLI revalida todo bajo el candado del
+repo. Antes de ejecutarlo comprueba que el episodio siga siendo el mismo y que
+el tick siga vivo. Una causa que el playbook no lista no se resuelve: se avisa.
+Una decisión entra a la lista sólo si el ledger tiene un juicio registrado con
+esa decisión para esa causa. Si ninguna decisión permitida está admitida ahora,
+no se lanza al agente: se avisa.
 
-**Topes.** Un intento por episodio, dos si el primero falló por error del
-agente (código distinto de 0, plazo vencido o sin línea JSON). Un episodio es
-una pausa por su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un máximo de
-`guardia.max_diario` lanzamientos por repo y por día local (8 por defecto). Al
-llegar, avisa una vez y no lanza más ese día. El agente tiene
+**Freno de bucle.** `absolver` crea un tren nuevo, así que contar por tren no
+frena nada. La guardia cuenta sus propios `absolver` por candidato (el commit C,
+o el conjunto de PR si C cambia) en su estado. Desde el segundo `absolver` sobre
+el mismo candidato en 24 h escala sin despertar al agente.
+
+**Topes.** Un intento por episodio. El segundo lanzamiento del agente es sólo
+para su propio error (código distinto de 0, plazo vencido o sin línea JSON). Si
+el agente ya respondió (escaló, propuso algo fuera de la lista, o el juicio se
+rechazó) y el aviso falla, la pasada siguiente repite el aviso, nunca al agente
+ni el juicio. Nunca hay dos juicios por episodio. Un episodio es una pausa por
+su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un
+máximo de `guardia.max_diario` lanzamientos por repo y por día local (8 por
+defecto). Al llegar, avisa una vez y no lanza más ese día. El agente tiene
 `guardia.plazo_agente_s` (900 por defecto).
 
-**Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
-episodios (intentos, resultado, si se avisó) y la cuenta diaria. Se escribe de
-forma atómica. Una pasada repetida no relanza ni repite avisos. El intento se
-guarda antes de lanzar al agente y el juicio se anota antes de ejecutarse, así
-que una muerte a medias no lo repite. `pao-tren/guardia/<repo>.jsonl` lleva una
-línea por actuación y `pao-tren/guardia/expedientes/` los expedientes que
-recibió el agente.
+**Después del juicio.** Si `pao-tren juicio` sale con 75 (candado ocupado, nada
+registrado), la pasada siguiente reintenta sólo el juicio con el mismo argv
+mientras el episodio siga vigente; tras 3 intentos avisa. Con el juicio
+registrado, cada pasada comprueba que el tick lo aplicó (`aplicada`). Si lo
+rechazó, o no lo aplicó en 15 min, avisa. Si el tick se para mientras el agente
+trabajaba, avisa en el acto y no ejecuta el juicio.
 
-**Eventos.** Cada actuación deja un evento `guardia-actuo` (juicio ejecutado) o
-`guardia-escalo` (aviso o reintento) en el ledger, con causa, modelo, duración
-y resultado. Se escriben sin el candado del repo, con un plazo de 2 s, como
-`cadena-cortada`. Si el ledger no los acepta, la línea del JSONL queda con
-`en_ledger: false`.
+**Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
+episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
+de las últimas 48 h y un caché de las rachas de pausa y retención. Con ese caché
+una pasada sólo lee los snapshots nuevos del ledger y ninguna consulta recorre
+la tabla `events` entera. Se escribe de forma atómica. Una pasada repetida no
+relanza ni repite avisos. El intento se guarda antes de lanzar al agente y el
+juicio se anota antes de ejecutarse, así que una muerte a medias no lo repite.
+`pao-tren/guardia/<repo>.jsonl` lleva una línea por actuación y
+`pao-tren/guardia/expedientes/` los expedientes que recibió el agente. Al final
+de cada pasada se podan las líneas y los expedientes de más de 14 días.
+
+**Eventos.** Cada actuación deja un evento `guardia-actuo` (juicio ejecutado o
+aplicado) o `guardia-escalo` (aviso o reintento) en el ledger, con causa,
+modelo, duración y resultado, sin el texto libre del agente. Se escriben sin el
+candado del repo, con un plazo de 2 s, como `cadena-cortada`. Si el ledger no los
+acepta, la línea del JSONL queda con `en_ledger: false`.
 
 `--seco` imprime el plan de cada repo (casos, acción y el argv del agente) sin
 lanzar al agente, avisar ni escribir estado. Los avisos usan `osascript` con el

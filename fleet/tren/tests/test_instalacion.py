@@ -347,7 +347,28 @@ else:
         self.assertEqual([p.read_bytes() for p in resumen.parent.glob(resumen.name + ".retirado-*")],
                          [original])
 
+    def falso_claude(self):
+        ruta = self.falsos / "claude"
+        ruta.write_text("#!/bin/sh\nexit 0\n")
+        ruta.chmod(0o755)
+
+    def test_guardia_exige_claude_en_el_path_de_la_unidad(self):
+        real = shutil.which
+
+        def sin_claude(nombre, path=None):
+            return None if nombre == "claude" else real(nombre, path=path)
+
+        salida = io.StringIO()
+        with patch("instalar.shutil.which", side_effect=sin_claude), patch("sys.stderr", salida), \
+                self.assertRaises(SystemExit) as error:
+            instalador.main(["--guardia", "--cargar"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("falta claude en el PATH de la unidad", salida.getvalue())
+        self.assertFalse(self.plist.parent.exists())
+        self.assertEqual(self.llamadas(), [])
+
     def test_guardia_instala_una_unidad_sin_repo_y_la_retira_sin_borrar(self):
+        self.falso_claude()
         etiqueta = "local.pao.tren.guardia"
         ruta = self.home / "Library/LaunchAgents" / (etiqueta + ".plist")
         dominio = "gui/" + str(os.getuid())

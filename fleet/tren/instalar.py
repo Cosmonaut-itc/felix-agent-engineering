@@ -200,6 +200,9 @@ def instalar_guardia(retirar: bool = False, cargar: bool = False) -> None:
         binario = home / ".local/bin/pao-tren"
         if not binario.is_file() or not os.access(binario, os.X_OK):
             raise ValueError("instala primero pao-tren con bin/pao sync --no-plugins --no-schedule")
+        # Sin `claude` en el PATH de la unidad, cada episodio gastaría sus dos intentos en error-agente.
+        if shutil.which("claude", path=variables["PATH"]) is None:
+            raise ValueError("falta claude en el PATH de la unidad: " + variables["PATH"])
         logs = Path(variables["XDG_STATE_HOME"]) / "pao-tren/launchd" / ETIQUETA_GUARDIA
         unidad = {"Label": ETIQUETA_GUARDIA, "ProgramArguments": [str(binario), "guardia"],
                   "StartInterval": 300, "RunAtLoad": False,
