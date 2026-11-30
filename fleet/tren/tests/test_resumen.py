@@ -2,6 +2,8 @@
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
+from unittest.mock import patch
 
 from test_tren import Aislado, BASE, REPO, entrega, vista
 
@@ -17,6 +19,9 @@ SOMBRA = "example/sombra"
 class ResumenTests(Aislado):
     def setUp(self):
         super().setUp()
+        entorno = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.home / ".config")})
+        entorno.start()
+        self.addCleanup(entorno.stop)
         config = self.home / ".config/pao-tren"
         config.mkdir(parents=True)
         (config / "inscritos").write_text(f"{REPO} activo\n{SOMBRA} sombra\n", encoding="utf-8")
