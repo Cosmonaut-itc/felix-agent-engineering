@@ -3235,6 +3235,7 @@ class Harness(unittest.TestCase):
         prepared = pool.epoch(pool.read_json(record)['preparada_en'])
         day = pool.stamp(prepared)[:10]
         self.api.usage[FAKE_ID, day + 'T00:00:00Z'] = {'seconds': 3600, 'dollars': 0.036}
+        self.api.now += 300
         # Primero el caso rechazado: una creación acreditada queda en el diario.
         for skew, accredited in ((pool.RELOJ_BOAT + 1, False), (0.884, True)):
             with self.subTest(skew=skew):
