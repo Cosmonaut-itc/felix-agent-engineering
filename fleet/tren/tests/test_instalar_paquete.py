@@ -26,6 +26,8 @@ class InstalarPaqueteTests(Aislado):
         (self.estado / "config.json").write_text("{}", encoding="utf-8")
         self.checkout = self.raiz / "checkout"
         shutil.copytree(RAIZ, self.checkout / "fleet/tren", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        # Como el repo real: el pao-tren que corre dentro del candado deja __pycache__.
+        (self.checkout / ".gitignore").write_text("__pycache__/\n")
         self.git("init", "-q", "-b", "main")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "a")
