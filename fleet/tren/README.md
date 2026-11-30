@@ -184,6 +184,47 @@ y excluye `--hasta`, que por defecto es el instante de la consulta. Con
 `--prs` toma los merges de la salida de `gh pr list --state merged --json number,mergedAt,state`.
 Sin el archivo, toma los aterrizajes registrados por el tren.
 
+### Pausas
+
+`pao-tren pausas --repo owner/project --desde ISO [--hasta ISO]` lee el
+ledger en sólo lectura. Un episodio es un tramo de ticks con la misma pausa.
+Por causa informa episodios, minutos y quién resolvió cada uno:
+
+- `sesion`: hubo un juicio manual dentro del episodio. Un `pausar` manual
+  no cuenta como resolución, aunque sí como decisión del día.
+- `regla`: el tren registró un evento automático (`relanzamiento-automatico`,
+  `lote-relegado` o `intermitente-absuelto`) hasta 300 s después del fin.
+- `tick`: la pausa se fue sola.
+- `abierta`: sigue vigente; sus minutos llegan hasta `--hasta`.
+
+### Resumen diario
+
+```sh
+pao-tren resumen --dia 2026-11-29 [--repo owner/project ...] [--escribir]
+```
+
+Resume un día UTC (`--dia ayer` es el día UTC anterior) de cada repo del
+registro de inscritos, o sólo de los `--repo` dados. Lee el ledger en sólo
+lectura, sin candado, e imprime una línea JSON. Por repo informa:
+
+- lotes cerrados por resultado y PRs aterrizados;
+- pausas por causa, con minutos y quién las resolvió (`pausas`), y las que
+  siguen abiertas al cierre;
+- juicios manuales por decisión: la cifra que debe llegar a cero;
+- eventos automáticos por tipo;
+- espera en tren por PR aterrizado (p50 y p90, en horas, de `latencia`);
+- entradas retenidas al cierre del día con su motivo: lo que espera a una
+  persona. Quedan fuera `custodia` y `observacion-incompleta`, que son del
+  propio tren.
+
+Un repo en sombra no tiene lotes reales: muestra sólo cuántas entregas
+recibió ese día. El día en curso llega hasta el instante de la consulta.
+Con `--escribir` guarda además un Markdown en
+`${XDG_STATE_HOME:-~/.local/state}/pao-tren/resumen/AAAA-MM-DD.md`, con
+escritura atómica. Repetir el mismo día reescribe el mismo archivo.
+`instalar.py --resumen` deja un LaunchAgent que lo escribe para el día
+anterior a las 06:10 locales y al cargar.
+
 ### Duración por fase
 
 ```sh
@@ -402,6 +443,46 @@ instalado. Para quitarlo, usa `--retirar`, que retira ambos agentes, y
 vuelve a instalar el tick con `--activo --cargar` si quieres mantenerlo.
 La línea JSON del vigía queda en `pao-tren/launchd/<label>.vigia/stdout.log`
 en el directorio de estado.
+
+`--resumen` instala además `local.pao.tren.resumen`, único para toda la
+máquina: corre `pao-tren resumen --dia ayer --escribir` a las 06:10 locales
+y al cargar, con logs en `pao-tren/launchd/local.pao.tren.resumen/`. No exige
+`--activo`. Con `--retirar --resumen` también se retira esa unidad.
+
+### Instalar un paquete
+
+Quien construye un paquete del tren lo instala con `instalar-paquete.sh`
+cuando su PR tiene APTO y CI verde; la operación no instala.
+
+```sh
+fleet/tren/instalar-paquete.sh <SHA40> [--esperar-ci <PR>] [--repo owner/project ...]
+```
+
+El SHA ya debe estar descargado en el checkout instalado
+(`~/.local/share/personal-agent-orchestration`). El guion comprueba que el
+checkout esté limpio y que su HEAD sea ancestro del SHA. Con `--esperar-ci`
+sondea `gh pr checks` del PR hasta que esté verde y exige que el head del PR
+sea el SHA. Después espera un hueco sin coordinadores de Jale
+(`ejecucion_jale.py`) ni esperas del pool de Boat
+(`~/.local/state/boat-pool/espera/`). En el hueco toma `pao-tren candado`,
+respalda `config.json` con `.bak-<fecha>-<sha7>`, hace `checkout --detach`
+y corre `instalar.py --activo --vigia --cargar` por cada repo activo del
+registro, o sólo por los `--repo` dados, que deben estar activos. El primero
+lleva también `--resumen`. Termina con
+`INSTALADO tren=<sha> antes=<sha> a <ISO>`.
+
+Salidas: 0 instalado; 75 sin hueco o candado ocupado al vencer el plazo, o
+CI sin terminar al vencer el suyo; 1 CI rojo o PR con otro head; 2 uso o
+comprobación previa fallida. No reinstala el pool de Boat ni compara
+`pool.py`: esa parte era de un paquete concreto y su instalación sigue siendo
+la de `fleet/boat-pool/install.sh`.
+
+Variables, todas con su valor real por omisión: `PAO_TREN_CHECKOUT`,
+`PAO_TREN_ESPERA_POOL`, `PAO_TREN_PS` (el `ps` que busca coordinadores),
+`PAO_TREN_REPO_PAO` (repo del PR), `PAO_TREN_PLAZO_HUECO_S` (5400),
+`PAO_TREN_PLAZO_CI_S` (3600) y `PAO_TREN_SONDEO_S` (5). El estado sale de
+`XDG_STATE_HOME` y el registro de `XDG_CONFIG_HOME`. Con ellas, una prueba
+corre el guion contra un checkout y un estado temporales.
 
 ### Instalar una versión nueva
 
