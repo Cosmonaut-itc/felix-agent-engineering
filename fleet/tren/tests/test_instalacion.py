@@ -347,6 +347,43 @@ else:
         self.assertEqual([p.read_bytes() for p in resumen.parent.glob(resumen.name + ".retirado-*")],
                          [original])
 
+    def test_guardia_instala_una_unidad_sin_repo_y_la_retira_sin_borrar(self):
+        etiqueta = "local.pao.tren.guardia"
+        ruta = self.home / "Library/LaunchAgents" / (etiqueta + ".plist")
+        dominio = "gui/" + str(os.getuid())
+        salida = io.StringIO()
+        with redirect_stdout(salida):
+            self.assertEqual(instalador.main(["--guardia", "--cargar"]), 0)
+        logs = Path(self.variables["XDG_STATE_HOME"]) / "pao-tren/launchd" / etiqueta
+        self.assertEqual(plistlib.loads(ruta.read_bytes()), {
+            "Label": etiqueta, "ProgramArguments": [str(self.cli), "guardia"],
+            "StartInterval": 300, "RunAtLoad": False,
+            "EnvironmentVariables": instalador.entorno(self.home),
+            "StandardOutPath": str(logs / "stdout.log"),
+            "StandardErrorPath": str(logs / "stderr.log"),
+        })
+        self.assertTrue(logs.is_dir())
+        self.assertEqual(self.llamadas(), [["print", dominio + "/" + etiqueta],
+                                           ["bootstrap", dominio, str(ruta)]])
+        original = ruta.read_bytes()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(instalador.main(["--guardia", "--retirar"]), 0)
+        self.assertFalse(ruta.exists())
+        self.assertEqual([p.read_bytes() for p in ruta.parent.glob(ruta.name + ".retirado-*")], [original])
+        self.assertEqual(self.llamadas()[-1], ["bootout", dominio + "/" + etiqueta])
+
+    def test_guardia_no_se_combina_con_un_repo_y_el_repo_sigue_siendo_obligatorio(self):
+        for argv, mensaje in ((["--guardia", "--repo", REPO], "--guardia no se combina"),
+                              (["--guardia", "--activo"], "--guardia no se combina"),
+                              ([], "--repo es obligatorio sin --guardia")):
+            salida = io.StringIO()
+            with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:
+                instalador.main(argv)
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(mensaje, salida.getvalue())
+        self.assertFalse(self.plist.parent.exists())
+        self.assertEqual(self.llamadas(), [])
+
     def test_vigia_exige_activo(self):
         salida = io.StringIO()
         with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:

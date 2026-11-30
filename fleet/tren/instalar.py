@@ -181,9 +181,37 @@ def instalar(repo: str, retirar: bool = False, cargar: bool = False, activo: boo
             instalar_unidad(unidad_resumen, ruta_resumen, dominio, cargar)
 
 
+ETIQUETA_GUARDIA = "local.pao.tren.guardia"
+
+
+def instalar_guardia(retirar: bool = False, cargar: bool = False) -> None:
+    """Una sola unidad para todos los repos: la guardia recorre los inscritos activos."""
+    home = Path.home()
+    ruta = home / "Library/LaunchAgents" / (ETIQUETA_GUARDIA + ".plist")
+    estado = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "pao-tren"
+    if not estado.is_absolute():
+        raise ValueError("XDG_STATE_HOME debe ser absoluto")
+    dominio = "gui/" + str(os.getuid())
+    with bloquear(estado, ETIQUETA_GUARDIA):
+        if retirar:
+            retirar_unidad(ruta, dominio)
+            return
+        variables = entorno(home)
+        binario = home / ".local/bin/pao-tren"
+        if not binario.is_file() or not os.access(binario, os.X_OK):
+            raise ValueError("instala primero pao-tren con bin/pao sync --no-plugins --no-schedule")
+        logs = Path(variables["XDG_STATE_HOME"]) / "pao-tren/launchd" / ETIQUETA_GUARDIA
+        unidad = {"Label": ETIQUETA_GUARDIA, "ProgramArguments": [str(binario), "guardia"],
+                  "StartInterval": 300, "RunAtLoad": False,
+                  "StandardOutPath": str(logs / "stdout.log"),
+                  "StandardErrorPath": str(logs / "stderr.log"),
+                  "EnvironmentVariables": variables}
+        instalar_unidad(unidad, ruta, dominio, cargar)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, type=repositorio)
+    parser.add_argument("--repo", type=repositorio)
     accion = parser.add_mutually_exclusive_group()
     accion.add_argument("--retirar", action="store_true", help="bootout y renombrar, sin borrar")
     accion.add_argument("--cargar", action="store_true", help="ejecutar también launchctl bootstrap")
@@ -191,7 +219,20 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--vigia", action="store_true", help="instalar el vigía del tick activo")
     parser.add_argument("--resumen", action="store_true",
                         help="instalar el resumen diario (con --retirar, retirarlo)")
+    parser.add_argument("--guardia", action="store_true",
+                        help="instalar o retirar la guardia (sin --repo): despierta un agente sólo "
+                             "si el tren queda detenido sin regla")
     args = parser.parse_args(argv)
+    if args.guardia:
+        if args.repo or args.activo or args.vigia:
+            parser.error("--guardia no se combina con --repo, --activo ni --vigia")
+        try:
+            instalar_guardia(args.retirar, args.cargar)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            parser.exit(2, "error de instalación: " + str(exc) + "\n")
+        return 0
+    if args.repo is None:
+        parser.error("--repo es obligatorio sin --guardia")
     if args.activo and args.retirar:
         parser.error("--activo no se combina con --retirar")
     if args.vigia and not args.activo:

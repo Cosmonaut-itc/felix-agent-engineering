@@ -439,7 +439,8 @@ python3 -I fleet/tren/instalar.py --repo owner/project --activo --vigia --cargar
 python3 -I fleet/tren/instalar.py --repo owner/project --retirar
 ```
 
-`--vigia` exige `--activo`. Reinstalar con `--activo` deja el vigía ya
+`--vigia` exige `--activo`. La guardia tiene su propia instalación (véase
+«Guardia del tren»). Reinstalar con `--activo` deja el vigía ya
 instalado. Para quitarlo, usa `--retirar`, que retira ambos agentes, y
 vuelve a instalar el tick con `--activo --cargar` si quieres mantenerlo.
 La línea JSON del vigía queda en `pao-tren/launchd/<label>.vigia/stdout.log`
@@ -491,6 +492,75 @@ Variables, todas con su valor real por omisión: `PAO_TREN_CHECKOUT`,
 `PAO_TREN_PLAZO_CI_S` (3600) y `PAO_TREN_SONDEO_S` (5). El estado sale de
 `XDG_STATE_HOME` y el registro de `XDG_CONFIG_HOME`. Con ellas, una prueba
 corre el guion contra un checkout y un estado temporales.
+
+### Guardia del tren
+
+El tren corre solo. La guardia no gasta nada mientras camina. Sólo cuando
+queda detenido por una causa sin regla, despierta a un agente chico con un
+playbook fijo. Si el agente no puede resolverlo, avisa a Felix con una
+notificación de macOS.
+
+```sh
+pao-tren guardia [--repo owner/project ...] [--seco]
+python3 -I fleet/tren/instalar.py --guardia --cargar
+python3 -I fleet/tren/instalar.py --guardia --retirar
+```
+
+`--guardia` instala una sola unidad, `local.pao.tren.guardia`, cada 300 s. No
+lleva `--repo`: recorre los repos de `config.json` con inscripción activa. Un
+repo en sombra o sin inscripción se omite. Lee el ledger sin candado y no
+toma el candado de ningún carril.
+
+**Cuándo actúa.** Una pausa que `politica` no resuelve sola, o un PR retenido
+por `infraestructura-reincidente`, y que lleva más de `guardia.minutos`
+detenida (20 por defecto, contados desde el primer tick con esa pausa).
+La pausa `manual` y `etapa-1` son de Felix y no cuentan. Una pausa con regla
+automática que sigue ahí tras tres veces ese plazo es una regla sin efecto:
+avisa sin despertar al agente. Si el último tick tiene más de 15 min, avisa
+directo («tick parado»). Tras un reposo de la máquina (un hueco de más de
+10 min entre pasadas) no avisa por esa causa, porque nadie corrió.
+
+**El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
+herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail`
+y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|panel|latencia`,
+`sqlite3 -readonly -safe` y `git log|show|diff|rev-parse` en los checkouts del
+repo. Puedes cambiarlo con `guardia.agente`, una lista de argumentos donde
+`{playbook}`, `{expediente}`, `{repo}` y `{causa}` se sustituyen. El argv por
+defecto no se probó contra un `claude` real al escribirlo: corre
+`pao-tren guardia --seco` y revisa el argv antes de cargarla.
+
+El agente propone: su última línea es `{"accion": "juicio"|"escalar", "motivo",
+"comando"}`. La guardia ejecuta `pao-tren juicio` sólo si la decisión está en la
+lista de la causa (`PERMITIDAS` en `guardia.py` y la línea «Permitidas» de cada
+sección del playbook) y en las `admitidas` del expediente. Reconstruye el
+comando y sólo conserva decisión, PR y motivo; el CLI revalida todo bajo el
+candado del repo. Antes de ejecutarlo comprueba que el episodio siga siendo el
+mismo. Una causa que el playbook no lista no se resuelve: se avisa.
+
+**Topes.** Un intento por episodio, dos si el primero falló por error del
+agente (código distinto de 0, plazo vencido o sin línea JSON). Un episodio es
+una pausa por su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un máximo de
+`guardia.max_diario` lanzamientos por repo y por día local (8 por defecto). Al
+llegar, avisa una vez y no lanza más ese día. El agente tiene
+`guardia.plazo_agente_s` (900 por defecto).
+
+**Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
+episodios (intentos, resultado, si se avisó) y la cuenta diaria. Se escribe de
+forma atómica. Una pasada repetida no relanza ni repite avisos. El intento se
+guarda antes de lanzar al agente y el juicio se anota antes de ejecutarse, así
+que una muerte a medias no lo repite. `pao-tren/guardia/<repo>.jsonl` lleva una
+línea por actuación y `pao-tren/guardia/expedientes/` los expedientes que
+recibió el agente.
+
+**Eventos.** Cada actuación deja un evento `guardia-actuo` (juicio ejecutado) o
+`guardia-escalo` (aviso o reintento) en el ledger, con causa, modelo, duración
+y resultado. Se escriben sin el candado del repo, con un plazo de 2 s, como
+`cadena-cortada`. Si el ledger no los acepta, la línea del JSONL queda con
+`en_ledger: false`.
+
+`--seco` imprime el plan de cada repo (casos, acción y el argv del agente) sin
+lanzar al agente, avisar ni escribir estado. Los avisos usan `osascript` con el
+mensaje como argumento.
 
 ### Instalar una versión nueva
 

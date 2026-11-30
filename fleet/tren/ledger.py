@@ -326,14 +326,19 @@ class Ledger:
             "WHERE e.repo=? AND o.estado NOT IN ('completo', 'cancelado') ORDER BY e.rowid", (repo,))]
 
     def pausa_id(self, repo, estado=None):
-        """Identidad de la aparición de una pausa, aun si se repite su texto.
+        """Identidad de la aparición de una pausa, aun si se repite su texto."""
+        return self.origen_pausa(repo, estado)[0]
 
-        Una sucesión de ticks pausados conserva la primera secuencia.
+    def origen_pausa(self, repo, estado=None):
+        """(identidad, instante) de la aparición de la pausa vigente.
+
+        Una sucesión de ticks pausados conserva la primera secuencia y su instante.
+        El instante es None si ningún snapshot operativo la contiene.
         """
         from juicios import tren_pausado
         estado = estado or self.estado(repo, operativo=True)
         if estado.pausa is None:
-            return ""
+            return "", None
         def firma(e):
             tren = tren_pausado(e)
             pausa = e.pausa
@@ -342,14 +347,16 @@ class Ledger:
             return (pausa, tren.id if tren else None)
         actual = firma(estado)
         identificador = clave("pausa-inicial", repo, datos(actual[0]))
+        instante = None
         for fila in self.db.execute(
-                "SELECT seq, payload FROM events WHERE repo=? AND tipo='operativo' ORDER BY seq DESC",
-                (repo,)):
+                "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
+                "ORDER BY seq DESC", (repo,)):
             anterior = desde_datos(json.loads(fila["payload"])["estado"])
             if firma(anterior) != actual:
                 break
             identificador = clave("pausa", repo, fila["seq"])
-        return identificador
+            instante = fila["instante"]
+        return identificador, instante
 
     def registrar_decision(self, decision):
         """El llamador conserva el flock; sólo datos, ningún efecto externo."""
