@@ -57,8 +57,8 @@ RENEW_FOR = 7 * 86400
 STOPPED_NOTICE = 12 * 86400
 LOCK_WAIT = 10
 INCIERTO = 1.0
-# preparada_en sale del reloj del lanzador y createdAt del de Boat; una VM
-# recién creada puede verse hasta un segundo «creada después» (SEN-7745).
+# preparada_en sale del reloj del lanzador y createdAt del de Boat. El 2026-11-29
+# una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
 RELOJ_BOAT = 60.0
 UNREADABLE_POWER_EVENT = object()
 
