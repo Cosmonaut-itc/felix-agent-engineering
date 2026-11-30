@@ -48,6 +48,12 @@ RESERVATION_VM = {
     'paralelismo_clase': {'contract': 6, 'e2e': 4},
     'limite_clase': {'e2e': 1, 'e2e-filtrada': 1},
 }
+PROBE_COMMAND = ['/usr/bin/python3', '-I', '/ruta/boat-pilot.py', 'sondar']
+HEALTHY = (0, b'{"veredicto": "sana", "ms": 5}\n')
+
+
+def sick_reply(cause):
+    return 0, json.dumps({'veredicto': 'enferma', 'causa': cause, 'ms': 9}).encode()
 
 
 def monthly_cost(seconds, dollars):
@@ -212,7 +218,31 @@ class Harness(unittest.TestCase):
         self.api = Double(self.state)
         self.notices = []
         self.wake_jobs = []
+        self.probe_replies = {}
+        self.probe_calls = []
         self.add_vm()
+
+    def fake_probe(self, argv, timeout):
+        self.probe_calls.append((argv, timeout))
+        reply = self.probe_replies.get(argv[argv.index('--vm') + 1], HEALTHY)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def enable_probe(self, mode='activa'):
+        self.config['sondas'] = {REPO: {'modo': mode, 'sondar': PROBE_COMMAND, 'plazo_s': 150}}
+
+    def probed_vms(self):
+        return [argv[argv.index('--vm') + 1] for argv, _ in self.probe_calls]
+
+    def probe_events(self, name=NAME):
+        return [item for item in self.journal(name) if item['evento'] == 'sonda']
+
+    def sicken(self, cause='docker-sin-respuesta', name=NAME):
+        self.probe_replies[name] = sick_reply(cause)
+        self.assert_unavailable('enferma', *self.args('sondeo', 'contract', '--candidatas', name))
+        del self.probe_replies[name]
+        self.probe_calls.clear()
 
     def add_vm(self, name=NAME, identifier=FAKE_ID, *, apt=True, places=1,
                overrides=None, created=NOW, remote_state='ready'):
@@ -239,7 +269,7 @@ class Harness(unittest.TestCase):
             try:
                 code = pool.main(args, boat_factory=factory or self.api.factory,
                                  now=lambda: self.api.now, sleep=self.api.sleep, notify=self.notices.append,
-                                 wake_launcher=wake_launcher)
+                                 wake_launcher=wake_launcher, probe_runner=self.fake_probe)
             except SystemExit as error:
                 code = error.code
         return code, stdout.getvalue(), stderr.getvalue()
@@ -3630,6 +3660,197 @@ class Harness(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(json.loads(output)['vms'][0]['lugares_libres'], 0)
         self.assertEqual(sum(item['evento'] == 'concedido' for item in self.journal()), 1)
+
+    def test_sonda_vm_sana_se_concede(self):
+        self.enable_probe()
+        self.assertEqual(self.get_grant()['vm'], NAME)
+        (argv, timeout), = self.probe_calls
+        self.assertEqual(argv, [*PROBE_COMMAND, '--vm', NAME, '--id', FAKE_ID, '--reparar'])
+        self.assertEqual(timeout, 150)
+        probe, = self.probe_events()
+        self.assertEqual({key: probe[key] for key in ('veredicto', 'modo', 'reparar', 'corrida', 'id')},
+                         {'veredicto': 'sana', 'modo': 'activa', 'reparar': True, 'corrida': 'corrida', 'id': FAKE_ID})
+        self.assertNotIn('causa', probe)
+        self.assertIs(type(probe['ms']), int)
+        self.assertEqual([item['evento'] for item in self.journal() if item['evento'] in ('sonda', 'concedido')],
+                         ['sonda', 'concedido'])
+        self.assertFalse((self.state / 'vms' / NAME / 'enferma.json').exists())
+
+    def test_sonda_docker_caido_concede_la_otra(self):
+        other = 'vm-otra'
+        self.add_vm(other, fake_id('efgh2345'))
+        self.enable_probe()
+        self.probe_replies[NAME] = sick_reply('docker-sin-respuesta')
+
+        lease = self.get_grant('primera')
+        self.assertEqual(lease['vm'], other)
+        self.assertEqual(self.probed_vms(), [NAME, other])
+        mark = pool.read_json(self.state / 'vms' / NAME / 'enferma.json')
+        self.assertEqual(mark, {
+            'version': 1, 'id': FAKE_ID, 'desde': pool.stamp(NOW), 'causa': 'docker-sin-respuesta',
+            'repo': REPO, 'corrida': 'primera', 'fase': 'fuera', 'intentos': 0, 'repreparacion': None,
+        })
+        events = {item['evento']: item for item in self.journal()}
+        self.assertEqual((events['enferma']['causa'], events['enferma']['fase']), ('docker-sin-respuesta', 'fuera'))
+        self.assertEqual(events['rechazo']['motivo'], f'{NAME}: docker-sin-respuesta')
+        self.assertNotIn('concedido', events)
+
+        self.assertEqual(self.run_cli('soltar', lease['arriendo'])[0], 0)
+        self.probe_calls.clear()
+        self.assertEqual(self.get_grant('segunda')['vm'], other)
+        self.assertEqual(self.probed_vms(), [other])
+
+    def test_sonda_dos_enfermas_sale_75_con_la_causa(self):
+        other = 'vm-otra'
+        self.add_vm(other, fake_id('efgh2345'))
+        self.enable_probe()
+        self.probe_replies.update({NAME: sick_reply('docker-sin-respuesta'),
+                                   other: sick_reply('contenedor-no-arranca')})
+        expected = f'boat-pool: enferma: {NAME}: docker-sin-respuesta; {other}: contenedor-no-arranca'
+
+        code, output, stderr = self.run_cli(*self.args())
+        self.assertEqual((code, output), (75, ''))
+        self.assertEqual(stderr.splitlines()[0], expected)
+        self.assertEqual(self.probed_vms(), [NAME, other])
+        self.assertFalse(any(item['evento'] == 'concedido' for name in (NAME, other) for item in self.journal(name)))
+
+        self.probe_calls.clear()
+        code, output, stderr = self.run_cli(*self.args('despues'))
+        self.assertEqual((code, output), (75, ''))
+        self.assertEqual(stderr.splitlines()[0], expected)
+        self.assertFalse(self.probe_calls)
+
+    def test_sonda_indeterminada_concede_y_avisa_una_vez(self):
+        self.enable_probe()
+        for reply, cause in (
+            ((None, b''), 'plazo'),
+            ((0, b'no es JSON'), 'salida-ilegible'),
+            ((2, b''), 'codigo-2'),
+            (OSError('sin intérprete'), 'lanzamiento'),
+            (sick_reply('Docker caído'), 'salida-ilegible'),
+            ((0, b'{"veredicto": "sana", "ms": true}'), 'salida-ilegible'),
+            ((0, b' ' * (pool.PROBE_OUTPUT_MAX + 1)), 'salida-ilegible'),
+        ):
+            with self.subTest(cause=cause):
+                self.probe_replies[NAME] = reply
+                lease = self.get_lease('indeterminada')
+                self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+                probe = self.probe_events()[-1]
+                self.assertEqual((probe['veredicto'], probe['causa']), ('indeterminada', cause))
+        self.assertEqual(self.notices, [f'Sonda sin conclusión en {NAME}: plazo'])
+        marker = self.state / 'vms' / NAME / 'aviso-sonda.json'
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.state / 'vms' / NAME / 'enferma.json').exists())
+
+        del self.probe_replies[NAME]
+        self.get_lease('sana')
+        self.assertFalse(marker.exists())
+        self.assertEqual(len(self.notices), 1)
+
+    def test_sonda_en_sombra_registra_y_no_bloquea(self):
+        self.enable_probe('sombra')
+        self.probe_replies[NAME] = sick_reply('contenedor-no-arranca')
+        self.assertEqual(self.get_grant()['vm'], NAME)
+        probe, = self.probe_events()
+        self.assertEqual({key: probe[key] for key in ('veredicto', 'causa', 'modo')},
+                         {'veredicto': 'enferma', 'causa': 'contenedor-no-arranca', 'modo': 'sombra'})
+        self.assertFalse((self.state / 'vms' / NAME / 'enferma.json').exists())
+        self.assertFalse(self.notices)
+
+    def test_sin_sonda_configurada_no_ejecuta_nada(self):
+        self.add_vm('vm-otra', fake_id('efgh2345'))
+        self.probe_replies[NAME] = sick_reply('docker-sin-respuesta')
+        self.assertEqual(self.get_grant()['vm'], NAME)
+        self.assertFalse(self.probe_calls)
+        self.assertFalse(self.probe_events())
+
+    def test_sonda_sin_reparar_con_un_arriendo_vivo(self):
+        self.config['vms'][0]['lugares'] = 2
+        self.enable_probe()
+        self.get_lease('primera')
+        self.get_lease('segunda')
+        (first, _), (second, timeout) = self.probe_calls
+        self.assertEqual(first[-1], '--reparar')
+        self.assertNotIn('--reparar', second)
+        self.assertEqual(timeout, pool.PROBE_BUSY_MAX)
+        self.assertEqual([probe['reparar'] for probe in self.probe_events()], [True, False])
+
+    def test_preparar_no_sondea_y_obtiene_la_vm_enferma(self):
+        self.enable_probe()
+        self.sicken()
+        self.assert_unavailable('enferma', *self.args())
+        self.assertEqual(self.get_grant('prep', 'preparar', '--vm', NAME)['vm'], NAME)
+        self.assertFalse(self.probe_calls)
+
+    def test_preparacion_posterior_rehabilita_la_vm(self):
+        self.enable_probe()
+        self.sicken()
+        path = self.state / 'vms' / NAME / 'registro.json'
+        pool.atomic_json(path, {**pool.read_json(path), 'preparada_en': pool.stamp(NOW + 1)})
+        self.assertEqual(self.get_grant()['vm'], NAME)
+        self.assertEqual(self.probed_vms(), [NAME])
+        self.assertTrue((self.state / 'vms' / NAME / 'enferma.json').exists())
+
+    def test_reserva_no_despierta_una_vm_enferma(self):
+        other = fake_id('efgh2345')
+        self.add_vm('vm-otra', other)
+        self.enable_probe()
+        self.sicken()
+        for identifier in (FAKE_ID, other):
+            self.api.sandbox(identifier, state='archived')
+        self.reserve(classes='e2e')
+        self.api.calls.clear()
+        self.assertEqual(self.run_cli('despertar', '--repo', REPO)[0], 0)
+        self.assertEqual([route for route, _ in self.resume_posts()], [f'/sandboxes/{other}/resume'])
+
+    def test_estado_muestra_la_vm_enferma(self):
+        self.enable_probe()
+        self.sicken()
+        code, output, stderr = self.run_cli('estado', '--json')
+        self.assertEqual(code, 0, stderr)
+        row, = json.loads(output)['vms']
+        self.assertEqual(row['enferma'], {'causa': 'docker-sin-respuesta', 'desde': pool.stamp(NOW), 'fase': 'fuera'})
+        self.assertEqual(row['lugares_libres'], 0)
+        code, output, stderr = self.run_cli('estado')
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(f'\tenferma\tdocker-sin-respuesta\tfuera\t{pool.stamp(NOW)}\n', output)
+
+    def test_sonda_una_vez_por_pedido_mientras_la_reserva_frena(self):
+        self.enable_probe()
+        answers = iter([True, False, True, False, True, True])
+        with patch.object(pool, 'fits_reservations', side_effect=lambda *_: next(answers)), self.resume_clock({}):
+            self.assertEqual(self.get_grant('frenada', 'contract', '--esperar', '2')['vm'], NAME)
+        self.assertIsNone(next(answers, None))
+        self.assertEqual(self.probed_vms(), [NAME])
+
+    def test_configuracion_de_sondas_invalida_sale_64(self):
+        example = json.loads(Path(pool.__file__).with_name('pool.example.json').read_text())
+        probe, = example['sondas'].values()
+        self.config['sondas'] = {REPO: probe}
+        self.assertEqual(self.get_grant()['vm'], NAME)
+        self.assertEqual(self.probe_calls[0][0][:len(probe['sondar'])], probe['sondar'])
+        for change in ({'modo': 'apagada'}, {'sondar': ['python3', 'boat-pilot.py', 'sondar']},
+                       {'sondar': []}, {'preparar': ['boat-pilot.py', 'prepare']},
+                       {'plazo_s': 29}, {'plazo_s': 601}, {'plazo_s': 150.0}):
+            with self.subTest(change=change):
+                self.config['sondas'] = {REPO: {**probe, **change}}
+                self.api.calls.clear()
+                code, output, stderr = self.run_cli(*self.args('invalida'))
+                self.assertEqual((code, output), (64, ''), stderr)
+                self.assertFalse(self.api.calls)
+        self.config['sondas'] = {'otro/proyecto': probe}
+        self.assertEqual(self.run_cli(*self.args('ajena'))[0], 64)
+
+    def test_run_probe_corta_por_plazo_y_limpia_el_entorno(self):
+        with patch.dict(os.environ, {'SECRETO': 'x', 'XDG_STATE_HOME': '/estado'}):
+            result = pool.run_probe(
+                ['/bin/sh', '-c', 'printf "%s|%s|%s|%s" "$LC_ALL" "${SECRETO-}" "$XDG_STATE_HOME" "$(pwd)"'], 5)
+        self.assertEqual(result, (0, b'C||/estado|/'))
+        witness = self.base / 'testigo'
+        self.assertEqual(pool.run_probe(
+            ['/bin/sh', '-c', '(sleep 1; touch "$0") & printf x; wait', str(witness)], 0.3), (None, b''))
+        time.sleep(1.5)
+        self.assertFalse(witness.exists())
 
     def test_grep_operaciones_prohibidas(self):
         forbidden = re.compile(
