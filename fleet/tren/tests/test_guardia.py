@@ -132,7 +132,9 @@ class CuandoActuaTests(GuardiaBase):
         reporte = self.pasar(self.pausar(10))
         self.assertEqual([c["accion"] for c in self.casos(reporte)], ["esperar"])
         self.assertEqual((self.lanzamientos, self.juicios, self.avisos), ([], [], []))
-        self.assertFalse((self.directorio / "guardia").exists())
+        # La pasada deja su candado y su estado, pero ni expediente ni registro de acciones.
+        self.assertFalse((self.directorio / "guardia" / "expedientes").exists())
+        self.assertEqual(list((self.directorio / "guardia").glob("*.jsonl")), [])
 
     def test_pausa_manual_y_etapa_1_son_de_felix_y_no_cuentan(self):
         for pausa in (Pausa("manual", hasta=T0 + 5 * 3600), Pausa("etapa-1")):
