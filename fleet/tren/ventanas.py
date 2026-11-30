@@ -24,6 +24,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -53,6 +54,8 @@ AVISABLES = {
         "El PR toca archivos de migración pero no agrega ninguna entrada al journal.",
     "idx-no-consecutivo":
         "Los idx nuevos deben seguir al último de `main`, sin saltos.",
+    "tag-no-consecutivo":
+        "El prefijo del tag de cada migración nueva debe seguir al del último tag de `main`, sin repetirlo ni saltos.",
     "when-no-creciente":
         "El `when` de cada migración nueva debe ser mayor que el de la anterior.",
     "snapshot-mal-encadenado":
@@ -133,8 +136,24 @@ class Checkout:
                               capture_output=True, timeout=30).returncode == 0
 
 
-def nuevo_tag(tag, idx):
-    return f"{idx:04d}_" + tag.split("_", 1)[1] if "_" in tag else f"{idx:04d}"
+def prefijo(entrada):
+    """Número del prefijo del tag (`0047_x` → 47).
+
+    En un journal con una migración manual (Hasito tiene un `0023a`) el prefijo
+    va por delante del idx, así que el siguiente número sale del tag, no del idx.
+    Un tag sin prefijo numérico cae al idx.
+    """
+    encontrado = re.match(r"(\d+)(?:_|$)", entrada["tag"])
+    return int(encontrado.group(1)) if encontrado else entrada["idx"]
+
+
+def ruta_snapshot(directorio, numero):
+    """Los snapshots se llaman por el prefijo del tag, no por el idx."""
+    return directorio + f"meta/{numero:04d}_snapshot.json"
+
+
+def nuevo_tag(tag, numero):
+    return f"{numero:04d}_" + tag.split("_", 1)[1] if "_" in tag else f"{numero:04d}"
 
 
 def desincronizado(directorio, jm, jh):
@@ -142,9 +161,10 @@ def desincronizado(directorio, jm, jh):
     comun = next((i for i, (a, b) in enumerate(zip(jm, jh)) if a != b), min(len(jm), len(jh)))
     propias = jh[comun:]
     ultimo = jm[-1]["idx"]
+    siguiente = prefijo(jm[-1]) + 1
     detalle = {"main_ultimo": ultimo, "main_ultimo_tag": jm[-1]["tag"],
                "main_ocupa": [{"idx": e["idx"], "tag": e["tag"]} for e in jm[comun:]],
-               "pr": [{"idx": e["idx"], "tag": e["tag"], "nuevo": nuevo_tag(e["tag"], ultimo + 1 + i)}
+               "pr": [{"idx": e["idx"], "tag": e["tag"], "nuevo": nuevo_tag(e["tag"], siguiente + i)}
                       for i, e in enumerate(propias)]}
     return Negada("journal-no-sincronizado-con-main", directorio, detalle,
                   f"journal-no-sincronizado-con-main@{directorio}@{ultimo}")
@@ -164,30 +184,34 @@ def revisar_directorio(co, directorio, main, head, tocados):
         return negada("toca-drizzle-sin-alta-en-journal")
     previo_when = jm[-1]["when"]
     # Una migración sólo de datos no trae snapshot; el siguiente se encadena al último que existe.
-    previo_id = next((co.json(main, directorio + f"meta/{x['idx']:04d}_snapshot.json")["id"]
+    previo_id = next((co.json(main, ruta_snapshot(directorio, prefijo(x)))["id"]
                       for x in reversed(jm)
-                      if co.existe(main, directorio + f"meta/{x['idx']:04d}_snapshot.json")), None)
+                      if co.existe(main, ruta_snapshot(directorio, prefijo(x)))), None)
     if previo_id is None:
         return Negada("lectura-fallida:sin-snapshot-en-main", directorio)
     ids_nuevos = set()
     permitidos = {directorio + "meta/_journal.json"}
     for i, alta in enumerate(altas):
+        # El idx y el prefijo del tag se validan por separado: pueden ir desfasados en main.
         idx = jm[-1]["idx"] + 1 + i
-        if alta["idx"] != idx or not alta["tag"].startswith(f"{idx:04d}_"):
+        numero = prefijo(jm[-1]) + 1 + i
+        if alta["idx"] != idx:
             return negada(f"idx-no-consecutivo:{alta['tag']}")
+        if not alta["tag"].startswith(f"{numero:04d}_"):
+            return negada(f"tag-no-consecutivo:{alta['tag']}")
         if alta["when"] <= previo_when:
             return negada(f"when-no-creciente:{alta['tag']}")
         co.git("cat-file", "-e", f"{head}:{directorio}{alta['tag']}.sql")
         permitidos.add(directorio + f"{alta['tag']}.sql")
         previo_when = alta["when"]
-        ruta_snap = directorio + f"meta/{idx:04d}_snapshot.json"
+        ruta_snap = ruta_snapshot(directorio, numero)
         if not co.existe(head, ruta_snap):
             continue
         snap = co.json(head, ruta_snap)
         if snap.get("prevId") != previo_id or snap.get("id") == previo_id:
-            return negada(f"snapshot-mal-encadenado:{idx:04d}")
+            return negada(f"snapshot-mal-encadenado:{numero:04d}")
         if snap["id"] in ids_nuevos:
-            return negada(f"snapshot-id-repetido:{idx:04d}")
+            return negada(f"snapshot-id-repetido:{numero:04d}")
         ids_nuevos.add(snap["id"])
         permitidos.add(ruta_snap)
         previo_id = snap["id"]
@@ -206,7 +230,9 @@ def revisar(co, directorios, pr, head, main):
     base = co.git("merge-base", main, head).strip()
     revisados = 0
     for directorio in directorios:
-        tocados = [r for r in co.git("diff", "--name-only", base, head, "--", directorio).split("\n") if r]
+        # Sin detección de renombres: un archivo movido cuenta con su ruta vieja y con la nueva.
+        tocados = [r for r in co.git("diff", "--no-renames", "--name-only", base, head, "--",
+                                     directorio).split("\n") if r]
         if not tocados:
             continue
         negada = revisar_directorio(co, directorio, main, head, tocados)
@@ -272,7 +298,8 @@ def permiso(co, repo, config_repo, pr, head, main, previos, etiquetas):
     if head in previos:
         return None
     base = co.git("merge-base", main, head).strip()
-    archivos = [r for r in co.git("diff", "--name-only", base, head).split("\n") if r]
+    # Sin detección de renombres, como el tick: mover un archivo sensible cuenta su ruta vieja.
+    archivos = [r for r in co.git("diff", "--no-renames", "--name-only", base, head).split("\n") if r]
     categorias = sorted(c for c, patrones in config_repo["sensibles"].items()
                         if any(fnmatchcase(a, p) for p in patrones for a in archivos))
     if categorias:
@@ -324,15 +351,21 @@ def planear(repo, config_repo, co, directorios, vivas, ahora, etiquetas):
     previos = {cabeza(e) for e in config_repo.get("heads_autorizados", [])}
     resultado = Plan(main, {}, set(), {}, [])
     for pr, head, apto in vivas:
-        if head in cubierto:
-            continue
         doble = head not in previos and apto_doble(apto, head, ahora)
+        # Un head de journal mal formado (when no numérico, entries nulo, tag que no es texto)
+        # lanza TypeError, AttributeError o IndexError: se niega ese head, no la pasada de todos.
         try:
             negada = revisar(co, directorios, pr, head, main)
             if negada is None and not doble:
                 negada = permiso(co, repo, config_repo, pr, head, main, previos, etiquetas)
-        except ERRORES as error:
+        except Exception as error:
             negada = Negada(f"lectura-fallida:{type(error).__name__}")
+        if head in cubierto:
+            # Ya tiene ventana vigente: no se planea nada ni se le quita. Pero si otro PR aterrizó
+            # primero y su journal quedó atrás, el dueño debe saberlo ahora, no al vencer la ventana.
+            if negada is not None and negada.aviso:
+                resultado.negadas.append((pr, head, negada))
+            continue
         if negada is None:
             resultado.plan[head] = pr
             if doble:
@@ -444,8 +477,12 @@ def escribir_config(ruta, repo, plan, ahora, duracion_s):
             lista.append(entrada)
         hechos.append(head)
     if hechos:
-        sello = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(ahora))
-        shutil.copy2(ruta, ruta.with_name(ruta.name + ".antes-ventanas-" + sello))
+        # Dos repos pueden escribir en el mismo segundo: el repo y un contador evitan pisar la copia.
+        sello = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(ahora)) + "-" + repo.replace("/", "__")
+        respaldo, n = ruta.with_name(ruta.name + ".antes-ventanas-" + sello), 1
+        while respaldo.exists():
+            respaldo, n = ruta.with_name(f"{ruta.name}.antes-ventanas-{sello}-{n}"), n + 1
+        shutil.copy2(ruta, respaldo)
         atomico(ruta, (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode())
         os.chmod(ruta, 0o600)
     return hechos, inicio, fin
@@ -501,7 +538,9 @@ def pasada(repo, ruta_config, *, seco, reloj=time.time, escritor=None, etiquetas
             return hechos
         escrito, hechos = con_candado(escribir, reloj, dormir, plazo_candado_s)
         if not escrito:
-            # Nada quedó escrito: el estado de este repo no avanza y la próxima pasada lo reintenta.
+            # La config no se escribió ni se registraron eventos ni se guardó el estado. Los avisos
+            # sí pudieron publicarse antes del candado: la próxima pasada los reintenta y el marcador
+            # del comentario evita duplicarlos.
             return 75, {**resultado, "candado": "ocupado", "errores": errores}
         resultado["hechos"] = hechos
     elif eventos:
@@ -531,15 +570,15 @@ def ejecutar(args, ahora=None, escritor=None, etiquetas=None):
     reloj = (lambda: ahora) if ahora is not None else time.time
     resultados, codigo = [], 0
     for repo in repos_a_recorrer(args, ruta_config):
-        if not args.seco and activacion(repo) != "activo":
-            resultados.append({"repo": repo, "error": "inscripcion-no-activa"})
-            codigo = 2
-            continue
         try:
+            if not args.seco and activacion(repo) != "activo":
+                resultados.append({"repo": repo, "error": "inscripcion-no-activa"})
+                codigo = 2
+                continue
             salida, resultado = pasada(repo, ruta_config, seco=args.seco, reloj=reloj,
                                        escritor=escritor, etiquetas=etiquetas)
-        except ERRORES as error:
-            # Sólo la clase: el error de un subproceso trae argv y salida.
+        except Exception as error:
+            # Un repo que falla no corta a los demás. Sólo la clase: el error de un subproceso trae argv y salida.
             resultados.append({"repo": repo, "error": "ventanas-fallidas", "clase": type(error).__name__})
             codigo = 2
             continue
