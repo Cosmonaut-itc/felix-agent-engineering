@@ -1604,7 +1604,9 @@ def reducir(estado, observacion):
             return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
-        if plazo_progreso_vencido(estado, tren, observacion):
+        # Ante un rojo de CI gana el rearme aunque el plazo de progreso haya vencido.
+        rojo_ci = isinstance(fase, EsperandoCI) and lectura_ci(tren, observacion) == "rojo"
+        if plazo_progreso_vencido(estado, tren, observacion) and not rojo_ci:
             if any(isinstance(e.admision, Rechazado) for e in miembros):
                 return expulsar_head_cambiado(estado, tren, efectos)
             if observacion.lectura_incierta or lectura_ci(tren, observacion) == "ilegible":

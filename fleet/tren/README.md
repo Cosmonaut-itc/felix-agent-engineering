@@ -1000,7 +1000,9 @@ Si falta la medición, usa cinco minutos como costo. El plazo abarca
 `Congelado`, `Armado`, `EsperandoCI`, `Corriendo` y `Diagnosticando`.
 Al vencer, el tick consulta los recibos durables, incluidos
 los de suites prelanzadas antes de registrar su efecto. Un verde válido
-certifica el candidato. Si falla la lectura, el tren vuelve a leer en el
+certifica el candidato. Un rojo de CI legible en `EsperandoCI` cierra el
+lote como si llegara a tiempo: el primero lo rearma, sin contar un atasco.
+Si falla la lectura, el tren vuelve a leer en el
 siguiente tick. Un CI ilegible detiene la suite y el push, pero permite recuperar
 la publicación de la rama y rearmar un lote cuya base ya cambió. El plazo de CI
 pendiente de `EsperandoCI` vuelve a empezar con la primera lectura legible.
@@ -1024,7 +1026,9 @@ y registran `atasco-sin-aterrizaje`.
 Un vencimiento de progreso cuenta contra el PR sólo cuando la fase transcurrió
 sin señales de infraestructura, incluida la última lectura. Un resultado
 incompleto (75), un rechazo del lanzador, un recibo inválido, una lectura
-incierta descartan la atribución. La señal vale para el lote vivo aunque la observación no traiga
+incierta descartan la atribución. También la descarta un efecto del lote que
+falla por git o por E/S en esa fase, como un armado del candidato o una
+publicación de la rama que no terminan. La señal vale para el lote vivo aunque la observación no traiga
 su id, como en `Corriendo` y `Diagnosticando`. El plazo de CI exige tiempo observado en
 pendiente legible. Si Actions falla al preparar el runner, el workflow no
 llegó a ejecutarse. Esa señal impide atribuir la espera al PR. En Certificado

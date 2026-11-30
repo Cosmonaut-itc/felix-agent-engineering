@@ -473,6 +473,58 @@ with open({str(self.log)!r}, 'a') as log:
         self.assertIn('reserva del tren', razon_tick_vacio)
         self.assertEqual(self.reservas_pool(pool), {sucesor.id})
 
+    def test_rearme_protege_el_relevo_frente_a_una_corrida_en_espera(self):
+        # SEN-8296: el primer rojo de CI rearma un lote de un solo PR.
+        pool, inicio = self.preparar_pool()
+        entorno_tren = {clave: os.environ[clave] for clave in pool.env}
+
+        def cerrar_lote():
+            with patch.dict(os.environ, entorno_tren):
+                self.ver_ci(tren, 'rojo')
+                self.tick(220)
+            self.assertEqual([t.fase for t in self.estado().trenes], [Terminal('REARMAR')])
+            # En main la prueba suelta los arriendos que SEN-7709 liberará al cancelar.
+            for arriendo in arriendos:
+                self.assertEqual(self.comando_pool(pool, 'soltar', arriendo)[0], 0)
+
+        tren = self.guardar(EsperandoCI(CANDIDATO, 1))
+        with patch('operativo.subprocess', self.proceso_pool(pool)):
+            self.tick()
+            with patch.dict(os.environ, pool.env):
+                arriendos = [pool.get_lease('anterior-' + modo, modo, '--prioridad', 'tren')
+                             for modo in ('contract', 'e2e')]
+            pool.api.now = inicio + 119.75
+            with pool.resume_clock({120: cerrar_lote}):
+                en_hueco, _, razon = self.comando_pool(pool, *pool.args(
+                    'ajena-e2e', 'e2e', '--prioridad', 'suite', '--esperar', '0.5'))
+
+            # La observación aún carece de base en el primer tick del relevo.
+            self.observador.observacion = replace(observacion(), base='')
+            pool.api.now = inicio + 240
+            self.tick(340)
+            self.assertEqual(len(self.estado().trenes), 1)
+            en_tick_vacio, _, razon_tick_vacio = self.comando_pool(
+                pool, *pool.args('ajena-tick-vacio', 'e2e', '--prioridad', 'suite'))
+
+            self.observador.observacion = observacion()
+            pool.api.now = inicio + 360
+            self.tick(460)
+            anterior, sucesor = self.estado().trenes
+            self.assertEqual(anterior.id, tren.id)
+            self.assertNotIsInstance(sucesor.fase, Terminal)
+            self.assertEqual(sucesor.recibos, tren.recibos)
+
+        with patch.dict(os.environ, pool.env), pool.resume_clock({}):
+            pool.get_lease('sucesor-contract', 'contract', '--prioridad', 'tren')
+            pedir_sucesor, _, error = pool.run_cli(*pool.args(
+                'sucesor-e2e', 'e2e', '--prioridad', 'tren', '--esperar', '180'))
+        self.assertEqual(dict(EN_HUECO=en_hueco, PEDIR_SUCESOR=pedir_sucesor),
+                         dict(EN_HUECO=75, PEDIR_SUCESOR=0), (razon, error))
+        self.assertIn('reserva del tren', razon)
+        self.assertEqual(en_tick_vacio, 75, razon_tick_vacio)
+        self.assertIn('reserva del tren', razon_tick_vacio)
+        self.assertEqual(self.reservas_pool(pool), {sucesor.id})
+
     def iniciar_cierre_lento(self):
         pool, inicio = self.preparar_pool()
         tren = self.lote_doble_rearmado(pool)
