@@ -281,7 +281,7 @@ class Snapshots:
                         (str(arbol), self.repo)).fetchone()
                     if fila is None:
                         raise FalloSnapshot("snapshot-no-verificable")
-                    if Path(fila[0]) == self.checkout.resolve():
+                    if self.repo_operador is not None and Path(fila[0]) == self.checkout.resolve():
                         self.asegurar_checkout()
                     self.verificar_arbol(arbol, Path(fila[0]), arbol.name)
                     arboles.add(arbol)

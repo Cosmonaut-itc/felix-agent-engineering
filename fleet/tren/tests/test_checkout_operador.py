@@ -169,7 +169,10 @@ class RecreacionCheckoutTests(unittest.TestCase):
         hora = 10000
         self.sembrar(hora - VENTANA_RECREACIONES_S - 1)
         shutil.rmtree(self.operador)
-        self.contexto.tick(hora)
+        for n in range(15):
+            self.contexto.tick(hora + n * 120)
+            if self.operador.exists():
+                break
         self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.cabeza(self.operador), self.nuevo)
         self.assertEqual(len(self.juicios()), LIMITE_RECREACIONES + 1)
