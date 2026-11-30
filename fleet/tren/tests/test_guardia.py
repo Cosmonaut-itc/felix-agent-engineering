@@ -24,6 +24,7 @@ from dominio import (Candidato, Corriendo, Decision, Diagnosticando, Entrada, En
 from feedback import EscritorGitHub
 from ledger import Ledger, lectura_medicion
 
+PODAR = guardia.podar
 T0 = 1_800_000_000.0
 MIN = 60
 CANDIDATO = Candidato("a" * 40, (), "b" * 40, "c" * 40)
@@ -51,6 +52,11 @@ class GuardiaBase(unittest.TestCase):
                              XDG_CONFIG_HOME=str(self.raiz / "config"))
         entorno.start()
         self.addCleanup(entorno.stop)
+        # El reloj de las pruebas va por delante del de los archivos: sin esto la poda borraría
+        # los expedientes recién escritos. Su prueba restaura la real.
+        sin_poda = patch.object(guardia, "podar")
+        sin_poda.start()
+        self.addCleanup(sin_poda.stop)
         self.directorio = cli.directorio_estado()
         self.directorio.mkdir(parents=True)
         self.inscritos = self.raiz / "config/pao-tren/inscritos"
@@ -945,7 +951,8 @@ class LecturasAcotadasTests(GuardiaBase):
         jsonl = self.directorio / "guardia" / (prefijo + ".jsonl")
         jsonl.write_text(json.dumps({"instante": T0 - 15 * 86400, "n": 1}) + "\n"
                          + json.dumps({"instante": T0 - 86400, "n": 2}) + "\n")
-        self.pasar(T0)
+        with patch.object(guardia, "podar", PODAR):
+            self.pasar(T0)
         self.assertEqual((viejo.exists(), reciente.exists(), ajeno.exists()), (False, True, True))
         self.assertEqual([json.loads(l)["n"] for l in jsonl.read_text().splitlines()], [2])
 
