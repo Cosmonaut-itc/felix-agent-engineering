@@ -2,7 +2,7 @@
 """Entrega durable, planificación en sombra y tick de repos inscritos activos."""
 import argparse
 from contextlib import ExitStack, closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib
 import json
 import os
@@ -66,6 +66,15 @@ def texto_iso(valor):
     return valor
 
 
+def dia(valor):
+    if valor == "ayer":
+        return (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        return datetime.strptime(valor, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise argparse.ArgumentTypeError("dia debe ser AAAA-MM-DD o ayer (UTC)")
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     comandos = cli.add_subparsers(dest="comando", required=True)
@@ -112,6 +121,14 @@ def parser():
     latencia.add_argument("--desde", required=True, type=instante_iso)
     latencia.add_argument("--hasta", type=instante_iso)
     latencia.add_argument("--prs", type=Path, help="JSON de gh pr list con number,mergedAt,state")
+    pausas = comandos.add_parser("pausas", help="pausas por causa y quién las resolvió")
+    pausas.add_argument("--repo", required=True, type=repositorio)
+    pausas.add_argument("--desde", required=True, type=instante_iso)
+    pausas.add_argument("--hasta", type=instante_iso)
+    resumen = comandos.add_parser("resumen", help="resumen de un día UTC por repo inscrito")
+    resumen.add_argument("--dia", required=True, type=dia)
+    resumen.add_argument("--repo", action="append", type=repositorio)
+    resumen.add_argument("--escribir", action="store_true")
     fases = comandos.add_parser("fases")
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
@@ -154,6 +171,14 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 raise ValueError("--prs requiere un arreglo JSON")
         with filas_latencia(args.repo, hasta) as filas:
             return 0, medir_latencia(*filas, args.repo, args.desde, hasta, prs)
+    if args.comando == "pausas":
+        from ledger import filas_pausas
+        from pausas import medir_pausas
+        hasta = args.hasta if args.hasta is not None else (time.time() if ahora is None else ahora)
+        return 0, medir_pausas(*filas_pausas(args.repo, args.desde, hasta), args.repo, args.desde, hasta)
+    if args.comando == "resumen":
+        from resumen import resumir
+        return 0, resumir(args.dia, args.repo, time.time() if ahora is None else ahora, args.escribir)
     if args.comando == "fases":
         from fases import medir_fases
         from ledger import filas_fases

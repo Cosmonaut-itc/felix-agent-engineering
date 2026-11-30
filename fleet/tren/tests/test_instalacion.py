@@ -323,6 +323,30 @@ else:
         }
         self.assertEqual(self.plist.read_bytes(), plistlib.dumps(unidad_base))
 
+    def test_resumen_instala_una_unidad_diaria_y_se_retira_con_su_opcion(self):
+        resumen = self.plist.with_name("local.pao.tren.resumen.plist")
+        self.ejecutar("--activo", "--resumen")
+        tick = plistlib.loads(self.plist.read_bytes())
+        logs = Path(tick["StandardOutPath"]).parent.with_name(resumen.stem)
+        self.assertEqual(plistlib.loads(resumen.read_bytes()), {
+            "Label": resumen.stem,
+            "ProgramArguments": [str(self.cli), "resumen", "--dia", "ayer", "--escribir"],
+            "StartCalendarInterval": {"Hour": 6, "Minute": 10}, "RunAtLoad": True,
+            "EnvironmentVariables": tick["EnvironmentVariables"],
+            "StandardOutPath": str(logs / "stdout.log"),
+            "StandardErrorPath": str(logs / "stderr.log"),
+        })
+        original = resumen.read_bytes()
+        self.ejecutar("--activo", "--resumen")
+        self.assertEqual(resumen.read_bytes(), original)
+        self.assertEqual(list(resumen.parent.glob(resumen.name + ".bak-*")), [])
+        self.ejecutar("--retirar")
+        self.assertTrue(resumen.exists())
+        self.ejecutar("--retirar", "--resumen")
+        self.assertFalse(resumen.exists())
+        self.assertEqual([p.read_bytes() for p in resumen.parent.glob(resumen.name + ".retirado-*")],
+                         [original])
+
     def test_vigia_exige_activo(self):
         salida = io.StringIO()
         with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:

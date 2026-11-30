@@ -244,10 +244,7 @@ def latencia_decisiones(levantadas, desde):
                    "max_min": max(valores)} for tipo, valores in minutos.items()}
 
 
-def medir_latencia(requests, events, effects, repo, desde, hasta, prs=None):
-    """Proyecta filas de un snapshot de lectura, con events en orden de seq."""
-    if not all(math.isfinite(t) for t in (desde, hasta)) or desde >= hasta:
-        raise ValueError("ventana inválida")
+def indexar_recibos(requests, repo, hasta):
     recibos = defaultdict(Historial)
     pr_de = {}
     recibo_de = {}
@@ -257,6 +254,14 @@ def medir_latencia(requests, events, effects, repo, desde, hasta, prs=None):
             pr_de[recibo] = pr
             recibo_de[pr, fila["head"]] = recibo
             recibos[pr].guardar(fila["recibida"], recibo)
+    return recibos, pr_de, recibo_de
+
+
+def medir_latencia(requests, events, effects, repo, desde, hasta, prs=None):
+    """Proyecta filas de un snapshot de lectura, con events en orden de seq."""
+    if not all(math.isfinite(t) for t in (desde, hasta)) or desde >= hasta:
+        raise ValueError("ventana inválida")
+    recibos, pr_de, recibo_de = indexar_recibos(requests, repo, hasta)
     admisiones, lotes, pausas, levantadas = proyectar(events, repo, hasta, pr_de, recibo_de)
     aterrizados = {}
     for lote in lotes:

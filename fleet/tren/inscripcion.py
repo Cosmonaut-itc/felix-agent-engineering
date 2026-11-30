@@ -59,3 +59,28 @@ def activacion(repo):
                 else:
                     return "ambiguo"
     return next(iter(modos)) if len(modos) == 1 else "ambiguo" if modos else None
+
+
+def inscritos():
+    """(repo, modo) de cada repo del registro, con el modo de `activacion`.
+
+    Una inscripción dudosa sale «ambigua», nunca «activa»: el instalador no
+    debe cargar un tick que el propio tick rechazaría.
+    """
+    ruta = Path(os.environ.get("XDG_CONFIG_HOME") or
+                str(Path.home() / ".config")) / "pao-tren/inscritos"
+    if not os.path.lexists(ruta):
+        return []
+    nombres = {}
+    with ruta.open(encoding="utf-8") as source:
+        for linea in source:
+            campos = linea.split("#", 1)[0].split()
+            if campos and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", campos[0]):
+                nombres.setdefault(campos[0].lower(), campos[0])
+    return [(nombre, activacion(nombre)) for nombre in nombres.values()]
+
+
+if __name__ == "__main__":
+    # Lo usa instalar-paquete.sh: un «repo modo» por línea.
+    for repo, actual in inscritos():
+        print(repo, actual)

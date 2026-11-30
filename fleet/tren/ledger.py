@@ -458,6 +458,24 @@ def filas_latencia(repo, hasta, directorio=None):
         yield requests, events, effects
 
 
+def filas_pausas(repo, desde, hasta, directorio=None):
+    """Sólo la pausa de cada tick: json_extract evita decodificar el estado completo."""
+    with lectura_medicion(directorio) as db:
+        filas = [(r[0], r[1]) for r in db.execute(
+            "SELECT instante, json_extract(payload, '$.estado.pausa') FROM events "
+            "WHERE repo=? AND tipo='operativo' AND instante >= ? AND instante < ? ORDER BY seq",
+            (repo, desde - 86400, hasta))]
+        juicios = [(r[0], r[1]) for r in db.execute(
+            "SELECT instante, json_extract(payload, '$.decision') FROM events "
+            "WHERE repo=? AND tipo='juicio-registrado' AND instante >= ? AND instante < ? ORDER BY seq",
+            (repo, desde - 86400, hasta))]
+        automaticos = [(r[0], r[1]) for r in db.execute(
+            "SELECT instante, tipo FROM events WHERE repo=? AND tipo IN "
+            "('relanzamiento-automatico', 'lote-relegado', 'intermitente-absuelto') "
+            "AND instante >= ? AND instante < ? ORDER BY seq", (repo, desde - 86400, hasta))]
+    return filas, juicios, automaticos
+
+
 def filas_fases(repo, directorio=None):
     with lectura_medicion(directorio) as db:
         events = [dict(r) for r in db.execute(

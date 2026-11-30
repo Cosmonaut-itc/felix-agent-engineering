@@ -134,7 +134,7 @@ def instalar_unidad(unidad: dict, ruta: Path, dominio: str, cargar: bool) -> Non
 
 
 def instalar(repo: str, retirar: bool = False, cargar: bool = False, activo: bool = False,
-             vigia: bool = False) -> None:
+             vigia: bool = False, resumen: bool = False) -> None:
     if vigia and not activo:
         raise ValueError("--vigia requiere --activo")
     home = Path.home()
@@ -142,6 +142,8 @@ def instalar(repo: str, retirar: bool = False, cargar: bool = False, activo: boo
     ruta = home / "Library/LaunchAgents" / (label + ".plist")
     label_vigia = label + ".vigia"
     ruta_vigia = ruta.with_name(label_vigia + ".plist")
+    label_resumen = "local.pao.tren.resumen"
+    ruta_resumen = ruta.with_name(label_resumen + ".plist")
     estado = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "pao-tren"
     if not estado.is_absolute():
         raise ValueError("XDG_STATE_HOME debe ser absoluto")
@@ -151,6 +153,8 @@ def instalar(repo: str, retirar: bool = False, cargar: bool = False, activo: boo
             if ruta_vigia.exists():
                 retirar_unidad(ruta_vigia, dominio)
             retirar_unidad(ruta, dominio)
+            if resumen and ruta_resumen.exists():
+                retirar_unidad(ruta_resumen, dominio)
             return
         unidad = renderizar(repo, home, activo)
         binario = Path(unidad["ProgramArguments"][0])
@@ -165,6 +169,16 @@ def instalar(repo: str, retirar: bool = False, cargar: bool = False, activo: boo
                                StandardOutPath=str(logs / "stdout.log"),
                                StandardErrorPath=str(logs / "stderr.log"))
             instalar_unidad(unidad_vigia, ruta_vigia, dominio, cargar)
+        if resumen:
+            logs = Path(unidad["StandardOutPath"]).parent.with_name(label_resumen)
+            # Una vez al día a las 06:10 locales y al cargar: escribe el día UTC anterior.
+            unidad_resumen = dict(unidad, Label=label_resumen,
+                                  ProgramArguments=[str(binario), "resumen", "--dia", "ayer", "--escribir"],
+                                  StartCalendarInterval={"Hour": 6, "Minute": 10},
+                                  StandardOutPath=str(logs / "stdout.log"),
+                                  StandardErrorPath=str(logs / "stderr.log"))
+            del unidad_resumen["StartInterval"]
+            instalar_unidad(unidad_resumen, ruta_resumen, dominio, cargar)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -175,13 +189,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     accion.add_argument("--cargar", action="store_true", help="ejecutar también launchctl bootstrap")
     parser.add_argument("--activo", action="store_true", help="tick activo, sin --seco")
     parser.add_argument("--vigia", action="store_true", help="instalar el vigía del tick activo")
+    parser.add_argument("--resumen", action="store_true",
+                        help="instalar el resumen diario (con --retirar, retirarlo)")
     args = parser.parse_args(argv)
     if args.activo and args.retirar:
         parser.error("--activo no se combina con --retirar")
     if args.vigia and not args.activo:
         parser.error("--vigia requiere --activo")
     try:
-        instalar(args.repo, args.retirar, args.cargar, args.activo, args.vigia)
+        instalar(args.repo, args.retirar, args.cargar, args.activo, args.vigia, args.resumen)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(2, "error de instalación: " + str(exc) + "\n")
     return 0
