@@ -1068,7 +1068,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `recibo-malformado` | La corrida de Jale terminó, pero su línea `RECIBO` no se puede leer: formato inválido, base64 inválido, JSON que no decodifica o bytes no UTF-8. La pausa conserva la ruta de `corrida.log` y cierra el efecto, así que el tick siguiente no vuelve a leer el mismo log. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
-| `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA, verificar su snapshot o recrear el checkout del operador (`checkout-ocupado`, `registro-bloqueado`, `recreacion-reincidente` y los fallos de Git). `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
+| `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA, verificar su snapshot o recrear el checkout del operador (`checkout-ocupado`, `registro-bloqueado`, `repo-distinto`, `recreacion-reincidente` y los fallos de Git). `reanudar` permite reintentar, aunque con `recreacion-reincidente` vuelve a pausar mientras no venza la ventana de una hora ni se recree el checkout a mano; y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
 | `infraestructura` | `ci-sin-resultado` | Relega al vencer los 60 minutos. En una pausa histórica, `reanudar` solicita CI sobre el mismo C con ref y clave nuevas y reinicia el plazo, y `abortar` libera las entregas sin rojo. |
 | `infraestructura` | `pre-aterrizaje:ci-sin-resultado` | En `Certificado` relega. En `Promoviendo`, `reanudar` reinicia el plazo de CI y `abortar` reconcilia el CAS antes de cerrar. |
@@ -1780,8 +1780,20 @@ Al omitir el campo se ejecutan las rutas configuradas directamente.
 repositorio Git del que `checkout_operador` es worktree, y exige que
 `checkout_operador` exista. Con él, el tick repara el checkout si falta, en
 vez de pausar. Antes de usarlo (snapshot, transferencia de commits y
-validación de un argv guardado) comprueba que la ruta sea la raíz de un
-worktree Git. Si no lo es, hace esto:
+validación de un argv guardado) comprueba que la ruta de `checkout_operador`
+no sea un symlink y que sea la raíz de un worktree Git de `repo_operador`.
+Si el checkout es válido pero su `--git-common-dir` no es el de
+`repo_operador`, no recrea nada y pausa en
+`checkout-operador:repo-distinto`: la configuración apunta a otro
+repositorio. Si el checkout no es válido, hace esto:
+
+- Un symlink en la ruta configurada, colgante o no, es un ocupante: el tren
+  no lo sigue ni lo sustituye y pausa en `checkout-operador:checkout-ocupado`.
+- Un `worktree add` anterior del propio tren que murió a medias deja el
+  registro con `locked initializing`. El checkout no cuenta como válido. El
+  tick desbloquea ese registro, lo quita con `worktree remove --force` y
+  recrea el checkout con todas las comprobaciones. Sólo lo hace con ese
+  motivo exacto y sólo en el registro de esta ruta.
 
 - Ruta ausente o directorio vacío: trae el SHA de `main` al repositorio
   principal, igual que `traer`, y corre `git worktree add --detach <ruta> <SHA>`.
@@ -1792,18 +1804,20 @@ worktree Git. Si no lo es, hace esto:
   quedan intactos.
 - Ruta con contenido que no es un worktree: no borra nada y pausa en
   `checkout-operador:checkout-ocupado`.
-- Registro bloqueado (`locked`): no lo fuerza y pausa en
-  `checkout-operador:registro-bloqueado`.
+- Registro bloqueado (`locked`) con cualquier otro motivo: no lo fuerza y
+  pausa en `checkout-operador:registro-bloqueado`.
 - Cualquier fallo de Git al recrear pausa como siempre
   (`checkout-operador:git-del-operador`, `sha-no-disponible`,
   `checkout-no-valido`).
 
 Cada recreación exitosa queda en el ledger como evento `juicio-automatico`
-con `causa: "checkout-operador"`, la ruta, el SHA y si había registro
-huérfano. No pausa el tren. Si ya hay 3 recreaciones en la última hora, la
-siguiente falta del checkout pausa en
+con `causa: "checkout-operador"`, la ruta, el SHA, si había registro
+huérfano y si venía de un intento incompleto. No pausa el tren. Si ya hay 3
+recreaciones en la última hora, la siguiente falta del checkout pausa en
 `checkout-operador:recreacion-reincidente`: el checkout se sigue borrando y
-una persona debe mirar por qué. Sin `repo_operador` el comportamiento no
+una persona debe mirar por qué. Con el tope alcanzado, `reanudar` vuelve a
+pausar en `recreacion-reincidente` en el mismo tick, hasta que venza la
+ventana o alguien recree el checkout a mano. Sin `repo_operador` el comportamiento no
 cambia: el checkout ausente pausa en `checkout-operador:git-del-operador`.
 
 Para prelanzar, iniciar, reanudar o repetir trabajo de suite, el tick lee el SHA de
