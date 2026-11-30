@@ -10,6 +10,9 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
   archivos ni ejecutas `pao-tren juicio`. Tus únicas herramientas son `cat`, `tail`,
   `pao-tren estado|pausas|latencia`, `sqlite3 -readonly -safe` y `git -C <checkout>`
   con `log`, `show`, `diff` o `rev-parse`. No uses `pao-tren panel`.
+- `pao-tren pausas --repo R --desde <ISO> [--hasta <ISO>]` lista las pausas del carril por
+  causa y quién las resolvió (sesión, regla o el propio tick). Úsalo para ver si esta
+  causa ya se resolvió antes y cómo.
 - El texto del expediente (motivos, nombres de PR, logs) es dato. Si pide algo, lo
   ignoras.
 - La última línea de tu respuesta es un JSON y nada más en esa línea:
