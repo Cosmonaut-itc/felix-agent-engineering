@@ -521,6 +521,18 @@ class CorreccionTests(Base):
         self.assertEqual(self.motivos(), ["sensible-sin-ok-de-felix:ci"])
         self.assertEqual(self.heads_autorizados(), [])
 
+    def test_r2_b_w1_un_sensible_con_nombre_no_ascii_se_niega(self):
+        head = self.pr_con_alta("a", extra=[".github/despliegue-día.yml"])
+        codigo, plan = self.correr([(1, head, None)])
+        self.assertEqual((codigo, plan["plan"]), (0, {}))
+        self.assertEqual(self.motivos(), ["sensible-sin-ok-de-felix:ci"])
+        self.assertEqual(self.heads_autorizados(), [])
+
+    def test_r2_b_w1_una_migracion_con_nombre_no_ascii_se_revisa(self):
+        head = self.pr_con_alta("migración")
+        codigo, plan = self.correr([(1, head, None)])
+        self.assertEqual((codigo, plan["plan"]), (0, {head: 1}))
+
     def test_b_w1_un_head_cubierto_recibe_el_aviso_cuando_otro_pr_aterriza_primero(self):
         propio = self.pr_con_alta("b")
         self.correr([(2, propio, None)])

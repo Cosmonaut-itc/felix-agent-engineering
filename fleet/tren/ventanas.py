@@ -221,6 +221,12 @@ def revisar_directorio(co, directorio, main, head, tocados):
     return None
 
 
+def nombres(salida):
+    """Rutas de `git diff --name-only -z`: sin -z, git entrecomilla las rutas no ASCII y no coinciden
+    con los patrones de sensibles que el tick aplica a los nombres de GitHub."""
+    return [ruta for ruta in salida.split("\0") if ruta]
+
+
 def revisar(co, directorios, pr, head, main):
     """None si el head es elegible; si no, la Negada. Cada directorio es un journal propio."""
     if not co.tiene(head):
@@ -231,8 +237,8 @@ def revisar(co, directorios, pr, head, main):
     revisados = 0
     for directorio in directorios:
         # Sin detección de renombres: un archivo movido cuenta con su ruta vieja y con la nueva.
-        tocados = [r for r in co.git("diff", "--no-renames", "--name-only", base, head, "--",
-                                     directorio).split("\n") if r]
+        tocados = nombres(co.git("diff", "--no-renames", "--name-only", "-z", base, head, "--",
+                                 directorio))
         if not tocados:
             continue
         negada = revisar_directorio(co, directorio, main, head, tocados)
@@ -299,7 +305,7 @@ def permiso(co, repo, config_repo, pr, head, main, previos, etiquetas):
         return None
     base = co.git("merge-base", main, head).strip()
     # Sin detección de renombres, como el tick: mover un archivo sensible cuenta su ruta vieja.
-    archivos = [r for r in co.git("diff", "--no-renames", "--name-only", base, head).split("\n") if r]
+    archivos = nombres(co.git("diff", "--no-renames", "--name-only", "-z", base, head))
     categorias = sorted(c for c, patrones in config_repo["sensibles"].items()
                         if any(fnmatchcase(a, p) for p in patrones for a in archivos))
     if categorias:
