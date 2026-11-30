@@ -57,6 +57,9 @@ RENEW_FOR = 7 * 86400
 STOPPED_NOTICE = 12 * 86400
 LOCK_WAIT = 10
 INCIERTO = 1.0
+# preparada_en sale del reloj del lanzador y createdAt del de Boat; una VM
+# recién creada puede verse hasta un segundo «creada después» (SEN-7745).
+RELOJ_BOAT = 60.0
 UNREADABLE_POWER_EVENT = object()
 
 
@@ -656,7 +659,7 @@ class Pool:
         try:
             created_at = label(info.get('createdAt'))
             created = epoch(created_at)
-            if created > prepared:
+            if created > prepared + RELOJ_BOAT:
                 raise ValueError('creación posterior a la preparación')
         except (TypeError, ValueError, OverflowError):
             raise BoatError('Boat no confirmó createdAt anterior o igual a preparada_en') from None
