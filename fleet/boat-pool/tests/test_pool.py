@@ -3243,7 +3243,7 @@ class Harness(unittest.TestCase):
                 code, output, stderr = self.run_cli('reporte', '--dia', day)
                 self.assertEqual(code, 0, stderr)
                 if accredited:
-                    self.assertEqual(output.split()[4], '0.036000')
+                    self.assertEqual(output.split()[4], '0.036000', stderr)
                     self.assertFalse(stderr)
                 else:
                     self.assertEqual(output.split()[1:5], ['NA'] * 4)
