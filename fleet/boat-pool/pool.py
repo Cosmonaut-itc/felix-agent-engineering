@@ -59,6 +59,9 @@ RENEW_FOR = 7 * 86400
 STOPPED_NOTICE = 12 * 86400
 LOCK_WAIT = 10
 INCIERTO = 1.0
+# preparada_en sale del reloj del lanzador y createdAt del de Boat. El 2026-11-29
+# una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
+RELOJ_BOAT = 60.0
 UNREADABLE_POWER_EVENT = object()
 PROBE_MODES = ('sombra', 'activa')
 PROBE_KEYS = {'modo', 'sondar', 'preparar', 'plazo_s'}
@@ -793,10 +796,10 @@ class Pool:
         try:
             created_at = label(info.get('createdAt'))
             created = epoch(created_at)
-            if created > prepared:
+            if created > prepared + RELOJ_BOAT:
                 raise ValueError('creación posterior a la preparación')
         except (TypeError, ValueError, OverflowError):
-            raise BoatError('Boat no confirmó createdAt anterior o igual a preparada_en') from None
+            raise BoatError('Boat no confirmó createdAt a menos de 60 s después de preparada_en') from None
         return created_at, created
 
     def validate(self, vm):
@@ -1873,7 +1876,8 @@ class Pool:
                   or (created is not None and creation_start(created) < end
                       and (start <= now or creation_midnight(created) == start))]
         for name, first_event, periods in registrations:
-            first_registration = min((p.created if p.created is not None else p.prepared
+            # Con el reloj de Boat adelantado, el registro propio cae antes de createdAt.
+            first_registration = min((p.prepared if p.created is None else min(p.created, p.prepared)
                                       for p in periods), default=math.inf)
             if start < until and first_event < min(first_registration, until) and start < first_registration:
                 errors.append(f'{name}: diario histórico sin ID de Boat')

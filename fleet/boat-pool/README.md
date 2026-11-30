@@ -192,7 +192,9 @@ de log. El stderr del agente queda en `launchd.err.log`.
   2. Horas `default`, `large` y `xlarge` (tres columnas), y USD estimados del
      pool. El reporte lee los diarios y registros vigentes y retirados en
      `vms/`. El periodo de cada ID empieza en el `createdAt` que Boat
-     confirma con el mismo nombre e ID. El periodo termina con el marcador
+     confirma con el mismo nombre e ID. Ese `createdAt` puede ser hasta
+     60 s posterior a `preparada_en`, porque los dos salen de relojes
+     distintos. El periodo termina con el marcador
      `registro.retirado-<epoch_ns>.json` que el lanzador deja tras confirmar
      el borrado. Según el contrato v1.6, si faltaba `registro.json`, el
      lanzador escribe el marcador con `id`, `nombre`, `tipo`, `preparada_en`

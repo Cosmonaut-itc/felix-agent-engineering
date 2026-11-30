@@ -3260,6 +3260,28 @@ class Harness(unittest.TestCase):
         self.assertEqual([row.split()[4] for row in output.splitlines()], ['0.002000', '0.000000'])
         self.assertFalse(stderr)
 
+    def test_creacion_de_boat_con_reloj_adelantado_se_acredita(self):
+        record = self.state / 'vms' / NAME / 'registro.json'
+        prepared = pool.epoch(pool.read_json(record)['preparada_en'])
+        day = pool.stamp(prepared)[:10]
+        self.api.usage[FAKE_ID, day + 'T00:00:00Z'] = {'seconds': 3600, 'dollars': 0.036}
+        self.api.now += 300
+        # Como en el pool real, el registro propio ya está en el diario con la hora de preparada_en.
+        pool.append_event(self.state / 'vms' / NAME / 'eventos.jsonl',
+                          {'evento': 'registro', 'en': pool.stamp(prepared), 'vm': NAME, 'id': FAKE_ID})
+        # Primero el caso rechazado: una creación acreditada queda en el diario.
+        for skew, accredited in ((pool.RELOJ_BOAT + 1, False), (0.884, True)):
+            with self.subTest(skew=skew):
+                self.api.sandbox(FAKE_ID, createdAt=pool.stamp(prepared + skew))
+                code, output, stderr = self.run_cli('reporte', '--dia', day)
+                self.assertEqual(code, 0, stderr)
+                if accredited:
+                    self.assertEqual(output.split()[4], '0.036000', stderr)
+                    self.assertFalse(stderr)
+                else:
+                    self.assertEqual(output.split()[1:5], ['NA'] * 4)
+                    self.assertIn('creación sin acreditar', stderr)
+
     def test_ronda5_creacion_no_acreditada_se_reintenta_en_diario_viejo(self):
         journal = self.state / 'vms' / NAME / 'eventos.jsonl'
         pool.append_event(journal, {'evento': 'registro', 'en': pool.stamp(NOW), 'id': FAKE_ID})
