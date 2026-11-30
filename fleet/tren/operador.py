@@ -141,8 +141,8 @@ class Snapshots:
 
     def disponer(self, commit):
         """Trae un commit del clon del tren al repositorio del checkout del operador."""
-        self.asegurar_checkout()
         try:
+            self.asegurar_checkout()
             self.traer(self.checkout.resolve(), commit)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             raise FalloSnapshot("sha-no-disponible") from None
