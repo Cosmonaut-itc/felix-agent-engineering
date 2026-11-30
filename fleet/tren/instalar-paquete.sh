@@ -2,7 +2,7 @@
 # Instala un paquete del tren: SHA40 ya publicado, en un hueco sin coordinadores de Jale.
 # Uso: instalar-paquete.sh <SHA40> [--esperar-ci <PR>] [--repo R ...]
 # Salidas: 0 instalado, 75 sin hueco (o candado ocupado) al vencer el plazo, 1 CI rojo,
-# 2 comprobación previa o uso. No reinstala el pool de Boat: eso es de su propio paquete.
+# 2 comprobación previa o uso (nada cambió), 3 instalación a medias. No reinstala el pool de Boat: eso es de su propio paquete.
 # Rutas y herramientas se sustituyen por variables de entorno, para probarlo sin tocar producción.
 set -euo pipefail
 
@@ -40,9 +40,13 @@ else
 fi
 [ "${#repos[@]}" -gt 0 ] || { echo "ningún repo activo en el registro" >&2; exit 2; }
 
-test -z "$(git -C "$checkout" status --porcelain)" || { echo "checkout instalado sucio" >&2; exit 2; }
-git -C "$checkout" cat-file -e "$sha^{commit}" 2>/dev/null || { echo "el checkout no tiene $sha" >&2; exit 2; }
-git -C "$checkout" merge-base --is-ancestor HEAD "$sha" || { echo "HEAD del checkout no es ancestro de $sha" >&2; exit 2; }
+# Se repite dentro del candado: otro paquete pudo instalarse mientras este esperaba.
+comprobar() {
+  test -z "$(git -C "$1" status --porcelain)" || { echo "checkout instalado sucio" >&2; return 2; }
+  git -C "$1" cat-file -e "$2^{commit}" 2>/dev/null || { echo "el checkout no tiene $2" >&2; return 2; }
+  git -C "$1" merge-base --is-ancestor HEAD "$2" || { echo "HEAD del checkout no es ancestro de $2" >&2; return 2; }
+}
+comprobar "$checkout" "$sha" || exit 2
 
 if [ -n "$pr_ci" ]; then
   fin_ci=$(( $(date +%s) + plazo_ci ))
@@ -64,35 +68,43 @@ libre() {
   [ -z "$vivos" ] && [ -z "$(ls -A "$espera_pool" 2>/dev/null)" ]
 }
 
-# Dentro del candado: se repite la comprobación del hueco, y el primer repo lleva --resumen.
+# Dentro del candado se repiten el hueco y las comprobaciones previas; el primer repo lleva --resumen.
+# Un fallo después del checkout sale con 3: instalación a medias, con el SHA anterior y lo que faltó.
 dentro() {
   set -euo pipefail
   checkout="$1"; sha="$2"; estado="$3"; shift 3
   libre || { echo OCUPADO; exit 75; }
+  comprobar "$checkout" "$sha" || exit 2
   antes="$(git -C "$checkout" rev-parse HEAD)"
+  echo "ANTES tren=$antes"
   if [ -f "$estado/config.json" ]; then
     cp -p "$estado/config.json" "$estado/config.json.bak-$(date -u +%Y%m%dT%H%M%SZ)-${sha:0:7}"
   fi
-  git -C "$checkout" checkout -q --detach "$sha"
-  test "$(git -C "$checkout" rev-parse HEAD)" = "$sha"
+  git -C "$checkout" checkout -q --detach "$sha" && test "$(git -C "$checkout" rev-parse HEAD)" = "$sha" ||
+    { echo "A_MEDIAS tren=$sha antes=$antes paso=checkout faltan=$*" >&2; exit 3; }
   extra=(--resumen)
+  faltan=("$@")
   for r in "$@"; do
-    python3 -I "$checkout/fleet/tren/instalar.py" --repo "$r" --activo --vigia ${extra[@]+"${extra[@]}"} --cargar
+    python3 -I "$checkout/fleet/tren/instalar.py" --repo "$r" --activo --vigia ${extra[@]+"${extra[@]}"} --cargar ||
+      { echo "A_MEDIAS tren=$sha antes=$antes paso=instalar faltan=${faltan[*]}" >&2; exit 3; }
     extra=()
+    faltan=("${faltan[@]:1}")
   done
   printf 'INSTALADO tren=%s antes=%s a %s\n' "$sha" "$antes" "$(date -u +%FT%TZ)"
 }
-export -f dentro libre
+export -f dentro libre comprobar
 export espera_pool ps_bin
 
 fin=$(( $(date +%s) + plazo_hueco ))
 while :; do
   if libre; then
     set +e
-    "$checkout/fleet/tren/pao-tren" candado -- bash -c 'dentro "$@"' dentro "$checkout" "$sha" "$estado" "${repos[@]}"
+    salida="$("$checkout/fleet/tren/pao-tren" candado -- bash -c 'dentro "$@"' dentro "$checkout" "$sha" "$estado" "${repos[@]}")"
     rc=$?
     set -e
-    [ "$rc" -eq 0 ] && exit 0
+    # La línea INSTALADO va al final, después del JSON del candado.
+    printf '%s\n' "$salida" | grep -v '^INSTALADO ' || true
+    if [ "$rc" -eq 0 ]; then printf '%s\n' "$salida" | grep '^INSTALADO '; exit 0; fi
     [ "$rc" -ne 75 ] && { echo "FALLO rc=$rc" >&2; exit "$rc"; }
   fi
   [ "$(date +%s)" -ge "$fin" ] && { echo "SIN_HUECO tras ${plazo_hueco}s" >&2; exit 75; }

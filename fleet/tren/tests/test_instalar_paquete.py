@@ -82,7 +82,7 @@ class InstalarPaqueteTests(Aislado):
     def test_instala_el_sha_y_deja_tick_vigia_y_resumen_cargados(self):
         salida = self.instalar()
         self.assertEqual(salida.returncode, 0, salida.stdout + salida.stderr)
-        self.assertRegex(salida.stdout, rf"INSTALADO tren={self.sha} antes={self.antes} a \d{{4}}-")
+        self.assertRegex(salida.stdout.splitlines()[-1], rf"^INSTALADO tren={self.sha} antes={self.antes} a \d{{4}}-")
         self.assertEqual(self.head(), self.sha)
         respaldos = list(self.estado.glob("config.json.bak-*"))
         self.assertEqual([r.name[-7:] for r in respaldos], [self.sha[:7]])
@@ -146,6 +146,40 @@ class InstalarPaqueteTests(Aislado):
         # HEAD ya está en el SHA: es ancestro de sí mismo y se reinstala sin error.
         self.assertEqual(self.instalar().returncode, 0)
         self.assertEqual(self.instalar(sha=self.antes).returncode, 2)
+
+    def test_inscripcion_dudosa_no_se_instala_como_activa(self):
+        (self.home / ".config/pao-tren/inscritos").write_text(
+            f"{REPO} activo\nexample/dudoso sombra\nexample/dudoso\n", encoding="utf-8")
+        self.assertEqual(self.instalar("--repo", "example/dudoso").returncode, 2)
+        self.assertEqual(self.head(), self.antes)
+        self.assertEqual(self.instalar().returncode, 0)
+        agentes = self.home / "Library/LaunchAgents"
+        self.assertEqual(len(list(agentes.glob("*.plist"))), 3)
+
+    def test_otro_paquete_instalado_durante_la_espera_no_se_deshace(self):
+        # Un paquete más nuevo llega mientras este espera: la primera consulta del hueco lo instala.
+        self.git("checkout", "-q", "--detach", self.sha)
+        (self.checkout / "marca.txt").write_text("otro paquete\n")
+        self.git("commit", "-q", "-am", "c")
+        nuevo = self.head()
+        self.git("checkout", "-q", "--detach", self.antes)
+        marca = self.raiz / "movido"
+        self.escribir("ps-falso", f'#!/bin/sh\n[ -e "{marca}" ] || {{ touch "{marca}"; '
+                      f'git -C "{self.checkout}" checkout -q --detach {nuevo}; }}\n')
+        salida = self.instalar()
+        self.assertEqual(salida.returncode, 2, salida.stdout + salida.stderr)
+        self.assertEqual(self.head(), nuevo)
+        self.assertFalse(list(self.estado.glob("config.json.bak-*")))
+
+    def test_fallo_tras_el_checkout_sale_con_3_y_dice_que_falto(self):
+        self.escribir("launchctl", f'#!/bin/sh\necho "$@" >> "{self.llamadas}"\n'
+                      '[ "$1" = print ] && exit 3\n[ "$1" = bootstrap ] && exit 5\nexit 0\n')
+        salida = self.instalar()
+        self.assertEqual(salida.returncode, 3, salida.stdout + salida.stderr)
+        self.assertIn(f"ANTES tren={self.antes}", salida.stdout)
+        self.assertIn(f"A_MEDIAS tren={self.sha} antes={self.antes} paso=instalar faltan={REPO}",
+                      salida.stderr)
+        self.assertEqual(self.head(), self.sha)
 
 
 if __name__ == "__main__":

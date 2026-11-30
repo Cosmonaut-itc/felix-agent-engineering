@@ -221,7 +221,8 @@ Un repo en sombra no tiene lotes reales: muestra sólo cuántas entregas
 recibió ese día. El día en curso llega hasta el instante de la consulta.
 Con `--escribir` guarda además un Markdown en
 `${XDG_STATE_HOME:-~/.local/state}/pao-tren/resumen/AAAA-MM-DD.md`, con
-escritura atómica. Repetir el mismo día reescribe el mismo archivo.
+escritura atómica. Repetir el mismo día reescribe el mismo archivo. Con
+`--repo`, el archivo trae sólo esos repos.
 `instalar.py --resumen` deja un LaunchAgent que lo escribe para el día
 anterior a las 06:10 locales y al cargar.
 
@@ -467,13 +468,20 @@ sea el SHA. Después espera un hueco sin coordinadores de Jale
 (`~/.local/state/boat-pool/espera/`). En el hueco toma `pao-tren candado`,
 respalda `config.json` con `.bak-<fecha>-<sha7>`, hace `checkout --detach`
 y corre `instalar.py --activo --vigia --cargar` por cada repo activo del
-registro, o sólo por los `--repo` dados, que deben estar activos. El primero
-lleva también `--resumen`. Termina con
-`INSTALADO tren=<sha> antes=<sha> a <ISO>`.
+registro, o sólo por los `--repo` dados, que deben estar activos. Una
+inscripción dudosa cuenta como no activa, igual que para el tick. El primero
+lleva también `--resumen`. Dentro del candado repite el hueco y las
+comprobaciones del checkout, porque otro paquete pudo instalarse mientras
+este esperaba. Imprime `ANTES tren=<sha>` antes de mover el checkout y
+termina con `INSTALADO tren=<sha> antes=<sha> a <ISO>` como última línea.
 
 Salidas: 0 instalado; 75 sin hueco o candado ocupado al vencer el plazo, o
 CI sin terminar al vencer el suyo; 1 CI rojo o PR con otro head; 2 uso o
-comprobación previa fallida. No reinstala el pool de Boat ni compara
+comprobación previa fallida, sin cambios; 3 instalación a medias: el
+checkout ya se movió o un `instalar.py` falló. La línea
+`A_MEDIAS tren=<sha> antes=<sha> paso=<paso> faltan=<repos>` dice qué repos
+quedaron sin reinstalar. Se repara volviendo a correr el guion con el mismo
+SHA, o con `checkout --detach <antes>` e `instalar.py` para volver atrás. No reinstala el pool de Boat ni compara
 `pool.py`: esa parte era de un paquete concreto y su instalación sigue siendo
 la de `fleet/boat-pool/install.sh`.
 
