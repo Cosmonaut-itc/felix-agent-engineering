@@ -3236,6 +3236,9 @@ class Harness(unittest.TestCase):
         day = pool.stamp(prepared)[:10]
         self.api.usage[FAKE_ID, day + 'T00:00:00Z'] = {'seconds': 3600, 'dollars': 0.036}
         self.api.now += 300
+        # Como en el pool real, el registro propio ya está en el diario con la hora de preparada_en.
+        pool.append_event(self.state / 'vms' / NAME / 'eventos.jsonl',
+                          {'evento': 'registro', 'en': pool.stamp(prepared), 'vm': NAME, 'id': FAKE_ID})
         # Primero el caso rechazado: una creación acreditada queda en el diario.
         for skew, accredited in ((pool.RELOJ_BOAT + 1, False), (0.884, True)):
             with self.subTest(skew=skew):

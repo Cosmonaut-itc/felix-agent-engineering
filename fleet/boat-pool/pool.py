@@ -662,7 +662,7 @@ class Pool:
             if created > prepared + RELOJ_BOAT:
                 raise ValueError('creación posterior a la preparación')
         except (TypeError, ValueError, OverflowError):
-            raise BoatError('Boat no confirmó createdAt anterior o igual a preparada_en') from None
+            raise BoatError('Boat no confirmó createdAt a menos de 60 s después de preparada_en') from None
         return created_at, created
 
     def validate(self, vm):
