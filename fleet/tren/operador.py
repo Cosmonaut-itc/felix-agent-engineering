@@ -11,25 +11,39 @@ from git_ops import FalloGit, entorno, sha
 
 
 RETENCION_SIN_RECIBO_S = 24 * 60 * 60
+CAUSA_CHECKOUT = "checkout-operador"
+# La recreación que no se sostiene pausa: tras LIMITE_RECREACIONES en la
+# ventana, la siguiente falta del checkout ya no se repara sola.
+LIMITE_RECREACIONES = 3
+VENTANA_RECREACIONES_S = 60 * 60
 
 
 class FalloSnapshot(Exception):
     """El detalle es un código público, sin rutas ni salida de Git."""
 
 
-def checkout_configurado(config):
-    if "checkout_operador" not in config:
+def ruta_configurada(config, campo):
+    if campo not in config:
         return None
-    ruta = config["checkout_operador"]
+    ruta = config[campo]
     if not isinstance(ruta, str) or "\0" in ruta or not Path(ruta).is_absolute():
-        raise ValueError("checkout_operador debe ser ruta absoluta")
+        raise ValueError(campo + " debe ser ruta absoluta")
     return Path(ruta)
 
 
+def checkout_configurado(config):
+    checkout = ruta_configurada(config, "checkout_operador")
+    if ruta_configurada(config, "repo_operador") is not None and checkout is None:
+        raise ValueError("repo_operador requiere checkout_operador")
+    return checkout
+
+
 class Snapshots:
-    def __init__(self, ledger, repo, git, config):
+    def __init__(self, ledger, repo, git, config, ahora=None):
         self.ledger, self.repo, self.git, self.config = ledger, repo, git, config
+        self.ahora = ahora
         self.checkout = checkout_configurado(config)
+        self.repo_operador = ruta_configurada(config, "repo_operador")
         self.raiz = ledger.directorio.resolve() / "snapshots-operador" / clave("repo", repo)
         self.punta = None
         self.lanzador_configurado = config.get("lanzador") or config.get("lanzador_hasito")
@@ -83,8 +97,51 @@ class Snapshots:
             raise FalloSnapshot("sha-no-disponible")
         self.comando_git(checkout, "update-ref", ref, commit)
 
+    def checkout_valido(self):
+        r = self.comando_git(self.checkout, "rev-parse", "--show-toplevel", verificar=False)
+        return not r.returncode and Path(r.stdout.strip()).resolve() == self.checkout.resolve()
+
+    def asegurar_checkout(self):
+        """Recrea el checkout del operador si falta o dejó de ser un worktree.
+
+        Sin `repo_operador` no hace nada y el fallo sigue su camino de siempre.
+        Nunca borra un ocupante ni corre `worktree prune`: el repositorio es
+        compartido. Un registro huérfano de esta ruta lo sustituye `add --force`.
+        """
+        if self.repo_operador is None or self.checkout_valido():
+            return
+        ruta = self.checkout.resolve()
+        try:
+            ruta.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            # Sólo un directorio vacío cuenta como libre.
+            if ruta.is_symlink() or not ruta.is_dir() or any(ruta.iterdir()):
+                raise FalloSnapshot("checkout-ocupado")
+        principal = self.repo_operador.resolve()
+        main = self.main()
+        registro = self.registro_worktree(principal, ruta)
+        if registro is not None and any(c == "locked" or c.startswith("locked ") for c in registro):
+            raise FalloSnapshot("registro-bloqueado")
+        ahora = time.time() if self.ahora is None else self.ahora
+        if self.ledger.juicios_automaticos(
+                self.repo, CAUSA_CHECKOUT, ahora - VENTANA_RECREACIONES_S) >= LIMITE_RECREACIONES:
+            raise FalloSnapshot("recreacion-reincidente")
+        self.traer(principal, main)
+        self.comando_git(principal, "worktree", "add", *(("--force",) if registro else ()),
+                         "--detach", str(ruta), main)
+        raiz = Path(self.comando_git(ruta, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
+        if (raiz != ruta or self.comando_git(ruta, "rev-parse", "HEAD").stdout.strip() != main
+                or not self.limpio(ruta)):
+            raise FalloSnapshot("checkout-no-valido")
+        self.ledger.registrar_juicio_automatico(self.repo, CAUSA_CHECKOUT, ahora, {
+            "decision": "recrear", "ruta": str(ruta), "sha": main,
+            "registro_huerfano": registro is not None})
+
     def disponer(self, commit):
         """Trae un commit del clon del tren al repositorio del checkout del operador."""
+        self.asegurar_checkout()
         try:
             self.traer(self.checkout.resolve(), commit)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -154,6 +211,7 @@ class Snapshots:
 
     def preparar(self, commit, lanzador=None):
         try:
+            self.asegurar_checkout()
             checkout = self.checkout.resolve()
             raiz = self.comando_git(checkout, "rev-parse", "--show-toplevel").stdout.strip()
             if Path(raiz).resolve() != checkout:
@@ -223,6 +281,8 @@ class Snapshots:
                         (str(arbol), self.repo)).fetchone()
                     if fila is None:
                         raise FalloSnapshot("snapshot-no-verificable")
+                    if Path(fila[0]) == self.checkout.resolve():
+                        self.asegurar_checkout()
                     self.verificar_arbol(arbol, Path(fila[0]), arbol.name)
                     arboles.add(arbol)
                 if not ruta.resolve(strict=True).is_relative_to(arbol):

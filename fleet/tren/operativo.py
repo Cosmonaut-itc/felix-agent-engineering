@@ -191,7 +191,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     estado = actualizar_plazos(ledger, ledger.estado(repo, operativo=True), ahora, decision)
     trenes_antes = estado.trenes
     config = getattr(observador, "config", {})
-    snapshots = Snapshots(ledger, repo, git, config)
+    snapshots = Snapshots(ledger, repo, git, config, ahora)
     if adaptador is not None and hasattr(adaptador, "operador"):
         adaptador = copy(adaptador)
         adaptador.operador = snapshots
