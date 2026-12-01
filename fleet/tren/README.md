@@ -602,10 +602,18 @@ otro caso del mismo repo: el otro caso espera a la pasada siguiente, sin contar
 intento ni avisar. Lo mismo vale si el CLI responde `decision-pendiente`: el
 episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio.
 Antes de reintentarlo comprueba que nadie haya registrado otra decisión del repo
-después de la propuesta: si la hay, cierra el episodio sin ejecutar y avisa. Un
-episodio con juicio pendiente cuyo caso desaparece (la pausa o la retención ya no
+después de la propuesta: si la hay, cierra el episodio sin ejecutar y avisa. No
+cuentan como ajenas las decisiones de la propia guardia: se reconocen por el
+motivo exacto de sus juicios, que es una plantilla fija guardada en su estado, no
+por texto libre. Un episodio con juicio pendiente cuyo caso desaparece (la pausa o la retención ya no
 están) se cierra con una línea `guardia-escalo` de resultado `episodio-cambio` en
-el JSONL y en el ledger; no queda abierto hasta la poda. Un episodio es una pausa por
+el JSONL y en el ledger; no queda abierto hasta la poda. Una pausa de Felix no es
+una desaparición: mientras dura, los episodios pendientes quedan suspendidos, sin
+cerrarse, y al levantarla vuelve el caso con la misma clave. El reintento llega a
+la comprobación de decisión ajena (el `pausar` y el `levantar` de Felix son
+posteriores a la propuesta), cierra el episodio y avisa. Si la pausa de Felix
+aparece entre la lectura de la pasada y la revalidación, el juicio también espera.
+Un episodio es una pausa por
 su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un
 máximo de `guardia.max_diario` lanzamientos por repo y por día local (8 por
 defecto). Al llegar, avisa una vez y no lanza más ese día. El agente tiene
@@ -639,7 +647,9 @@ pasada siguiente hace 3 transacciones de 27 ms como máximo. Se escribe de forma
 relanza ni repite avisos. El intento se guarda antes de lanzar al agente y el
 juicio se anota antes de ejecutarse, así que una muerte a medias no lo repite.
 `pao-tren/guardia/<repo>.jsonl` lleva una línea por actuación y
-`pao-tren/guardia/expedientes/` los expedientes que recibió el agente. Al final
+`pao-tren/guardia/expedientes/` los expedientes que recibió el agente (el nombre
+lleva un hash de la clave completa del caso y el número de intento, así que dos
+retenciones no escriben el mismo archivo). Al final
 de cada pasada se podan las líneas y los expedientes de más de 14 días.
 
 **Eventos.** Cada actuación deja un evento `guardia-actuo` (juicio ejecutado o

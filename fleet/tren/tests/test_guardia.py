@@ -1121,10 +1121,14 @@ class RetencionTests(GuardiaBase):
     def preparar(self):
         miembro = entrega(7, "e" * 40)
         retenido = Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA))
-        opciones = dict(con_tren=False, entradas=(retenido,), relegaciones=((7, 2),))
+        opciones = self.opciones = dict(con_tren=False, entradas=(retenido,), relegaciones=((7, 2),))
         self.sembrar(T0, None, **opciones)
         self.sembrar(T0 + 24 * MIN, None, **opciones)
         return T0 + 25 * MIN
+
+    def reanudar_7(self):
+        return 0, json.dumps({"accion": "juicio", "motivo": "m", "comando": [
+            "pao-tren", "juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7", "--motivo", "m"]})
 
     def test_pr_retenido_por_dos_relegaciones_pasa_al_agente_y_se_reanuda(self):
         self.respuesta = (0, json.dumps({"accion": "juicio", "motivo": "head nuevo con CI verde", "comando": [
@@ -1169,6 +1173,62 @@ class RetencionTests(GuardiaBase):
             "pao-tren", "juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7", "--motivo", "m"]}))
         caso, = self.casos(self.pasar(T0 + 27 * MIN))
         self.assertEqual(caso["causa"], "retencion:infraestructura-reincidente")
+
+    def test_un_juicio_pendiente_sobrevive_a_la_pausa_de_felix_y_escala_con_aviso_al_levantarla(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.reanudar_7()
+        ahora = self.preparar()
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "juicio-pendiente")
+        clave, = self.estado_guardia()["episodios"]
+        # Felix pausa a mano: la lectura no trae casos, pero el episodio sigue abierto.
+        self.decision_ajena("p1", "pausa de Felix", "aplicada", ahora + 30)
+        self.sembrar(ahora + MIN, Pausa("manual"), **self.opciones)
+        self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN)), [])
+        episodio = self.estado_guardia()["episodios"][clave]
+        self.assertEqual((episodio["resultado"], episodio.get("cerrado")), ("juicio-pendiente", None))
+        self.assertEqual(self.registro_local(), [])
+        # La levanta: el caso vuelve con la misma clave y la propuesta guardada ya no se ejecuta.
+        self.decision_ajena("l1", "levanta Felix", "aplicada", ahora + 2 * MIN + 30)
+        self.sembrar(ahora + 3 * MIN, None, **self.opciones)
+        caso, = self.casos(self.pasar(ahora + 4 * MIN))
+        self.assertEqual((caso["clave"], caso["accion"], caso["resultado"]), (clave, "reintentar", "decision-ajena"))
+        self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
+        self.assertTrue(self.estado_guardia()["episodios"][clave]["avisado"])
+
+    def test_una_pausa_de_felix_entre_la_lectura_y_la_revalidacion_suspende_el_juicio(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.reanudar_7()
+        ahora = self.preparar()
+        self.pasar(ahora)
+        self.sembrar(ahora + MIN, None, **self.opciones)
+        real = guardia.leer
+        lecturas = []
+
+        def leer(*args, **kwargs):
+            lecturas.append(1)
+            lectura = real(*args, **kwargs)
+            # La primera es la de la pasada; la segunda, la de revalidar, ya ve la pausa de Felix.
+            return lectura if len(lecturas) == 1 else dict(lectura, casos=[], de_felix=True)
+
+        with patch.object(guardia, "leer", leer):
+            caso, = self.casos(self.pasar(ahora + 2 * MIN))
+        self.assertEqual((caso["accion"], caso["resultado"]), ("reintentar", "juicio-pendiente"))
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual((episodio["resultado"], episodio.get("cerrado")), ("juicio-pendiente", None))
+        self.assertEqual((self.avisos, self.registro_local()), ([], []))
+        # Sin la pausa, la pasada siguiente ejecuta el mismo juicio.
+        self.sembrar(ahora + 3 * MIN, None, **self.opciones)
+        caso, = self.casos(self.pasar(ahora + 4 * MIN))
+        self.assertEqual(caso["resultado"], "juicio-ejecutado")
+        self.assertEqual(len(self.lanzamientos), 1)
+
+    def test_el_nombre_del_expediente_distingue_dos_retenciones_de_recibo_parecido(self):
+        # Los primeros 16 caracteres de la clave («retencion:abcdef») son los mismos.
+        rutas = {guardia.ruta_del_expediente(REPO, f"retencion:abcdef{resto}:1800000000", 1)
+                 for resto in ("0123456789abcdef", "9999999999999999")}
+        self.assertEqual(len(rutas), 2)
+        self.assertEqual({r.parent.name for r in rutas}, {"expedientes"})
 
     def test_en_la_retencion_el_agente_no_puede_abortar_expulsar_ni_tocar_otro_pr(self):
         for decision, pr in (("abortar", "7"), ("reanudar", "8"), ("absolver", "7"), ("expulsar", "7")):
@@ -1301,6 +1361,30 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         self.sembrar(ahora + 3 * MIN, CONFIRMACION)
         self.pasar(ahora + 4 * MIN)
         self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
+
+
+    def test_el_juicio_de_la_propia_guardia_sobre_otro_caso_no_invalida_el_pendiente(self):
+        miembro = entrega(7, "e" * 40)
+        opciones = dict(entradas=(Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA)),),
+                        relegaciones=((7, 2),))
+        # La retención lleva 25 min; la pausa nace a los 10 y cruza su umbral en la pasada siguiente.
+        self.sembrar(T0, None, **opciones)
+        self.sembrar(T0 + 10 * MIN, CONFIRMACION, **opciones)
+        self.sembrar(T0 + 24 * MIN, CONFIRMACION, **opciones)
+        self.respuesta = self.responder
+        self.codigos_juicio = [75]
+        reporte = self.pasar(T0 + 25 * MIN)
+        self.assertEqual([(c["tipo"], c["accion"]) for c in self.casos(reporte)],
+                         [("pausa", "esperar"), ("retencion", "lanzar")])
+        # El juicio de la guardia sobre la pausa queda registrado después de la propuesta pendiente.
+        self.instante_juicio = T0 + 31 * MIN
+        self.sembrar(T0 + 30 * MIN, CONFIRMACION, **opciones)
+        pausa, retencion = self.casos(self.pasar(T0 + 31 * MIN))
+        self.assertEqual((pausa["resultado"], retencion["accion"]), ("juicio-ejecutado", "diferido"))
+        self.sembrar(T0 + 32 * MIN, CONFIRMACION, **opciones)
+        retencion = [c for c in self.casos(self.pasar(T0 + 33 * MIN)) if c["tipo"] == "retencion"][0]
+        self.assertEqual((retencion["accion"], retencion["resultado"]), ("reintentar", "juicio-ejecutado"))
+        self.assertEqual((len(self.juicios), self.avisos), (3, []))
 
 
 class AgenteTests(GuardiaBase):

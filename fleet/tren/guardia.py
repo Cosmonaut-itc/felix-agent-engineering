@@ -6,6 +6,7 @@ la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`.
 """
 from contextlib import closing
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -315,7 +316,7 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
     `rachas` es el caché de la guardia: con él una pasada sólo lee los snapshots posteriores a la
     anterior. `vigencia_tick=False` lee el caso aun con el último snapshot viejo.
     """
-    lectura = {"ultimo_tick": None, "casos": [], "decision_pendiente": False}
+    lectura = {"ultimo_tick": None, "casos": [], "decision_pendiente": False, "de_felix": False}
     if not (directorio_estado() / "ledger.sqlite3").exists():
         return lectura
     with lectura_medicion() as db:
@@ -335,6 +336,7 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
     # La pausa manual y la inicial son decisiones de Felix: vencen o las levanta él. Mientras duran,
     # la guardia no juzga nada del repo: un juicio suyo pendiente le bloquearía `pausa --levantar`.
     de_felix = pausa is not None and pausa.motivo in ("manual", "etapa-1")
+    lectura["de_felix"] = de_felix
     vigente = pausa is not None and not de_felix
     if vigente:
         activas.add("pausa")
@@ -419,14 +421,29 @@ def leer_decision(repo, identificador, desde, motivo):
     return fila["id"], fila["estado"], resultado
 
 
-def decision_ajena(repo, desde, motivo):
-    """Hay una decisión del repo posterior a `desde` que no es la del juicio de `motivo`."""
+def decision_ajena(repo, desde, propios):
+    """Hay una decisión del repo posterior a `desde` cuyo motivo no es uno de `propios`.
+
+    `propios` son los motivos que la guardia misma registró: una plantilla fija por juicio, nunca
+    texto libre. Así su juicio sobre otro caso del repo no invalida un pendiente.
+    """
     if not (directorio_estado() / "ledger.sqlite3").exists():
         return False
     with lectura_medicion() as db:
         return db.execute("SELECT 1 FROM decisions WHERE repo=? AND json_extract(payload, '$.instante') > ? "
-                          "AND json_extract(payload, '$.motivo') IS NOT ? LIMIT 1",
-                          (repo, desde, motivo)).fetchone() is not None
+                          "AND COALESCE(json_extract(payload, '$.motivo'), '') NOT IN (%s) LIMIT 1"
+                          % ",".join("?" * len(propios)), (repo, desde, *propios)).fetchone() is not None
+
+
+def motivos_propios(estado_g):
+    return sorted({e["juicio"]["argv"][-1] for e in estado_g["episodios"].values()
+                   if e.get("juicio", {}).get("argv")})
+
+
+def ruta_del_expediente(repo, clave_caso, intento):
+    """Un nombre por caso: el hash de la clave entera distingue dos retenciones de recibo parecido."""
+    return directorio_guardia() / "expedientes" / (
+        f"{prefijo_archivos(repo)}-{hashlib.sha256(clave_caso.encode()).hexdigest()[:16]}-{intento}.json")
 
 
 def expediente_de(caso, repo, minutos, ahora):
@@ -749,6 +766,9 @@ def revalidar(repo, caso, juicio, ahora, estado_g):
     ultimo = lectura["ultimo_tick"]
     if ultimo is None or estado_tick(repo, ultimo, ahora) in ("parado", "atorado"):
         return "tick-detenido", "el tick dejó de correr antes de ejecutar el juicio"
+    if lectura["de_felix"]:
+        # Felix pausó entre la lectura de la pasada y ésta: el juicio espera, no se cierra.
+        return "juicio-pendiente", "pausa de Felix vigente; el juicio espera"
     vigente = mismo_caso(lectura, caso)
     if vigente is None:
         return "episodio-cambio", "el episodio ya no es el vigente"
@@ -763,7 +783,7 @@ def aplicar_juicio(repo, caso, episodio, estado_g, ruta_g, ahora, efectos):
     caducado = revalidar(repo, caso, juicio, ahora, estado_g)
     if caducado:
         return caducado
-    if "base" in juicio and decision_ajena(repo, juicio["base"], juicio["argv"][-1]):
+    if "base" in juicio and decision_ajena(repo, juicio["base"], motivos_propios(estado_g)):
         # Alguien más decidió sobre el repo tras la propuesta (que no la vio): se cierra sin ejecutar.
         return "decision-ajena", "otra decisión del repo se registró después de la propuesta; no se ejecuta"
     juicio["intentos"] += 1
@@ -807,8 +827,7 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
     dia["lanzamientos"] = dia.get("lanzamientos", 0) + 1
     # Con el intento ya anotado, una muerte a medias no relanza al agente sin contarlo.
     guardar(ruta_g, estado_g, ahora)
-    ruta_expediente = directorio_guardia() / "expedientes" / (
-        prefijo_archivos(repo) + "-" + caso["clave"][:16] + f"-{episodio['intentos']}.json")
+    ruta_expediente = ruta_del_expediente(repo, caso["clave"], episodio["intentos"])
     atomico(ruta_expediente, json.dumps(expediente_de(caso, repo, minutos, ahora), sort_keys=True,
                                         ensure_ascii=False, indent=1).encode("utf-8"))
     argv = argv_agente(cfg, config, repo, caso["causa"], ruta_expediente)
@@ -908,8 +927,7 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
                "minutos": minutos, "accion": accion}
     if seco:
         if accion == "lanzar":
-            ruta = directorio_guardia() / "expedientes" / (
-                prefijo_archivos(repo) + "-" + caso["clave"][:16] + f"-{episodio.get('intentos', 0) + 1}.json")
+            ruta = ruta_del_expediente(repo, caso["clave"], episodio.get("intentos", 0) + 1)
             reporte.update(expediente=str(ruta), permitidas=list(caso["permitidas"]),
                            argv=argv_agente(cfg, config, repo, caso["causa"], ruta))
         return reporte
@@ -996,7 +1014,9 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
         resultado["omitido"], casos = "sin-ticks", []
     else:
         tick = estado_tick(repo, ultimo, ahora, reposo)
-        if tick == "vivo" and not seco:
+        # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
+        # están suspendidos, y al levantarla vuelven con la misma clave.
+        if tick == "vivo" and not seco and not lectura["de_felix"]:
             cerrar_desaparecidos(repo, estado_g, {c["clave"] for c in casos}, ahora)
         if tick in ("reposo", "en-curso"):
             # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
