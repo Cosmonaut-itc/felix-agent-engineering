@@ -135,6 +135,12 @@ def parser():
     fases.add_argument("--hasta", required=True, type=texto_iso)
     vigia = comandos.add_parser("vigia")
     vigia.add_argument("--repo", required=True, type=repositorio)
+    guardia = comandos.add_parser(
+        "guardia", help="despertar a un agente chico sólo si el tren queda detenido sin regla")
+    guardia.add_argument("--repo", action="append", type=repositorio,
+                         help="limitar la pasada a este repo; se repite")
+    guardia.add_argument("--seco", action="store_true",
+                         help="imprimir el plan sin lanzar al agente ni avisar")
     ventanas = comandos.add_parser("ventanas", help="dar ventanas de migración y avisar al dueño del PR")
     ventanas.add_argument("--repo", action="append", type=repositorio, default=[],
                           help="repo a recorrer; sin él, los inscritos activos con bloque `ventanas`")
@@ -151,6 +157,10 @@ def parser():
 
 def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, frontera=None,
              escritor=None, instalando=False):
+    if args.comando == "guardia":
+        from guardia import pasada
+        reporte = pasada(args.repo, seco=args.seco)
+        return (2 if "error" in reporte else 0), reporte
     decide = args.comando in ("juicio", "pausa", "hueco")
     if decide or args.comando == "tick" and not args.seco:
         inscripcion = activacion(args.repo)

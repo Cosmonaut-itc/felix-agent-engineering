@@ -347,6 +347,66 @@ else:
         self.assertEqual([p.read_bytes() for p in resumen.parent.glob(resumen.name + ".retirado-*")],
                          [original])
 
+    def falso_claude(self):
+        ruta = self.falsos / "claude"
+        ruta.write_text("#!/bin/sh\nexit 0\n")
+        ruta.chmod(0o755)
+
+    def test_guardia_exige_claude_en_el_path_de_la_unidad(self):
+        real = shutil.which
+
+        def sin_claude(nombre, path=None):
+            return None if nombre == "claude" else real(nombre, path=path)
+
+        salida = io.StringIO()
+        with patch.object(instalador.shutil, "which", side_effect=sin_claude), patch("sys.stderr", salida), \
+                self.assertRaises(SystemExit) as error:
+            instalador.main(["--guardia", "--cargar"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("falta claude en el PATH de la unidad", salida.getvalue())
+        self.assertFalse(self.plist.parent.exists())
+        self.assertEqual(self.llamadas(), [])
+
+    def test_guardia_instala_una_unidad_sin_repo_y_la_retira_sin_borrar(self):
+        self.falso_claude()
+        etiqueta = "local.pao.tren.guardia"
+        ruta = self.home / "Library/LaunchAgents" / (etiqueta + ".plist")
+        dominio = "gui/" + str(os.getuid())
+        salida = io.StringIO()
+        with redirect_stdout(salida):
+            self.assertEqual(instalador.main(["--guardia", "--cargar"]), 0)
+        logs = Path(self.variables["XDG_STATE_HOME"]) / "pao-tren/launchd" / etiqueta
+        self.assertEqual(plistlib.loads(ruta.read_bytes()), {
+            "Label": etiqueta, "ProgramArguments": [str(self.cli), "guardia"],
+            "StartInterval": 300, "RunAtLoad": False,
+            "EnvironmentVariables": instalador.entorno(self.home),
+            "StandardOutPath": str(logs / "stdout.log"),
+            "StandardErrorPath": str(logs / "stderr.log"),
+        })
+        self.assertTrue(logs.is_dir())
+        self.assertEqual(self.llamadas(), [["print", dominio + "/" + etiqueta],
+                                           ["bootstrap", dominio, str(ruta)]])
+        original = ruta.read_bytes()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(instalador.main(["--guardia", "--retirar"]), 0)
+        self.assertFalse(ruta.exists())
+        self.assertEqual([p.read_bytes() for p in ruta.parent.glob(ruta.name + ".retirado-*")], [original])
+        self.assertEqual(self.llamadas()[-1], ["bootout", dominio + "/" + etiqueta])
+
+    def test_guardia_no_se_combina_con_un_repo_y_el_repo_sigue_siendo_obligatorio(self):
+        todas = "--guardia no se combina con --repo, --activo, --vigia, --resumen ni --ventanas"
+        for argv, mensaje in ((["--guardia", "--repo", REPO], todas),
+                              (["--guardia", "--activo"], todas), (["--guardia", "--vigia"], todas),
+                              (["--guardia", "--resumen"], todas), (["--guardia", "--ventanas"], todas),
+                              ([], "--repo es obligatorio sin --guardia ni --ventanas")):
+            salida = io.StringIO()
+            with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:
+                instalador.main(argv)
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn(mensaje, salida.getvalue())
+        self.assertFalse(self.plist.parent.exists())
+        self.assertEqual(self.llamadas(), [])
+
     def test_ventanas_instala_un_agente_comun_y_lo_retira_sin_borrarlo(self):
         ruta = self.home / "Library/LaunchAgents/local.pao.tren.ventanas.plist"
         dominio = "gui/" + str(os.getuid())
