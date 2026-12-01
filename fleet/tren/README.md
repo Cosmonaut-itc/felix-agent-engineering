@@ -516,7 +516,9 @@ le daría a la unidad.
 **Cuándo actúa.** Una pausa que `politica` no resuelve sola, o un PR retenido
 por `infraestructura-reincidente`, y que lleva más de `guardia.minutos`
 detenida (20 por defecto, contados desde el primer tick con esa pausa).
-La pausa `manual` y `etapa-1` son de Felix y no cuentan. Una pausa con regla
+La pausa `manual` y `etapa-1` son de Felix y no cuentan: mientras dura una, la
+guardia no juzga nada de ese repo, tampoco las retenciones, para no bloquearle un
+`pao-tren pausa --levantar` con `decision-pendiente`. Una pausa con regla
 automática que sigue ahí tras tres veces ese plazo es una regla sin efecto:
 avisa sin despertar al agente.
 
@@ -533,8 +535,14 @@ días, 32 traen efectos en curso: antes avisaban los 34, ahora quedan 2.
 
 **El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
 herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail -n 200`
-y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|pausas|latencia`
-y `git log|show|diff|rev-parse` en los checkouts del repo. No lleva `sqlite3`:
+y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado --repo R`,
+`pao-tren pausas` y `git log|show|diff|rev-parse` en los checkouts del repo. Quedan
+fuera `estado --juicio` y `latencia`: la primera recorre la pausa entera en una
+transacción y la segunda mantiene abierta una sobre todo el historial del repo
+mientras calcula. Medido en el desk con el ledger sintético de 5 200 snapshots:
+`estado --repo` tarda 114 ms en total, `pausas` 137 ms de transacción con una
+ventana de un día y 216 ms con toda la historia, y `latencia` 2,7 s con la
+transacción abierta, y crece con el historial. No lleva `sqlite3`:
 con `-nonce` y un `.nonce` en el archivo el modo seguro se apaga y `.shell` ejecuta
 cualquier cosa. Lo que necesita del ledger viaja en el expediente. Arranca con `--safe-mode` y `--setting-sources project`: no hereda el
 `CLAUDE.md`, la memoria, los hooks, los plugins ni los permisos del usuario.
@@ -550,7 +558,8 @@ ruta: las reglas de `cat` y `tail` del argv no acotan nada (la de `tail` sólo f
 las 200 líneas). El agente puede
 leer cualquier archivo del usuario. La defensa es otra: nada de su texto libre
 sale del equipo. El `--motivo` del juicio lleva una plantilla fija (guardia,
-modelo, causa, minutos, decisión y sección del playbook) y es lo único que el
+modelo, causa, minutos, decisión y sección del playbook, más el PR si el caso
+tiene uno: así dos retenciones a la vez no comparten motivo) y es lo único que el
 ledger y el comentario del PR en GitHub reciben. El motivo libre del agente
 vive en el JSONL y en el estado locales, recortado a 400 caracteres.
 Tampoco puede escribir: se bloquean `--output` y `git diff --no-index`, y
@@ -564,9 +573,16 @@ comando y sólo conserva decisión y PR; el CLI revalida todo bajo el candado de
 repo. Antes de ejecutarlo comprueba que el episodio siga siendo el mismo y que
 el tick siga vivo. El comando no lleva `--pausa-id`, así que entre esa
 revalidación y el registro otra pausa podría tomar el lugar de la vista. Lo
-mitiga la propia revalidación, hecha justo antes de ejecutar, y que el id del
-tren cambia con cada decisión: un juicio con `--tren` viejo lo rechaza el CLI.
-Una causa que el playbook no lista no se resuelve: se avisa.
+mitiga la propia revalidación, hecha justo antes de ejecutar; que el CLI
+revalida pausa, tren y decisión bajo el candado del repo; y que una pausa de la
+misma causa que toma el lugar es la misma situación. El id del tren cambia con
+`absolver`, `expulsar` y `abortar`, pero no con `reanudar`: ahí no protege
+`--tren` y la carrera sólo la cubren esas tres defensas. Una causa que el
+playbook no lista no se resuelve: se avisa. `head-cambiado-en-tren` siempre
+escala: desde U9 el dominio expulsa solo al PR con el head movido, y la pausa
+sólo queda en `Promoviendo` (el push pudo empezar o cerrar el PR), sin base o con
+otro miembro rechazado. Eso lo decide una persona y los precedentes del ledger
+son anteriores a U9.
 Una decisión entra a la lista sólo si el ledger tiene un juicio registrado con
 esa decisión para esa causa. Si ninguna decisión permitida está admitida ahora,
 no se lanza al agente: se avisa.
@@ -584,7 +600,12 @@ ni el juicio. Nunca hay dos juicios por episodio. Tras un juicio ejecutado, o
 con una decisión pendiente en el ledger, la pasada no lanza al agente ni juzga
 otro caso del mismo repo: el otro caso espera a la pasada siguiente, sin contar
 intento ni avisar. Lo mismo vale si el CLI responde `decision-pendiente`: el
-episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio. Un episodio es una pausa por
+episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio.
+Antes de reintentarlo comprueba que nadie haya registrado otra decisión del repo
+después de la propuesta: si la hay, cierra el episodio sin ejecutar y avisa. Un
+episodio con juicio pendiente cuyo caso desaparece (la pausa o la retención ya no
+están) se cierra con una línea `guardia-escalo` de resultado `episodio-cambio` en
+el JSONL y en el ledger; no queda abierto hasta la poda. Un episodio es una pausa por
 su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un
 máximo de `guardia.max_diario` lanzamientos por repo y por día local (8 por
 defecto). Al llegar, avisa una vez y no lanza más ese día. El agente tiene

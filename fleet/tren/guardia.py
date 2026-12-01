@@ -71,7 +71,9 @@ PERMITIDAS = {
     # registro-bloqueado y recreacion-reincidente escalan.
     "infraestructura:checkout-operador:git-del-operador": ("reanudar",),
     "infraestructura:ci-sin-resultado": ("abortar",),
-    "head-cambiado-en-tren": ("expulsar",),
+    # head-cambiado-en-tren escala siempre: desde U9 el dominio expulsa solo al PR con el head movido
+    # y sólo deja la pausa en Promoviendo (el push pudo empezar o cerrar el PR), sin base o con otro
+    # rechazo. Los precedentes del ledger son anteriores a U9 y de EsperandoCI.
     "retencion:infraestructura-reincidente": ("reanudar",),
 }
 SIN_AGENTE = "sin decisión delegable en el playbook"
@@ -330,13 +332,15 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
     pausa = estado.pausa
     activas = set()
     # Las rachas se recorren entre las dos lecturas, cada tramo en su transacción.
-    vigente = pausa is not None and pausa.motivo not in ("manual", "etapa-1")
+    # La pausa manual y la inicial son decisiones de Felix: vencen o las levanta él. Mientras duran,
+    # la guardia no juzga nada del repo: un juicio suyo pendiente le bloquearía `pausa --levantar`.
+    de_felix = pausa is not None and pausa.motivo in ("manual", "etapa-1")
+    vigente = pausa is not None and not de_felix
     if vigente:
-        # La pausa manual y la inicial son decisiones de Felix: vencen o las levanta él.
         activas.add("pausa")
         identificador, desde = origen_pausa(repo, estado, rachas)
     retenciones = []
-    for pr, cuenta in sorted(estado.relegaciones_sin_atribucion):
+    for pr, cuenta in [] if de_felix else sorted(estado.relegaciones_sin_atribucion):
         entrada = next((e for e in estado.entradas if e.entrega.pr == pr and e.tren is None
                         and e.admision == Retenido(Motivo.INFRAESTRUCTURA)), None)
         if cuenta < LIMITE_RELEGACIONES_SIN_ATRIBUCION or entrada is None:
@@ -353,19 +357,9 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
             admitidas = {(a["decision"], a["pr"]) for a in exp["admitidas"]}
             permitidas_ = permitidas(llave)
             fase = exp["fase"] if isinstance(exp["fase"], dict) else {}
-            miembros, movidos = [], []
-            for entrada in estado.entradas:
-                if tren and entrada.entrega.recibo in tren.recibos:
-                    entregas = entregas_de(db, repo, entrada.entrega.pr)
-                    if entregas and entregas[0]["head"] != entrada.entrega.head:
-                        movidos.append(entrada.entrega.pr)
-                    miembros.append({"pr": entrada.entrega.pr, "head": entrada.entrega.head,
-                                     "admision": datos(entrada.admision), "entregas": entregas})
-            if regla(llave) == "head-cambiado-en-tren":
-                # Sólo se expulsa al PR que movió su head según el ledger, y sólo si es uno.
-                admitidas = {(d, pr) for d, pr in admitidas
-                             if d != "expulsar" or (len(movidos) == 1 and pr == movidos[0])}
-                exp["admitidas"] = [a for a in exp["admitidas"] if (a["decision"], a["pr"]) in admitidas]
+            miembros = [{"pr": entrada.entrega.pr, "head": entrada.entrega.head,
+                         "admision": datos(entrada.admision)}
+                        for entrada in estado.entradas if tren and entrada.entrega.recibo in tren.recibos]
             lectura["casos"].append({
                 "clave": identificador, "tipo": "pausa", "causa": llave, "pr": None,
                 "desde": ahora if desde is None else desde,
@@ -377,7 +371,7 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
                 "candidato": {"c": (fase.get("candidato") or {}).get("C") or None,
                               "prs": sorted(m["pr"] for m in exp["miembros"])},
                 "contexto": {
-                    "juicio": exp, "miembros": miembros, "movidos": movidos,
+                    "juicio": exp, "miembros": miembros,
                     "diagnostico": resumen_diagnostico(exp["fase"])}})
         for pr, cuenta, entrada, desde in retenciones:
             causa = "retencion:infraestructura-reincidente"
@@ -425,6 +419,16 @@ def leer_decision(repo, identificador, desde, motivo):
     return fila["id"], fila["estado"], resultado
 
 
+def decision_ajena(repo, desde, motivo):
+    """Hay una decisión del repo posterior a `desde` que no es la del juicio de `motivo`."""
+    if not (directorio_estado() / "ledger.sqlite3").exists():
+        return False
+    with lectura_medicion() as db:
+        return db.execute("SELECT 1 FROM decisions WHERE repo=? AND json_extract(payload, '$.instante') > ? "
+                          "AND json_extract(payload, '$.motivo') IS NOT ? LIMIT 1",
+                          (repo, desde, motivo)).fetchone() is not None
+
+
 def expediente_de(caso, repo, minutos, ahora):
     contexto = dict(caso["contexto"])
     juicio = dict(contexto.pop("juicio"))
@@ -445,8 +449,9 @@ def agente_defecto(config, cfg):
     # `dontAsk` aprueba solo los comandos de lectura sobre cualquier ruta: estas reglas no acotan
     # lo que el agente lee. La defensa es que nada de su texto libre sale del equipo.
     permisos = ["Bash(cat {playbook})", "Bash(cat {expediente})",
-                "Bash(pao-tren estado *)", "Bash(pao-tren pausas *)",
-                "Bash(pao-tren latencia *)"]
+                # `estado --juicio` recorre la pausa entera en una transacción y `latencia` mantiene
+                # abierta una sobre todo el historial del repo mientras calcula: ni una ni otra.
+                "Bash(pao-tren estado --repo {repo})", "Bash(pao-tren pausas *)"]
     # Sin sqlite3: `-nonce` con `.nonce` levanta `-safe` y deja correr `.shell`. Lo que el agente
     # necesita del ledger va en el expediente. `tail` con un número fijo: sin `*` antes del resto.
     for carpeta in ("launchd", "guardia"):
@@ -561,8 +566,11 @@ def analizar_comando(comando):
 def motivo_publico(modelo, caso, minutos, decision):
     """Motivo del juicio: plantilla fija. El juicio llega a veces al comentario de un PR en GitHub
     (juicios.resolver → feedback), así que nada del texto libre del agente entra aquí."""
+    # Con PR en el caso (una retención) la plantilla lo nombra: dos retenciones simultáneas de
+    # PR distintos comparten causa, decisión y a veces minutos.
+    pr = f"; PR {caso['pr']}" if caso.get("pr") is not None else ""
     return (f"Guardia ({modelo}); causa {caso['causa']}; {minutos} min; decisión {decision}; "
-            f"playbook {caso['regla']}")[:500]
+            f"playbook {caso['regla']}{pr}")[:500]
 
 
 def proponer(respuesta, caso, repo, minutos, modelo):
@@ -755,6 +763,9 @@ def aplicar_juicio(repo, caso, episodio, estado_g, ruta_g, ahora, efectos):
     caducado = revalidar(repo, caso, juicio, ahora, estado_g)
     if caducado:
         return caducado
+    if "base" in juicio and decision_ajena(repo, juicio["base"], juicio["argv"][-1]):
+        # Alguien más decidió sobre el repo tras la propuesta (que no la vio): se cierra sin ejecutar.
+        return "decision-ajena", "otra decisión del repo se registró después de la propuesta; no se ejecuta"
     juicio["intentos"] += 1
     # Anotado antes de ejecutar: una muerte a medias no repite el juicio.
     juicio["lanzado"] = ahora
@@ -814,8 +825,9 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
     if juicio is None:
         return resultado, detalle, duracion
     argv_juicio, decision, pr = juicio
+    # `base` es el instante del expediente que vio el agente: lo posterior no lo vio.
     episodio["juicio"] = {"argv": argv_juicio, "decision": decision, "pr": pr, "intentos": 0,
-                          "resumen": detalle}
+                          "resumen": detalle, "base": ahora}
     resultado, detalle = aplicar_juicio(repo, caso, episodio, estado_g, ruta_g,
                                         ahora + (time.monotonic() - inicio), efectos)
     return resultado, detalle, duracion
@@ -949,6 +961,22 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
     return reporte
 
 
+def cerrar_desaparecidos(repo, estado_g, claves, ahora):
+    """Un juicio pendiente cuyo caso ya no existe se cierra con su línea en el registro local.
+
+    Nadie más lo mira: verificar_pendientes sólo recorre los ejecutados y atender, los casos vigentes.
+    """
+    for clave_caso, episodio in estado_g["episodios"].items():
+        if episodio.get("cerrado") or episodio.get("resultado") != "juicio-pendiente" or clave_caso in claves:
+            continue
+        episodio["cerrado"] = True
+        episodio["resultado"], episodio["detalle"] = "episodio-cambio", "el episodio ya no es el vigente"
+        registrar(repo, "guardia-escalo", {"clave": clave_caso, "causa": episodio.get("causa"),
+                                           "minutos": 0, "modelo": None, "duracion_s": 0.0,
+                                           "resultado": "episodio-cambio", "detalle": episodio["detalle"],
+                                           "avisado": False}, ahora)
+
+
 def pasada_repo(repo, config, efectos, seco, reloj, inicio):
     cfg = ajustes(config)
     ahora = reloj()
@@ -968,6 +996,8 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
         resultado["omitido"], casos = "sin-ticks", []
     else:
         tick = estado_tick(repo, ultimo, ahora, reposo)
+        if tick == "vivo" and not seco:
+            cerrar_desaparecidos(repo, estado_g, {c["clave"] for c in casos}, ahora)
         if tick in ("reposo", "en-curso"):
             # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
             resultado["omitido"], casos = "tras-reposo" if tick == "reposo" else "tick-en-curso", []

@@ -8,7 +8,7 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
 
 - Lees este archivo y el expediente (un JSON con la causa). Sólo lees: no escribes
   archivos ni ejecutas `pao-tren juicio`. Tus únicas herramientas son `cat`, `tail`,
-  `pao-tren estado|pausas|latencia` y `git -C <checkout>` con `log`, `show`, `diff` o
+  `pao-tren estado --repo R` y `pao-tren pausas`, y `git -C <checkout>` con `log`, `show`, `diff` o
   `rev-parse`. No uses `pao-tren panel` ni `sqlite3`: lo que necesitas del ledger ya
   viene en el expediente.
 - `pao-tren pausas --repo R --desde <ISO> [--hasta <ISO>]` lista las pausas del carril por
@@ -40,16 +40,15 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
 ## El expediente
 
 - `causa`, `minutos`, `tren`, `permitidas`, `ledger` (ruta del ledger).
-- `miembros`: PR y head de cada entrega del tren, con su admisión y `entregas`, las
-  últimas entregas de ese PR (head y fecha, la más nueva primero).
-- `movidos`: los PR del tren cuya última entrega trae otro head que el del lote.
+- `miembros`: PR y head de cada entrega del tren, con su admisión.
 - `diagnostico`: fase, candidato (`B` base, `C` candidato), fallos y repeticiones
   (`en` es `C` o `B`, `veredictos` por intento).
 - `juicio`: pausa, fase, resultados recientes, `admitidas` (los comandos que el tren
   acepta ahora) y las últimas decisiones.
 - `retencion` (sólo en retenciones): PR, head, relegaciones sin atribución, últimas
   relegaciones y entregas del PR.
-- Más detalle: `pao-tren estado --repo R --juicio`.
+- No hay más detalle que pedir: `estado --juicio` recorre la pausa entera en una sola
+  transacción y la guardia no te deja correrlo. Lo que necesitas está en `juicio`.
 
 ## Causas que siempre escalan
 
@@ -74,6 +73,10 @@ ledger tiene un juicio registrado con esa decisión para esa causa.
   a mano.
 - `candidato-no-corresponde`, `escritor-externo` y `certificado-sin-base`: nadie las ha
   resuelto con un juicio. `escritor-externo` significa que main avanzó fuera del tren.
+- `head-cambiado-en-tren`. Desde U9 el dominio expulsa solo al PR con el head movido; la
+  pausa sólo queda en `Promoviendo` (el push pudo empezar o cerrar el PR), sin base o con
+  otro miembro rechazado, y esos casos los decide una persona. Los precedentes del ledger
+  son anteriores a U9 y de `EsperandoCI`: no valen para lo que hoy llega aquí.
 - `expulsar` en `presupuesto-agotado` y en la retención: ningún juicio lo ha usado.
 - `necesita-juicio` con `verde-incoherente`, `suite-incompleta`, `incompleto-invalido`,
   `subconjunto-no-corresponde`, `conflicto-en-subconjunto`, `repeticion-no-corresponde`,
@@ -224,27 +227,6 @@ CI del tren.
 
 Precedente: 2026-11-18: «abortar y rearmar: el árbol de C no trae el disparador del
 tren». abortar.
-
-## head-cambiado-en-tren
-
-Llave: `head-cambiado-en-tren`
-Permitidas: expulsar
-
-Un dueño movió el head de su PR con el lote en vuelo. Sólo pausa en `Promoviendo`.
-
-Mira: `miembros[].entregas`: un head más reciente que el del lote señala al PR que
-cambió. `movidos` ya lo resume.
-
-- **expulsar** al PR que está en `movidos`. Los demás siguen. La guardia sólo admite
-  `expulsar` si `movidos` trae un solo PR y es ése.
-- Si `movidos` está vacío o trae varios, escala.
-
-Precedente: 2026-11-28: «el dueño movió el 1012 de un head a otro con el lote en CI y lo
-reentregó; sale el eslabón viejo y el 1027 sigue». expulsar.
-
-No cuentan como precedente de esta causa el `abortar` del 2026-11-24 (orden de Felix por
-una renumeración de migración) ni el `expulsar` del PR 904 el 2026-11-28 (orden de Felix
-por un recibo malformado).
 
 ## Retención infraestructura-reincidente
 
