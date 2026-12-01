@@ -955,13 +955,16 @@ class TopesYTickTests(GuardiaBase):
         self.pasar(T0 + 22 * MIN)
         for repo in (REPO, REPO2):
             self.sembrar(T0 + 29 * MIN, CONFIRMACION, repo=repo)
-        self.sembrar(T0 + 44 * MIN, CONFIRMACION, repo=REPO2)
         self.hora = T0 + 30 * MIN
-        # El agente del primer repo tarda 15 min: el segundo no estuvo 20 min sin pasada.
+        # El agente del primer repo tarda 15 min: cuando llega al segundo, su tick lleva 16 min sin
+        # correr. Ese hueco no es un reposo de la máquina, porque la pasada empezó hace 8 min de la
+        # anterior: el tick parado se avisa y no se omite como «tras-reposo».
         self.mientras = lambda: setattr(self, "hora", self.hora + 15 * MIN)
-        reporte = self.pasar(lambda: self.hora)
-        self.assertEqual([("omitido" in r) for r in reporte["guardia"]], [False, False])
-        self.assertEqual(len(self.lanzamientos), 2)
+        primero, segundo = self.pasar(lambda: self.hora)["guardia"]
+        self.assertNotIn("omitido", primero)
+        self.assertNotIn("omitido", segundo)
+        self.assertEqual(segundo["casos"][0]["causa"], "tick-parado")
+        self.assertEqual(len(self.avisos), 2)
 
 
 class LecturasAcotadasTests(GuardiaBase):

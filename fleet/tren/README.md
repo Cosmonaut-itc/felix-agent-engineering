@@ -605,10 +605,16 @@ trabajaba, avisa en el acto y no ejecuta el juicio.
 episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
 de las últimas 48 h y un caché de las rachas de pausa y retención. Con ese caché
 una pasada sólo lee los snapshots nuevos del ledger y ninguna consulta recorre
-la tabla `events` entera. Medido en el desk con un ledger sintético del tamaño
-del real (6 700 snapshots de unos 100 KB, 1 761 efectos, 606 MB): la primera
-pasada con una pausa ya larga y sin caché tarda unos 11 s, porque recorre hasta
-5 000 snapshots, y las siguientes unos 30 ms. Se escribe de forma atómica. Una pasada repetida no
+la tabla `events` entera. El ledger no está en WAL y el tick espera hasta 30 s
+para escribir, así que la guardia nunca retiene una lectura tanto tiempo: lee la
+racha en tramos de 100 snapshots, cada uno en su transacción, hasta el origen
+real de la pausa (el mismo que `Ledger.origen_pausa`, sin tope), y interpreta el
+JSON fuera de la transacción. Medido en el desk con un ledger sintético de 5 200
+snapshots de unos 108 KB y 1 761 efectos (513 MB): la primera pasada sobre una
+pausa de esos 5 200 snapshots hace 55 transacciones; la más larga dura 56 ms (69 ms
+en la pasada completa, que repite el recorrido) y todas suman 0,66 s. El resto de esa primera pasada,
+unos 19 s en un desk con carga, es CPU sin transacción abierta. Con el caché la
+pasada siguiente hace 3 transacciones de 27 ms como máximo. Se escribe de forma atómica. Una pasada repetida no
 relanza ni repite avisos. El intento se guarda antes de lanzar al agente y el
 juicio se anota antes de ejecutarse, así que una muerte a medias no lo repite.
 `pao-tren/guardia/<repo>.jsonl` lleva una línea por actuación y
