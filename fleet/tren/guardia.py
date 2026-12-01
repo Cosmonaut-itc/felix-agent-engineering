@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -44,8 +45,9 @@ VERIFICAR_JUICIO_S = 900
 # Un segundo `absolver` sobre el mismo candidato dentro de esta ventana lo decide Felix.
 ABSOLUCION_VENTANA_S = 86400
 EPISODIOS_DIAS = 14
-# Tope de snapshots que recorre una racha desde cero; después de la primera pasada sólo se leen los nuevos.
-RACHA_FILAS = 5000
+# Snapshots por transacción de lectura al recorrer una racha. El ledger no está en WAL y el tick
+# espera hasta 30 s para escribir: una lectura larga se parte en tramos, cada uno en la suya.
+RACHA_TRAMO = 100
 RESULTADOS_EN_EXPEDIENTE = 3
 DECISIONES_EN_EXPEDIENTE = 20
 
@@ -192,41 +194,49 @@ def resumen_diagnostico(fase):
             "fallos": fallos, "repeticiones": repeticiones}
 
 
-def racha(db, repo, cumple, previo=None):
+def racha(repo, cumple, previo=None):
     """Racha continua, hasta el snapshot operativo más nuevo, de los que cumplen `cumple(payload)`.
 
-    Rinde {"origen": seq, "instante", "seq": el más nuevo leído}. Con `previo` (la racha de una
-    pasada anterior) sólo lee lo posterior; si algo posterior ya no cumple, la racha cambió y se
-    recorre de nuevo desde el final, con tope. Así una pausa larga no relee cada pasada su historia.
+    Rinde {"origen": seq, "instante", "seq": el más nuevo leído}. Sin `previo` llega hasta el
+    origen real, como Ledger.origen_pausa, así que la identidad no depende del largo de la pausa.
+    Con `previo` (la racha de una pasada anterior) sólo lee lo posterior; si algo posterior ya no
+    cumple, la racha cambió y se recorre de nuevo desde el final. Cada tramo de RACHA_TRAMO filas
+    se lee en su transacción y se interpreta con ella ya cerrada.
     """
     if previo and previo.get("seq") is None:
         previo = None
     piso = previo["seq"] if previo else 0
+    techo = sys.maxsize
     origen = instante = ultimo = None
-    for fila in db.execute("SELECT seq, instante, payload FROM events WHERE repo=? "
-                           "AND tipo='operativo' AND seq>? ORDER BY seq DESC LIMIT ?",
-                           (repo, piso, RACHA_FILAS)):
-        if not cumple(fila["payload"]):
-            if previo:
-                return racha(db, repo, cumple)
+    while True:
+        with lectura_medicion() as db:
+            filas = [(f["seq"], f["instante"], f["payload"]) for f in db.execute(
+                "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
+                "AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?", (repo, piso, techo, RACHA_TRAMO))]
+        for seq, momento, payload in filas:
+            if not cumple(payload):
+                if previo:
+                    return racha(repo, cumple)
+                return {"origen": origen, "instante": instante, "seq": ultimo}
+            ultimo = ultimo or seq
+            origen, instante = seq, momento
+        if len(filas) < RACHA_TRAMO:
             break
-        ultimo = ultimo or fila["seq"]
-        origen, instante = fila["seq"], fila["instante"]
-    else:
-        if previo:
-            return {"origen": previo["origen"], "instante": previo["instante"],
-                    "seq": ultimo or previo["seq"]}
+        techo = filas[-1][0]
+    if previo:
+        return {"origen": previo["origen"], "instante": previo["instante"],
+                "seq": ultimo or previo["seq"]}
     return {"origen": origen, "instante": instante, "seq": ultimo}
 
 
-def origen_pausa(db, repo, estado, rachas):
+def origen_pausa(repo, estado, rachas):
     """(identidad, instante) de la aparición de la pausa vigente, como Ledger.origen_pausa."""
     actual = firma_pausa(estado)
     huella = clave("firma-pausa", repo, datos(actual[0]), actual[1] or "")
     previo = rachas.get("pausa")
     if not previo or previo.get("huella") != huella:
         previo = None
-    corrida = racha(db, repo, lambda p: firma_pausa(
+    corrida = racha(repo, lambda p: firma_pausa(
         desde_datos(json.loads(p)["estado"])) == actual, previo)
     rachas["pausa"] = dict(corrida, huella=huella)
     if corrida["origen"] is None:
@@ -234,7 +244,7 @@ def origen_pausa(db, repo, estado, rachas):
     return clave("pausa", repo, corrida["origen"]), corrida["instante"]
 
 
-def retenido_desde(db, repo, pr, rachas):
+def retenido_desde(repo, pr, rachas):
     """Instante del primer snapshot de la racha continua donde el PR suma las relegaciones del tope."""
     def cumple(payload):
         # datos() omite la cuenta cuando está vacía: sin la llave no hay retención.
@@ -242,8 +252,15 @@ def retenido_desde(db, repo, pr, rachas):
             json.loads(payload)["estado"]).relegaciones_sin_atribucion).get(
             pr, 0) >= LIMITE_RELEGACIONES_SIN_ATRIBUCION
     llave = f"retencion:{pr}"
-    rachas[llave] = racha(db, repo, cumple, rachas.get(llave))
+    rachas[llave] = racha(repo, cumple, rachas.get(llave))
     return rachas[llave]["instante"]
+
+
+def entregas_de(db, repo, pr):
+    """Las últimas entregas del PR, la más nueva primero: ahí se ve si movió su head."""
+    return [{"head": f["head"], "recibida": f["recibida"]} for f in db.execute(
+        "SELECT head, recibida FROM requests WHERE repo=? AND pr=? ORDER BY recibida DESC LIMIT 5",
+        (repo, pr))]
 
 
 def datos_retencion(db, repo, entrada, cuenta):
@@ -258,12 +275,9 @@ def datos_retencion(db, repo, entrada, cuenta):
                                  "C": detalle.get("C")})
         if len(relegaciones) == 5:
             break
-    entregas = [{"head": f["head"], "recibida": f["recibida"]} for f in db.execute(
-        "SELECT head, recibida FROM requests WHERE repo=? AND pr=? ORDER BY recibida DESC LIMIT 5",
-        (repo, pr))]
     return {"pr": pr, "head": entrada.entrega.head, "recibo": entrada.entrega.recibo,
             "relegaciones_sin_atribucion": cuenta, "relegaciones": relegaciones,
-            "entregas": entregas}
+            "entregas": entregas_de(db, repo, pr)}
 
 
 def candado_tomado(repo):
@@ -303,28 +317,55 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
     if not (directorio_estado() / "ledger.sqlite3").exists():
         return lectura
     with lectura_medicion() as db:
-        ledger = Ledger.__new__(Ledger)
-        ledger.db = db
         fila = db.execute("SELECT instante FROM events WHERE repo=? AND tipo='operativo' "
                           "ORDER BY seq DESC LIMIT 1", (repo,)).fetchone()
         ultimo = fila[0] if fila else None
         lectura["ultimo_tick"] = ultimo
         if ultimo is None or (vigencia_tick and ahora - ultimo > TICK_PARADO_S):
             return lectura
+        ledger = Ledger.__new__(Ledger)
+        ledger.db = db
         estado = ledger.estado(repo, operativo=True)
         lectura["decision_pendiente"] = ledger.siguiente_decision(repo) is not None
-        pausa = estado.pausa
-        activas = set()
-        if pausa is not None and pausa.motivo not in ("manual", "etapa-1"):
-            # La pausa manual y la inicial son decisiones de Felix: vencen o las levanta él.
-            activas.add("pausa")
-            identificador, desde = origen_pausa(db, repo, estado, rachas)
+    pausa = estado.pausa
+    activas = set()
+    # Las rachas se recorren entre las dos lecturas, cada tramo en su transacción.
+    vigente = pausa is not None and pausa.motivo not in ("manual", "etapa-1")
+    if vigente:
+        # La pausa manual y la inicial son decisiones de Felix: vencen o las levanta él.
+        activas.add("pausa")
+        identificador, desde = origen_pausa(repo, estado, rachas)
+    retenciones = []
+    for pr, cuenta in sorted(estado.relegaciones_sin_atribucion):
+        entrada = next((e for e in estado.entradas if e.entrega.pr == pr and e.tren is None
+                        and e.admision == Retenido(Motivo.INFRAESTRUCTURA)), None)
+        if cuenta < LIMITE_RELEGACIONES_SIN_ATRIBUCION or entrada is None:
+            continue
+        activas.add(f"retencion:{pr}")
+        retenciones.append((pr, cuenta, entrada, retenido_desde(repo, pr, rachas)))
+    with lectura_medicion() as db:
+        ledger = Ledger.__new__(Ledger)
+        ledger.db = db
+        if vigente:
             exp = expediente(ledger, repo, ahora, estado, identificador)
             tren = tren_pausado(estado)
             llave = llave_pausa(pausa)
             admitidas = {(a["decision"], a["pr"]) for a in exp["admitidas"]}
             permitidas_ = permitidas(llave)
             fase = exp["fase"] if isinstance(exp["fase"], dict) else {}
+            miembros, movidos = [], []
+            for entrada in estado.entradas:
+                if tren and entrada.entrega.recibo in tren.recibos:
+                    entregas = entregas_de(db, repo, entrada.entrega.pr)
+                    if entregas and entregas[0]["head"] != entrada.entrega.head:
+                        movidos.append(entrada.entrega.pr)
+                    miembros.append({"pr": entrada.entrega.pr, "head": entrada.entrega.head,
+                                     "admision": datos(entrada.admision), "entregas": entregas})
+            if regla(llave) == "head-cambiado-en-tren":
+                # Sólo se expulsa al PR que movió su head según el ledger, y sólo si es uno.
+                admitidas = {(d, pr) for d, pr in admitidas
+                             if d != "expulsar" or (len(movidos) == 1 and pr == movidos[0])}
+                exp["admitidas"] = [a for a in exp["admitidas"] if (a["decision"], a["pr"]) in admitidas]
             lectura["casos"].append({
                 "clave": identificador, "tipo": "pausa", "causa": llave, "pr": None,
                 "desde": ahora if desde is None else desde,
@@ -336,18 +377,9 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
                 "candidato": {"c": (fase.get("candidato") or {}).get("C") or None,
                               "prs": sorted(m["pr"] for m in exp["miembros"])},
                 "contexto": {
-                    "juicio": exp,
-                    "miembros": [{"pr": e.entrega.pr, "head": e.entrega.head,
-                                  "admision": datos(e.admision)}
-                                 for e in estado.entradas if tren and e.entrega.recibo in tren.recibos],
+                    "juicio": exp, "miembros": miembros, "movidos": movidos,
                     "diagnostico": resumen_diagnostico(exp["fase"])}})
-        for pr, cuenta in sorted(estado.relegaciones_sin_atribucion):
-            entrada = next((e for e in estado.entradas if e.entrega.pr == pr and e.tren is None
-                            and e.admision == Retenido(Motivo.INFRAESTRUCTURA)), None)
-            if cuenta < LIMITE_RELEGACIONES_SIN_ATRIBUCION or entrada is None:
-                continue
-            activas.add(f"retencion:{pr}")
-            desde = retenido_desde(db, repo, pr, rachas)
+        for pr, cuenta, entrada, desde in retenciones:
             causa = "retencion:infraestructura-reincidente"
             acciones = {(accion, pr) for accion in ("reanudar", "absolver", "expulsar")}
             lectura["casos"].append({
@@ -359,14 +391,23 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
                 "utiles": tuple(d for d in permitidas(causa) if (d, pr) in acciones),
                 "tren": None, "admitidas": acciones, "candidato": None,
                 "contexto": {"retencion": datos_retencion(db, repo, entrada, cuenta),
-                             "juicio": {"decisiones": ledger.decisiones(repo)}}})
-        for llave in [k for k in rachas if k not in activas]:
-            del rachas[llave]
-        return lectura
+                             "juicio": {"admitidas": [
+                                 {"decision": d, "pr": p, "comando": shlex.join([
+                                     "pao-tren", "juicio", "--repo", repo, "--decision", d,
+                                     "--pr", str(p), "--motivo", "<motivo>"])}
+                                 for d, p in sorted(acciones)],
+                                 "decisiones": ledger.decisiones(repo)}}})
+    for llave in [k for k in rachas if k not in activas]:
+        del rachas[llave]
+    return lectura
 
 
-def leer_decision(repo, identificador, desde):
-    """(estado, resultado) de la decisión por id, o la última de la guardia desde `desde`."""
+def leer_decision(repo, identificador, desde, motivo):
+    """(id, estado, resultado) de la decisión por id; sin id, la de ese `motivo` exacto desde `desde`.
+
+    El motivo de la guardia es una plantilla con causa y minutos: sólo el juicio de este episodio
+    lo lleva igual, y otro juicio del repo no se toma por el suyo.
+    """
     if not (directorio_estado() / "ledger.sqlite3").exists():
         return None
     with lectura_medicion() as db:
@@ -375,9 +416,9 @@ def leer_decision(repo, identificador, desde):
                               (identificador, repo)).fetchone()
         else:
             fila = db.execute("SELECT id, estado, resultado FROM decisions WHERE repo=? "
-                              "AND json_extract(payload, '$.motivo') LIKE 'Guardia (%' "
+                              "AND json_extract(payload, '$.motivo') = ? "
                               "AND json_extract(payload, '$.instante') >= ? ORDER BY rowid DESC LIMIT 1",
-                              (repo, desde)).fetchone()
+                              (repo, motivo, desde)).fetchone()
     if fila is None:
         return None
     resultado = json.loads(fila["resultado"]) if fila["resultado"] else {}
@@ -405,9 +446,11 @@ def agente_defecto(config, cfg):
     # lo que el agente lee. La defensa es que nada de su texto libre sale del equipo.
     permisos = ["Bash(cat {playbook})", "Bash(cat {expediente})",
                 "Bash(pao-tren estado *)", "Bash(pao-tren pausas *)",
-                "Bash(pao-tren latencia *)", "Bash(sqlite3 -readonly -safe *)"]
+                "Bash(pao-tren latencia *)"]
+    # Sin sqlite3: `-nonce` con `.nonce` levanta `-safe` y deja correr `.shell`. Lo que el agente
+    # necesita del ledger va en el expediente. `tail` con un número fijo: sin `*` antes del resto.
     for carpeta in ("launchd", "guardia"):
-        permisos += [f"Bash(cat {estado}/{carpeta}/*)", f"Bash(tail -n * {estado}/{carpeta}/*)"]
+        permisos += [f"Bash(cat {estado}/{carpeta}/*)", f"Bash(tail -n 200 {estado}/{carpeta}/*)"]
     for clave_checkout in ("git", "checkout_operador"):
         checkout = config.get(clave_checkout)
         if isinstance(checkout, str) and checkout:
@@ -728,6 +771,11 @@ def aplicar_juicio(repo, caso, episodio, estado_g, ruta_g, ahora, efectos):
             return "juicio-sin-candado", f"el candado del tren siguió ocupado en {juicio['intentos']} intentos"
         return "juicio-pendiente", "candado ocupado; se reintenta el juicio"
     if codigo != 0:
+        if cuerpo.get("error") == "decision-pendiente":
+            # Otra decisión del repo espera al tick: no cuenta como intento ni se avisa.
+            juicio["intentos"] -= 1
+            episodio["resultado"] = "juicio-pendiente"
+            return "juicio-pendiente", "hay una decisión pendiente; se reintenta en la pasada siguiente"
         return "juicio-rechazado", str(cuerpo.get("error", f"salió con {codigo}"))
     juicio["id"] = (cuerpo.get("decision") or {}).get("id", "")
     juicio["en"] = ahora
@@ -776,10 +824,14 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
 def verificar(repo, episodio, ahora):
     """(resultado, detalle) cuando el juicio ya tiene desenlace; None mientras se espera."""
     juicio = episodio.get("juicio") or {}
-    fila = leer_decision(repo, juicio.get("id", ""), juicio.get("lanzado", ahora) - 5)
+    motivo = (juicio.get("argv") or [""])[-1]
+    # `lanzado` es el instante real del lanzamiento y acota la búsqueda; el plazo de verificación
+    # puede empezar más tarde (tras un reposo de la máquina).
+    fila = leer_decision(repo, juicio.get("id", ""), juicio.get("lanzado", ahora) - 5, motivo)
+    inicio = max(juicio.get("plazo", 0), juicio.get("en", juicio.get("lanzado", ahora)))
     if fila is None:
         # Sin registro tras la espera: o murió antes de registrarlo o el ledger no responde.
-        if ahora - juicio.get("lanzado", ahora) > VERIFICAR_JUICIO_S:
+        if ahora - inicio > VERIFICAR_JUICIO_S:
             return "juicio-sin-registro", "no hay registro del juicio en el ledger; revisa si quedó pendiente"
         return None
     identificador, estado, resultado = fila
@@ -788,7 +840,7 @@ def verificar(repo, episodio, ahora):
         return "juicio-aplicado", "el tick aplicó el juicio"
     if estado == "rechazada":
         return "juicio-rechazado-por-tick", "el tick rechazó el juicio: " + str(resultado.get("motivo", ""))
-    if ahora - juicio.get("en", juicio.get("lanzado", ahora)) > VERIFICAR_JUICIO_S:
+    if ahora - inicio > VERIFICAR_JUICIO_S:
         return "juicio-sin-aplicar", "el tick no aplicó el juicio en 15 min"
     return None
 
@@ -809,8 +861,9 @@ def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
             continue
         juicio = episodio.setdefault("juicio", {})
         if reposo:
-            # La máquina durmió: el tick tampoco corrió, el plazo empieza de nuevo.
-            juicio["en"] = juicio["lanzado"] = ahora
+            # La máquina durmió: el tick tampoco corrió, el plazo empieza de nuevo. `lanzado` no se
+            # mueve: sigue acotando la búsqueda del juicio ya registrado.
+            juicio["plazo"] = ahora
             continue
         veredicto = verificar(repo, episodio, ahora)
         if veredicto is None:
@@ -896,13 +949,15 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
     return reporte
 
 
-def pasada_repo(repo, config, efectos, seco, reloj):
+def pasada_repo(repo, config, efectos, seco, reloj, inicio):
     cfg = ajustes(config)
     ahora = reloj()
     ruta_g = ruta_estado(repo)
     estado_g = cargar(ruta_g)
     previa = estado_g.get("ultima_pasada")
-    reposo = previa is not None and ahora - previa > REPOSO_S
+    # El hueco se mide hasta el inicio de la pasada global: el agente lento de otro repo no hace
+    # pasar por reposo a éste.
+    reposo = previa is not None and inicio - previa > REPOSO_S
     if not seco:
         verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo)
     lectura = leer(repo, ahora, estado_g["rachas"])
@@ -922,8 +977,17 @@ def pasada_repo(repo, config, efectos, seco, reloj):
                       "utiles": (), "tren": None, "pr": None, "candidato": None}]
         elif lectura["decision_pendiente"]:
             resultado["omitido"], casos = "decision-pendiente", []
+    esperando = False
     for caso in casos:
-        resultado["casos"].append(atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco))
+        if esperando:
+            # El juicio de otro caso del repo queda pendiente hasta el próximo tick: éste no gasta
+            # al agente ni cuenta intento ni se avisa; se evalúa en la pasada siguiente.
+            resultado["casos"].append({"clave": caso["clave"], "tipo": caso["tipo"],
+                                       "causa": caso["causa"], "accion": "diferido"})
+            continue
+        reporte = atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco)
+        resultado["casos"].append(reporte)
+        esperando = reporte.get("resultado") in ("juicio-ejecutado", "juicio-pendiente")
     if not seco:
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
@@ -945,6 +1009,7 @@ def pasada(repos=None, *, seco=False, ruta_config=None, ahora=None, notificar=No
     with UnaPasada(seco) as libre:
         if not libre:
             return {"guardia": [], "seco": seco, "omitido": "pasada-en-curso"}
+        inicio = reloj()
         for repo in (list(repos) if repos else sorted(configurados)):
             try:
                 if repo not in configurados:
@@ -953,7 +1018,7 @@ def pasada(repos=None, *, seco=False, ruta_config=None, ahora=None, notificar=No
                     reporte.append({"repo": repo, "omitido": "no-activo"})
                 else:
                     # Cada repo toma la hora de nuevo: el agente del anterior pudo tardar minutos.
-                    reporte.append(pasada_repo(repo, configurados[repo], efectos, seco, reloj))
+                    reporte.append(pasada_repo(repo, configurados[repo], efectos, seco, reloj, inicio))
             except Exception as exc:  # Un repo con error no frena a los demás.
                 reporte.append({"repo": repo, "error": type(exc).__name__, "detalle": str(exc)[:200]})
     return {"guardia": reporte, "seco": seco}

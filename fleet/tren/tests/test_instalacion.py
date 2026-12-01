@@ -359,7 +359,7 @@ else:
             return None if nombre == "claude" else real(nombre, path=path)
 
         salida = io.StringIO()
-        with patch("instalar.shutil.which", side_effect=sin_claude), patch("sys.stderr", salida), \
+        with patch.object(instalador.shutil, "which", side_effect=sin_claude), patch("sys.stderr", salida), \
                 self.assertRaises(SystemExit) as error:
             instalador.main(["--guardia", "--cargar"])
         self.assertEqual(error.exception.code, 2)
@@ -394,8 +394,10 @@ else:
         self.assertEqual(self.llamadas()[-1], ["bootout", dominio + "/" + etiqueta])
 
     def test_guardia_no_se_combina_con_un_repo_y_el_repo_sigue_siendo_obligatorio(self):
-        for argv, mensaje in ((["--guardia", "--repo", REPO], "--guardia no se combina"),
-                              (["--guardia", "--activo"], "--guardia no se combina"),
+        todas = "--guardia no se combina con --repo, --activo, --vigia ni --resumen"
+        for argv, mensaje in ((["--guardia", "--repo", REPO], todas),
+                              (["--guardia", "--activo"], todas), (["--guardia", "--vigia"], todas),
+                              (["--guardia", "--resumen"], todas),
                               ([], "--repo es obligatorio sin --guardia")):
             salida = io.StringIO()
             with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:

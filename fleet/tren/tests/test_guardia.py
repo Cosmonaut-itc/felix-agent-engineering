@@ -70,6 +70,7 @@ class GuardiaBase(unittest.TestCase):
         # El tick aplica el juicio en cuanto se registra; los casos de verificación lo dejan pendiente.
         self.estado_juicio = "aplicada"
         self.codigos_juicio = []
+        self.sin_id, self.instante_juicio = False, T0
         # Lo que tarda el agente según el reloj monotónico de la guardia.
         self.mono = 0.0
         self.tarda = 0.0
@@ -90,6 +91,13 @@ class GuardiaBase(unittest.TestCase):
                         pausa=pausa, relegaciones_sin_atribucion=tuple(relegaciones))
         with closing(Ledger()) as ledger:
             ledger.guardar_paso(estado, (), instante)
+
+    def mover_head(self, pr, viejo="d" * 40, nuevo="9" * 40):
+        """El dueño del PR entregó otro head después del que viaja en el lote."""
+        with closing(Ledger()) as ledger, ledger.transaccion():
+            for head, recibida in ((viejo, T0 - 3600), (nuevo, T0 - 1800)):
+                ledger.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?)",
+                                  (entrega(pr, head).recibo, REPO, pr, head, "{}", recibida))
 
     def pausar(self, minutos, pausa=CONFIRMACION, **opciones):
         """Pausa nacida en T0 con ticks hasta un minuto antes de `minutos`."""
@@ -124,16 +132,29 @@ class GuardiaBase(unittest.TestCase):
             if codigo:
                 return codigo, ({"candado": "ocupado", "registrado": False} if codigo == 75
                                 else {"error": "pausa-no-vigente"})
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            # Como el CLI: con otra decisión esperando al tick no registra nada.
+            if db.execute("SELECT 1 FROM decisions WHERE estado='pendiente'").fetchone():
+                return 2, {"error": "decision-pendiente"}
         valores = dict(zip(argv[1::2], argv[2::2]))
         identificador = f"j{len(self.juicios)}"
         decision = Decision(identificador, REPO, valores.get("--tren"), valores["--decision"],
                             int(valores["--pr"]) if "--pr" in valores else None, valores["--motivo"],
-                            T0, "pausa", None)
+                            self.instante_juicio, "pausa", None)
         with closing(Ledger()) as ledger:
             ledger.registrar_decision(decision)
         if self.estado_juicio != "pendiente":
             self.resolver(identificador, self.estado_juicio)
-        return 0, {"decision": {"id": identificador}, "estado": "pendiente"}
+        # Sin id en la respuesta, la verificación busca la decisión por su motivo.
+        return 0, {"estado": "pendiente"} if self.sin_id else {"decision": {"id": identificador},
+                                                               "estado": "pendiente"}
+
+    def decision_ajena(self, identificador, motivo, estado, instante):
+        """Otra decisión del repo, de otra mano o de otro episodio, ya resuelta."""
+        decision = Decision(identificador, REPO, "lote-1", "absolver", None, motivo, instante, "pausa", None)
+        with closing(Ledger()) as ledger:
+            ledger.registrar_decision(decision)
+        self.resolver(identificador, estado)
 
     def resolver(self, identificador, estado, motivo=""):
         with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
@@ -313,6 +334,7 @@ class PropuestasTests(GuardiaBase):
     def test_expulsar_un_miembro_del_tren_reconstruye_el_comando(self):
         miembro = entrega()
         pausa = Pausa("head-cambiado-en-tren")
+        self.mover_head(5)
         caso = self.lanzar_con(self.propuesta("expulsar", pr=5, motivo="el 5 tiene head nuevo"), pausa,
                                entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))
         self.assertEqual(caso["resultado"], "juicio-ejecutado")
@@ -322,9 +344,40 @@ class PropuestasTests(GuardiaBase):
             "expulsar", 25, "head-cambiado-en-tren", "head-cambiado-en-tren"))
         # Un PR que no es del lote se rechaza.
         self.setUp()
+        self.mover_head(5)
         caso = self.lanzar_con(self.propuesta("expulsar", pr=99), pausa,
                                entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))
         self.assertEqual(caso["resultado"], "fuera-de-lista")
+
+    def test_head_cambiado_sin_un_head_nuevo_en_el_ledger_escala_sin_lanzar_al_agente(self):
+        miembro = entrega()
+        self.respuesta = self.propuesta("expulsar", pr=5)
+        caso, = self.casos(self.pasar(self.pausar(25, Pausa("head-cambiado-en-tren"),
+                                                  entradas=(Entrada(miembro, 1.0),),
+                                                  recibos=(miembro.recibo,))))
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((self.lanzamientos, self.juicios, len(self.avisos)), ([], [], 1))
+
+    def test_head_cambiado_solo_admite_expulsar_al_pr_que_movio_su_head(self):
+        uno, otro = entrega(5), entrega(6)
+        miembros = dict(entradas=(Entrada(uno, 1.0), Entrada(otro, 1.0)), recibos=(uno.recibo, otro.recibo))
+        pausa = Pausa("head-cambiado-en-tren")
+        self.mover_head(6)
+        # El PR 5 no movió su head: no se expulsa aunque el agente lo proponga.
+        self.assertEqual(self.lanzar_con(self.propuesta("expulsar", pr=5), pausa, **miembros)["resultado"],
+                         "fuera-de-lista")
+        self.assertEqual(self.juicios, [])
+        self.setUp()
+        self.mover_head(6)
+        caso = self.lanzar_con(self.propuesta("expulsar", pr=6), pausa, **miembros)
+        self.assertEqual(caso["resultado"], "juicio-ejecutado")
+        # Con dos PR que movieron su head la guardia no elige entre ellos.
+        self.setUp()
+        self.mover_head(5)
+        self.mover_head(6)
+        self.respuesta = self.propuesta("expulsar", pr=5)
+        caso, = self.casos(self.pasar(self.pausar(25, pausa, **miembros)))
+        self.assertEqual((caso["accion"], self.lanzamientos, self.juicios), ("avisar", [], []))
 
     def test_el_agente_que_escala_avisa_con_su_motivo(self):
         caso = self.lanzar_con(self.escalada("falta el log de la corrida"))
@@ -664,6 +717,43 @@ class VerificacionDelJuicioTests(GuardiaBase):
         self.pasar(T0 + 70 * MIN)
         self.assertEqual(self.avisos, [])
 
+    def test_tras_un_reposo_el_juicio_ya_registrado_se_sigue_encontrando(self):
+        # Sin id en la respuesta se busca por motivo; el reposo no mueve el instante del lanzamiento.
+        self.sin_id, self.instante_juicio = True, T0 + 25 * MIN
+        self.lanzar_pendiente()
+        self.sembrar(T0 + 64 * MIN, CONFIRMACION)
+        self.pasar(T0 + 65 * MIN)
+        self.resolver("j1", "aplicada")
+        self.sembrar(T0 + 69 * MIN, CONFIRMACION)
+        self.pasar(T0 + 70 * MIN)
+        self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado", "juicio-aplicado"])
+        self.assertEqual(self.avisos, [])
+
+    def test_sin_id_la_verificacion_no_toma_la_decision_de_otro_episodio_por_la_suya(self):
+        self.sin_id, self.instante_juicio = True, T0 + 25 * MIN
+        self.lanzar_pendiente()
+        # Otra decisión del repo, posterior y ya aplicada, con otro motivo.
+        self.decision_ajena("x1", "Guardia (otro); causa otra; 5 min; decisión absolver; playbook otra",
+                            "aplicada", T0 + 26 * MIN)
+        self.seguir(26, 41)
+        self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado"])
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("no aplicó el juicio en 15 min", self.avisos[0])
+
+    def test_sin_id_y_sin_su_registro_avisa_aunque_haya_otras_decisiones(self):
+        self.sin_id, self.instante_juicio = True, T0 + 25 * MIN
+        self.estado_juicio = "pendiente"
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        # El juicio no llegó a registrarse: sólo queda una ajena, que no cuenta.
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            db.execute("DELETE FROM decisions WHERE id='j1'")
+            db.commit()
+        self.decision_ajena("x1", "otro motivo", "aplicada", T0 + 26 * MIN)
+        self.seguir(26, 41)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertIn("no hay registro del juicio", self.avisos[0])
+
 
 class FrenoDeBucleTests(GuardiaBase):
     """A3/W4: la guardia cuenta sus propios absolver por candidato; el agente no cuenta nada."""
@@ -763,6 +853,7 @@ class MotivoPublicoTests(GuardiaBase):
     def test_el_comentario_del_pr_publica_la_plantilla_y_no_el_texto_del_agente(self):
         miembro = entrega()
         self.respuesta = self.propuesta("expulsar", pr=5, motivo=LIBRE)
+        self.mover_head(5)
         self.casos(self.pasar(self.pausar(25, Pausa("head-cambiado-en-tren"),
                                           entradas=(Entrada(miembro, 1.0),), recibos=(miembro.recibo,))))
         motivo = self.juicios[0][-1]
@@ -853,6 +944,25 @@ class TopesYTickTests(GuardiaBase):
         minutos = {r["repo"]: r["casos"][0]["minutos"] for r in reporte["guardia"]}
         self.assertEqual(minutos, {REPO: 25, REPO2: 40})
 
+    def test_el_agente_lento_de_un_repo_no_hace_pasar_por_reposo_al_siguiente(self):
+        config = {"repos": {REPO: self.config_base(), REPO2: self.config_base()}}
+        (self.directorio / "config.json").write_text(json.dumps(config))
+        self.inscritos.write_text(f"{REPO} activo\n{REPO2} activo\n")
+        self.respuesta = self.escalada()
+        for repo in (REPO, REPO2):
+            self.sembrar(T0 + 5 * MIN, CONFIRMACION, repo=repo)
+            self.sembrar(T0 + 21 * MIN, CONFIRMACION, repo=repo)
+        self.pasar(T0 + 22 * MIN)
+        for repo in (REPO, REPO2):
+            self.sembrar(T0 + 29 * MIN, CONFIRMACION, repo=repo)
+        self.sembrar(T0 + 44 * MIN, CONFIRMACION, repo=REPO2)
+        self.hora = T0 + 30 * MIN
+        # El agente del primer repo tarda 15 min: el segundo no estuvo 20 min sin pasada.
+        self.mientras = lambda: setattr(self, "hora", self.hora + 15 * MIN)
+        reporte = self.pasar(lambda: self.hora)
+        self.assertEqual([("omitido" in r) for r in reporte["guardia"]], [False, False])
+        self.assertEqual(len(self.lanzamientos), 2)
+
 
 class LecturasAcotadasTests(GuardiaBase):
     def test_la_identidad_del_episodio_es_la_del_ledger(self):
@@ -876,39 +986,93 @@ class LecturasAcotadasTests(GuardiaBase):
             lecturas.append(payload)
             return '"necesita-juicio"' in payload
 
-        with lectura_medicion() as db:
-            primera = guardia.racha(db, REPO, cumple)
+        primera = guardia.racha(REPO, cumple)
         self.assertEqual(len(lecturas), 2)
         self.sembrar(T0 + 26 * MIN, CONFIRMACION)
         self.sembrar(T0 + 27 * MIN, CONFIRMACION)
         lecturas.clear()
-        with lectura_medicion() as db:
-            segunda = guardia.racha(db, REPO, cumple, primera)
+        segunda = guardia.racha(REPO, cumple, primera)
         self.assertEqual(len(lecturas), 2)
         self.assertEqual((segunda["origen"], segunda["instante"]), (primera["origen"], primera["instante"]))
         self.assertGreater(segunda["seq"], primera["seq"])
         # Sin nada nuevo no lee nada.
         lecturas.clear()
-        with lectura_medicion() as db:
-            tercera = guardia.racha(db, REPO, cumple, segunda)
+        tercera = guardia.racha(REPO, cumple, segunda)
         self.assertEqual((lecturas, tercera), ([], segunda))
 
     def test_si_la_racha_se_rompe_se_recorre_de_nuevo(self):
         self.pausar(25)
         cumple = lambda payload: '"necesita-juicio"' in payload
-        with lectura_medicion() as db:
-            previa = guardia.racha(db, REPO, cumple)
+        previa = guardia.racha(REPO, cumple)
         self.sembrar(T0 + 26 * MIN, None)
         self.sembrar(T0 + 27 * MIN, CONFIRMACION)
-        with lectura_medicion() as db:
-            con_caché = guardia.racha(db, REPO, cumple, previa)
-            desde_cero = guardia.racha(db, REPO, cumple)
+        con_caché = guardia.racha(REPO, cumple, previa)
+        desde_cero = guardia.racha(REPO, cumple)
         self.assertEqual(con_caché, desde_cero)
         self.assertEqual(con_caché["instante"], T0 + 27 * MIN)
-        with lectura_medicion() as db:
-            vacia = guardia.racha(db, REPO, lambda payload: False)
-            self.assertIsNone(vacia["origen"])
-            self.assertEqual(guardia.racha(db, REPO, cumple, vacia), desde_cero)
+        vacia = guardia.racha(REPO, lambda payload: False)
+        self.assertIsNone(vacia["origen"])
+        self.assertEqual(guardia.racha(REPO, cumple, vacia), desde_cero)
+
+    def sembrar_pausa_larga(self, snapshots):
+        for i in range(snapshots):
+            self.sembrar(T0 + i * MIN, CONFIRMACION)
+        return T0 + snapshots * MIN
+
+    def test_una_pausa_mas_larga_que_un_tramo_conserva_la_identidad_del_ledger(self):
+        # Con tramos de 5 filas la pausa de 23 snapshots obliga a leer en cinco tramos; antes de
+        # partirla, el tope de filas dejaba un origen distinto del de Ledger.origen_pausa.
+        self.sembrar(T0 - 5 * MIN, None)
+        ahora = self.sembrar_pausa_larga(23)
+        with closing(Ledger()) as ledger:
+            esperado = ledger.origen_pausa(REPO)
+        with patch.object(guardia, "RACHA_TRAMO", 5):
+            caso, = guardia.leer(REPO, ahora, {})["casos"]
+        self.assertEqual((caso["clave"], caso["desde"]), (esperado[0], T0))
+        self.assertEqual(esperado[1], T0)
+
+    def test_la_pausa_larga_guarda_su_origen_real_en_el_estado(self):
+        ahora = self.sembrar_pausa_larga(23)
+        rachas = {}
+        with patch.object(guardia, "RACHA_TRAMO", 5):
+            guardia.leer(REPO, ahora, rachas)
+            self.assertEqual(rachas["pausa"]["instante"], T0)
+            # Con la racha guardada la pasada siguiente no vuelve a recorrer los tramos.
+            tramos = []
+            real = guardia.lectura_medicion
+
+            @contextmanager
+            def contada(*args, **kwargs):
+                tramos.append(1)
+                with real(*args, **kwargs) as db:
+                    yield db
+
+            self.sembrar(T0 + 23 * MIN, CONFIRMACION)
+            with patch.object(guardia, "lectura_medicion", contada):
+                guardia.leer(REPO, ahora + MIN, rachas)
+        self.assertLessEqual(len(tramos), 4)
+
+    def test_cada_tramo_de_la_racha_va_en_su_propia_transaccion(self):
+        ahora = self.sembrar_pausa_larga(23)
+        abiertas, simultaneas, maximo = [], [0], [0]
+        real = guardia.lectura_medicion
+
+        @contextmanager
+        def contada(*args, **kwargs):
+            simultaneas[0] += 1
+            maximo[0] = max(maximo[0], simultaneas[0])
+            abiertas.append(1)
+            try:
+                with real(*args, **kwargs) as db:
+                    yield db
+            finally:
+                simultaneas[0] -= 1
+
+        with patch.object(guardia, "RACHA_TRAMO", 5), patch.object(guardia, "lectura_medicion", contada):
+            guardia.leer(REPO, ahora, {})
+        # Cinco tramos de la pausa, más la lectura del estado y la del expediente, y ninguna anidada.
+        self.assertGreaterEqual(len(abiertas), 7)
+        self.assertEqual(maximo[0], 1)
 
     def test_ninguna_consulta_de_la_pasada_recorre_todos_los_snapshots(self):
         sentencias = []
@@ -989,6 +1153,20 @@ class RetencionTests(GuardiaBase):
                 self.assertEqual(self.casos(self.pasar(ahora))[0]["resultado"], "fuera-de-lista")
                 self.assertEqual(self.juicios, [])
 
+    def test_el_expediente_de_la_retencion_trae_las_admitidas_como_el_de_una_pausa(self):
+        ahora = self.preparar()
+        caso, = guardia.leer(REPO, ahora, {})["casos"]
+        admitidas = caso["contexto"]["juicio"]["admitidas"]
+        self.assertEqual([(a["decision"], a["pr"]) for a in admitidas],
+                         [("absolver", 7), ("expulsar", 7), ("reanudar", 7)])
+        self.assertEqual(admitidas[2]["comando"],
+                         f"pao-tren juicio --repo {REPO} --decision reanudar --pr 7 --motivo '<motivo>'")
+        # Y llega al archivo que lee el agente.
+        self.respuesta = self.escalada()
+        self.pasar(ahora)
+        archivo, = (self.directorio / "guardia" / "expedientes").glob("*.json")
+        self.assertEqual(len(json.loads(archivo.read_text())["juicio"]["admitidas"]), 3)
+
     def test_una_relegacion_no_alcanza_la_retencion(self):
         miembro = entrega(7, "e" * 40)
         opciones = dict(con_tren=False, entradas=(Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA)),),
@@ -996,6 +1174,79 @@ class RetencionTests(GuardiaBase):
         self.sembrar(T0, None, **opciones)
         self.sembrar(T0 + 24 * MIN, None, **opciones)
         self.assertEqual(self.casos(self.pasar(T0 + 25 * MIN)), [])
+
+
+class UnaDecisionPorPasadaTests(GuardiaBase):
+    """Una decisión pendiente detiene los demás casos del repo: el tick la aplica antes de otra."""
+
+    RETENCION = ["pao-tren", "juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7", "--motivo", "m"]
+
+    def pausa_y_retencion(self):
+        miembro = entrega(7, "e" * 40)
+        retenido = Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA))
+        opciones = dict(entradas=(retenido,), relegaciones=((7, 2),))
+        self.sembrar(T0, CONFIRMACION, **opciones)
+        self.sembrar(T0 + 24 * MIN, CONFIRMACION, **opciones)
+        self.respuesta = self.responder
+        return T0 + 25 * MIN
+
+    def responder(self):
+        # Cada caso lleva su causa en el prompt del agente.
+        if "retencion:" in " ".join(self.lanzamientos[-1][0]):
+            return 0, json.dumps({"accion": "juicio", "motivo": "m", "comando": self.RETENCION})
+        return self.propuesta()
+
+    def test_tras_un_juicio_el_otro_caso_del_repo_espera_sin_agente_ni_aviso(self):
+        self.estado_juicio = "pendiente"
+        ahora = self.pausa_y_retencion()
+        primero, segundo = self.casos(self.pasar(ahora))
+        self.assertEqual((primero["resultado"], segundo["accion"]), ("juicio-ejecutado", "diferido"))
+        self.assertEqual((len(self.lanzamientos), len(self.juicios), self.avisos), (1, 1, []))
+        # Con la decisión aún pendiente el segundo caso sigue sin lanzarse ni contar intento.
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios), self.avisos), (1, 1, []))
+        self.assertEqual(sum(e.get("intentos", 0) for e in self.estado_guardia()["episodios"].values()), 1)
+        # Aplicada la primera, el caso diferido se atiende en la pasada siguiente.
+        self.resolver("j1", "aplicada")
+        self.sembrar(ahora + 3 * MIN, CONFIRMACION)
+        self.pasar(ahora + 4 * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 2))
+        self.assertEqual(self.avisos, [])
+
+    def test_si_el_ledger_ya_tiene_una_decision_pendiente_no_se_lanza_al_agente(self):
+        self.decision_ajena("x1", "otra mano", "aplicada", T0)
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            db.execute("UPDATE decisions SET estado='pendiente' WHERE id='x1'")
+            db.commit()
+        self.respuesta = self.propuesta()
+        reporte = self.pasar(self.pausar(25))
+        self.assertEqual(reporte["guardia"][0]["omitido"], "decision-pendiente")
+        self.assertEqual((self.lanzamientos, self.juicios, self.avisos), ([], [], []))
+
+    def test_si_el_cli_responde_decision_pendiente_el_episodio_sigue_abierto_sin_aviso(self):
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        # La decisión pendiente aparece entre la lectura de la guardia y el registro del juicio.
+        self.decision_ajena("x1", "otra mano", "aplicada", T0)
+        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+            db.execute("UPDATE decisions SET estado='pendiente' WHERE id='x1'")
+            db.commit()
+        real = guardia.leer
+        with patch.object(guardia, "leer", lambda *a, **k: dict(real(*a, **k), decision_pendiente=False)):
+            caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "juicio-pendiente")
+        self.assertEqual(self.avisos, [])
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual((episodio["juicio"]["intentos"], episodio.get("cerrado")), (0, None))
+        self.assertEqual(self.eventos(), [])
+        # Resuelta la ajena, la pasada siguiente reintenta el mismo juicio sin relanzar al agente.
+        self.resolver("x1", "aplicada")
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        caso, = self.casos(self.pasar(ahora + 2 * MIN))
+        self.assertEqual((caso["accion"], caso["resultado"]), ("reintentar", "juicio-ejecutado"))
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 2))
+        self.assertEqual(self.juicios[0], self.juicios[1])
 
 
 class AgenteTests(GuardiaBase):
@@ -1013,7 +1264,6 @@ class AgenteTests(GuardiaBase):
         permisos = argv[argv.index("--allowedTools") + 1]
         self.assertNotIn("juicio", permisos)
         self.assertNotIn("Write", permisos)
-        self.assertIn("Bash(sqlite3 -readonly -safe *)", permisos)
         self.assertIn(f"Bash(git -C {self.raiz} log *)", permisos)
         self.assertIn(str(guardia.PLAYBOOK), permisos)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
@@ -1031,6 +1281,23 @@ class AgenteTests(GuardiaBase):
         bloqueadas = argv[argv.index("--disallowedTools") + 1]
         self.assertIn("--no-index", bloqueadas)
         self.assertIn("--output", bloqueadas)
+
+    def test_ninguna_regla_permitida_nombra_sqlite3(self):
+        # `sqlite3 -nonce k <base> ".nonce k" ".shell …"` levanta `-safe` y corre cualquier comando.
+        _, argv = self.argv_seco()
+        permisos = argv[argv.index("--allowedTools") + 1]
+        self.assertNotIn("sqlite3", permisos)
+        configuracion = {"git": str(self.raiz), "checkout_operador": str(self.raiz / "operador")}
+        directo = guardia.agente_defecto(configuracion, guardia.ajustes(configuracion))
+        self.assertNotIn("sqlite3", directo[directo.index("--allowedTools") + 1])
+
+    def test_tail_lleva_un_numero_fijo_de_lineas_sin_asterisco_antes_del_resto(self):
+        _, argv = self.argv_seco()
+        reglas = argv[argv.index("--allowedTools") + 1].split(",")
+        colas = [r for r in reglas if r.startswith("Bash(tail")]
+        self.assertEqual(len(colas), 2)
+        for regla in colas:
+            self.assertRegex(regla, r"^Bash\(tail -n 200 /[^*]*/\*\)$")
 
     def test_presupuesto_por_lanzamiento_es_configurable(self):
         _, argv = self.argv_seco(presupuesto_usd=3)
@@ -1178,6 +1445,7 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("Freno de bucle", playbook)
         self.assertIn("No uses `pao-tren panel`", playbook)
         self.assertIn("pao-tren estado|pausas|latencia", playbook)
+        self.assertNotIn("sqlite3 -readonly", playbook + readme)
         for texto in ("**Freno de bucle.**", "dontAsk", "no acotan nada", "--safe-mode", "presupuesto_usd"):
             self.assertIn(texto, readme)
 

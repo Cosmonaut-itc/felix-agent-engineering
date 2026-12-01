@@ -507,7 +507,8 @@ python3 -I fleet/tren/instalar.py --guardia --retirar
 ```
 
 `--guardia` instala una sola unidad, `local.pao.tren.guardia`, cada 300 s. No
-lleva `--repo`: recorre los repos de `config.json` con inscripción activa. Un
+se combina con `--repo`, `--activo`, `--vigia` ni `--resumen`: falla con un
+mensaje que los nombra. Recorre los repos de `config.json` con inscripción activa. Un
 repo en sombra o sin inscripción se omite. Lee el ledger sin candado y no
 toma el candado de ningún carril. Falla si `claude` no está en el `PATH` que
 le daría a la unidad.
@@ -525,14 +526,17 @@ de 15 min sin escribir un snapshot, pero conserva el candado del repo. Con el
 si está tomado, el tick sigue vivo y no avisa; si lleva tomado más de 3 h sin
 terminar, avisa «tick atorado»; si no está tomado, avisa «tick parado». Tras un
 reposo de la máquina (un hueco de más de 10 min entre pasadas) no avisa por esa
-causa, porque nadie corrió. En los 34 huecos de más de 15 min de Jale en 7
+causa, porque nadie corrió. El hueco se mide hasta el inicio de la pasada, no
+hasta que le toca a cada repo: un agente lento en un repo no hace pasar por
+reposo al siguiente. En los 34 huecos de más de 15 min de Jale en 7
 días, 32 traen efectos en curso: antes avisaban los 34, ahora quedan 2.
 
 **El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
-herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail`
-y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|pausas|latencia`,
-`sqlite3 -readonly -safe` y `git log|show|diff|rev-parse` en los checkouts del
-repo. Arranca con `--safe-mode` y `--setting-sources project`: no hereda el
+herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail -n 200`
+y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado|pausas|latencia`
+y `git log|show|diff|rev-parse` en los checkouts del repo. No lleva `sqlite3`:
+con `-nonce` y un `.nonce` en el archivo el modo seguro se apaga y `.shell` ejecuta
+cualquier cosa. Lo que necesita del ledger viaja en el expediente. Arranca con `--safe-mode` y `--setting-sources project`: no hereda el
 `CLAUDE.md`, la memoria, los hooks, los plugins ni los permisos del usuario.
 Cada lanzamiento tiene un tope de gasto, `guardia.presupuesto_usd` (1.5 por
 defecto, `--max-budget-usd`). Puedes cambiar el comando con `guardia.agente`, una
@@ -542,7 +546,8 @@ escribirlo: corre `pao-tren guardia --seco` y revisa el argv antes de cargarla.
 
 **Qué acota al agente.** Con `--permission-mode dontAsk`, Claude Code aprueba
 solo sus comandos de lectura (`cat`, `tail`, `git` de lectura) sobre cualquier
-ruta: las reglas de `cat` y `tail` del argv no acotan nada. El agente puede
+ruta: las reglas de `cat` y `tail` del argv no acotan nada (la de `tail` sólo fija
+las 200 líneas). El agente puede
 leer cualquier archivo del usuario. La defensa es otra: nada de su texto libre
 sale del equipo. El `--motivo` del juicio lleva una plantilla fija (guardia,
 modelo, causa, minutos, decisión y sección del playbook) y es lo único que el
@@ -557,7 +562,11 @@ lista de la causa (`PERMITIDAS` en `guardia.py` y la línea «Permitidas» de ca
 sección del playbook) y en las `admitidas` del expediente. Reconstruye el
 comando y sólo conserva decisión y PR; el CLI revalida todo bajo el candado del
 repo. Antes de ejecutarlo comprueba que el episodio siga siendo el mismo y que
-el tick siga vivo. Una causa que el playbook no lista no se resuelve: se avisa.
+el tick siga vivo. El comando no lleva `--pausa-id`, así que entre esa
+revalidación y el registro otra pausa podría tomar el lugar de la vista. Lo
+mitiga la propia revalidación, hecha justo antes de ejecutar, y que el id del
+tren cambia con cada decisión: un juicio con `--tren` viejo lo rechaza el CLI.
+Una causa que el playbook no lista no se resuelve: se avisa.
 Una decisión entra a la lista sólo si el ledger tiene un juicio registrado con
 esa decisión para esa causa. Si ninguna decisión permitida está admitida ahora,
 no se lanza al agente: se avisa.
@@ -571,7 +580,11 @@ el mismo candidato en 24 h escala sin despertar al agente.
 para su propio error (código distinto de 0, plazo vencido o sin línea JSON). Si
 el agente ya respondió (escaló, propuso algo fuera de la lista, o el juicio se
 rechazó) y el aviso falla, la pasada siguiente repite el aviso, nunca al agente
-ni el juicio. Nunca hay dos juicios por episodio. Un episodio es una pausa por
+ni el juicio. Nunca hay dos juicios por episodio. Tras un juicio ejecutado, o
+con una decisión pendiente en el ledger, la pasada no lanza al agente ni juzga
+otro caso del mismo repo: el otro caso espera a la pasada siguiente, sin contar
+intento ni avisar. Lo mismo vale si el CLI responde `decision-pendiente`: el
+episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio. Un episodio es una pausa por
 su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un
 máximo de `guardia.max_diario` lanzamientos por repo y por día local (8 por
 defecto). Al llegar, avisa una vez y no lanza más ese día. El agente tiene
@@ -580,8 +593,12 @@ defecto). Al llegar, avisa una vez y no lanza más ese día. El agente tiene
 **Después del juicio.** Si `pao-tren juicio` sale con 75 (candado ocupado, nada
 registrado), la pasada siguiente reintenta sólo el juicio con el mismo argv
 mientras el episodio siga vigente; tras 3 intentos avisa. Con el juicio
-registrado, cada pasada comprueba que el tick lo aplicó (`aplicada`). Si lo
-rechazó, o no lo aplicó en 15 min, avisa. Si el tick se para mientras el agente
+registrado, cada pasada comprueba que el tick lo aplicó (`aplicada`). La
+verificación sólo acepta su propio juicio: lo busca por id y, sin id, por el
+`motivo` exacto de su argv (la plantilla lleva causa y minutos), nunca por
+prefijo ni por el último del repo. Tras un reposo de la máquina el plazo de 15
+min empieza de nuevo, pero la búsqueda sigue acotada por el instante real del
+lanzamiento. Si el tick lo rechazó, o no lo aplicó en 15 min, avisa. Si el tick se para mientras el agente
 trabajaba, avisa en el acto y no ejecuta el juicio.
 
 **Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con

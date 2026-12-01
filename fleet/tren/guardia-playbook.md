@@ -8,8 +8,9 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
 
 - Lees este archivo y el expediente (un JSON con la causa). Sólo lees: no escribes
   archivos ni ejecutas `pao-tren juicio`. Tus únicas herramientas son `cat`, `tail`,
-  `pao-tren estado|pausas|latencia`, `sqlite3 -readonly -safe` y `git -C <checkout>`
-  con `log`, `show`, `diff` o `rev-parse`. No uses `pao-tren panel`.
+  `pao-tren estado|pausas|latencia` y `git -C <checkout>` con `log`, `show`, `diff` o
+  `rev-parse`. No uses `pao-tren panel` ni `sqlite3`: lo que necesitas del ledger ya
+  viene en el expediente.
 - `pao-tren pausas --repo R --desde <ISO> [--hasta <ISO>]` lista las pausas del carril por
   causa y quién las resolvió (sesión, regla o el propio tick). Úsalo para ver si esta
   causa ya se resolvió antes y cómo.
@@ -39,15 +40,16 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
 ## El expediente
 
 - `causa`, `minutos`, `tren`, `permitidas`, `ledger` (ruta del ledger).
-- `miembros`: PR y head de cada entrega del tren, con su admisión.
+- `miembros`: PR y head de cada entrega del tren, con su admisión y `entregas`, las
+  últimas entregas de ese PR (head y fecha, la más nueva primero).
+- `movidos`: los PR del tren cuya última entrega trae otro head que el del lote.
 - `diagnostico`: fase, candidato (`B` base, `C` candidato), fallos y repeticiones
   (`en` es `C` o `B`, `veredictos` por intento).
 - `juicio`: pausa, fase, resultados recientes, `admitidas` (los comandos que el tren
   acepta ahora) y las últimas decisiones.
 - `retencion` (sólo en retenciones): PR, head, relegaciones sin atribución, últimas
   relegaciones y entregas del PR.
-- Más detalle: `pao-tren estado --repo R --juicio` y, en el ledger,
-  `sqlite3 -readonly -safe <ledger> "SELECT pr, head, recibida FROM requests WHERE repo='R' AND pr=N ORDER BY recibida"`.
+- Más detalle: `pao-tren estado --repo R --juicio`.
 
 ## Causas que siempre escalan
 
@@ -230,12 +232,12 @@ Permitidas: expulsar
 
 Un dueño movió el head de su PR con el lote en vuelo. Sólo pausa en `Promoviendo`.
 
-Mira: para cada miembro, el `requests` del ledger (consulta en «El expediente»): un
-head más reciente que el del lote señala al PR que cambió.
+Mira: `miembros[].entregas`: un head más reciente que el del lote señala al PR que
+cambió. `movidos` ya lo resume.
 
-- **expulsar** al PR que tiene una entrega más reciente con otro head. Los demás
-  siguen.
-- Si no hay un solo PR con head nuevo, o son varios, escala.
+- **expulsar** al PR que está en `movidos`. Los demás siguen. La guardia sólo admite
+  `expulsar` si `movidos` trae un solo PR y es ése.
+- Si `movidos` está vacío o trae varios, escala.
 
 Precedente: 2026-11-28: «el dueño movió el 1012 de un head a otro con el lote en CI y lo
 reentregó; sale el eslabón viejo y el 1027 sigue». expulsar.

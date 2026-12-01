@@ -227,8 +227,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "si el tren queda detenido sin regla")
     args = parser.parse_args(argv)
     if args.guardia:
-        if args.repo or args.activo or args.vigia:
-            parser.error("--guardia no se combina con --repo, --activo ni --vigia")
+        if args.repo or args.activo or args.vigia or args.resumen:
+            parser.error("--guardia no se combina con --repo, --activo, --vigia ni --resumen")
         try:
             instalar_guardia(args.retirar, args.cargar)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
