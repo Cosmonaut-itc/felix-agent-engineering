@@ -599,6 +599,36 @@ class CLITests(Aislado):
         payload = json.loads(estado_cli.stdout)
         self.assertEqual(len(payload["estado"]["entradas"]), 1)
 
+    def test_entregar_conserva_json_en_linea(self):
+        apto = {"veredicto": "APTO", "head": HEAD}
+        dirigida = {"head": HEAD, "resultado": "limpio"}
+
+        def entregar(apto_txt, dirigida_txt):
+            return self.cli("entregar", "--repo", REPO, "--pr", "1", "--head", HEAD,
+                            "--apto", apto_txt, "--dirigida", dirigida_txt)
+
+        uno = entregar(json.dumps(apto), " " + json.dumps(dirigida))
+        # Same content with another key order and spacing is the same delivery.
+        dos = entregar(json.dumps(dict(reversed(apto.items())), indent=2),
+                       json.dumps(dirigida))
+        self.assertEqual(uno.returncode, 0, uno.stderr)
+        self.assertEqual(dos.returncode, 0, dos.stderr)
+        self.assertEqual(uno.stdout, dos.stdout)
+        estado_cli = self.cli("estado", "--repo", REPO)
+        self.assertEqual(estado_cli.returncode, 0, estado_cli.stderr)
+        entrega = json.loads(estado_cli.stdout)["estado"]["entradas"][0]["entrega"]
+        self.assertEqual((json.loads(entrega["apto"]), json.loads(entrega["dirigida"])),
+                         (apto, dirigida))
+
+    def test_entregar_rechaza_json_en_linea_invalido(self):
+        for malo in ('{"veredicto": ', "\u00a0{}", '{"a":' * 5000, ' {"a": 1} x'):
+            proc = self.cli("entregar", "--repo", REPO, "--pr", "1", "--head", HEAD,
+                            "--apto", malo, "--dirigida", "dirigida.json")
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("JSON inválido", json.loads(proc.stdout)["error"])
+        estado_cli = self.cli("estado", "--repo", REPO)
+        self.assertEqual(json.loads(estado_cli.stdout)["estado"]["entradas"], [])
+
     def test_tick_sin_seco_no_abre_ledger(self):
         proc = self.cli("tick", "--repo", REPO)
         self.assertEqual(proc.returncode, 2)
@@ -992,6 +1022,14 @@ class ObservadorTests(Aislado):
                     "https://github.com/example/project/pull/2#issuecomment-23"):
             with self.assertRaises(ValueError):
                 observador.evidencia(url, REPO, 1)
+
+    def test_evidencia_json_en_linea(self):
+        observador = self.observador()
+        en_linea = " " + self.apto.read_text()
+        self.assertEqual(observador.evidencia(en_linea, REPO, 1),
+                         observador.evidencia(str(self.apto), REPO, 1))
+        with self.assertRaises(ValueError):
+            observador.evidencia('{"veredicto": ', REPO, 1)
 
     def test_config_categorias_obligatorias(self):
         ruta = self.raiz / "config.json"

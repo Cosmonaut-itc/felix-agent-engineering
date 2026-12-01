@@ -255,8 +255,22 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 return 0, {"decision": datos(decision), "estado": "pendiente"}
         if args.comando == "entregar":
             # Freeze relative local references, so subsequent ticks can have another cwd.
-            refs = [v if v.startswith("https://") else str(Path(v).resolve())
-                    for v in (args.apto, args.dirigida)]
+            # Inline JSON is validated now and stored normalized: a broken one
+            # would otherwise sit in observacion-incompleta until a new head.
+            refs = []
+            for v in (args.apto, args.dirigida):
+                if v.startswith("https://"):
+                    refs.append(v)
+                elif v.lstrip().startswith("{"):
+                    try:
+                        objeto = json.loads(v)
+                    except (ValueError, RecursionError):
+                        return 2, {"error": "evidencia en línea: JSON inválido"}
+                    if not isinstance(objeto, dict):
+                        return 2, {"error": "evidencia en línea: debe ser un objeto JSON"}
+                    refs.append(json.dumps(objeto, sort_keys=True, separators=(",", ":")))
+                else:
+                    refs.append(str(Path(v).resolve()))
             entrega = Entrega(args.repo, args.pr, args.head, *refs)
             if modo(args.repo) != "sombra":
                 recibo = ledger.entregar(entrega, ahora)
