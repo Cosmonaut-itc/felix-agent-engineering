@@ -28,7 +28,8 @@ PAO_TREN = Path(__file__).resolve().with_name("pao-tren")
 
 TICK_PARADO_S = 900
 # Un tick que conserva el candado sin escribir un snapshot en tanto tiempo está atorado: los
-# ticks largos que esperan un efecto de suite llegaron a 2 h 8 min.
+# ticks largos que esperan un efecto de suite llegaron a 2 h 8 min. El lanzador de Hasito espera
+# la fila y la suite dentro del tick, así que su repo sube el umbral con `guardia.tick_atorado_min`.
 TICK_ATORADO_S = 3 * 3600
 # Una pasada que llega tras este hueco viene de un reposo de la máquina, no de un tick parado.
 REPOSO_S = 600
@@ -53,8 +54,9 @@ RESULTADOS_EN_EXPEDIENTE = 3
 DECISIONES_EN_EXPEDIENTE = 20
 
 AJUSTES = {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-5",
-           "presupuesto_usd": 1.5}
-LIMITES = {"minutos": (1, 1440), "plazo_agente_s": (30, 3600), "max_diario": (1, 100)}
+           "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60}
+LIMITES = {"minutos": (1, 1440), "plazo_agente_s": (30, 3600), "max_diario": (1, 100),
+           "tick_atorado_min": (60, 1440)}
 PRESUPUESTO_USD = (0.1, 20)
 
 # Decisiones que la guardia ejecuta si el agente las propone, por causa. La llave es motivo[:detalle];
@@ -298,7 +300,7 @@ def candado_tomado(repo):
     return False
 
 
-def estado_tick(repo, ultimo, ahora, reposo=False):
+def estado_tick(repo, ultimo, ahora, reposo=False, atorado_s=TICK_ATORADO_S):
     """vivo, reposo, en-curso (largo pero con el candado), atorado o parado."""
     edad = ahora - ultimo
     if edad <= TICK_PARADO_S:
@@ -306,7 +308,7 @@ def estado_tick(repo, ultimo, ahora, reposo=False):
     if reposo:
         return "reposo"
     if candado_tomado(repo):
-        return "atorado" if edad > TICK_ATORADO_S else "en-curso"
+        return "atorado" if edad > atorado_s else "en-curso"
     return "parado"
 
 
@@ -760,11 +762,11 @@ def absolucion_repetida(estado_g, caso, ahora):
     return False
 
 
-def revalidar(repo, caso, juicio, ahora, estado_g):
+def revalidar(repo, caso, juicio, ahora, estado_g, atorado_s):
     """(resultado, detalle) si el juicio ya no debe ejecutarse; None si el episodio sigue vigente."""
     lectura = leer(repo, ahora, estado_g["rachas"], vigencia_tick=False)
     ultimo = lectura["ultimo_tick"]
-    if ultimo is None or estado_tick(repo, ultimo, ahora) in ("parado", "atorado"):
+    if ultimo is None or estado_tick(repo, ultimo, ahora, atorado_s=atorado_s) in ("parado", "atorado"):
         return "tick-detenido", "el tick dejó de correr antes de ejecutar el juicio"
     if lectura["de_felix"]:
         # Felix pausó entre la lectura de la pasada y ésta: el juicio espera, no se cierra.
@@ -777,10 +779,10 @@ def revalidar(repo, caso, juicio, ahora, estado_g):
     return None
 
 
-def aplicar_juicio(repo, caso, episodio, estado_g, ruta_g, ahora, efectos):
+def aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos):
     """Ejecuta (o reintenta) el juicio ya validado del episodio; (resultado, detalle)."""
     juicio = episodio["juicio"]
-    caducado = revalidar(repo, caso, juicio, ahora, estado_g)
+    caducado = revalidar(repo, caso, juicio, ahora, estado_g, cfg["tick_atorado_min"] * 60)
     if caducado:
         return caducado
     if "base" in juicio and decision_ajena(repo, juicio["base"], motivos_propios(estado_g)):
@@ -847,7 +849,7 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
     # `base` es el instante del expediente que vio el agente: lo posterior no lo vio.
     episodio["juicio"] = {"argv": argv_juicio, "decision": decision, "pr": pr, "intentos": 0,
                           "resumen": detalle, "base": ahora}
-    resultado, detalle = aplicar_juicio(repo, caso, episodio, estado_g, ruta_g,
+    resultado, detalle = aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g,
                                         ahora + (time.monotonic() - inicio), efectos)
     return resultado, detalle, duracion
 
@@ -952,7 +954,7 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         resultado = episodio.get("resultado") or "aviso-directo"
         detalle = motivo_de_aviso(caso, episodio, repetido)
     elif accion == "reintentar":
-        resultado, detalle = aplicar_juicio(repo, caso, episodio, estado_g, ruta_g, ahora, efectos)
+        resultado, detalle = aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos)
     else:
         resultado, detalle, duracion = lanzar_caso(repo, config, cfg, caso, episodio, estado_g,
                                                   ruta_g, ahora, efectos)
@@ -1013,7 +1015,7 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
     if ultimo is None:
         resultado["omitido"], casos = "sin-ticks", []
     else:
-        tick = estado_tick(repo, ultimo, ahora, reposo)
+        tick = estado_tick(repo, ultimo, ahora, reposo, cfg["tick_atorado_min"] * 60)
         # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
         # están suspendidos, y al levantarla vuelven con la misma clave.
         if tick == "vivo" and not seco and not lectura["de_felix"]:

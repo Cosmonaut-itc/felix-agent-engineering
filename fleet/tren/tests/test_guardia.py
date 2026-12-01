@@ -558,6 +558,23 @@ class TickParadoTests(GuardiaBase):
         self.assertEqual((caso["tipo"], caso["causa"]), ("tick", "tick-atorado"))
         self.assertEqual(self.avisos, [f"{REPO}: el tick conserva el candado hace 240 min sin terminar."])
 
+    def test_con_umbral_propio_cuatro_horas_con_el_candado_siguen_en_curso(self):
+        # Hasito espera la fila y la suite dentro del tick.
+        self.configurar(tick_atorado_min=480)
+        self.sembrar(T0, CONFIRMACION)
+        with self.candado_del_tick():
+            reporte = self.pasar(T0 + 4 * 3600)
+        self.assertEqual(reporte["guardia"][0]["omitido"], "tick-en-curso")
+        self.assertEqual(self.avisos, [])
+
+    def test_con_umbral_propio_avisa_al_pasarlo(self):
+        self.configurar(tick_atorado_min=480)
+        self.sembrar(T0, CONFIRMACION)
+        with self.candado_del_tick():
+            caso, = self.casos(self.pasar(T0 + 9 * 3600))
+        self.assertEqual((caso["tipo"], caso["causa"]), ("tick", "tick-atorado"))
+        self.assertEqual(self.avisos, [f"{REPO}: el tick conserva el candado hace 540 min sin terminar."])
+
     def test_estado_del_tick_segun_hueco_candado_y_reposo(self):
         ultimo = T0
         casos = [(5, False, False, "vivo"), (20, True, False, "en-curso"), (20, False, False, "parado"),
@@ -903,7 +920,8 @@ class TopesYTickTests(GuardiaBase):
     def test_configuracion_invalida_no_frena_la_pasada_ni_despierta_al_agente(self):
         for ajustes in ({"minutos": 0}, {"max_diario": "8"}, {"agente": []}, {"otro": 1},
                         {"modelo": ""}, {"plazo_agente_s": 5}, {"presupuesto_usd": 0},
-                        {"presupuesto_usd": "1"}, {"presupuesto_usd": True}, {"presupuesto_usd": 99}):
+                        {"presupuesto_usd": "1"}, {"presupuesto_usd": True}, {"presupuesto_usd": 99},
+                        {"tick_atorado_min": 30}, {"tick_atorado_min": 2000}, {"tick_atorado_min": "480"}):
             with self.subTest(ajustes=ajustes):
                 self.configurar(**ajustes)
                 self.respuesta = self.propuesta()
