@@ -736,7 +736,7 @@ class VerificacionDelJuicioTests(GuardiaBase):
         self.decision_ajena("x1", "Guardia (otro); causa otra; 5 min; decisión absolver; playbook otra",
                             "aplicada", T0 + 26 * MIN)
         self.seguir(26, 41)
-        self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado"])
+        self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado", "juicio-sin-aplicar"])
         self.assertEqual(len(self.avisos), 1)
         self.assertIn("no aplicó el juicio en 15 min", self.avisos[0])
 
@@ -1210,8 +1210,8 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         # Aplicada la primera, el caso diferido se atiende en la pasada siguiente.
         self.resolver("j1", "aplicada")
         self.sembrar(ahora + 3 * MIN, CONFIRMACION)
-        self.pasar(ahora + 4 * MIN)
-        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 2))
+        self.diag = self.pasar(ahora + 4 * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 2), msg=str(self.diag))
         self.assertEqual(self.avisos, [])
 
     def test_si_el_ledger_ya_tiene_una_decision_pendiente_no_se_lanza_al_agente(self):
