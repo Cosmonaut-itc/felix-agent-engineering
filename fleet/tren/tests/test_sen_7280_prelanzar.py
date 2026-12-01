@@ -513,15 +513,13 @@ class TickActivoTests(Productor, unittest.TestCase):
     def assert_canceladas(self, registros, codigo=75):
         for registro in registros:
             self.assertTrue((registro / 'cancelar.json').exists())
-            self.assertTrue((registro / 'term').exists())
             # El tick no espera la salida más allá de su plazo (en algunas pruebas, 0,5 s): en una
-            # máquina lenta el lanzador escribe su código después.
+            # máquina lenta el lanzador recibe el TERM y escribe su código después. El coordinador
+            # escribe codigo.json con el candado tomado, así que con él ya están `term` y el código.
             self.esperar_archivo(registro / 'codigo.json')
+            self.esperar_candado_libre(registro)
+            self.assertTrue((registro / 'term').exists())
             self.assertEqual(json.loads((registro / 'codigo.json').read_text()), codigo)
-            limite = time.monotonic() + 10
-            while lanzamiento_activo(registro / 'candado') and time.monotonic() < limite:
-                time.sleep(.01)
-            self.assertFalse(lanzamiento_activo(registro / 'candado'))
             self.assertEqual((registro / 'invocaciones').read_text().splitlines(), ['1'])
 
     def assert_avisos_cancelacion(self, tren, cantidad, confirmada,
