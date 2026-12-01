@@ -64,7 +64,9 @@ def leer_suite(r, commit, base):
     if r["veredicto"] == 75:
         exigir(isinstance(r.get("reanudar"), str) and bool(r["reanudar"]))
         return Incompleto(75, r["reanudar"])
-    exigir(not r["sospecha_arnes"], "arnes-sin-75")
+    # Un rojo de producto corta las demás partes (fail-fast): el motor publica 1 con la
+    # interrupción en sospecha_arnes y la parte cortada en 75. Lo cortado no se acredita.
+    exigir(not r["sospecha_arnes"] or r["veredicto"] == 1, "arnes-sin-75")
     exigir(bool(r["solo_candidato"]) == (r["veredicto"] == 1), "veredicto-incoherente")
     exigir(not r["restantes"] or r["veredicto"] == 1, "suite-incompleta")
     exigir(bool(r["partes"]), "suite-sin-partes")
@@ -72,7 +74,7 @@ def leer_suite(r, commit, base):
     for p in r["partes"]:
         exigir(isinstance(p, dict) and isinstance(p.get("etapas"), list))
         sobre(p, "suite-resultado@1", commit, base)
-        exigir(p["veredicto"] != 75 and p["veredicto"] <= r["veredicto"], "parte-incompleta")
+        exigir(p["veredicto"] in ((0, 1, 75) if r["veredicto"] == 1 else (0,)), "parte-incompleta")
         exigir(isinstance(p.get("origen"), str) and p["origen"])
         for etapa in p["etapas"]:
             exigir(isinstance(etapa, dict) and isinstance(etapa.get("checks"), list))
@@ -92,7 +94,7 @@ def leer_suite(r, commit, base):
     return Completo("verde-contra-base" if r["veredicto"] == 0 and fallos else
                     "verde" if r["veredicto"] == 0 else "rojo", tuple(fallos), sum(tiempos.values()),
                     tuple(f if isinstance(f, str) else json.dumps(f, sort_keys=True)
-                          for f in r["restantes"]))
+                          for f in r["restantes"] + r["sospecha_arnes"]))
 
 
 def leer_repeticion(r, commit, origen, origen_sha, base, fallo):

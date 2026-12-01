@@ -42,6 +42,20 @@ def suite_fixture(candidato=CANDIDATO, codigo=1, fallos=(F,), restantes=()):
         tambien_base=parte["tambien_base"], sospecha_arnes=[], restantes=list(restantes), reanudar=None)
 
 
+def suite_cortada_fixture():
+    """El rojo de una parte cortó a la otra: veredicto 1, parte en 75, interrupción en arnés."""
+    r = suite_fixture(restantes=("check-pendiente",))
+    cortada = dict(deepcopy(r["partes"][0]), origen="parte-2", destino="destino-2", veredicto=75,
+        etapas=[dict(id="estaticos", estado="arnés",
+                     checks=[dict(id="lint", segundos=7, estado="verde")])],
+        solo_candidato=[])
+    r["partes"].append(cortada)
+    r["sospecha_arnes"] = [
+        dict(check="", unidad="", etapa="", motivo="interrumpido", detalle="SIGTERM"),
+        dict(check=None, motivo="transporte", detalle="wait salió con 130")]
+    return r
+
+
 def repeticion_fixture(origen, commit, candidato=CANDIDATO, fallo=F, valores=("falla", "falla")):
     return dict(esquema="suite-repeticion@1", sha=commit,
         origen=dict(ruta=str(origen), sha256=hashlib.sha256(Path(origen).read_bytes()).hexdigest(),
@@ -354,8 +368,8 @@ class HasitoTests(Aislado):
     def test_sen7030_recuperar_repetir(self):
         verificar_rechazo(self, "repetir", self.configurar_rechazo, recuperacion=True)
 
-    def iniciar(self, codigo=1, restantes=()):
-        self.runner.responder = lambda argv: suite_fixture(
+    def iniciar(self, codigo=1, restantes=(), suite=None):
+        self.runner.responder = lambda argv: suite or suite_fixture(
             codigo=codigo, fallos=(F,) if codigo == 1 else (), restantes=restantes)
         esperando, efectos = paso(self.estado, self.obs)
         llegada = ejecutar(efectos[0], esperando, self.obs, self.git, self.adaptador)
@@ -363,8 +377,8 @@ class HasitoTests(Aislado):
         estado, efectos = paso(esperando, llegada.observacion)
         return estado, efectos, llegada.observacion
 
-    def diagnosticar(self, funcion, restantes=()):
-        estado, efectos, obs = self.iniciar(restantes=restantes)
+    def diagnosticar(self, funcion, restantes=(), suite=None):
+        estado, efectos, obs = self.iniciar(restantes=restantes, suite=suite)
         original = estado
         solicitudes = []
         def responder(argv):
@@ -761,6 +775,29 @@ class HasitoTests(Aislado):
         r["solo_candidato"] = []
         with self.assertRaises(ResultadoInvalido):
             leer_suite(r, C, B)
+
+    def test_rojo_con_otra_parte_cortada_por_fail_fast_es_rojo_y_no_acredita_lo_cortado(self):
+        r = suite_cortada_fixture()
+        resultado = leer_suite(r, C, B)
+        self.assertEqual((resultado.veredicto, resultado.fallos), ("rojo", (F,)))
+        self.assertEqual(resultado.restantes, ("check-pendiente",) + tuple(
+            json.dumps(f, sort_keys=True) for f in r["sospecha_arnes"]))
+        # Sin rojo de producto, una parte en 75 o una sospecha de arnés siguen siendo inválidas.
+        for mutar in (lambda r: r.update(veredicto=0, solo_candidato=[], restantes=[]),
+                      lambda r: r["partes"][1].update(veredicto=2)):
+            roto = deepcopy(r)
+            mutar(roto)
+            with self.assertRaises(ResultadoInvalido):
+                leer_suite(roto, C, B)
+
+    def test_rojo_con_parte_cortada_diagnostica_y_devuelve_al_culpable(self):
+        estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:
+            ("falla", "falla") if objetivo in ("C", (2,)) else ("pasa", "pasa"),
+            suite=suite_cortada_fixture())
+        self.assertEqual(solicitudes, ["C", "B", (1,), (2,), (3,)])
+        self.assertEqual(estado.trenes[0].fase, Terminal("DEVUELTO"))
+        self.assertEqual(estado.entradas[1].terminal, Terminal("DEVUELTO"))
+        self.assertEqual(estado.trenes[1].fase, Congelado(B))
 
     def test_presupuesto_se_agota_despues_de_confirmar_sin_armar_subconjuntos(self):
         self.obs = replace(self.obs, costo_suite_sana_s=110)  # 55: C20 + B20, no cabe otro20.
