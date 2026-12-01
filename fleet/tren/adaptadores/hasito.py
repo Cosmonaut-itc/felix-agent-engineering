@@ -82,6 +82,9 @@ def leer_suite(r, commit, base):
                 exigir(isinstance(check, dict) and numero(check.get("segundos")))
                 exigir(isinstance(check.get("id"), str))
                 tiempos[(p.get("origen", ""), check["id"])] = check["segundos"]
+    # Una parte cortada sólo se lee si el corte quedó declarado como no acreditado.
+    exigir(all(p["veredicto"] != 75 for p in r["partes"]) or r["sospecha_arnes"] or r["restantes"],
+           "parte-incompleta")
     fallos = []
     for campo, clase in (("solo_candidato", "solo-candidato"), ("tambien_base", "también-base")):
         for f in r[campo]:

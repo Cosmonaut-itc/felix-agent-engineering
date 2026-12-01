@@ -53,6 +53,7 @@ def suite_cortada_fixture():
     r["sospecha_arnes"] = [
         dict(check="", unidad="", etapa="", motivo="interrumpido", detalle="SIGTERM"),
         dict(check=None, motivo="transporte", detalle="wait salió con 130")]
+    cortada["sospecha_arnes"] = r["sospecha_arnes"][:1]
     return r
 
 
@@ -782,13 +783,29 @@ class HasitoTests(Aislado):
         self.assertEqual((resultado.veredicto, resultado.fallos), ("rojo", (F,)))
         self.assertEqual(resultado.restantes, ("check-pendiente",) + tuple(
             json.dumps(f, sort_keys=True) for f in r["sospecha_arnes"]))
-        # Sin rojo de producto, una parte en 75 o una sospecha de arnés siguen siendo inválidas.
-        for mutar in (lambda r: r.update(veredicto=0, solo_candidato=[], restantes=[]),
-                      lambda r: r["partes"][1].update(veredicto=2)):
+        def verde_con_parte_cortada(r):
+            r.update(veredicto=0, solo_candidato=[], restantes=[], sospecha_arnes=[])
+            r["partes"][0].update(veredicto=0, solo_candidato=[])
+        # Sin rojo de producto, una parte en 75 o una sospecha de arnés siguen siendo inválidas;
+        # con rojo, una parte en 75 exige que el corte esté declarado.
+        for mutar, codigo in (
+                (lambda r: r.update(veredicto=0, solo_candidato=[], restantes=[]), "arnes-sin-75"),
+                (verde_con_parte_cortada, "parte-incompleta"),
+                (lambda r: r.update(restantes=[], sospecha_arnes=[]), "parte-incompleta")):
             roto = deepcopy(r)
             mutar(roto)
-            with self.assertRaises(ResultadoInvalido):
+            with self.assertRaises(ResultadoInvalido) as error:
                 leer_suite(roto, C, B)
+            self.assertEqual(error.exception.resultado.codigo, codigo)
+
+    def test_preexistente_con_parte_cortada_no_certifica_lo_cortado(self):
+        r = suite_cortada_fixture()
+        r["restantes"] = []
+        estado, efectos, solicitudes = self.diagnosticar(lambda _: ("falla", "falla"), suite=r)
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertIsInstance(estado.trenes[0].fase, Diagnosticando)
+        self.assertEqual((estado.pausa.motivo, estado.pausa.detalle), ("necesita-juicio", "suite-incompleta"))
+        self.assertEqual(efectos, ())
 
     def test_rojo_con_parte_cortada_diagnostica_y_devuelve_al_culpable(self):
         estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:
