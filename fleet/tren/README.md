@@ -609,9 +609,11 @@ por texto libre. Un episodio con juicio pendiente cuyo caso desaparece (la pausa
 están) se cierra con una línea `guardia-escalo` de resultado `episodio-cambio` en
 el JSONL y en el ledger; no queda abierto hasta la poda. Una pausa de Felix no es
 una desaparición: mientras dura, los episodios pendientes quedan suspendidos, sin
-cerrarse, y al levantarla vuelve el caso con la misma clave. El reintento llega a
-la comprobación de decisión ajena (el `pausar` y el `levantar` de Felix son
-posteriores a la propuesta), cierra el episodio y avisa. Si la pausa de Felix
+cerrarse. Sólo una retención puede quedar así, porque el CLI no pausa un carril ya
+pausado. Al levantarla vuelve la retención con la misma clave. El reintento llega a
+la comprobación de decisión ajena (el `pausar` de Felix es posterior a la
+propuesta), cierra el episodio y avisa. Una pausa del tren que Felix resuelve antes
+de pausar cambia de clave: su episodio se cierra sin aviso, porque decidió él. Si la pausa de Felix
 aparece entre la lectura de la pasada y la revalidación, el juicio también espera.
 Un episodio es una pausa por
 su `pausa_id`, o un PR retenido por su recibo y el inicio de la retención. Hay un
