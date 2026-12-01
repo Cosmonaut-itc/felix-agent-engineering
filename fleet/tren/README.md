@@ -11,8 +11,10 @@ fleet/tren/pao-tren tick --repo owner/project --seco --config /ruta/config.json
 ```
 
 `--apto` y `--dirigida` aceptan una ruta local, la URL de un comentario del PR
-o un JSON en línea (empieza por `{`). La ruta se congela como absoluta; la URL
-y el JSON se guardan tal cual.
+o un JSON en línea (empieza por `{`). La ruta se congela como absoluta y la URL
+se guarda tal cual. El JSON en línea debe ser un objeto válido: si no, `entregar`
+sale con 2 y no guarda nada. Se guarda normalizado, así que reentregar el mismo
+contenido con otro orden de claves es la misma entrega.
 
 Respuestas operativas: JSON de una línea. Exit 0: registro, lectura o paso;
 exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
