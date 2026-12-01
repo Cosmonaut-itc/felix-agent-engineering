@@ -514,7 +514,13 @@ class TickActivoTests(Productor, unittest.TestCase):
         for registro in registros:
             self.assertTrue((registro / 'cancelar.json').exists())
             self.assertTrue((registro / 'term').exists())
+            # El tick no espera la salida más allá de su plazo (en algunas pruebas, 0,5 s): en una
+            # máquina lenta el lanzador escribe su código después.
+            self.esperar_archivo(registro / 'codigo.json')
             self.assertEqual(json.loads((registro / 'codigo.json').read_text()), codigo)
+            limite = time.monotonic() + 10
+            while lanzamiento_activo(registro / 'candado') and time.monotonic() < limite:
+                time.sleep(.01)
             self.assertFalse(lanzamiento_activo(registro / 'candado'))
             self.assertEqual((registro / 'invocaciones').read_text().splitlines(), ['1'])
 
