@@ -1510,7 +1510,8 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("Freno de bucle", playbook)
         self.assertIn("No uses `pao-tren panel`", playbook)
         self.assertIn("`pao-tren estado --repo R` y `pao-tren pausas`", playbook)
-        self.assertNotIn("latencia", playbook)        self.assertNotIn("sqlite3 -readonly", playbook + readme)
+        self.assertNotIn("latencia", playbook)
+        self.assertNotIn("sqlite3 -readonly", playbook + readme)
         for texto in ("**Freno de bucle.**", "dontAsk", "no acotan nada", "--safe-mode", "presupuesto_usd"):
             self.assertIn(texto, readme)
 
