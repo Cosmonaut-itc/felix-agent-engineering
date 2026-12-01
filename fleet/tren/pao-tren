@@ -245,7 +245,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 return 0, {"decision": datos(decision), "estado": "pendiente"}
         if args.comando == "entregar":
             # Freeze relative local references, so subsequent ticks can have another cwd.
-            refs = [v if v.startswith("https://") else str(Path(v).resolve())
+            # A URL or inline JSON is not a path: keep it verbatim.
+            refs = [v if v.startswith("https://") or v.lstrip().startswith("{")
+                    else str(Path(v).resolve())
                     for v in (args.apto, args.dirigida)]
             entrega = Entrega(args.repo, args.pr, args.head, *refs)
             if modo(args.repo) != "sombra":

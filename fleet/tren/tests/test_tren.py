@@ -599,6 +599,19 @@ class CLITests(Aislado):
         payload = json.loads(estado_cli.stdout)
         self.assertEqual(len(payload["estado"]["entradas"]), 1)
 
+    def test_entregar_conserva_json_en_linea(self):
+        apto = json.dumps({"veredicto": "APTO", "head": HEAD})
+        dirigida = ' {"head": "%s", "resultado": "limpio"}' % HEAD
+        args = ("entregar", "--repo", REPO, "--pr", "1", "--head", HEAD,
+                "--apto", apto, "--dirigida", dirigida)
+        uno, dos = self.cli(*args), self.cli(*args)
+        self.assertEqual(uno.returncode, 0, uno.stderr)
+        self.assertEqual(uno.stdout, dos.stdout)
+        estado_cli = self.cli("estado", "--repo", REPO)
+        self.assertEqual(estado_cli.returncode, 0, estado_cli.stderr)
+        entrega = json.loads(estado_cli.stdout)["estado"]["entradas"][0]["entrega"]
+        self.assertEqual((entrega["apto"], entrega["dirigida"]), (apto, dirigida))
+
     def test_tick_sin_seco_no_abre_ledger(self):
         proc = self.cli("tick", "--repo", REPO)
         self.assertEqual(proc.returncode, 2)
@@ -992,6 +1005,14 @@ class ObservadorTests(Aislado):
                     "https://github.com/example/project/pull/2#issuecomment-23"):
             with self.assertRaises(ValueError):
                 observador.evidencia(url, REPO, 1)
+
+    def test_evidencia_json_en_linea(self):
+        observador = self.observador()
+        en_linea = " " + self.apto.read_text()
+        self.assertEqual(observador.evidencia(en_linea, REPO, 1),
+                         observador.evidencia(str(self.apto), REPO, 1))
+        with self.assertRaises(ValueError):
+            observador.evidencia('{"veredicto": ', REPO, 1)
 
     def test_config_categorias_obligatorias(self):
         ruta = self.raiz / "config.json"

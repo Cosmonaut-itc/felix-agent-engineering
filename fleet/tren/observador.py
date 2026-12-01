@@ -272,6 +272,8 @@ class GitHubGit:
             if respuesta.get("issue_url", "").rsplit("/", 1)[-1] != str(pr):
                 raise ValueError("comentario ajeno al PR")
             return json.loads(respuesta["body"])
+        if referencia.lstrip().startswith("{"):
+            return json.loads(referencia)
         return json.loads(Path(referencia).read_text())
 
     def fallo_actions(self, repo, head, check):
