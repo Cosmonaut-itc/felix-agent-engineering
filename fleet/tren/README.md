@@ -533,6 +533,11 @@ hasta que le toca a cada repo: un agente lento en un repo no hace pasar por
 reposo al siguiente. En los 34 huecos de más de 15 min de Jale en 7
 días, 32 traen efectos en curso: antes avisaban los 34, ahora quedan 2.
 
+Las 3 h son el valor por omisión de `guardia.tick_atorado_min` (180, entre
+60 y 1440). El lanzador de Hasito espera dentro del tick la fila de Pueue y
+la suite, que pueden pasar de 3 h sin estar atoradas: su repo sube el umbral.
+El mismo umbral decide si el tick sigue vivo antes de ejecutar un juicio.
+
 **El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
 herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail -n 200`
 y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado --repo R`,
