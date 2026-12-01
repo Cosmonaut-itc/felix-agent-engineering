@@ -1184,9 +1184,9 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
     def pausa_y_retencion(self):
         miembro = entrega(7, "e" * 40)
         retenido = Entrada(miembro, 1.0, Retenido(Motivo.INFRAESTRUCTURA))
-        opciones = dict(entradas=(retenido,), relegaciones=((7, 2),))
-        self.sembrar(T0, CONFIRMACION, **opciones)
-        self.sembrar(T0 + 24 * MIN, CONFIRMACION, **opciones)
+        self.opciones = dict(entradas=(retenido,), relegaciones=((7, 2),))
+        self.sembrar(T0, CONFIRMACION, **self.opciones)
+        self.sembrar(T0 + 24 * MIN, CONFIRMACION, **self.opciones)
         self.respuesta = self.responder
         return T0 + 25 * MIN
 
@@ -1203,15 +1203,15 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         self.assertEqual((primero["resultado"], segundo["accion"]), ("juicio-ejecutado", "diferido"))
         self.assertEqual((len(self.lanzamientos), len(self.juicios), self.avisos), (1, 1, []))
         # Con la decisión aún pendiente el segundo caso sigue sin lanzarse ni contar intento.
-        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.sembrar(ahora + MIN, CONFIRMACION, **self.opciones)
         self.pasar(ahora + 2 * MIN)
         self.assertEqual((len(self.lanzamientos), len(self.juicios), self.avisos), (1, 1, []))
         self.assertEqual(sum(e.get("intentos", 0) for e in self.estado_guardia()["episodios"].values()), 1)
         # Aplicada la primera, el caso diferido se atiende en la pasada siguiente.
         self.resolver("j1", "aplicada")
-        self.sembrar(ahora + 3 * MIN, CONFIRMACION)
-        self.diag = self.pasar(ahora + 4 * MIN)
-        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 2), msg=str(self.diag))
+        self.sembrar(ahora + 3 * MIN, CONFIRMACION, **self.opciones)
+        self.pasar(ahora + 4 * MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 2))
         self.assertEqual(self.avisos, [])
 
     def test_si_el_ledger_ya_tiene_una_decision_pendiente_no_se_lanza_al_agente(self):
