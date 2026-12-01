@@ -13,6 +13,7 @@ from dominio import Entrada, clave, datos, desde_datos, inicial
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
+EVENTO_JUICIO_AUTOMATICO = "juicio-automatico"
 VENTANA_ABSOLUCION_S = 7 * 86400
 
 
@@ -175,6 +176,16 @@ class Ledger:
     def evento(self, repo, tipo, ahora, payload):
         self.db.execute("INSERT INTO events(repo, tipo, instante, payload) VALUES (?, ?, ?, ?)",
                         (repo, tipo, ahora, json.dumps(payload, sort_keys=True)))
+
+    def registrar_juicio_automatico(self, repo, causa, ahora, detalle):
+        """Resolución sin decisión humana, como la absolución de un intermitente."""
+        self.evento(repo, EVENTO_JUICIO_AUTOMATICO, ahora, dict(detalle, causa=causa))
+
+    def juicios_automaticos(self, repo, causa, desde):
+        return self.db.execute(
+            "SELECT COUNT(*) FROM events WHERE repo=? AND tipo=? AND instante>=? "
+            "AND json_extract(payload, '$.causa')=?",
+            (repo, EVENTO_JUICIO_AUTOMATICO, desde, causa)).fetchone()[0]
 
     def absoluciones_recientes(self, repo, ahora):
         filas = self.db.execute(
