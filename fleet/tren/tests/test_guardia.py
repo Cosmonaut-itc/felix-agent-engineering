@@ -1187,7 +1187,7 @@ class RetencionTests(GuardiaBase):
         self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN)), [])
         episodio = self.estado_guardia()["episodios"][clave]
         self.assertEqual((episodio["resultado"], episodio.get("cerrado")), ("juicio-pendiente", None))
-        self.assertEqual(self.registro_local(), [])
+        self.assertEqual(self.eventos(), [])
         # La levanta: el caso vuelve con la misma clave y la propuesta guardada ya no se ejecuta.
         self.decision_ajena("l1", "levanta Felix", "aplicada", ahora + 2 * MIN + 30)
         self.sembrar(ahora + 3 * MIN, None, **self.opciones)
@@ -1216,7 +1216,7 @@ class RetencionTests(GuardiaBase):
         self.assertEqual((caso["accion"], caso["resultado"]), ("reintentar", "juicio-pendiente"))
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual((episodio["resultado"], episodio.get("cerrado")), ("juicio-pendiente", None))
-        self.assertEqual((self.avisos, self.registro_local()), ([], []))
+        self.assertEqual((self.avisos, self.eventos()), ([], []))
         # Sin la pausa, la pasada siguiente ejecuta el mismo juicio.
         self.sembrar(ahora + 3 * MIN, None, **self.opciones)
         caso, = self.casos(self.pasar(ahora + 4 * MIN))
