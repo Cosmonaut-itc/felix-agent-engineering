@@ -507,7 +507,7 @@ python3 -I fleet/tren/instalar.py --guardia --retirar
 ```
 
 `--guardia` instala una sola unidad, `local.pao.tren.guardia`, cada 300 s. No
-se combina con `--repo`, `--activo`, `--vigia` ni `--resumen`: falla con un
+se combina con `--repo`, `--activo`, `--vigia`, `--resumen` ni `--ventanas`: falla con un
 mensaje que los nombra. Recorre los repos de `config.json` con inscripción activa. Un
 repo en sombra o sin inscripción se omite. Lee el ledger sin candado y no
 toma el candado de ningún carril. Falla si `claude` no está en el `PATH` que
@@ -1329,7 +1329,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `recibo-malformado` | La corrida de Jale terminó, pero su línea `RECIBO` no se puede leer: formato inválido, base64 inválido, JSON que no decodifica o bytes no UTF-8. La pausa conserva la ruta de `corrida.log` y cierra el efecto, así que el tick siguiente no vuelve a leer el mismo log. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
-| `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA o verificar su snapshot. `reanudar` permite reintentar y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
+| `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA, verificar su snapshot o recrear el checkout del operador (`checkout-ocupado`, `registro-bloqueado`, `repo-distinto`, `recreacion-reincidente` y los fallos de Git). `reanudar` permite reintentar, aunque con `recreacion-reincidente` vuelve a pausar mientras no venza la ventana de una hora ni se recree el checkout a mano; y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
 | `infraestructura` | `ci-sin-resultado` | Relega al vencer los 60 minutos. En una pausa histórica, `reanudar` solicita CI sobre el mismo C con ref y clave nuevas y reinicia el plazo, y `abortar` libera las entregas sin rojo. |
 | `infraestructura` | `pre-aterrizaje:ci-sin-resultado` | En `Certificado` relega. En `Promoviendo`, `reanudar` reinicia el plazo de CI y `abortar` reconcilia el CAS antes de cerrar. |
@@ -1928,6 +1928,121 @@ reanudación del mismo tren sin saltar la barrera, y aborto tras recuperar una
 lectura incierta del CAS sin perder el éxito. La suite comprueba además el
 aborto que espera acreditación y C contenido en un main posterior.
 
+## Ventanas y avisos de migración
+
+`pao-tren ventanas [--repo R ...] [--seco] [--config RUTA]` da las ventanas de
+migración y avisa al dueño del PR cuando su migración choca con `main`. Sin
+`--repo` recorre los repos inscritos activos cuya config trae el bloque
+`ventanas`; con `--repo` recorre esos, y sin `--seco` exige que estén activos
+(si no, sale con 2). Cada repo se lee de su checkout `git`.
+
+```json
+"ventanas": {"migraciones": ["apps/api/drizzle/"], "duracion_h": 72}
+```
+
+Cada directorio de `migraciones` es un journal de drizzle independiente. Un
+head puede tocar varios; los valida todos. `duracion_h` es 72 por omisión y
+debe pasar de 6 h, el margen con que se renueva una ventana que se acaba.
+
+**Reglas.** Decisión de Felix del 2026-11-26: las ventanas se dan solas, sin
+preguntarle, y renumera quien aterriza segundo. Un head vivo (entrada sin
+terminal y no rechazada) que toca un directorio recibe
+`{"head": SHA, "ventana": {"inicio", "fin"}}` en `heads_autorizados` si, en cada
+directorio que toca:
+
+- las entradas del journal de `main` son un prefijo intacto del suyo;
+- las altas siguen el idx de `main` y, aparte, el prefijo del tag de `main`
+  (en un journal con una migración manual, como el `0023a` de Hasito, el
+  prefijo va por delante del idx: el siguiente número sale del último tag, no
+  del idx), con `when` creciente y el `.sql` presente;
+- cada snapshot nuevo, que se busca por el prefijo de su tag, encadena su
+  `prevId` al anterior (una migración sólo de datos no trae snapshot) y no
+  repite `id`;
+- no toca otras migraciones que `main` ya tiene.
+
+La ventana no autoriza nada más. Un head de `heads_autorizados` salta también
+la retención por categorías sensibles y por `etiquetas_alto_riesgo`. Por eso
+sólo la recibe el head que ya tenía OK, o el que no es sensible ni de alto
+riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27 y 2026-11-28:
+el APTO de la entrega (ruta local o JSON en línea) debe traer `revisores` con
+APTO high de `gpt-6.2-sol` (o `sonnet-5.5`) y de `opus` sobre ese head. Hasta el
+2026-12-04T20:38:00Z vale también un segundo `opus` high en el asiento de Sol.
+Con migración recibe ventana; sin migración entra como `{"head": SHA}`. La
+vieja preautorización por número de PR venció el 2026-11-29 y ya no existe.
+
+**Escritura.** Planea sin candado y escribe bajo el candado exclusivo del
+programa: lo reintenta cada 2 s hasta 25 min, y si no lo consigue sale con 75
+sin escribir la config, sin registrar eventos y sin guardar el estado. Los
+avisos al dueño sí pudieron publicarse antes de intentar el candado; el
+marcador del comentario evita repetirlos en la pasada siguiente. Bajo el
+candado relee la config, agrega o renueva las entradas, guarda un respaldo
+`config.json.antes-ventanas-<UTC>-<owner>__<repo>` (con `-N` si el nombre ya
+existe, para que dos repos en el mismo segundo no se pisen), reemplaza de
+forma atómica y deja modo 0600. Una pasada repetida no escribe ni respalda.
+Con `--seco` sólo imprime, por repo, `main`, `plan` (head → PR), `sin_ventana` y
+`apto_doble`; no escribe config, estado, eventos ni comentarios. Un tick en
+curso retiene el candado compartido y retrasa la escritura.
+
+**Estado y eventos.** El estado propio vive en
+`${XDG_STATE_HOME:-~/.local/state}/pao-tren/ventanas/<owner>__<repo>.json`: los
+motivos ya registrados, los avisos ya publicados y, por head, la procedencia de
+las autorizaciones por APTO doble. Lo que hace va al ledger como eventos, que
+el resumen diario puede contar:
+
+- `ventana-dada`: `pr`, `head`, `inicio`, `fin`, `main`, `apto_doble`.
+- `autorizado-apto-doble`: `pr`, `head`, `con_ventana`, `apto` (hasta 500 car.).
+- `ventana-negada`: `pr`, `head`, `main`, `motivo`, `directorio`. Una vez por
+  head y `main`; no se escribe para un head sin migración.
+
+Motivos: `journal-no-sincronizado-con-main`, `toca-drizzle-sin-alta-en-journal`,
+`idx-no-consecutivo:<tag>`, `tag-no-consecutivo:<tag>`, `when-no-creciente:<tag>`,
+`snapshot-mal-encadenado:<prefijo>`, `snapshot-id-repetido:<prefijo>`,
+`toca-migraciones-de-main:<archivos>`, `sensible-sin-ok-de-felix:<categorías>`,
+`alto-riesgo-sin-ok-de-felix`, `head-distinto-al-del-pr` y
+`lectura-fallida:<clase>`. Un journal mal formado (`when` que no es número,
+`entries` nulo, tag que no es texto) niega sólo ese head como
+`lectura-fallida:<clase>`; un repo que falla no corta la pasada de los demás.
+Un head que ya tiene ventana vigente también se revisa: si otro PR aterrizó
+primero, recibe el aviso y el evento `ventana-negada`, pero no se le planea nada
+ni se le quita la ventana. Los renombres cuentan con su ruta vieja (`git diff
+--no-renames`), como en el tick.
+
+**Aviso al dueño.** Los motivos que corrige el dueño del PR (los ocho de
+migración: del journal desincronizado a `toca-migraciones-de-main`; no los de
+OK ni las lecturas) publican un comentario en el PR, con el mismo
+marcador y la misma reconciliación contra GitHub que el feedback (`feedback.py`):
+la clave viaja en el comentario, así que perder el estado no lo duplica. Es uno
+por head, motivo y directorio. Con `journal-no-sincronizado-con-main` la
+clave incluye el último idx de `main` en ese directorio: dice qué migraciones
+ya ocupan el número del PR, qué número le toca a cada una de las suyas
+(`0003_x` pasa a `0004_x`) y repite la regla «renumera quien aterriza segundo».
+Un `main` nuevo que mueve el journal da otro comentario; uno que no lo mueve,
+no. Si GitHub falla, el aviso se reintenta en la pasada siguiente y la pasada
+sale con 2.
+
+**LaunchAgent.** Un solo agente para todos los repos:
+
+```sh
+python3 -I fleet/tren/instalar.py --ventanas --cargar
+python3 -I fleet/tren/instalar.py --ventanas --retirar
+```
+
+Instala `local.pao.tren.ventanas` (cada 120 s, al cargar y luego `pao-tren
+ventanas`). No se combina con `--repo`, `--activo` ni `--vigia`. Con
+`--retirar` hace bootout y renombra el plist, sin borrarlo.
+
+**Migración desde el guion suelto.** Esto reemplaza a `ventanas-auto.py` y a su
+`local.tren.ventanas-auto`. El orden al instalar: agregar el bloque `ventanas`
+a la config de cada repo, `bin/pao sync`, descargar el LaunchAgent viejo
+(`launchctl bootout gui/$UID/local.tren.ventanas-auto`) y sólo entonces cargar
+el nuevo. Así no hay dos procesos escribiendo la misma config. El plist y el
+guion viejos no se borran.
+
+`tests/test_ventanas.py` prueba todo con repos git temporales y sin GitHub.
+Su prueba de equivalencia corre el guion viejo (copia en
+`tests/ventanas_referencia.py`, que se borra con su plist) y el nuevo sobre los
+mismos datos y compara el plan y los motivos.
+
 ## Adaptador de caja
 
 La configuración privada por repo admite `"adaptador": "caja"` con
@@ -2036,6 +2151,56 @@ repositorio de producto. Al configurarlo, el tren ejecuta el lanzador
 en un snapshot. Esto incluye el primer elemento del comando. El intérprete
 del sistema y las configuraciones privadas externas conservan sus rutas.
 Al omitir el campo se ejecutan las rutas configuradas directamente.
+
+`repo_operador` es otro campo opcional. Contiene la ruta absoluta al
+repositorio Git del que `checkout_operador` es worktree, y exige que
+`checkout_operador` exista. Con él, el tick repara el checkout si falta, en
+vez de pausar. Antes de usarlo (snapshot, transferencia de commits y
+validación de un argv guardado) comprueba que la ruta de `checkout_operador`
+no sea un symlink y que sea la raíz de un worktree Git de `repo_operador`.
+Si el checkout es válido pero su `--git-common-dir` no es el de
+`repo_operador`, no recrea nada y pausa en
+`checkout-operador:repo-distinto`: la configuración apunta a otro
+repositorio. Si el checkout no es válido, hace esto:
+
+- Un symlink en la ruta configurada, colgante o no, es un ocupante: el tren
+  no lo sigue ni lo sustituye y pausa en `checkout-operador:checkout-ocupado`.
+- Un `worktree add` que murió a medias deja el registro con
+  `locked initializing`. El checkout no cuenta como válido. El tick
+  desbloquea ese registro, lo quita con `worktree remove --force` y recrea el
+  checkout con todas las comprobaciones. Sólo lo hace con ese motivo exacto,
+  sólo en el registro de esta ruta y sólo si la ruta está vacía o contiene el
+  worktree a medias (su `.git` es un archivo); con otro contenido pausa en
+  `checkout-operador:checkout-ocupado` sin desbloquear nada. Se pierde lo que
+  hubiera dentro de ese worktree a medias, también lo no versionado. Git no
+  distingue el `add` del tren de uno manual en curso en la misma ruta: si
+  coinciden, fallan los dos y el tren pausa; tras `reanudar`, el tick lo
+  recrea. No recrees el checkout a mano mientras el tick corre.
+
+- Ruta ausente o directorio vacío: trae el SHA de `main` al repositorio
+  principal, igual que `traer`, y corre `git worktree add --detach <ruta> <SHA>`.
+  Comprueba que HEAD sea ese SHA y el árbol esté limpio antes de seguir.
+- Registro huérfano de esa ruta (registrada, sin directorio): el mismo
+  `worktree add` lleva `--force` y sustituye sólo ese registro. No corre
+  `git worktree prune`: los demás registros del repositorio compartido
+  quedan intactos.
+- Ruta con contenido que no es un worktree: no borra nada y pausa en
+  `checkout-operador:checkout-ocupado`.
+- Registro bloqueado (`locked`) con cualquier otro motivo: no lo fuerza y
+  pausa en `checkout-operador:registro-bloqueado`.
+- Cualquier fallo de Git al recrear pausa como siempre
+  (`checkout-operador:git-del-operador`, `sha-no-disponible`,
+  `checkout-no-valido`).
+
+Cada recreación exitosa queda en el ledger como evento `juicio-automatico`
+con `causa: "checkout-operador"`, la ruta, el SHA, si había registro
+huérfano y si venía de un intento incompleto. No pausa el tren. Si ya hay 3
+recreaciones en la última hora, la siguiente falta del checkout pausa en
+`checkout-operador:recreacion-reincidente`: el checkout se sigue borrando y
+una persona debe mirar por qué. Con el tope alcanzado, `reanudar` vuelve a
+pausar en `recreacion-reincidente` en el mismo tick, hasta que venza la
+ventana o alguien recree el checkout a mano. Sin `repo_operador` el comportamiento no
+cambia: el checkout ausente pausa en `checkout-operador:git-del-operador`.
 
 Para prelanzar, iniciar, reanudar o repetir trabajo de suite, el tick lee el SHA de
 `refs/heads/main` del remoto explícito del tren. Para el gancho usa el mismo SHA

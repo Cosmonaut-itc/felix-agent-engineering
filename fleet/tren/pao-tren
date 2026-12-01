@@ -141,6 +141,11 @@ def parser():
                          help="limitar la pasada a este repo; se repite")
     guardia.add_argument("--seco", action="store_true",
                          help="imprimir el plan sin lanzar al agente ni avisar")
+    ventanas = comandos.add_parser("ventanas", help="dar ventanas de migración y avisar al dueño del PR")
+    ventanas.add_argument("--repo", action="append", type=repositorio, default=[],
+                          help="repo a recorrer; sin él, los inscritos activos con bloque `ventanas`")
+    ventanas.add_argument("--seco", action="store_true", help="sólo informa el plan")
+    ventanas.add_argument("--config", help="JSON privado por repo; por defecto state/config.json")
     panel = comandos.add_parser("panel", help="proyectar el ledger como tren-host@1")
     alcance = panel.add_mutually_exclusive_group(required=True)
     alcance.add_argument("--repo", type=repositorio)
@@ -196,6 +201,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
     if args.comando == "vigia":
         from vigia import vigilar
         return 0, vigilar(args.repo, estado_para_espera, inicio=ARRANQUE)
+    if args.comando == "ventanas":
+        import ventanas
+        return ventanas.ejecutar(args, ahora, escritor)
     if args.comando == "panel":
         from panel import publicar
         return 0, publicar(args.repo, ahora)

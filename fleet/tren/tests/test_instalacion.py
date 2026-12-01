@@ -394,11 +394,11 @@ else:
         self.assertEqual(self.llamadas()[-1], ["bootout", dominio + "/" + etiqueta])
 
     def test_guardia_no_se_combina_con_un_repo_y_el_repo_sigue_siendo_obligatorio(self):
-        todas = "--guardia no se combina con --repo, --activo, --vigia ni --resumen"
+        todas = "--guardia no se combina con --repo, --activo, --vigia, --resumen ni --ventanas"
         for argv, mensaje in ((["--guardia", "--repo", REPO], todas),
                               (["--guardia", "--activo"], todas), (["--guardia", "--vigia"], todas),
-                              (["--guardia", "--resumen"], todas),
-                              ([], "--repo es obligatorio sin --guardia")):
+                              (["--guardia", "--resumen"], todas), (["--guardia", "--ventanas"], todas),
+                              ([], "--repo es obligatorio sin --guardia ni --ventanas")):
             salida = io.StringIO()
             with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:
                 instalador.main(argv)
@@ -406,6 +406,43 @@ else:
             self.assertIn(mensaje, salida.getvalue())
         self.assertFalse(self.plist.parent.exists())
         self.assertEqual(self.llamadas(), [])
+
+    def test_ventanas_instala_un_agente_comun_y_lo_retira_sin_borrarlo(self):
+        ruta = self.home / "Library/LaunchAgents/local.pao.tren.ventanas.plist"
+        dominio = "gui/" + str(os.getuid())
+
+        def correr(*opciones):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(instalador.main(list(opciones)), 0)
+
+        correr("--ventanas")
+        self.assertEqual(self.llamadas(), [])
+        correr("--ventanas", "--cargar")
+        logs = Path(self.variables["XDG_STATE_HOME"]) / "pao-tren/launchd/local.pao.tren.ventanas"
+        unidad = {
+            "Label": "local.pao.tren.ventanas",
+            "ProgramArguments": [str(self.cli), "ventanas"],
+            "StartInterval": 120, "RunAtLoad": True,
+            "EnvironmentVariables": instalador.entorno(self.home),
+            "StandardOutPath": str(logs / "stdout.log"),
+            "StandardErrorPath": str(logs / "stderr.log"),
+        }
+        self.assertEqual(plistlib.loads(ruta.read_bytes()), unidad)
+        self.assertTrue(logs.is_dir())
+        self.assertEqual([c for c in self.llamadas() if c[0] != "print"], [["bootstrap", dominio, str(ruta)]])
+        self.assertEqual(self.plist.exists(), False)
+        correr("--ventanas", "--retirar")
+        self.assertEqual([c[0] for c in self.llamadas() if c[0] != "print"], ["bootstrap", "bootout"])
+        self.assertFalse(ruta.exists())
+        self.assertEqual([plistlib.loads(p.read_bytes()) for p in ruta.parent.glob(ruta.name + ".retirado-*")], [unidad])
+
+    def test_ventanas_no_se_combina_y_sin_ella_repo_es_obligatorio(self):
+        for opciones in (["--ventanas", "--repo", REPO], ["--ventanas", "--activo"], ["--ventanas", "--vigia"], ["--ventanas", "--resumen"], []):
+            with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as error:
+                instalador.main(opciones)
+            self.assertEqual(error.exception.code, 2, opciones)
+        self.assertEqual(self.llamadas(), [])
+        self.assertFalse(self.plist.parent.exists())
 
     def test_vigia_exige_activo(self):
         salida = io.StringIO()

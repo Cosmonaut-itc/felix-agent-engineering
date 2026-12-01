@@ -7,6 +7,7 @@
       "etiquetas_alto_riesgo": ["alto-riesgo"],
       "heads_autorizados": [],
       "guardia": {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-5", "presupuesto_usd": 1.5},
+      "ventanas": {"migraciones": ["apps/api/drizzle/"], "duracion_h": 72},
       "sensibles": {
         "ci": [".github/*", ".buildkite/*"],
         "gobierno": ["AGENTS.md", "CLAUDE.md", "**/AGENTS.md", "**/CLAUDE.md", "docs/governance/*", "**/merge.md"],

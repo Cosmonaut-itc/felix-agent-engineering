@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Prepara un LaunchAgent por repo para tick --seco, o tick activo con --activo; cargar es explícito."""
+"""Prepara un LaunchAgent por repo para tick --seco, o tick activo con --activo; cargar es explícito.
+
+`--ventanas` prepara en cambio el agente común de ventanas de migración."""
 from __future__ import annotations
 
 import argparse
@@ -212,6 +214,42 @@ def instalar_guardia(retirar: bool = False, cargar: bool = False) -> None:
         instalar_unidad(unidad, ruta, dominio, cargar)
 
 
+ETIQUETA_VENTANAS = "local.pao.tren.ventanas"
+
+
+def renderizar_ventanas(home: Path) -> dict:
+    """Un solo agente para todos los repos: `pao-tren ventanas` recorre los inscritos activos."""
+    variables = entorno(home)
+    logs = Path(variables["XDG_STATE_HOME"]) / "pao-tren/launchd" / ETIQUETA_VENTANAS
+    return {
+        "Label": ETIQUETA_VENTANAS,
+        "ProgramArguments": [str(home / ".local/bin/pao-tren"), "ventanas"],
+        "StartInterval": 120,
+        "RunAtLoad": True,
+        "StandardOutPath": str(logs / "stdout.log"),
+        "StandardErrorPath": str(logs / "stderr.log"),
+        "EnvironmentVariables": variables,
+    }
+
+
+def instalar_ventanas(retirar: bool = False, cargar: bool = False) -> None:
+    home = Path.home()
+    ruta = home / "Library/LaunchAgents" / (ETIQUETA_VENTANAS + ".plist")
+    estado = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "pao-tren"
+    if not estado.is_absolute():
+        raise ValueError("XDG_STATE_HOME debe ser absoluto")
+    dominio = "gui/" + str(os.getuid())
+    with bloquear(estado, ETIQUETA_VENTANAS):
+        if retirar:
+            retirar_unidad(ruta, dominio)
+            return
+        unidad = renderizar_ventanas(home)
+        binario = Path(unidad["ProgramArguments"][0])
+        if not binario.is_file() or not os.access(binario, os.X_OK):
+            raise ValueError("instala primero pao-tren con bin/pao sync --no-plugins --no-schedule")
+        instalar_unidad(unidad, ruta, dominio, cargar)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=repositorio)
@@ -225,22 +263,29 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--guardia", action="store_true",
                         help="instalar o retirar la guardia (sin --repo): despierta un agente sólo "
                              "si el tren queda detenido sin regla")
+    parser.add_argument("--ventanas", action="store_true",
+                        help="instalar el agente de ventanas de migración, común a todos los repos")
     args = parser.parse_args(argv)
     if args.guardia:
-        if args.repo or args.activo or args.vigia or args.resumen:
-            parser.error("--guardia no se combina con --repo, --activo, --vigia ni --resumen")
+        if args.repo or args.activo or args.vigia or args.resumen or args.ventanas:
+            parser.error("--guardia no se combina con --repo, --activo, --vigia, --resumen ni --ventanas")
         try:
             instalar_guardia(args.retirar, args.cargar)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             parser.exit(2, "error de instalación: " + str(exc) + "\n")
         return 0
-    if args.repo is None:
-        parser.error("--repo es obligatorio sin --guardia")
+    if args.ventanas and (args.repo or args.activo or args.vigia or args.resumen):
+        parser.error("--ventanas no se combina con --repo, --activo, --vigia ni --resumen")
+    if not args.ventanas and args.repo is None:
+        parser.error("--repo es obligatorio sin --guardia ni --ventanas")
     if args.activo and args.retirar:
         parser.error("--activo no se combina con --retirar")
     if args.vigia and not args.activo:
         parser.error("--vigia requiere --activo")
     try:
+        if args.ventanas:
+            instalar_ventanas(args.retirar, args.cargar)
+            return 0
         instalar(args.repo, args.retirar, args.cargar, args.activo, args.vigia, args.resumen)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         parser.exit(2, "error de instalación: " + str(exc) + "\n")

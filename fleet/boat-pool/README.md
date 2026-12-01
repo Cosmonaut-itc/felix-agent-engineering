@@ -182,7 +182,9 @@ de log. El stderr del agente queda en `launchd.err.log`.
   comando no está instalado, si falta `pool.json` o ante otra salida 75,
   usan su host habitual. La primera línea de stderr de una salida 75 es
   `boat-pool: <causa>: <detalle>`. Las causas son `sin_vm`, `sin_lugar`,
-  `puerta`, `api` y `apagado`.
+  `puerta`, `api`, `apagado` y `enferma`. El detalle de `enferma` nombra
+  cada VM con su causa, por ejemplo
+  `vm-1: docker-sin-respuesta; vm-2: contenedor-no-arranca`.
 - `reporte [--dia AAAA-MM-DD]` escribe una fila TSV por día UTC, con estas
   columnas en orden.
 
@@ -245,6 +247,62 @@ acerca al límite de retención de 14 días.
 Si la llave tiene un alcance que impide listar llaves, `vigilar` registra
 que no pudo comprobar su vencimiento. Los avisos se escriben en `avisos.log`
 y se notifican mediante macOS.
+
+## Sonda de salud
+
+Un repositorio puede declarar en `sondas` de `pool.json` un comando que
+comprueba la VM antes de concederla (véase
+[pool.example.json](pool.example.json)). Sin esa clave, `pedir` no cambia.
+
+- `modo` es `sombra` o `activa`. En `sombra`, la sonda sólo registra su
+  veredicto y la VM se concede igual. En `activa`, una VM enferma no se
+  concede.
+- `sondar` y `preparar` son listas de argumentos con ruta absoluta en el
+  primero. `preparar` queda para la re-preparación automática.
+- `plazo_s` acota la sonda que puede reparar la VM: de 30 a 600 s, 150 por
+  omisión.
+
+Una clave distinta de `modo`, `sondar`, `preparar` y `plazo_s` invalida la
+configuración, igual que cualquier otro error de `pool.json`.
+
+`pedir` sondea cuando la VM está lista y el turno puede conceder, con el
+candado de la VM tomado. No sondea los turnos `preparar`. Agrega
+`--vm NOMBRE --id ID` al comando. Si la VM no tiene arriendos vivos, agrega
+`--reparar` y usa `plazo_s`. Si tiene arriendos vivos, el plazo baja a 15 s.
+Así el candado de la VM, que también cubre hasta cuatro llamadas de 10 s a
+Boat y al aviso, queda por debajo de los 60 s del latido del lanzador. El
+comando corre desde `/`, sin stdin, con un entorno de `PATH`, `HOME`,
+`TMPDIR`, `XDG_*` y `LC_ALL=C`. Al vencer el plazo, el pool mata su grupo de
+procesos. También lo mata si `pedir` recibe SIGTERM o SIGINT mientras la
+sonda corre. Un veredicto `sana` vale 300 s dentro del mismo pedido.
+
+La sonda sale con 0 e imprime una línea JSON:
+`{"veredicto": "sana", "ms": N}` o
+`{"veredicto": "enferma", "causa": "<a-z0-9->", "ms": N}`. Cualquier otra
+salida, un código distinto de 0, más de 64 KiB o el plazo vencido dan
+`indeterminada`. Con `indeterminada`, el pool concede la VM y avisa una vez
+hasta la siguiente sonda concluyente.
+
+Cada sonda agrega al diario de la VM el evento `sonda` con `veredicto`,
+`causa` si no es `sana`, `ms`, `modo`, `reparar` y `corrida`. En modo
+`activa`, una VM enferma recibe la marca `vms/<nombre>/enferma.json` y el
+evento `enferma`. `pedir` prueba la siguiente candidata. Si ninguna está
+sana, sale con 75 y la causa `enferma`. La marca deja la VM fuera de
+`pedir`, de los despertares por reserva y de los lugares que cuenta una
+reserva del tren, y `estado` la muestra con la línea `enferma`. Sólo un
+turno `preparar` puede obtenerla. La marca vale mientras coincidan el ID de
+la VM y no haya una preparación posterior a su `desde`, y sólo mientras el
+repositorio tenga su sonda en modo `activa`. Nadie la borra: al volver a
+`sombra` o quitar `sondas`, el pool la ignora.
+
+`medir_sonda.py` resume las sondas registradas: percentiles de `ms` con y
+sin `--reparar`, veredictos, causas de `indeterminada` y los falsos
+positivos. Un falso positivo es un `enferma` en modo `sombra` cuya corrida
+terminó con código 0 en esa misma VM, según `result.json` de Jale.
+
+```sh
+/usr/bin/python3 -I -B fleet/boat-pool/medir_sonda.py --desde 2026-12-01
+```
 
 ## Pruebas
 

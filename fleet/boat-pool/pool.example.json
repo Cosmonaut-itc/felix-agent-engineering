@@ -38,5 +38,17 @@
       "limite_clase": {},
       "inactividad_min": null
     }
-  ]
+  ],
+  "sondas": {
+    "<organizacion>/<repo-jale>": {
+      "modo": "sombra",
+      "sondar": ["/usr/bin/python3", "-I", "-B",
+                 "/Users/<usuario>/.local/state/boat-pool/alinear-jale/main/scripts/test-hosts/boat-pilot.py",
+                 "sondar"],
+      "preparar": ["/usr/bin/python3", "-I", "-B",
+                   "/Users/<usuario>/.local/state/boat-pool/alinear-jale/main/scripts/test-hosts/boat-pilot.py",
+                   "prepare"],
+      "plazo_s": 150
+    }
+  }
 }

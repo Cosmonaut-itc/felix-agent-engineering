@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import csv
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -16,6 +16,8 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
+import signal
 import socket
 import subprocess
 import sys
@@ -61,6 +63,15 @@ INCIERTO = 1.0
 # una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
 RELOJ_BOAT = 60.0
 UNREADABLE_POWER_EVENT = object()
+PROBE_MODES = ('sombra', 'activa')
+PROBE_KEYS = {'modo', 'sondar', 'preparar', 'plazo_s'}
+PROBE_TIMEOUT = 150
+PROBE_TIMEOUT_RANGE = (30, 600)
+PROBE_BUSY_MAX = 15
+PROBE_REUSE = 300
+PROBE_OUTPUT_MAX = 64 * 1024
+PROBE_CAUSE = re.compile(r'[a-z0-9-]{1,64}')
+PROBE_ENVIRONMENT = ('PATH', 'HOME', 'TMPDIR')
 
 
 class Unavailable(RuntimeError):
@@ -301,6 +312,113 @@ def events_from_end(stream, end):
         yield json.loads(b''.join(reversed(fragments)))
 
 
+@dataclass(frozen=True)
+class ProbeConfig:
+    mode: str
+    probe: tuple
+    prepare: tuple | None
+    timeout: int
+
+
+@dataclass(frozen=True)
+class Verdict:
+    kind: str
+    cause: str
+    ms: int
+
+
+def probe_command(value):
+    if type(value) is not list or not value:
+        raise ValueError('comando de sonda inválido')
+    command = tuple(label(part) for part in value)
+    if not os.path.isabs(command[0]):
+        raise ValueError('el comando de sonda necesita una ruta absoluta')
+    return command
+
+
+def read_probes(entries, repos):
+    if type(entries) is not dict:
+        raise ValueError('sondas debe ser un objeto')
+    probes = {}
+    for repo, data in entries.items():
+        if repo not in repos:
+            raise ValueError('sonda de un repositorio sin VMs')
+        if not set(data) <= PROBE_KEYS:
+            raise ValueError('clave de sonda desconocida')
+        if data['modo'] not in PROBE_MODES:
+            raise ValueError('modo de sonda inválido')
+        timeout = integer(data.get('plazo_s', PROBE_TIMEOUT), PROBE_TIMEOUT_RANGE[0])
+        if timeout > PROBE_TIMEOUT_RANGE[1]:
+            raise ValueError('plazo de sonda fuera de rango')
+        prepare = data.get('preparar')
+        probes[repo] = ProbeConfig(data['modo'], probe_command(data['sondar']),
+                                   None if prepare is None else probe_command(prepare), timeout)
+    return probes
+
+
+def stop_probe(number, frame):
+    raise SystemExit(128 + number)
+
+
+def run_probe(argv, timeout):
+    deadline = time.monotonic() + timeout
+    environment = {key: value for key, value in os.environ.items()
+                   if key in PROBE_ENVIRONMENT or key.startswith('XDG_')}
+    environment['LC_ALL'] = 'C'
+    handlers = {}
+    try:
+        # Una señal a `pedir` termina también el grupo de la sonda, que puede estar reparando la VM.
+        for number in (signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                handlers[number] = signal.signal(number, stop_probe)
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              cwd='/', env=environment, start_new_session=True) as process:
+            output = bytearray()
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, timeout)
+                        if selector.select(remaining):
+                            chunk = os.read(process.stdout.fileno(), 65536)
+                            if not chunk:
+                                break
+                            output += chunk[:PROBE_OUTPUT_MAX + 1 - len(output)]
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except BaseException as error:
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                if isinstance(error, subprocess.TimeoutExpired):
+                    return None, b''
+                raise
+        return process.returncode, bytes(output)
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+
+def read_verdict(code, output):
+    if code is None:
+        return 'indeterminada', 'plazo'
+    if code != 0:
+        return 'indeterminada', f'codigo-{code}'
+    try:
+        if len(output) > PROBE_OUTPUT_MAX:
+            raise ValueError('salida de sonda demasiado grande')
+        data = json.loads(output)
+        integer(data['ms'], 0)
+        if data['veredicto'] == 'sana':
+            return 'sana', ''
+        if data['veredicto'] == 'enferma' and PROBE_CAUSE.fullmatch(label(data['causa'])):
+            return 'enferma', data['causa']
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    return 'indeterminada', 'salida-ilegible'
+
+
 @dataclass
 class VM:
     name: str
@@ -315,6 +433,7 @@ class VM:
     id: str = ''
     prepared: float = 0
     apt: bool = False
+    probing: bool = False
     recorded_ids: set = field(default_factory=set)
     _power_event: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -472,6 +591,19 @@ class VM:
                 and not any(lease['clase'] == 'preparar' for lease in leases)
                 and sum(lease['clase'] == kind for lease in leases) < self.classes.get(kind, self.places))
 
+    def sick(self):
+        if not self.probing:
+            return None
+        try:
+            mark = read_json(self.path / 'enferma.json')
+            label(mark['causa'])
+            label(mark['fase'])
+            if mark['id'] == self.id and epoch(mark['desde']) >= self.prepared:
+                return mark
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            pass
+        return None
+
     def accepts(self, turn):
         if turn['repo'] != self.repo or self.name in turn.get('descartadas', ()):
             return False
@@ -479,12 +611,13 @@ class VM:
             return turn['vm'] == self.name
         if 'candidatas' in turn and self.name not in turn['candidatas']:
             return False
-        return self.apt and self.fits([], turn['clase'])
+        return self.apt and self.fits([], turn['clase']) and self.sick() is None
 
     def covered_by_batch(self, reservations):
-        return self.apt and any(item['repo'] == self.repo and 'vence_solicitado' not in item
-                                and any(self.classes.get(kind, self.places) > 0 for kind in item['clases'])
-                                for item in reservations)
+        return self.apt and self.sick() is None and any(
+            item['repo'] == self.repo and 'vence_solicitado' not in item
+            and any(self.classes.get(kind, self.places) > 0 for kind in item['clases'])
+            for item in reservations)
 
     def blocks_wake(self, operation):
         return ((self.path / 'aviso-credenciales.json').exists()
@@ -552,13 +685,14 @@ def pid_alive(pid):
 
 class Pool:
     def __init__(self, config, state, *, boat_factory=Boat, notify=unix_notify,
-                 now=time.time, sleep=time.sleep, wake_launcher=launch_wake):
+                 now=time.time, sleep=time.sleep, wake_launcher=launch_wake, probe_runner=run_probe):
         if integer(config['version'], 1) != 1:
             raise ValueError('versión del pool inválida')
         self.now = now
         self.sleep = sleep
         self.notify = notify
         self.wake_launcher = wake_launcher
+        self.probe_runner = probe_runner
         self.host = socket.gethostname()
         self.prohibited = read_prohibited(config['prohibidos'])
         self.state = private_dir(state)
@@ -587,6 +721,9 @@ class Pool:
             idle = None if idle is None else number(idle, 0) * 60
             self.vms[name] = VM(name, label(data['repo']), data['tipo'], places,
                                 classes, weights, idle, state / 'vms' / name, self.prohibited)
+        self.probes = read_probes(config.get('sondas', {}), {vm.repo for vm in self.vms.values()})
+        for vm in self.vms.values():
+            vm.probing = vm.repo in self.probes and self.probes[vm.repo].mode == 'activa'
 
     def candidates(self, *, name=None, repo=None):
         if name is not None:
@@ -950,7 +1087,7 @@ class Pool:
         capacity = []
         for vm in self.candidates(repo=repo):
             leases = vm.lease_snapshot(now)
-            if vm.apt:
+            if vm.apt and vm.sick() is None:
                 capacity.append((vm, leases))
             for lease in leases:
                 if lease.get('prioridad') == 'tren' and lease.get('repo') == repo:
@@ -1113,9 +1250,10 @@ class Pool:
                 if self.vms[name].repo != args.repo:
                     raise InvalidUse(f'la VM pertenece a otro repositorio: {name}')
             turn['candidatas'] = args.candidatas
-        candidates = [vm for vm in self.candidates(repo=args.repo, name=args.vm) if vm.accepts(turn)]
+        registered = self.candidates(repo=args.repo, name=args.vm)
+        candidates = [vm for vm in registered if vm.accepts(turn)]
         if not candidates:
-            raise Unavailable('sin_vm', 'sin VM apta o registrada')
+            raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
         path = private_dir(self.state / 'espera') / (turn['turno'] + '.json')
         with lock(self.state / 'espera.lock'):
             started = time.monotonic()
@@ -1131,6 +1269,8 @@ class Pool:
         reclaim_by = {}
         blocked = set()
         reservation_delayed = False
+        probed_until = {}
+        discard_causes = set()
         try:
             while candidates:
                 blocked.clear()
@@ -1175,6 +1315,9 @@ class Pool:
                                     wait_before_resume = max(wait_before_resume, until)
                                 if resuming == vm.name:
                                     resuming = None
+                                if can_grant and args.clase != 'preparar':
+                                    self.check_health(vm, leases, args, probed_until, lambda timeout: self.extend_turn(
+                                        turn, path, self.now() + timeout + LOCK_WAIT, resuming))
                             else:
                                 ready_by.pop(vm.id, None)
                                 send = can_resume and (self.now() >= wait_before_resume or pending_until is not None)
@@ -1227,6 +1370,7 @@ class Pool:
                                     blocked.add(vm.name)
                     if error is not None:
                         last_error = error
+                        discard_causes.add(getattr(error, 'cause', 'api'))
                         blocked.discard(vm.name)
                         turn['descartadas'].append(vm.name)
                         rechecked = False
@@ -1245,10 +1389,10 @@ class Pool:
                 if not candidates:
                     break
                 if not (contended or eligible or rechecked):
-                    candidates = [vm for vm in self.candidates(repo=args.repo, name=args.vm)
-                                  if vm.accepts(turn)]
+                    registered = self.candidates(repo=args.repo, name=args.vm)
+                    candidates = [vm for vm in registered if vm.accepts(turn)]
                     if not candidates:
-                        raise Unavailable('sin_vm', 'sin VM apta o registrada')
+                        raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
                     rechecked = True
                     continue
                 attempt_until = started + LOCK_WAIT if contended and args.esperar == 0 else deadline
@@ -1262,11 +1406,55 @@ class Pool:
             if candidates and reservation_delayed:
                 raise Unavailable('sin_lugar', 'sin lugar al vencer la espera (una reserva del tren frenó el turno)')
             if last_error is not None:
-                raise last_error
+                raise self.sick_or(registered, turn, last_error) if discard_causes == {'enferma'} else last_error
             raise Unavailable('sin_lugar', 'sin lugar al vencer la espera')
         finally:
             with lock(self.state / 'espera.lock'):
                 remove(path)
+
+    @staticmethod
+    def sick_or(registered, turn, error):
+        causes = [f"{vm.name}: {mark['causa']}" for vm in registered
+                  if vm.apt and vm.name in turn.get('candidatas', (vm.name,))
+                  for mark in (vm.sick(),) if mark is not None]
+        return Unavailable('enferma', '; '.join(causes)) if causes else error
+
+    def check_health(self, vm, leases, args, probed_until, extend):
+        config = self.probes.get(args.repo)
+        if config is None or probed_until.get(vm.id, -math.inf) > self.now():
+            return
+        repair = not leases
+        timeout = config.timeout if repair else min(config.timeout, PROBE_BUSY_MAX)
+        extend(timeout)
+        verdict = self.probe_vm(vm, config, repair, timeout, args.corrida)
+        if verdict.kind == 'indeterminada':
+            self.warn_vm(vm, 'sonda', f'Sonda sin conclusión en {vm.name}: {verdict.cause}')
+        else:
+            remove(vm.path / 'aviso-sonda.json')
+        if verdict.kind == 'enferma' and config.mode == 'activa':
+            self.mark_sick(vm, verdict, args)
+            raise Unavailable('enferma', f'{vm.name}: {verdict.cause}')
+        probed_until[vm.id] = self.now() + PROBE_REUSE
+
+    def probe_vm(self, vm, config, repair, timeout, run):
+        argv = [*config.probe, '--vm', vm.name, '--id', vm.id, *(['--reparar'] if repair else [])]
+        started = time.monotonic()
+        try:
+            kind, cause = read_verdict(*self.probe_runner(argv, timeout))
+        except OSError:
+            kind, cause = 'indeterminada', 'lanzamiento'
+        verdict = Verdict(kind, cause, max(0, round((time.monotonic() - started) * 1000)))
+        detail = {'causa': cause} if cause else {}
+        append_event(vm.journal, vm.event('sonda', self.now(), veredicto=kind, **detail, ms=verdict.ms,
+                                          modo=config.mode, reparar=repair, corrida=run))
+        return verdict
+
+    def mark_sick(self, vm, verdict, args):
+        atomic_json(vm.path / 'enferma.json', {
+            'version': 1, 'id': vm.id, 'desde': stamp(self.now()), 'causa': verdict.cause,
+            'repo': args.repo, 'corrida': args.corrida, 'fase': 'fuera', 'intentos': 0, 'repreparacion': None,
+        })
+        append_event(vm.journal, vm.event('enferma', self.now(), causa=verdict.cause, fase='fuera'))
 
     def grant(self, vm, args, now):
         lease = {'arriendo': uuid4().hex, 'repo': args.repo, 'corrida': args.corrida,
@@ -1399,7 +1587,10 @@ class Pool:
                         row['estado'] = self.observe(vm)
                     except (Unavailable, BoatError):
                         pass
-                    if vm.apt and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
+                    mark = vm.sick()
+                    if mark is not None:
+                        row['enferma'] = {key: mark[key] for key in ('causa', 'desde', 'fase')}
+                    elif vm.apt and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
                         row['lugares_libres'] = max(0, vm.places - vm.used_places(row['arriendos']))
             rows.append(row)
         try:
@@ -1995,6 +2186,9 @@ def main(argv=None, **pool_options):
             else:
                 for vm in status['vms']:
                     print(f"{vm['vm']}\t{vm['estado']}\t{vm['lugares_libres']}")
+                    if 'enferma' in vm:
+                        sick = vm['enferma']
+                        print(f"\tenferma\t{sick['causa']}\t{sick['fase']}\t{sick['desde']}")
                     for lease in vm['arriendos']:
                         fields = ('arriendo', 'corrida', 'clase', 'vence')
                         print('\t' + '\t'.join(str(lease.get(field, '')) for field in fields))
