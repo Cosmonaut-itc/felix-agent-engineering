@@ -47,7 +47,8 @@ En sombra no edites `heads_autorizados`.
                  {"modelo":"opus-5.5","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
    ```
 
-   Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que tienes. Si
+   Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que
+   tienes. Si
    no trae los dos veredictos sobre el SHA que vas a entregar, pide el que
    falte sobre ese SHA, como fija el **APTO doble** de `SKILL.md`. Pasa así
    si la última ronda tuvo un solo revisor, o si el head cambió después,
@@ -56,11 +57,14 @@ En sombra no edites `heads_autorizados`.
    riesgo, no por el motivo con que el tren retiene el head. Un NO APTO del
    par sigue **Rondas** como cualquier otro, también su pausa. La vía manual
    de abajo sirve sólo si no puedes conseguir a uno de los dos revisores.
-   `local.tren.ventanas-auto` añade el head a `heads_autorizados` en unos
-   2 min y deja la procedencia en su `state.json`. El tren sigue exigiendo
+   `pao-tren ventanas`, que corre cada 2 min como `local.pao.tren.ventanas`,
+   añade el head a `heads_autorizados`. Deja la procedencia en
+   `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ventanas/<owner>__<repo>.json`
+   y en el evento `autorizado-apto-doble` del ledger. El tren sigue exigiendo
    CI verde y, con migración, el journal sincronizado con `main`. No edites
-   `heads_autorizados` a mano. En un repo activo que no sea Jale ni Hasito, o sin `revisores`, el
-   head espera a que Felix lo autorice con AskUserQuestion. Con su OK, añade
+   `heads_autorizados` a mano. En un repo activo que no sea Jale ni Hasito,
+   o sin `revisores`, el head espera a que Felix lo autorice con
+   AskUserQuestion. Con su OK, añade
    el SHA40 a `repos["<owner/repo>"].heads_autorizados` en
    `${XDG_STATE_HOME:-~/.local/state}/pao-tren/config.json` y conserva las
    demás claves. Anota el head y la cita de la decisión en tu registro.
@@ -97,7 +101,8 @@ En sombra no edites `heads_autorizados`.
    Un head autorizado por APTO doble puede seguir `Retenido` en `--seco`,
    porque la simulación no lee las autorizaciones como el tick activo.
    Compruébalo en `estado` después de que pasen el autorizador y un tick
-   activo, y mira `ventanas-auto.log` si no aparece.
+   activo. Si no aparece, mira los logs del autorizador en
+   `${XDG_STATE_HOME:-~/.local/state}/pao-tren/launchd/local.pao.tren.ventanas/`.
    En modo activo, si quedó `Retenido` o `Rechazado`, resuelve el motivo
    o infórmaselo a Felix antes de terminar el turno. Si la entrega falla,
    resuelve su motivo o informa el bloqueo. Termina con el watch registrado.
