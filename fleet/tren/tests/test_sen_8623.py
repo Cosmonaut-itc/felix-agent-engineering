@@ -433,6 +433,18 @@ class Adaptador(Lanzador, Aislado):
         with self.assertRaises(ResultadoInvalido):
             self.hasito.reanudacion(orden, argv[:-1], argv[:-1])
 
+    def test_reanudacion_admite_el_comando_que_emite_el_lanzador_con_espera_ci(self):
+        argv = self.hasito.argv_suite(CANDIDATO, self.raiz, self.raiz, "suite-lote")
+        orden = ["bash", "/otro/run.sh", "--suite", CANDIDATO.C, "--worktree", str(self.raiz),
+                 "--base", CANDIDATO.B, "--perfil", "final", "--hosts", "auto",
+                 "--nombre", "suite-lote", "--evidencia", str(self.raiz),
+                 "--reanudar", "--adelantar", "--espera-ci", "15"]
+        nuevo = self.hasito.reanudacion(shlex.join(orden), argv, argv)
+        self.assertEqual(nuevo, (*argv[:2], *orden[2:]))
+        for cambio in (orden[:-1] + ["x"], orden[:-3] + orden[-2:]):
+            with self.assertRaises(ResultadoInvalido):
+                self.hasito.reanudacion(shlex.join(cambio), argv, argv)
+
     def test_configuracion_acepta_solo_booleanos_y_caja_no_usa_la_clave(self):
         for invalido in ("true", 1, None):
             with self.subTest(valor=invalido), self.assertRaisesRegex(ValueError, "prelanzar-invalido"):

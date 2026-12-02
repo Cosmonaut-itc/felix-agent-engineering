@@ -313,6 +313,10 @@ class Hasito:
                 if a == "--hosts":
                     exigir(indice + 1 < len(argv) and argv[indice + 1] in ("auto", "mini"), "reanudar-invalido")
                     indice += 2
+                elif a == "--espera-ci":
+                    # El lanzador añade su plazo de crédito al comando de reanudación de un adelanto.
+                    exigir(indice + 1 < len(argv) and argv[indice + 1].isdecimal(), "reanudar-invalido")
+                    indice += 2
                 elif a == "--reanudar":
                     indice += 1
                 elif a == "--adelantar":
