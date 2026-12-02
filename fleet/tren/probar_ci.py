@@ -50,17 +50,24 @@ PESOS = {
     "test_ventanas": 68,
 }
 PESO_PREDETERMINADO = 10
+# Ambos usan ContextoU18, cuyo gancho real tiene un plazo de un segundo.
+EXCLUSIVAS = {"test_u18", "test_u18_injerto"}
 
 
 def repartir(archivos, partes, procesos):
     """Asigna primero los archivos caros a los cupos con menor carga prevista."""
     cargas = [0] * (partes * procesos)
     reparto = [[] for _ in range(partes)]
-    for archivo in sorted(archivos, key=lambda a: (-PESOS.get(a.stem, PESO_PREDETERMINADO), a.name)):
-        peso = PESOS.get(archivo.stem, PESO_PREDETERMINADO)
+    pesos = {a: PESOS.get(a.stem, PESO_PREDETERMINADO) for a in archivos}
+    orden = sorted(archivos, key=lambda a: (
+        -pesos[a] * (procesos if a.stem in EXCLUSIVAS else 1), a.name))
+    for archivo in orden:
         cupo = min(range(len(cargas)), key=cargas.__getitem__)
-        cargas[cupo] += peso
-        reparto[cupo % partes].append(archivo)
+        parte = cupo % partes
+        cupos = range(parte, len(cargas), partes) if archivo.stem in EXCLUSIVAS else (cupo,)
+        for i in cupos:
+            cargas[i] += pesos[archivo]
+        reparto[parte].append(archivo)
     return reparto
 
 
@@ -90,6 +97,19 @@ def probar(archivo):
     return cuenta, monotonic() - inicio, resultado.returncode == 0 and cuenta > 0, resultado.stdout
 
 
+def ejecutar(archivos, procesos):
+    paralelos = []
+    for archivo in archivos:
+        if archivo.stem in EXCLUSIVAS:
+            yield archivo, probar(archivo)
+        else:
+            paralelos.append(archivo)
+    with ThreadPoolExecutor(max_workers=procesos) as ejecutor:
+        pendientes = {ejecutor.submit(probar, archivo): archivo for archivo in paralelos}
+        for pendiente in as_completed(pendientes):
+            yield pendientes[pendiente], pendiente.result()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parte", type=int, default=1)
@@ -108,17 +128,13 @@ def main():
           f"{args.procesos} procesos, {len(asignados)} archivos", flush=True)
     total = 0
     fallos = []
-    with ThreadPoolExecutor(max_workers=args.procesos) as ejecutor:
-        pendientes = {ejecutor.submit(probar, archivo): archivo for archivo in asignados}
-        for pendiente in as_completed(pendientes):
-            nombre = pendientes[pendiente].name
-            cuenta, segundos, ok, salida = pendiente.result()
-            print(f"--- {nombre} ---\n{salida.rstrip()}")
-            print(f"Archivo {nombre}: {cuenta} pruebas, {segundos:.3f}s, "
-                  f"{'OK' if ok else 'FALLO'}", flush=True)
-            total += cuenta
-            if not ok:
-                fallos.append(nombre)
+    for archivo, (cuenta, segundos, ok, salida) in ejecutar(asignados, args.procesos):
+        print(f"--- {archivo.name} ---\n{salida.rstrip()}")
+        print(f"Archivo {archivo.name}: {cuenta} pruebas, {segundos:.3f}s, "
+              f"{'OK' if ok else 'FALLO'}", flush=True)
+        total += cuenta
+        if not ok:
+            fallos.append(archivo.name)
 
     print(f"Total parte {args.parte}/{args.partes}: {total} pruebas en {len(asignados)} archivos")
     if fallos:
