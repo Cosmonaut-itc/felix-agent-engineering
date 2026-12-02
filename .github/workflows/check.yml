@@ -75,25 +75,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: ubuntu-latest, python: python3, parte: 1, partes: 1, procesos: 1 }
+          - { os: macos-latest, python: python3, parte: 1, partes: 2, procesos: 3 }
+          - { os: macos-latest, python: python3, parte: 2, partes: 2, procesos: 3 }
+          - { os: macos-latest, python: /usr/bin/python3, parte: 1, partes: 2, procesos: 3 }
+          - { os: macos-latest, python: /usr/bin/python3, parte: 2, partes: 2, procesos: 3 }
+    name: tren (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.parte }}/${{ matrix.partes }})
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Test tren (Python default and macOS system 3.9)
+      - name: Test tren
         run: |
-          export HOME="$RUNNER_TEMP/pao-tren-home"
-          export XDG_STATE_HOME="$HOME/state"
-          export XDG_CONFIG_HOME="$HOME/config"
-          export XDG_DATA_HOME="$HOME/data"
-          export XDG_CACHE_HOME="$HOME/cache"
-          mkdir -p "$HOME"
           git version
-          python3 --version
-          python3 -I -m unittest discover -s fleet/tren/tests -v
-          if [ "$RUNNER_OS" = macOS ]; then
-            /usr/bin/python3 --version
-            /usr/bin/python3 -I -m unittest discover -s fleet/tren/tests -v
-          fi
+          "${{ matrix.python }}" -I fleet/tren/probar_ci.py \
+            --parte ${{ matrix.parte }} --partes ${{ matrix.partes }} --procesos ${{ matrix.procesos }}
