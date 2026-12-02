@@ -50,8 +50,8 @@ PESOS = {
     "test_ventanas": 68,
 }
 PESO_PREDETERMINADO = 10
-# Ambos usan ContextoU18, cuyo gancho real tiene un plazo de un segundo.
-EXCLUSIVAS = {"test_u18", "test_u18_injerto"}
+# Todos heredan el gancho real de ContextoU18, con plazo de un segundo: corren sin compartir CPU.
+EXCLUSIVAS = {"test_u18", "test_u18_injerto", "test_u18_r1", "test_u18_r2"}
 
 
 def repartir(archivos, partes, procesos):
@@ -72,6 +72,7 @@ def repartir(archivos, partes, procesos):
 
 
 def probar(archivo):
+    print(f"Arranca {archivo.name}", flush=True)
     inicio = monotonic()
     try:
         with TemporaryDirectory(prefix="tren-") as directorio:
