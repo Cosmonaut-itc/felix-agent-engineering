@@ -9,12 +9,14 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 
 from dominio import (Completo, Fallo, Incompleto, Intento, Repeticion,
                      UnidadRepetida, RechazoLanzador, clave)
 from adaptadores.ejecucion_jale import guardar
 from git_ops import FalloGit, sha
 from ledger import directorio_estado
+from operador import FalloSnapshot
 
 
 @dataclass(frozen=True)
@@ -143,19 +145,149 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
 class Hasito:
     firma_distingue_fallo = False
 
-    def __init__(self, lanzador, git, runner=None, estado=None, *, resolver_lanzador=True):
+    def __init__(self, lanzador, git, runner=None, estado=None, *, resolver_lanzador=True,
+                 prelanzar=False):
+        if type(prelanzar) is not bool:
+            raise ValueError("prelanzar-invalido")
         self.lanzador = str(Path(lanzador).resolve()) if resolver_lanzador else str(lanzador)
         self.lanzador_configurado = str(lanzador)
-        self.operador = None
+        self._operador = None
         self.git = git
         self.runner = runner or subprocess.run
         self.estado = (Path(estado) if estado is not None else
                        directorio_estado() / "hasito").expanduser().resolve()
+        self.prelanzar_habilitado = prelanzar
+        self.procesos = []
+
+    @property
+    def operador(self):
+        return self._operador
+
+    @operador.setter
+    def operador(self, operador):
+        # El tick inyecta un snapshot incluso si ya no quedan lotes vivos.
+        self._operador = operador
+        self.reintentar_cancelaciones()
 
     def argv_suite(self, candidato, worktree, evidencia, nombre):
-        return ("bash", self.lanzador, "--suite", candidato.C, "--perfil", "final",
+        argv = ("bash", self.lanzador, "--suite", candidato.C, "--perfil", "final",
                 "--base", candidato.B, "--worktree", str(worktree),
                 "--evidencia", str(evidencia), "--nombre", nombre)
+        return (*argv, "--adelantar") if self.prelanzar_habilitado else argv
+
+    def raiz_adelantos(self):
+        repo = self.operador.repo if self.operador is not None else ""
+        return self.estado / "adelantos" / clave("repo", repo)
+
+    def adelantos(self, tren_id):
+        return self.raiz_adelantos() / clave("suite", tren_id)
+
+    def opciones_lanzador(self, pila, argv, registro):
+        env = self.operador.entorno_lanzador(argv[1]) if self.operador is not None else None
+        if env is None:
+            return {}
+        candado = pila.enter_context((registro / "candado").open("a"))
+        # El lanzador conserva el flock aunque muera este tick.
+        fcntl.flock(candado, fcntl.LOCK_SH)
+        return {"env": env, "pass_fds": (candado.fileno(),)}
+
+    def fijar_lanzador(self, argv, tren_id, recibo):
+        if self.operador is not None and self.operador.checkout is not None:
+            lanzador = self.operador.lanzador(self.lanzador_configurado, tren_id, recibo)
+            return (argv[0], lanzador, *argv[2:])
+        return argv
+
+    def proceso_duradero(self, pila, argv, opciones, candado, log):
+        salida = pila.enter_context(log.open("ab"))
+        descriptores = (*opciones.pop("pass_fds", ()), candado.fileno())
+        self.procesos.append(subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=salida, stderr=salida,
+            start_new_session=True, pass_fds=descriptores, **opciones))
+
+    def prelanzar(self, candidato, tren_id):
+        if not self.prelanzar_habilitado:
+            return
+        self.reintentar_cancelaciones()
+        registro = self.adelantos(tren_id) / clave(candidato.B, candidato.C)
+        self.pedir_cancelaciones(self.adelantos(tren_id), excepto=registro)
+        registro.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with ExitStack() as pila:
+            vivo = pila.enter_context((registro / "prelanzando").open("a"))
+            try:
+                fcntl.flock(vivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if (registro / "cancelar.json").exists():
+                return
+            solicitud = registro / "solicitud.json"
+            if solicitud.exists():
+                argv = leer_json(solicitud)["argv"]
+                if self.operador is not None:
+                    self.operador.validar_guardado(argv[1])
+            else:
+                try:
+                    wt = self.git.worktree(candidato.C)
+                except FalloGit as exc:
+                    raise ResultadoInvalido(str(exc)) from None
+                evidencia = self.estado / clave("suite", tren_id) / "evidencia"
+                argv = self.argv_suite(candidato, wt, evidencia, "suite-" + tren_id)
+                argv = self.fijar_lanzador(argv, tren_id, registro / "cancelacion.json")
+                guardar(solicitud, {"tren": tren_id, "B": candidato.B, "C": candidato.C,
+                                    "argv": list(argv)})
+            opciones = self.opciones_lanzador(pila, argv, registro)
+            self.proceso_duradero(pila, argv, opciones, vivo, registro / "lanzador.log")
+
+    def pedir_cancelaciones(self, raiz, excepto=None):
+        for solicitud in raiz.glob("*/solicitud.json"):
+            registro = solicitud.parent
+            if registro != excepto and not (registro / "cancelar.json").exists():
+                try:
+                    guardar(registro / "cancelar.json", True)
+                    self.cancelar_adelanto(registro)
+                except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
+                    continue
+
+    def cancelar_corridas(self, terminales, confirmadas):
+        if self.prelanzar_habilitado:
+            self.reintentar_cancelaciones()
+            for tren in terminales:
+                self.pedir_cancelaciones(self.adelantos(tren.id))
+        return ()
+
+    def reintentar_cancelaciones(self):
+        self.procesos[:] = [p for p in self.procesos if p.poll() is None]
+        if self.prelanzar_habilitado:
+            for pedido in self.raiz_adelantos().glob("*/*/cancelar.json"):
+                try:
+                    self.cancelar_adelanto(pedido.parent)
+                except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
+                    continue
+
+    def cancelar_adelanto(self, registro):
+        if (registro / "cancelacion.json").exists():
+            return
+        argv = leer_json(registro / "solicitud.json")["argv"]
+        if self.operador is not None:
+            # El proceso puede salir con 75 antes de que el tick limpie snapshots.
+            self.operador.retener_lanzador(argv[1])
+        with ExitStack() as pila:
+            vivo = pila.enter_context((registro / "cancelando").open("a"))
+            try:
+                fcntl.flock(vivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            # El coordinador anterior puede haber confirmado antes de soltar el candado.
+            if (registro / "cancelacion.json").exists():
+                return
+            if self.operador is not None:
+                self.operador.validar_guardado(argv[1])
+            opciones = self.opciones_lanzador(pila, argv, registro)
+            codigo = Path(__file__).with_name("ejecucion_hasito.py")
+            descriptores = (*opciones.get("pass_fds", ()), vivo.fileno())
+            cancelar = (sys.executable, str(codigo), str(registro),
+                        ",".join(map(str, descriptores)),
+                        *argv[:2], "--cancelar-suite", *argv[3:])
+            self.proceso_duradero(pila, cancelar, opciones, vivo, registro / "cancelar.log")
 
     def argv_repetir(self, origen, commit, worktree, evidencia, nombre, fallo):
         return ("bash", self.lanzador, "--repetir", str(origen), "--sha", commit,
@@ -173,6 +305,7 @@ class Hasito:
                    all(isinstance(a, str) for a in argv) and Path(argv[1]).is_absolute(),
                    "reanudar-invalido")
             salida = []
+            adelantar = False
             indice = 2
             while indice < len(argv):
                 a = argv[indice]
@@ -181,6 +314,10 @@ class Hasito:
                     indice += 2
                 elif a == "--reanudar":
                     indice += 1
+                elif a == "--adelantar":
+                    exigir(not adelantar, "reanudar-invalido")
+                    adelantar = True
+                    indice += 1
                 else:
                     salida.append(a)
                     indice += 1
@@ -188,7 +325,7 @@ class Hasito:
             exigir(len(salida) >= 2 and len(salida) % 2 == 0, "reanudar-invalido")
             pares = list(zip(salida[2::2], salida[3::2]))
             exigir(len({k for k, _ in pares}) == len(pares), "reanudar-invalido")
-            return argv[0], salida[:2], sorted(pares)
+            return argv[0], salida[:2], sorted(pares), adelantar
         argumentos = normalizar(nuevo)
         exigir(nuevo.count("--reanudar") == 1 and argumentos == normalizar(anterior) and
                (actual is None or argumentos == normalizar(actual)), "reanudar-no-corresponde")
@@ -205,7 +342,8 @@ class Hasito:
                     return guardado.get("argv")
         raise ResultadoInvalido("reanudar-no-corresponde")
 
-    def correr(self, argv, registro, tren_id, reanudar="", repeticion=False, permitir_lanzar=True):
+    def correr(self, argv, registro, tren_id, reanudar="", repeticion=False, permitir_lanzar=True,
+               adelanto=None):
         """Una clave de efecto conserva su recibo; un crash se reengancha al lanzador."""
         registro.mkdir(parents=True, exist_ok=True, mode=0o700)
         recibo = registro / "recibo.json"
@@ -216,8 +354,15 @@ class Hasito:
             solicitado = leer_json(solicitud)
             exigir(guardado is None or solicitado == argv_guardado, "recibo-no-corresponde")
             argv_guardado = solicitado
+        anterior = argv_guardado
+        if reanudar and anterior is None:
+            anterior = self.argv_anterior_75(registro)
+        if not repeticion and isinstance(anterior, list):
+            # Cambiar la clave afecta al trabajo nuevo. Conserva el modo guardado.
+            argv = tuple(a for a in argv if a != "--adelantar")
+            if "--adelantar" in anterior:
+                argv += ("--adelantar",)
         if reanudar:
-            anterior = argv_guardado if argv_guardado is not None else self.argv_anterior_75(registro)
             argv = self.reanudacion(reanudar, anterior, argv)
         if solicitud.exists() or recibo.exists():
             exigir(isinstance(argv_guardado, list) and len(argv_guardado) == len(argv) and
@@ -236,19 +381,18 @@ class Hasito:
             if self.operador is not None:
                 self.operador.validar_guardado(argv[1])
         else:
-            if self.operador is not None and self.operador.checkout is not None:
-                lanzador = self.operador.lanzador(self.lanzador_configurado, tren_id, recibo)
-                argv = (argv[0], lanzador, *argv[2:])
+            if adelanto is not None:
+                lanzador_adelantado = leer_json(adelanto / "solicitud.json")["argv"][1]
+                if self.operador is not None:
+                    self.operador.validar_guardado(lanzador_adelantado)
+                argv = (argv[0], lanzador_adelantado, *argv[2:])
+            else:
+                argv = self.fijar_lanzador(argv, tren_id, recibo)
             guardar(solicitud, list(argv))
         opciones = {"capture_output": True, "text": True, "check": False}
-        env = self.operador.entorno_lanzador(argv[1]) if self.operador is not None else None
         try:
             with ExitStack() as pila:
-                if env is not None:
-                    candado = pila.enter_context((registro / "candado").open("a"))
-                    # El lanzador conserva el flock aunque muera este tick.
-                    fcntl.flock(candado, fcntl.LOCK_SH)
-                    opciones.update(env=env, pass_fds=(candado.fileno(),))
+                opciones.update(self.opciones_lanzador(pila, argv, adelanto or registro))
                 resultado = self.runner(list(argv), **opciones)
         except (OSError, subprocess.SubprocessError):
             raise ResultadoInvalido("lanzador-no-disponible") from None
@@ -280,8 +424,17 @@ class Hasito:
                 return None
             wt = self.git.worktree(candidato.C)
             argv = self.argv_suite(candidato, wt, raiz / "evidencia", "suite-" + tren_id)
+            adelanto = None
+            if permitir_lanzar and not solo_recibos and self.prelanzar_habilitado:
+                self.reintentar_cancelaciones()
+                propuesto = self.adelantos(tren_id) / clave(candidato.B, candidato.C)
+                self.pedir_cancelaciones(propuesto.parent, excepto=propuesto)
+                if (intento == 0 and (propuesto / "solicitud.json").exists()
+                        and not (propuesto / "cancelar.json").exists()):
+                    adelanto = propuesto
             recibo = self.correr(argv, registro, tren_id, reanudar,
-                                 permitir_lanzar=permitir_lanzar and not solo_recibos)
+                                 permitir_lanzar=permitir_lanzar and not solo_recibos,
+                                 adelanto=adelanto)
             if recibo is None:
                 return None
             ruta, codigo, _ = recibo
@@ -298,6 +451,8 @@ class Hasito:
     def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar="",
                 permitir_lanzar=True, *, solo_recibos=False):
         try:
+            if permitir_lanzar and not solo_recibos:
+                self.reintentar_cancelaciones()
             raiz = self.estado / clave("repetir", tren_id, solicitud.id)
             registro = raiz / ("intento-" + str(intento))
             if solo_recibos and not (registro / "recibo.json").exists():

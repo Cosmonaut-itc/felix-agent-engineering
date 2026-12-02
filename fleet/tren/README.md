@@ -2301,6 +2301,21 @@ misma solicitud. El rojo de una solicitud anterior no lo impide: al reanudar
 una pausa `ci-sin-resultado` se publica otra solicitud y se prelanza, salvo
 que main haya dejado atrás la B del lote, que entonces se rearma.
 
+Hasito también admite `"prelanzar": true` en el bloque del repositorio.
+Por omisión está apagado. Antes de activarlo, instala un lanzador que admita
+`--adelantar` y `--cancelar-suite` (SEN-8625). Al pedir el CI, el lanzador
+despacha las partes independientes y espera el crédito para `gate-repo`.
+En verde, `iniciar-suite` usa el mismo comando y recoge el mismo despacho.
+Ante CI rojo, cierre del lote o cambio de candidato, el adaptador pide la
+cancelación por SHA con el comando guardado. Un 75 deja el pedido pendiente
+para el siguiente tick. El lote puede cerrar mientras se cancela.
+
+En el primer lote de Hasito, coteja la hora de publicación de C con la de
+los primeros despachos. En verde, comprueba la identidad del despacho y del
+resultado que recoge `iniciar-suite`. Si el lote cierra antes del verde,
+revisa `cancelacion.json` en el registro del adelanto y confirma en los
+hosts que se liberaron sus tareas y reservas.
+
 Si falla el prelanzamiento, `prelanzamiento-fallido` registra el tren y
 el error, y la solicitud de CI se completa. Cuando el tren pasa a
 `Terminal`, el tick pide cancelar sus suites y repeticiones vivas, tanto

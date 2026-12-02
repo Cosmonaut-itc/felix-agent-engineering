@@ -47,12 +47,19 @@ class Snapshots:
         self.raiz = ledger.directorio.resolve() / "snapshots-operador" / clave("repo", repo)
         self.punta = None
         self.lanzador_configurado = config.get("lanzador") or config.get("lanzador_hasito")
+        self.snapshots_retenidos = set()
 
     def entorno_lanzador(self, ruta):
         # Los módulos Python importados por el lanzador viven en el worktree.
         if Path(ruta).is_relative_to(self.raiz):
             return dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
         return None
+
+    def retener_lanzador(self, ruta):
+        ruta = Path(ruta)
+        if ruta.is_relative_to(self.raiz):
+            arbol = self.raiz.joinpath(*ruta.relative_to(self.raiz).parts[:2])
+            self.snapshots_retenidos.add(str(arbol))
 
     def comando_git(self, ruta, *args, verificar=True):
         env = dict(entorno(True), GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
@@ -327,7 +334,7 @@ class Snapshots:
         if len(filas) <= 1:
             return
         vivos = {t.id for t in estado.trenes if not isinstance(t.fase, Terminal)}
-        usadas = {d.get("snapshot") for d in diarios}
+        usadas = self.snapshots_retenidos | {d.get("snapshot") for d in diarios}
         sin_recibo = []
         for ruta, tren, recibo in self.ledger.db.execute(
                 "SELECT s.ruta, u.tren, u.recibo FROM snapshots_operador s JOIN ("
