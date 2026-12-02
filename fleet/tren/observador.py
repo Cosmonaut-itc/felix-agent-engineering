@@ -109,6 +109,8 @@ def configuracion(ruta, repo):
         raise ValueError("política de piloto inválida")
     if not isinstance(config.get("alto_riesgo_en_lote", False), bool):
         raise ValueError("alto_riesgo_en_lote debe ser booleano")
+    if not isinstance(config.get("refs_origen", False), bool):
+        raise ValueError("refs_origen debe ser booleano")
     from operador import checkout_configurado
     checkout_configurado(config)
     identidad_commits(config)

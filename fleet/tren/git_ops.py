@@ -85,7 +85,8 @@ class GitTren:
     ejecutar tiene el contrato de subprocess.run y permite simular ACK perdido.
     Métodos públicos devuelven datos tipados, incluidos errores de git/versión.
     """
-    def __init__(self, remoto, ruta=None, ejecutar=None, identidad=IDENTIDAD_TREN):
+    def __init__(self, remoto, ruta=None, ejecutar=None, identidad=IDENTIDAD_TREN,
+                 refs_origen=False):
         if not isinstance(remoto, str) or not remoto or remoto.startswith("-"):
             raise ValueError("remoto explícito inválido")
         url = urlsplit(remoto)
@@ -96,6 +97,7 @@ class GitTren:
             directorio_estado() / "git" / (clave("git", remoto) + ".git"))
         self.ejecutar = ejecutar or subprocess.run
         self.identidad = identidad
+        self.refs_origen = refs_origen
 
     def git(self, *args, aislado=False, input=None, env_extra=None, timeout=120, text=True):
         env = entorno(aislado)
@@ -233,6 +235,13 @@ class GitTren:
                 if not sha(C):
                     return ErrorGit("commit-tree-fallido", pr_actual)
                 eslabones.append((pr_actual, head, C))
+            if self.refs_origen:
+                # Para pruebas que leen origin/main o un tag: la copia de la suite
+                # ve B, no la punta de main. Ningún PR causa un fallo aquí.
+                pr_actual = 0
+                self.texto("fetch", "--no-recurse-submodules", "--no-auto-maintenance",
+                           self.remoto, "+refs/tags/*:refs/tags/*", aislado=False)
+                self.texto("update-ref", "refs/remotes/origin/main", B)
             self.texto("update-ref", "refs/tren/candidatos/" + C, C)
             return Candidato(B, tuple(eslabones), C, arbol)
         except (FalloGit, ValueError) as exc:

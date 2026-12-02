@@ -770,6 +770,14 @@ sustituye. Sirve cuando el deploy de `main` verifica al autor del commit y
 bloquea una cuenta que GitHub no conoce. Una identidad inválida falla al leer
 la configuración. Los candidatos ya armados conservan la identidad con la que
 se construyeron.
+La clave opcional `refs_origen` del repo, booleana y apagada por defecto, sirve
+a un repo cuyas pruebas leen `origin/main` o un commit que sólo alcanza un tag.
+Con `true`, `armar` trae los tags del remoto al bare y fija
+`refs/remotes/origin/main` en B. La copia de la suite ve así `origin/main` y los
+tags. `origin/main` vale B, la base del lote, no la punta de `main`. No trae
+otras ramas. Un fallo de ese fetch es un `ErrorGit` de armado, sin PR. Un valor
+no booleano falla al leer la configuración. Sin la clave, el bare sólo guarda
+`refs/tren/candidatos/*`.
 La fecha de cada merge es el máximo timestamp de committer de B y todos los
 heads, más su posición (1..N), en UTC. Sale de los objetos, nunca del reloj.
 Fetch/push conservan la configuración del usuario para credenciales.
