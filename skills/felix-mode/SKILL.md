@@ -226,7 +226,7 @@ que demuestra:
 - **Alto riesgo.** Corre `interrogate` con dos revisores independientes:
   gpt-6.2-sol en `high` por Transporte, siempre como Reviewer A, y opus-5.5
   en `high`, el asiento Claude que trae la hoja. Ese asiento corre sólo en
-  las rondas completas de alto riesgo y en el **Par de Jale**. Vetas sus hallazgos con **Prueba**.
+  las rondas completas de alto riesgo y en el **APTO doble**. Vetas sus hallazgos con **Prueba**.
   Cuentan como señales: escrituras a producción o a un sistema de cliente
   (ICG, ERP, pagos, CFDI, nómina), migraciones o borrado de datos,
   autenticación y permisos, cálculos de dinero o impuestos, contratos entre
@@ -336,7 +336,7 @@ que demuestra:
   completa no vio. Un head nuevo que sólo incorpora la rama destino conserva
   su APTO sin ronda cuando lo permite el paso 3 del
   [procedimiento de merge](references/merge.md).
-- **Par de Jale.** El paso 2 de
+- **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
   [Entrega al tren](references/merge.md#entrega-al-tren) puede pedir, justo
   antes de entregar, el veredicto que falte de gpt-6.2-sol en `high` o de
   opus-5.5 en `high` sobre el SHA que entregas. Un revisor que no revisó el
