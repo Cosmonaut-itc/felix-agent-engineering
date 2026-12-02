@@ -20,7 +20,8 @@ def seleccionar(config, git):
         raise ValueError('lanzador debe ser ruta absoluta')
     resolver = checkout_configurado(config) is None
     if nombre in CONTRATO_HASITO:
-        return Hasito(lanzador, git, estado=directorio_estado() / nombre, resolver_lanzador=resolver)
+        return Hasito(lanzador, git, estado=directorio_estado() / nombre, resolver_lanzador=resolver,
+                      prelanzar=config.get('prelanzar', False) if nombre == 'hasito' else False)
     from adaptadores.jale import ESPERA_BOAT_S, Jale, MODOS
     from adaptadores.salud_desk import GRUPOS_DESK
     return Jale(lanzador, git, host=config.get('host', 'auto'), modos=config.get('modos', MODOS),
