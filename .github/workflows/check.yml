@@ -83,6 +83,8 @@ jobs:
           - { os: macos-latest, python: /usr/bin/python3, parte: 2, partes: 2, procesos: 3 }
     name: tren (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.parte }}/${{ matrix.partes }})
     runs-on: ${{ matrix.os }}
+    # Un archivo colgado no tiene plazo propio: el job corta aquí y el log dice cuál arrancó sin terminar.
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
