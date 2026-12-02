@@ -414,6 +414,11 @@ class Hasito:
         patron = r"^" + etiqueta + r" veredicto=(0|1|75) " + campo + r"=(.+)$"
         lineas = [re.fullmatch(patron, linea) for linea in resultado.stdout.splitlines()]
         encontrados = [m for m in lineas if m]
+        if resultado.returncode == 75 and not encontrados and not repeticion:
+            # El lanzador no arranca nada mientras el despacho anterior no confirme su parada. No hay
+            # resultado de suite: queda lo que explicó y el siguiente tick repite el comando guardado.
+            (registro / "lanzador.log").write_text(resultado.stdout + resultado.stderr, encoding="utf-8")
+            raise ResultadoInvalido("despacho-aplazado")
         exigir(len(encontrados) == 1 and int(encontrados[0][1]) == resultado.returncode, "salida-sin-recibo")
         ruta = Path(encontrados[0][2])
         exigir(ruta.is_absolute() and ruta.is_file(), "resultado-ilegible")

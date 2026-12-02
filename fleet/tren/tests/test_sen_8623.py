@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_activo as activo
-from test_hasito import CANDIDATO, GitFalso, suite_fixture
+from test_hasito import CANDIDATO, GitFalso, RunnerFalso, suite_fixture
 from test_tren import Aislado
 
 from adaptadores import seleccionar
@@ -444,6 +444,28 @@ class Adaptador(Lanzador, Aislado):
         for cambio in (orden[:-1] + ["x"], orden[:-3] + orden[-2:]):
             with self.assertRaises(ResultadoInvalido):
                 self.hasito.reanudacion(shlex.join(cambio), argv, argv)
+
+    def test_un_75_sin_linea_de_suite_es_un_aplazamiento_y_el_tick_siguiente_repite_el_comando(self):
+        aviso = "suite: el despacho anterior no confirmó su parada; no se despacha de nuevo hasta confirmarla\n"
+        normal = RunnerFalso(self.raiz)
+        aplazados = [subprocess.CompletedProcess([], 75, "", aviso)]
+        llamadas = []
+
+        def runner(argv, **opciones):
+            llamadas.append(tuple(argv))
+            return aplazados.pop() if aplazados else normal(argv, **opciones)
+
+        hasito = Hasito(self.raiz / "run.sh", self.git, runner)
+        with self.assertRaises(ResultadoInvalido) as error:
+            hasito.suite(CANDIDATO, "lote")
+        self.assertEqual(error.exception.resultado.codigo, "despacho-aplazado")
+        [registro] = hasito.estado.glob("*/intento-0")
+        self.assertFalse((registro / "recibo.json").exists())
+        self.assertEqual((registro / "lanzador.log").read_text(encoding="utf-8"), aviso)
+        _, resultado = hasito.suite(CANDIDATO, "lote")
+        self.assertEqual(resultado.veredicto, "verde")
+        self.assertEqual(llamadas[0], llamadas[1])
+        self.assertTrue((registro / "recibo.json").exists())
 
     def test_configuracion_acepta_solo_booleanos_y_caja_no_usa_la_clave(self):
         for invalido in ("true", 1, None):

@@ -2305,7 +2305,8 @@ Hasito también admite `"prelanzar": true` en el bloque del repositorio.
 Por omisión está apagado. Antes de activarlo, instala un lanzador que admita
 `--adelantar` y `--cancelar-suite` (SEN-8625). Al pedir el CI, el lanzador
 despacha las partes independientes y espera el crédito para `gate-repo`.
-En verde, `iniciar-suite` usa el mismo comando y recoge el mismo despacho.
+En verde, `iniciar-suite` usa el mismo comando. Si el adelanto sigue vivo, o
+ya publicó un 0 o un 1 sin cancelación, el lanzador recoge ese mismo despacho.
 Ante CI rojo, cierre del lote o cambio de candidato, el adaptador pide la
 cancelación por SHA con el comando guardado. Un 75 deja el pedido pendiente
 para el siguiente tick. El lote puede cerrar mientras se cancela.
@@ -2316,8 +2317,13 @@ pendientes se siguen reintentando hasta el 0.
 
 El lanzador devuelve tal cual sólo un resultado 0 o 1 ya publicado. Un
 adelanto que salió con 64 o 75 no deja resultado reutilizable: en verde,
-`iniciar-suite` repite el comando y el lanzador despacha de nuevo lo que
-falta, así que ese 64 o 75 no cuenta contra el lote.
+`iniciar-suite` repite el comando y el lanzador abre un despacho nuevo, con
+tareas nuevas, así que ese 64 o 75 no cuenta contra el lote. Antes confirma
+que lo que dejó el despacho anterior ya no corre. Mientras no lo confirma,
+sale con 75 sin línea `SUITE veredicto` y sin arrancar nada. El efecto falla
+entonces por infraestructura con el detalle `despacho-aplazado`, guarda en
+`lanzador.log` del registro lo que explicó el lanzador y no deja recibo. El
+siguiente tick repite el mismo comando.
 
 En el primer lote de Hasito, coteja la hora de publicación de C con la de
 los primeros despachos. En verde, comprueba la identidad del despacho y del
