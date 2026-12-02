@@ -32,10 +32,11 @@ En sombra no edites `heads_autorizados`.
    En alto riesgo exige también **Verificado**. La suite completa la corre
    el tren sobre C, el commit candidato del lote, sólo en modo activo.
 2. En modo activo, un PR de alto riesgo, o uno que toca un patrón de
-   `sensibles` del repo en la configuración del tren (en Jale: CI,
-   despliegue, gobierno y lockfiles), queda en merge-ready hasta que su head
-   esté en `heads_autorizados`. En Jale no le
-   pidas el OK a Felix: lo autorizó el 2026-11-27 por evidencia. El APTO de
+   `sensibles` del repo en la configuración del tren (en Jale y en Hasito:
+   CI, despliegue, gobierno y lockfiles), queda en merge-ready hasta que su
+   head esté en `heads_autorizados`. En Jale y en Hasito no le pidas el OK a
+   Felix: lo autorizó por evidencia, en Jale el 2026-11-27 y en Hasito el
+   2026-11-30, con producción incluida desde el 2026-12-01. El APTO de
    la entrega debe ser un archivo local con ruta absoluta, no una URL de
    comentario, y traer `verificado` y una lista `revisores`. Esa lista lleva
    el veredicto de Sol y el de Opus, los dos en `high` y sobre el mismo head:
@@ -46,9 +47,9 @@ En sombra no edites `heads_autorizados`.
                  {"modelo":"opus-5.5","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
    ```
 
-   Antes de entregar uno de esos PRs en Jale, mira el APTO que tienes. Si
+   Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que tienes. Si
    no trae los dos veredictos sobre el SHA que vas a entregar, pide el que
-   falte sobre ese SHA, como fija el **Par de Jale** de `SKILL.md`. Pasa así
+   falte sobre ese SHA, como fija el **APTO doble** de `SKILL.md`. Pasa así
    si la última ronda tuvo un solo revisor, o si el head cambió después,
    también por una sincronización con `APTO vigente`. Decide si el PR es
    uno de esos por su diff, contra esos patrones y la clasificación de
@@ -58,7 +59,7 @@ En sombra no edites `heads_autorizados`.
    `local.tren.ventanas-auto` añade el head a `heads_autorizados` en unos
    2 min y deja la procedencia en su `state.json`. El tren sigue exigiendo
    CI verde y, con migración, el journal sincronizado con `main`. No edites
-   `heads_autorizados` a mano. En otro repo activo, o sin `revisores`, el
+   `heads_autorizados` a mano. En un repo activo que no sea Jale ni Hasito, o sin `revisores`, el
    head espera a que Felix lo autorice con AskUserQuestion. Con su OK, añade
    el SHA40 a `repos["<owner/repo>"].heads_autorizados` en
    `${XDG_STATE_HOME:-~/.local/state}/pao-tren/config.json` y conserva las
