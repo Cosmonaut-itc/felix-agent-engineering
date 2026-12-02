@@ -169,11 +169,13 @@ class Hasito:
         self._operador = operador
         self.reintentar_cancelaciones()
 
-    def argv_suite(self, candidato, worktree, evidencia, nombre):
+    def argv_suite(self, candidato, worktree, evidencia, nombre, adelantar=None):
         argv = ("bash", self.lanzador, "--suite", candidato.C, "--perfil", "final",
                 "--base", candidato.B, "--worktree", str(worktree),
                 "--evidencia", str(evidencia), "--nombre", nombre)
-        return (*argv, "--adelantar") if self.prelanzar_habilitado else argv
+        if adelantar is None:
+            adelantar = self.prelanzar_habilitado
+        return (*argv, "--adelantar") if adelantar else argv
 
     def raiz_adelantos(self):
         repo = self.operador.repo if self.operador is not None else ""
@@ -248,20 +250,19 @@ class Hasito:
                     continue
 
     def cancelar_corridas(self, terminales, confirmadas):
-        if self.prelanzar_habilitado:
-            self.reintentar_cancelaciones()
-            for tren in terminales:
-                self.pedir_cancelaciones(self.adelantos(tren.id))
+        # La clave sólo decide si nacen adelantos: los que ya existen se cancelan aunque se apague.
+        self.reintentar_cancelaciones()
+        for tren in terminales:
+            self.pedir_cancelaciones(self.adelantos(tren.id))
         return ()
 
     def reintentar_cancelaciones(self):
         self.procesos[:] = [p for p in self.procesos if p.poll() is None]
-        if self.prelanzar_habilitado:
-            for pedido in self.raiz_adelantos().glob("*/*/cancelar.json"):
-                try:
-                    self.cancelar_adelanto(pedido.parent)
-                except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
-                    continue
+        for pedido in self.raiz_adelantos().glob("*/*/cancelar.json"):
+            try:
+                self.cancelar_adelanto(pedido.parent)
+            except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
+                continue
 
     def cancelar_adelanto(self, registro):
         if (registro / "cancelacion.json").exists():
@@ -423,15 +424,17 @@ class Hasito:
             if solo_recibos and not (registro / "recibo.json").exists():
                 return None
             wt = self.git.worktree(candidato.C)
-            argv = self.argv_suite(candidato, wt, raiz / "evidencia", "suite-" + tren_id)
             adelanto = None
-            if permitir_lanzar and not solo_recibos and self.prelanzar_habilitado:
+            if permitir_lanzar and not solo_recibos:
                 self.reintentar_cancelaciones()
                 propuesto = self.adelantos(tren_id) / clave(candidato.B, candidato.C)
                 self.pedir_cancelaciones(propuesto.parent, excepto=propuesto)
                 if (intento == 0 and (propuesto / "solicitud.json").exists()
                         and not (propuesto / "cancelar.json").exists()):
                     adelanto = propuesto
+            # Un adelanto vivo se confirma con su mismo modo aunque la clave se haya apagado después.
+            argv = self.argv_suite(candidato, wt, raiz / "evidencia", "suite-" + tren_id,
+                                   adelantar=True if adelanto is not None else None)
             recibo = self.correr(argv, registro, tren_id, reanudar,
                                  permitir_lanzar=permitir_lanzar and not solo_recibos,
                                  adelanto=adelanto)

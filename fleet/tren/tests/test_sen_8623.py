@@ -245,6 +245,45 @@ class Flujos(Lanzador, unittest.TestCase):
         self.confirmar_cancelacion(argv)
         self.assertGreaterEqual(len(self.leer("cancelaciones")), 2)
 
+    def test_apagar_la_clave_no_abandona_una_cancelacion_pendiente(self):
+        self.pedir_ci()
+        self.esperar(lambda: bool(self.leer("despachos")))
+        argv, = self.leer("invocaciones")
+        (self.raiz / "cancelacion-75").touch()
+        self.ci = "rojo"
+        self.tick()
+        self.assertIsInstance(self.estado().trenes[0].fase, Terminal)
+        self.esperar(lambda: bool(self.leer("cancelaciones")))
+        pedido, = self.contexto.hasito.estado.glob("adelantos/*/*/*/cancelar.json")
+        self.esperar(lambda: not lanzamiento_activo(pedido.with_name("cancelando")))
+        self.assertFalse(pedido.with_name("cancelacion.json").exists())
+        (self.raiz / "cancelacion-75").unlink()
+        self.configurar(prelanzar=False)
+        self.tick()
+        self.confirmar_cancelacion(argv)
+        self.assertGreaterEqual(len(self.leer("cancelaciones")), 2)
+        self.esperar(lambda: not lanzamiento_activo(pedido.with_name("prelanzando")))
+
+    def test_apagar_la_clave_antes_del_cierre_cancela_el_adelanto(self):
+        self.pedir_ci()
+        self.esperar(lambda: bool(self.leer("despachos")))
+        argv, = self.leer("invocaciones")
+        self.configurar(prelanzar=False)
+        self.ci = "rojo"
+        self.tick()
+        self.assertIsInstance(self.estado().trenes[0].fase, Terminal)
+        self.confirmar_cancelacion(argv)
+
+    def test_apagar_la_clave_con_adelanto_vivo_confirma_el_mismo_despacho(self):
+        self.pedir_ci()
+        self.esperar(lambda: bool(self.leer("despachos")))
+        argv, = self.leer("invocaciones")
+        self.configurar(prelanzar=False)
+        self.verde()
+        self.assertEqual(self.leer("invocaciones"), [argv, argv])
+        self.assertEqual(self.leer("despachos"), [argv])
+        self.assertEqual(self.leer("cancelaciones"), [])
+
     def test_cancelacion_pendiente_conserva_snapshot_de_lote_terminal(self):
         commit = self.commit({"comun": "base\n", "run.sh": self.lanzador.read_text()},
                              padres=(self.B,))

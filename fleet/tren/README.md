@@ -2310,6 +2310,15 @@ Ante CI rojo, cierre del lote o cambio de candidato, el adaptador pide la
 cancelación por SHA con el comando guardado. Un 75 deja el pedido pendiente
 para el siguiente tick. El lote puede cerrar mientras se cancela.
 
+Apagar la clave sólo impide adelantos nuevos. Un adelanto que ya existe se
+confirma con su mismo comando o se cancela, y los pedidos de cancelación
+pendientes se siguen reintentando hasta el 0.
+
+El lanzador devuelve tal cual sólo un resultado 0 o 1 ya publicado. Un
+adelanto que salió con 64 o 75 no deja resultado reutilizable: en verde,
+`iniciar-suite` repite el comando y el lanzador despacha de nuevo lo que
+falta, así que ese 64 o 75 no cuenta contra el lote.
+
 En el primer lote de Hasito, coteja la hora de publicación de C con la de
 los primeros despachos. En verde, comprueba la identidad del despacho y del
 resultado que recoge `iniciar-suite`. Si el lote cierra antes del verde,
