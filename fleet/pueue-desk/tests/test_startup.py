@@ -182,7 +182,7 @@ class StartupTests(DeskFixture):
         self.p.groups['jale']['parallel_tasks']=8
         with patch.object(control,'pressure',return_value=self.low),patch.object(self.engine,'_admission_gate',return_value=('admission',None,None,0)):
             self.engine.guard(self.low)
-        self.assertEqual(self.p.groups['jale']['parallel_tasks'],7)
+        self.assertEqual(self.p.groups['jale']['parallel_tasks'],6)
         self.assertFalse(any(c[0]=='start' for c in self.p.calls))
         with patch.object(control,'pressure',return_value=self.low):self.engine.guard(self.low)
         for g in control.GROUP_LIMITS:
@@ -324,7 +324,7 @@ class StartupTests(DeskFixture):
         self.assertEqual(answer['status'],'aborted')
         self.assertTrue(answer['result']['expired'])
         self.assertEqual(answer['result']['observed'],control.desk_profile(self.now))
-        self.assertEqual(self.p.groups['jale']['parallel_tasks'],5)
+        self.assertEqual(self.p.groups['jale']['parallel_tasks'],3)
 
     def test_missing_managed_groups_are_created_closed_and_pressure_ownership_survives(self):
         self.engine.guard(dict(self.low,memory=1024**3))

@@ -135,8 +135,8 @@ run('render(fixture);globalThis.h=S.hosts[0]');
    console.log('UI startup pauses OK: manual, unknown origin and ambiguous launch');return;
  }
  if(input.scenario==='desk'){
-   for(const [mode,cap,slots] of [['dia',15,{caja:1,hasito:1,jale:5,'jale-verify':1,otros:2,pesadas:2,rapidas:3}],
-                                ['noche',20,{caja:2,hasito:2,jale:7,'jale-verify':1,otros:2,pesadas:3,rapidas:3}]]){
+   for(const [mode,cap,slots] of [['dia',15,{caja:1,hasito:3,jale:3,'jale-verify':1,otros:2,pesadas:2,rapidas:3}],
+                                ['noche',20,{caja:2,hasito:3,jale:6,'jale-verify':1,otros:2,pesadas:3,rapidas:3}]]){
      context.c={...run('h.control'),mode,cap,slots,desired:slots};
      run('h.control=c;for(const [g,n] of Object.entries(c.slots)) h.groups[g]={slots:n}');
      const full=run("slotControls(h,'jale',h.groups.jale,0)");
@@ -174,7 +174,7 @@ run('render(fixture);globalThis.h=S.hosts[0]');
    await run('pollAction(key,a)');assert.equal(run('PENDING.size'),0);assert.match(elements.app.innerHTML,/Los lugares cambiaron/);
    run('SLOT_MESSAGES.clear();render(fixture)');
    context.answer={schema:'rack-action@1',action_id:'confirm-000001',status:'applied',revision:2,
-     result:{observed:{...run('h.control.slots'),jale:6},desired:{...run('h.control.slots'),jale:6},expires_at:1794664800,slots_note:'Lugares ajustados · hasta las 08:00'},served_at:1794664799};
+     result:{observed:{...run('h.control.slots'),jale:5},desired:{...run('h.control.slots'),jale:5},expires_at:1794664800,slots_note:'Lugares ajustados · hasta las 08:00'},served_at:1794664799};
    run("acceptSlots(slotKey(h),{request:{op:'slots',host:'desk',action_id:'confirm-000001'},group:'jale'},answer)");
    assert.match(elements.toast.innerHTML,/hasta las 08:00/);assert.match(elements.toast.innerHTML,/Deshacer/);
    assert.doesNotMatch(elements.toast.innerHTML,/otro cambio manual/);
@@ -184,12 +184,12 @@ run('render(fixture);globalThis.h=S.hosts[0]');
    // The rack stamps every later reply of the same receipt with its own, later time.
    context.answer={...context.answer,served_at:1794664800};
    const ec=context.expired.hosts[0].snapshot.control;
-   ec.revision=3;ec.mode='dia';ec.cap=15;ec.expires_at=null;ec.slots={caja:1,hasito:1,jale:5,'jale-verify':1,otros:2,pesadas:2,rapidas:3};ec.desired=ec.slots;
+   ec.revision=3;ec.mode='dia';ec.cap=15;ec.expires_at=null;ec.slots={caja:1,hasito:3,jale:3,'jale-verify':1,otros:2,pesadas:2,rapidas:3};ec.desired=ec.slots;
    run('render(expired);globalThis.h=S.hosts[0]');
    assert.doesNotMatch(elements.app.innerHTML,/Lugares ajustados/);
-   assert.equal(run('h.control.cap'),15);assert.equal(run('h.groups.jale.slots'),5);
+   assert.equal(run('h.control.cap'),15);assert.equal(run('h.groups.jale.slots'),3);
    run("acceptSlots(slotKey(h),{request:{op:'slots',host:'desk',action_id:'confirm-000001'},group:'jale'},answer)");
-   assert.equal(run('h.control.cap'),15);assert.equal(run('h.groups.jale.slots'),5);
+   assert.equal(run('h.control.cap'),15);assert.equal(run('h.groups.jale.slots'),3);
    assert.doesNotMatch(elements.toast.innerHTML,/Deshacer/);assert.match(elements.toast.innerHTML,/venció/);
    // A lost POST persists across reload; a late applied GET must obey the same fence.
    context.fetch=async()=>({ok:true,status:200,json:async()=>context.answer});
@@ -198,7 +198,7 @@ run('render(fixture);globalThis.h=S.hosts[0]');
    vm.runInContext("render(expired);globalThis.h=S.hosts[0];globalThis.key=slotKey(h);globalThis.a=PENDING.get(key)",lateReload);
    await vm.runInContext('pollAction(key,a)',lateReload);
    assert.equal(vm.runInContext('h.control.revision',lateReload),3);
-   assert.equal(vm.runInContext('h.groups.jale.slots',lateReload),5);
+   assert.equal(vm.runInContext('h.groups.jale.slots',lateReload),3);
    assert.equal(vm.runInContext('PENDING.size',lateReload),0);
    assert.doesNotMatch(elements.toast.innerHTML,/Deshacer/);
    run("SLOT_MESSAGES.clear();acceptSlots(slotKey(h),{request:{op:'slots',host:'desk',action_id:'confirm-000001'},group:'jale'},{status:'aborted',error:{message:'El ajuste venció en el cambio de horario.'}})");

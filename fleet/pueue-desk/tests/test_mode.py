@@ -125,7 +125,7 @@ class ModeTests(DeskFixture):
         day = self.apply_mode('dia', 'mode-day-00001')
         self.assertEqual(day['status'], 'applied')
         self.assertEqual(day['result']['observed'], control.mode_profile('dia'))
-        self.assertEqual(self.p.calls, [('parallel','caja',1), ('parallel','hasito',1), ('parallel','jale',5),
+        self.assertEqual(self.p.calls, [('parallel','caja',1), ('parallel','jale',3),
                                        ('parallel','pesadas',2), ('parallel','otros',2)])
         self.assertEqual((self.engine.view()['mode'], self.engine.view()['cap']), ('dia',15))
         self.assertIsNone(self.state()['mode_override'])
@@ -332,12 +332,12 @@ class ModeTests(DeskFixture):
     def test_mode_never_starts_or_stops_tasks_when_reducing_20_to_15(self):
         original = self.p.status
         def status():
-            s=original();s['tasks']={str(i):dict(group='jale',status={'Running':{}}) for i in range(7)};return s
+            s=original();s['tasks']={str(i):dict(group='jale',status={'Running':{}}) for i in range(6)};return s
         with patch.object(self.p,'status',side_effect=status):
             self.assertEqual(self.apply_mode('dia')['status'],'applied')
-            self.assertEqual(len(self.p.status()['tasks']),7)
+            self.assertEqual(len(self.p.status()['tasks']),6)
         self.assertTrue(all(a[0]=='parallel' for a in self.p.calls))
-        self.assertEqual(self.p.groups['jale']['parallel_tasks'],5)
+        self.assertEqual(self.p.groups['jale']['parallel_tasks'],3)
 
     def test_corrupt_mode_metadata_keeps_protective_closing_and_rapidas_ladder(self):
         original = self.state()

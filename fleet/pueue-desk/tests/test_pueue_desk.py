@@ -170,9 +170,9 @@ class ControlTests(Fixture):
                 self.assertEqual([r["accion"] for r in records if r["evento"] == "decision"][-1], expected)
 
     def test_quotas_per_mode(self):
-        expected = {"dia": {"caja": 1, "hasito": 1, "jale": 5, "jale-verify": 1, "otros": 2, "pesadas": 2,
+        expected = {"dia": {"caja": 1, "hasito": 3, "jale": 3, "jale-verify": 1, "otros": 2, "pesadas": 2,
                             "rapidas": 3},
-                    "noche": {"caja": 2, "hasito": 2, "jale": 7, "jale-verify": 1, "otros": 2, "pesadas": 3,
+                    "noche": {"caja": 2, "hasito": 3, "jale": 6, "jale-verify": 1, "otros": 2, "pesadas": 3,
                               "rapidas": 3}}
         self.write_state({"groups": {}, "tasks": {}})
         for hour, mode in ((15, "dia"), (6, "noche")):

@@ -42,11 +42,11 @@ class DeskChannelTests(unittest.TestCase):
         request=self.request();code,answer=self.actions.post(request)
         self.assertEqual((code,answer['status']),(200,'applied'))
         self.assertEqual(answer['result']['expires_at'],1794664800.0)
-        self.assertEqual(answer['result']['observed']['jale'],6)
+        self.assertEqual(answer['result']['observed']['jale'],5)
         self.assertNotIn('before_overrides',json.dumps(answer))
         undo=self.request('desk-undo-0001');undo.update(op='undo',undo_of=request['action_id']);del undo['change']
         self.assertEqual(self.actions.post(undo)[1]['status'],'applied')
-        self.assertEqual(self.p.calls,[('jale',6),('jale',7)])
+        self.assertEqual(self.p.calls,[('jale',5),('jale',6)])
 
     def test_status_preserves_pre_caja_receipt_for_original_request(self):
         request = self.request()
@@ -109,7 +109,7 @@ class DeskChannelTests(unittest.TestCase):
         self.actions.executor=self.execute
         code,answer=self.actions.get(undo['action_id'])
         self.assertEqual((code,answer['status'],answer['error']['code']),(409,'conflict','undo_conflict'))
-        self.assertEqual(self.p.calls,[('jale',6)])
+        self.assertEqual(self.p.calls,[('jale',5)])
 
     def test_lost_missed_timer_conflict_recovers_bound_receipt_without_resend(self):
         self.actions.post(self.request())
@@ -151,7 +151,7 @@ class DeskChannelTests(unittest.TestCase):
         r=self.request();self.actions.post(r)
         other=copy.deepcopy(r);other['change']['group']='otros'
         self.assertEqual(self.actions.post(other)[0],409)
-        self.assertEqual(self.p.calls,[('jale',6)])
+        self.assertEqual(self.p.calls,[('jale',5)])
 
     def test_executor_forced_envelope_fixed_key_expanded_paths_no_shell(self):
         calls=[]
@@ -236,7 +236,7 @@ class DeskChannelTests(unittest.TestCase):
             self.assertEqual((code,answer['status'],(answer.get('error') or {}).get('code')),
                              (409,'rejected','foreign_work'))
             self.assertEqual(self.actions.get(r['action_id'])[1]['status'],'rejected')
-            self.assertEqual(self.p.calls,[('jale',6)])
+            self.assertEqual(self.p.calls,[('jale',5)])
 
     def test_desk_authorization_still_fresh_owner_host_origin(self):
         self.owner=Mock();self.owner.allows.return_value=True;self.data=self.payload
@@ -359,13 +359,13 @@ class DeskForcedChannelTests(unittest.TestCase):
         code,answer=self.actions.post(r)
         self.assertEqual((code,answer['status']),(200,'applied'))
         self.assertEqual(answer['result']['expires_at'],1794664800.)
-        self.assertEqual(self.calls(),[['parallel','jale',6]])
+        self.assertEqual(self.calls(),[['parallel','jale',5]])
         self.assertEqual(self.actions.get(r['action_id'])[1],answer)
         self.assertEqual(self.actions.post(r)[1],answer)
         self.assertEqual(len(self.calls()),1)
         undo=self.request('forced-undo-0001');del undo['change'];undo.update(op='undo',undo_of=r['action_id'])
         self.assertEqual(self.actions.post(undo)[1]['status'],'applied')
-        self.assertEqual(self.calls(),[['parallel','jale',6],['parallel','jale',7]])
+        self.assertEqual(self.calls(),[['parallel','jale',5],['parallel','jale',6]])
         seen=json.loads((self.root/'seen.json').read_text())
         self.assertEqual((seen['argv'][1:],seen['isolated']),(['rack','--host','desk'],1))
         self.assertEqual(json.loads((self.root/'reaped.json').read_text()),dict(children=1,reaped=True))

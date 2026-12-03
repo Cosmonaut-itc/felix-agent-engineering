@@ -158,7 +158,7 @@ def desk_scenario(control, pueue, root, start, crash, emit):
     emit('adjusted', before=table, observed=down['result']['observed'], expires_at=down['result']['expires_at'])
     # Actual timer dispatch first preserves the live override, then applies the next event.
     entry('aplicar')
-    assert engine.view()['slots']['jale'] == 6
+    assert engine.view()['slots']['jale'] == table['jale'] - 1
     now[0] += 1
     entry('aplicar')
     after = engine.view(); day = control.desk_profile(now[0])
@@ -175,7 +175,7 @@ def desk_scenario(control, pueue, root, start, crash, emit):
     with control.locked(directory):
         down = engine.handle(request('private-desk-down2'))
     assert down['status'] == 'applied', down
-    desired = dict(day, jale=4)
+    desired = dict(day, jale=day['jale'] - 1)
     crash(); start()
     lost = engine.view()
     assert lost['slots'] == day and lost['recovery_pending'], lost
@@ -247,23 +247,25 @@ def mode_scenario(control, pueue, root, emit):
     for key in ('mode_override','overrides','desired','schedule_event'):assert restored[key]==before[key],key
     emit('undo_restored',mode=engine.view()['mode'],observed=undone['result']['observed'],original_expirations=True)
     assert apply('mode-private-night2','noche')['status']=='applied'
-    # Seven bounded Python children in jale; no installed launchers, envs or bodies.
+    # Fill jale with bounded Python children in the private daemon.
+    night_slots = control.mode_profile('noche')['jale']
     program="import pathlib,time; gate=pathlib.Path("+repr(str(root/'release'))+"); end=time.monotonic()+45; "
     program+="exec('while not gate.exists() and time.monotonic()<end: time.sleep(0.05)')"
     command=shlex.join([sys.executable,'-c',program])
-    ids=[int(pueue.call('add','--print-task-id','--group','jale','--',command).strip()) for _ in range(7)]
+    ids=[int(pueue.call('add','--print-task-id','--group','jale','--',command).strip()) for _ in range(night_slots)]
     until=time.monotonic()+5
     while True:
         tasks=pueue.status()['tasks']
         running=[i for i in ids if tasks[str(i)]['status']=='Running' or isinstance(tasks[str(i)]['status'],dict) and 'Running' in tasks[str(i)]['status']]
-        if len(running)==7:break
+        if len(running)==len(ids):break
         assert time.monotonic()<until,'private tasks did not start'
         time.sleep(.05)
     day=apply('mode-private-day','dia')
     assert day['status']=='applied' and day['result']['observed']==control.mode_profile('dia'),day
     tasks=pueue.status()['tasks']
     for i in ids:assert tasks[str(i)]['status']=='Running' or 'Running' in tasks[str(i)]['status'],i
-    emit('20_to_15_with_live_tasks',observed=day['result']['observed'],running_jale=len(ids),jale_parallel=5,no_task_stopped=True)
+    emit('20_to_15_with_live_tasks',observed=day['result']['observed'],running_jale=len(ids),
+         jale_parallel=day['result']['observed']['jale'],no_task_stopped=True)
     undo=apply('mode-private-undo2',undo_of='mode-private-day')
     assert undo['status']=='applied' and engine.view()['mode']=='noche',undo
     emit('undo_live_tasks',observed=undo['result']['observed'],mode=undo['result']['mode'])
