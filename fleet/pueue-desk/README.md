@@ -48,7 +48,7 @@ linger. Esto no acredita que Windows inicie WSL sin intervención tras Update.
 La entrega no promete reinicio desatendido de Windows.
 
 `control.py` contiene la única tabla de cuotas (día/noche): caja 1/2,
-hasito 1/2, jale 5/7, jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
+hasito 3/3, jale 3/6, jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
 Noche: [05:00Z, 14:00Z). La suma es 15/20; Pueue no impone un máximo global.
 `rapidas` es el carril rápido que comparten Hasito, Jale y Bodega para la
 prueba dirigida; cada lanzador corta sus tareas a los 600 s. `pesadas` recibe
@@ -68,7 +68,7 @@ Nunca se retiran grupos como efecto incidental del despliegue.
 
 ### Reparto
 
-La tabla sale de la medición del 2026-11-13 sobre el historial de Pueue
+El reparto inicial salió de la medición del 2026-11-13 sobre el historial de Pueue
 (891 tareas del desk en 31 h, 645 de la Mini en 44 h):
 
 - `hasito` tuvo cero tareas corriendo 57 % del tiempo y dos o más sólo 0,8 %.
@@ -79,8 +79,9 @@ La tabla sale de la medición del 2026-11-13 sobre el historial de Pueue
 - Las sesiones de verify retuvieron 8 % de las horas-lugar de `jale`, y 29
   salieron con 75 por su candado tras esperar turno.
 
-`jale` se queda en 5/7 con ese enrutamiento, por decisión de Felix: sus lugares
-quedan para las corridas cortas, que son las que hacen fila. En la Mini,
+El 2026-12-02 Felix ordenó dejar `hasito` y `jale` en 3 lugares cada uno de
+día para que las partes del tren de Hasito puedan correr en paralelo cuando
+caigan al desk. De noche, `hasito` queda en 3 y `jale` en 6. En la Mini,
 `suites` queda en 3 y `rapidas` en 3; ahí la tabla desk no aplica. Después
 de adoptar U3.1, los ajustes pasan exclusivamente por el panel/controlador
 durable descrito abajo; una llamada directa a `parallel` se considera deriva.

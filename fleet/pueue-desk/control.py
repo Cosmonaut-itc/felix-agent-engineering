@@ -21,11 +21,11 @@ import importlib.util
 import types
 from contextvars import ContextVar
 
-# Reparto medido el 2026-11-13 (README, «Reparto»). `pesadas` y `jale-verify`
-# sacan de `jale` las corridas de horas y las sesiones de verify.
+# Reparto medido el 2026-11-13, con cuotas de Hasito y Jale revisadas
+# el 2026-12-02 (README, «Reparto»).
 GROUP_LIMITS = {
-    "hasito": {"dia": 1, "noche": 2},
-    "jale": {"dia": 5, "noche": 7},
+    "hasito": {"dia": 3, "noche": 3},
+    "jale": {"dia": 3, "noche": 6},
     "jale-verify": {"dia": 1, "noche": 1},
     "otros": {"dia": 2, "noche": 2},
     "pesadas": {"dia": 2, "noche": 3},

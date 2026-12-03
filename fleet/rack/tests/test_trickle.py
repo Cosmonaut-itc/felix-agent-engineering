@@ -146,7 +146,7 @@ class MergedCellTests(unittest.TestCase):
         entry=fixture['hosts'][0];fixture['hosts']=[entry];entry.update(id='desk',name='Desk · WSL',fresh=True)
         host=entry['snapshot']
         host.update(host='desk',taken=NOW,tasks=[dict(id=101,group='jale',state='Running',priority=0,start=NOW-300,name='Dirigida',ticket='SEN-6417'),dict(id=102,group='jale',state='Queued',priority=0,start=None,enqueued=NOW-120,name='Dirigida',ticket='SEN-6417')],control=dict(pause_reasons={'jale':['pressure']}),
-                    groups=[dict(name='jale',status='Paused',slots=5)])
+                    groups=[dict(name='jale',status='Paused',slots=3)])
         host['guard']=dict(action='pausar',at=AT,status='fresh',pressure=dict(at=AT,cpu=34,io=0,memory=8*1024**3),
             thresholds=dict(normal=dict(pause=dict(cpu=30,io=40,memory=4*1024**3),resume=dict(cpu=15,io=20,memory=6*1024**3)),
                             rapidas=dict(pause=dict(memory=4*1024**3),resume=dict(memory=6*1024**3))),
@@ -172,7 +172,7 @@ class MergedCellTests(unittest.TestCase):
         self.check(f,'Esperando Docker',('Entra de a una','Libre'))
 
     def test_full_silent(self):
-        f,h=self.fixture();h['tasks']=[dict(id=i,group='jale',state='Running',priority=0,start=NOW-60,usage=None) for i in range(5)]
+        f,h=self.fixture();h['tasks']=[dict(id=i,group='jale',state='Running',priority=0,start=NOW-60,usage=None) for i in range(h['groups'][0]['slots'])]
         self.check(f,'slot busy',('slot held','Retenido por presión'),held=False)
 
     def test_ambiguous_in_cell(self):

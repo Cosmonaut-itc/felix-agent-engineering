@@ -72,7 +72,7 @@ class DeskFixture(unittest.TestCase):
 class DeskSlotsTests(DeskFixture):
     def test_verified_table_caps_and_reserved_default(self):
         self.assertEqual(control.GROUP_LIMITS, {'caja':{'dia':1,'noche':2},
-                         'hasito':{'dia':1,'noche':2}, 'jale':{'dia':5,'noche':7},
+                         'hasito':{'dia':3,'noche':3}, 'jale':{'dia':3,'noche':6},
                          'jale-verify':{'dia':1,'noche':1}, 'otros':{'dia':2,'noche':2},
                          'pesadas':{'dia':2,'noche':3}, 'rapidas':{'dia':3,'noche':3}})
         for when, mode, cap in (('2026-11-14T13:59:59','noche',20), ('2026-11-14T14:00:00','dia',15)):
@@ -97,7 +97,7 @@ class DeskSlotsTests(DeskFixture):
         r = self.request(); del r['expected']['slots']['otros']
         with self.assertRaises(ValueError):self.engine.handle(r)
         for key,value in (('revision',99), ('policy_hash','0'*64), ('generation','other'), ('mode','dia'),
-                          ('slots',dict(control.desk_profile(self.now), jale=6))):
+                          ('slots',dict(control.desk_profile(self.now), jale=5))):
             r = self.request('stale-'+key.replace('_','-')); r['expected'][key] = value
             self.assertEqual(self.engine.handle(r)['status'],'conflict')
         self.assertEqual(self.p.calls,[])
@@ -158,7 +158,7 @@ class DeskSlotsTests(DeskFixture):
         self.assertIsNone(view['expires_at'])
         self.assertTrue(self.engine.reconcile())
         self.assertEqual(self.state()['overrides'],{})
-        self.assertEqual(self.p.groups['jale']['parallel_tasks'],7)
+        self.assertEqual(self.p.groups['jale']['parallel_tasks'],6)
 
     def test_queries_ensayo_and_stale_event_request_never_recover_or_write(self):
         r=self.request(); self.engine.handle(r)
@@ -172,7 +172,7 @@ class DeskSlotsTests(DeskFixture):
         self.assertEqual(self.engine.handle(dry)['status'],'conflict')
         self.assertEqual(changed_files(before, self.fingerprint()), [])
         self.assertEqual(self.p.calls,[])
-        self.assertEqual(self.state()['overrides']['jale']['slots'],6)
+        self.assertEqual(self.state()['overrides']['jale']['slots'],5)
         self.assertEqual(self.engine.handle(stale)['status'],'conflict')
         self.assertEqual(self.engine.view()['slots'],control.desk_profile(self.now))
         self.assertEqual(self.state()['overrides'],{})
@@ -202,7 +202,7 @@ class DeskSlotsTests(DeskFixture):
             self.assertEqual(self.p.calls, [])
             down = self.engine.handle(self.request('foreign-down-01'))
             self.assertEqual(down['status'], 'applied')
-            self.assertEqual(down['result']['observed']['jale'], 5)
+            self.assertEqual(down['result']['observed']['jale'], 4)
             undo = self.engine.handle(self.request('foreign-undo-01', undo_of='foreign-down-01'))
             self.assertEqual((undo.get('error') or {}).get('code'), 'foreign_work')
         self.assertEqual(self.p.groups['ajeno'], untouched)
@@ -210,7 +210,7 @@ class DeskSlotsTests(DeskFixture):
         self.assertEqual(self.engine.handle(self.request('foreign-gone-01', delta=1))['status'], 'applied')
 
     def test_foreign_work_does_not_veto_accepted_recovery_increase(self):
-        self.set_desire(dict(control.desk_profile(self.now), jale=6, otros=3))
+        self.set_desire(dict(control.desk_profile(self.now), jale=5, otros=3))
         tasks = {}
         original = self.p.parallel
         def arriving(group, value):
@@ -218,7 +218,7 @@ class DeskSlotsTests(DeskFixture):
             tasks['2'] = dict(group='default', status='Queued')
         with self.foreign_status(tasks), patch.object(self.p, 'parallel', side_effect=arriving):
             self.assertTrue(self.engine.reconcile())
-        self.assertEqual(self.p.calls, [('parallel', 'jale', 6), ('parallel', 'otros', 3)])
+        self.assertEqual(self.p.calls, [('parallel', 'jale', 5), ('parallel', 'otros', 3)])
         self.assertEqual(self.p.groups['otros']['parallel_tasks'], 3)
         self.assertFalse(self.engine.view()['drift'])
 
@@ -436,7 +436,7 @@ class DeskSlotsTests(DeskFixture):
         answer=self.engine.handle(self.request(dry_run=True))
         self.assertEqual(answer['status'],'dry_run')
         self.assertEqual(answer['result']['expires_at'],utc('2026-11-14T14:00:00'))
-        self.assertEqual(answer['result']['rpc'],[['parallel','6','-g','jale']])
+        self.assertEqual(answer['result']['rpc'],[['parallel','5','-g','jale']])
         self.assertEqual(changed_files(before, self.fingerprint()), []);self.assertEqual(self.p.calls,[])
 
     def pending(self):
@@ -447,15 +447,15 @@ class DeskSlotsTests(DeskFixture):
         return r
 
     def test_failure_after_every_rpc_is_visible_and_recovery_completes(self):
-        target=dict(control.desk_profile(self.now),jale=6,otros=3)
+        target=dict(control.desk_profile(self.now),jale=5,otros=3)
         # Reconciliation moves two components, reduction first, verified after each.
         for boundary in range(1,7):
             self.set_desire(target)
-            self.p.groups['jale']['parallel_tasks']=7;self.p.groups['otros']['parallel_tasks']=2
+            self.p.groups['jale']['parallel_tasks']=6;self.p.groups['otros']['parallel_tasks']=2
             self.p.calls.clear();self.p.rpc=0;self.p.fail_at=boundary
             self.assertFalse(self.engine.reconcile(),boundary)
             self.p.fail_at=None
-            if any(c[1]=='otros' for c in self.p.calls):self.assertEqual(self.p.groups['jale']['parallel_tasks'],6)
+            if any(c[1]=='otros' for c in self.p.calls):self.assertEqual(self.p.groups['jale']['parallel_tasks'],5)
             self.assertTrue(self.engine.reconcile())
             self.assertEqual(self.engine.view()['slots'],target)
         # Accepted intent is reported as partial/unknown and read without retry.
@@ -468,7 +468,7 @@ class DeskSlotsTests(DeskFixture):
             self.p.fail_at=None
             answer=self.status(r)
             self.assertIn(answer['status'],('partial','unknown'))
-            self.assertEqual(answer['result']['desired']['jale'],6)
+            self.assertEqual(answer['result']['desired']['jale'],5)
             calls=copy.deepcopy(self.p.calls)
             self.assertEqual(self.engine.handle(r)['status'],answer['status'])
             self.assertEqual(self.p.calls,calls)
@@ -504,9 +504,9 @@ class DeskSlotsTests(DeskFixture):
 
     def test_lost_parallel_reconciles_without_opening_reserved_foreign_or_ambiguous(self):
         self.engine.handle(self.request());self.gen='linux-proc-v1:2222222222222222222222222222222222222222222222222222222222222222'
-        self.p.groups['jale'].update(parallel_tasks=7,status='Paused');self.p.calls.clear()
+        self.p.groups['jale'].update(parallel_tasks=6,status='Paused');self.p.calls.clear()
         self.engine.guard(self.low)
-        self.assertEqual(self.p.groups['jale']['parallel_tasks'],6)
+        self.assertEqual(self.p.groups['jale']['parallel_tasks'],5)
         reasons=self.engine.view()['pause_reasons']
         for g in ('jale','default','ajeno'):self.assertIn('ambiguous',reasons[g])
         self.assertFalse(any(c[0]=='start' for c in self.p.calls))
@@ -565,7 +565,7 @@ class DeskSlotsTests(DeskFixture):
         self.assertIsNone(getattr(self.p,'timeout',None))
 
     def test_maintenance_blocks_mutation_recovery_and_opening(self):
-        self.engine.handle(self.request());self.p.groups['jale']['parallel_tasks']=7;self.p.calls.clear()
+        self.engine.handle(self.request());self.p.groups['jale']['parallel_tasks']=6;self.p.calls.clear()
         (self.engine.directory/'maintenance').touch()
         self.assertFalse(self.engine.reconcile())
         self.assertEqual(self.engine.handle(self.request('maintenance-01'))['error']['code'],'disabled')
@@ -589,10 +589,10 @@ class DeskSlotsTests(DeskFixture):
         self.assertEqual(self.engine.handle(self.request())['status'],'unknown')
         self.assertEqual(self.state(),before);self.assertEqual(self.p.calls,[])
         with self.engine.connect(write=True) as db:db.execute('DROP TRIGGER refuse')
-        target=dict(before['desired'],jale=6,otros=3);self.set_desire(target)
+        target=dict(before['desired'],jale=5,otros=3);self.set_desire(target)
         with patch.object(self.p,'parallel',side_effect=lambda g,n:self.p.calls.append(('ignored',g,n))):
             self.assertFalse(self.engine.reconcile())
-        self.assertEqual(self.p.calls,[('ignored','jale',6)])
+        self.assertEqual(self.p.calls,[('ignored','jale',5)])
         self.assertEqual(self.p.groups['otros']['parallel_tasks'],2)
 
     def test_panel_lock_wait_is_terminal_and_guard_rpc_timeout_remains_unbounded(self):
@@ -637,7 +637,11 @@ class DeskInstallTests(DeskFixture):
         library = home/'.local/lib/pao-pueue-desk'; library.mkdir(parents=True)
         target = library/'control.py'
         source = Path(control.__file__).read_text()
-        target.write_text(source.replace('    "caja": {"dia": 1, "noche": 2},\n', ''))
+        # Recreate the historical table so its persisted hash matches PRE_CAJA_DESK_POLICY_HASH.
+        old_table = source.replace('    "caja": {"dia": 1, "noche": 2},\n', '')
+        old_table = old_table.replace('"hasito": {"dia": 3, "noche": 3}', '"hasito": {"dia": 1, "noche": 2}')
+        old_table = old_table.replace('"jale": {"dia": 3, "noche": 6}', '"jale": {"dia": 5, "noche": 7}')
+        target.write_text(old_table)
         spec = importlib.util.spec_from_file_location('desk_before_caja', target)
         old = importlib.util.module_from_spec(spec); spec.loader.exec_module(old)
         directory = home/'.local/state/pao/pueue-desk'
@@ -714,7 +718,7 @@ class DeskInstallTests(DeskFixture):
         self.assertIsNone(error, 'La migración debe terminar: ' + str(error))
         self.assertTrue(stores)
         self.assertEqual(engine.view()['slots'], new.desk_profile(self.now))
-        self.assertEqual(self.p.calls, [('parallel','otros',2)])
+        self.assertEqual(self.p.calls, [('parallel','jale',3), ('parallel','hasito',3), ('parallel','otros',2)])
         with engine.connect() as db:
             self.assertEqual(db.execute('SELECT * FROM host_actions').fetchall(), receipt)
         self.assertEqual(target.read_bytes(), (installer.SOURCE/'control.py').read_bytes())
@@ -825,7 +829,7 @@ class DeskInstallTests(DeskFixture):
              patch.object(installer, 'run', side_effect=lambda *a:self.systemctl(home,commands,*a)) as run:
             for invalid in ('table', 'pid', 'timer', 'corrupt', 'lost'):
                 with self.subTest(invalid=invalid):
-                    self.p.groups['jale']['parallel_tasks'] = 6 if invalid == 'table' else 7
+                    self.p.groups['jale']['parallel_tasks'] = 5 if invalid == 'table' else 6
                     pid.side_effect = ValueError('wrong pid') if invalid == 'pid' else None
                     run.side_effect = subprocess.CalledProcessError(3, ['fake-systemctl']) if invalid == 'timer' else lambda *a:self.systemctl(home,commands,*a)
                     if invalid in ('corrupt', 'lost'):
@@ -837,7 +841,7 @@ class DeskInstallTests(DeskFixture):
                     self.assertEqual(changed_files(before, self.fingerprint()), [])
                     for f in directory.glob('*'):
                         f.unlink()
-            self.p.groups['jale']['parallel_tasks'] = 7
+            self.p.groups['jale']['parallel_tasks'] = 6
             pid.side_effect = None; run.side_effect = lambda *a:self.systemctl(home,commands,*a)
             commands.clear()
             before = self.fingerprint()
@@ -921,7 +925,7 @@ class DeskInstallTests(DeskFixture):
             switch=directory/'slots.disabled';switch.symlink_to(self.root/'absent')
             installer.install(home,self.root/'pid',control)
             self.assertTrue(switch.is_symlink())
-            self.assertEqual(engine.view()['desired']['jale'],6)
+            self.assertEqual(engine.view()['desired']['jale'],5)
             self.assertEqual(engine.handle(dict(schema=control.HOST_SCHEMA,op='status',action_id=r['action_id']))['status'],'applied')
             before=target.read_bytes();engine.path.write_bytes(b'corrupt')
             commands.clear()
@@ -939,12 +943,12 @@ class DeskInstallTests(DeskFixture):
         target=library/'control.py';target.write_text('# previous\n')
         Original=control.MiniControl
         factory=lambda p,d,**kw:Original(p,d,clock=lambda:self.now,generation=lambda:self.gen,**kw)
-        self.p.groups['jale']['parallel_tasks']=6
+        self.p.groups['jale']['parallel_tasks']=5
         with patch.object(control,'Pueue',return_value=self.p),patch.object(control,'MiniControl',side_effect=factory), \
              patch.object(control,'desk_generation',return_value=self.gen),patch.object(installer,'run',side_effect=lambda *a:self.systemctl(home,[],*a)) as run:
             with self.assertRaises(ValueError):installer.install(home,self.root/'pid',control)
             self.assertFalse((home/'.local/state').exists());self.assertEqual(target.read_text(),'# previous\n')
-            self.p.groups['jale']['parallel_tasks']=7
+            self.p.groups['jale']['parallel_tasks']=6
             with patch.object(Original,'adopt',side_effect=OSError('disk failure')):
                 with self.assertRaises(OSError):installer.install(home,self.root/'pid',control)
             self.assertTrue((home/'.local/state/pao/pueue-desk/slots.disabled').exists())
