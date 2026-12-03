@@ -376,6 +376,26 @@ class Adaptador(Lanzador, Aislado):
         self.git = GitFalso(self.raiz)
         self.hasito = self.adaptador(self.git, prelanzar=True)
 
+    def test_reserva_boat_activa_en_prelanzamiento_y_confirmacion_con_snapshot(self):
+        self.hasito = self.adaptador(self.git, prelanzar=True, reserva_boat=True)
+        fijado = self.raiz / "snapshot" / "run.sh"
+        entorno = {"PYTHONDONTWRITEBYTECODE": "1", "OTRA_VARIABLE": "valor"}
+        self.hasito.operador = SimpleNamespace(repo="example/project", checkout=self.raiz,
+            lanzador=Mock(return_value=str(fijado)), validar_guardado=Mock(),
+            entorno_lanzador=Mock(return_value=entorno))
+        with patch("adaptadores.hasito.subprocess.Popen") as popen:
+            self.hasito.prelanzar(CANDIDATO, "lote")
+        popen.assert_called_once()
+        self.hasito.runner = Mock(side_effect=RunnerFalso(self.raiz))
+        self.hasito.suite(CANDIDATO, "lote")
+        self.hasito.runner.assert_called_once()
+        esperado = dict(entorno, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="180")
+        for llamada in (popen.call_args, self.hasito.runner.call_args):
+            self.assertEqual(llamada.args[0][1], str(fijado))
+            self.assertEqual(llamada.kwargs["env"], esperado)
+            self.assertTrue(llamada.kwargs["pass_fds"])
+        self.assertEqual(entorno, {"PYTHONDONTWRITEBYTECODE": "1", "OTRA_VARIABLE": "valor"})
+
     def test_candidato_distinto_cancela_anterior_y_lanza_el_nuevo(self):
         nuevo = replace(CANDIDATO, C="e" * 40)
         self.hasito.prelanzar(CANDIDATO, "lote")

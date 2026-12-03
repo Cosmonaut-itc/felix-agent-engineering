@@ -165,8 +165,8 @@ with open({str(self.log)!r}, 'a') as log:
                  '--ttl', ttl], ahora)
 
     @staticmethod
-    def recorte(lote, ahora, hasta):
-        return (['reservar', '--repo', REPO, '--lote', lote, '--clases', 'contract,e2e',
+    def recorte(lote, ahora, hasta, clases='contract,e2e'):
+        return (['reservar', '--repo', REPO, '--lote', lote, '--clases', clases,
                  '--vence', str(hasta)], ahora)
 
     @staticmethod
@@ -180,6 +180,27 @@ with open({str(self.log)!r}, 'a') as log:
         self.assert_ultimo_estado_guardado()
         self.tick(220)
         self.assert_llamadas(self.reserva(lote, 100), self.reserva(lote, 220))
+        self.assert_ultimo_estado_guardado()
+
+    def test_hasito_reserva_renueva_y_releva_al_cerrar_el_lote(self):
+        self.observador.config.update(adaptador='hasito', reserva_boat=True)
+        self.tick(100)
+        viejo = self.estado().trenes[0].id
+        self.assert_llamadas(self.reserva(viejo, 100, 'suite-linux'))
+        self.assert_ultimo_estado_guardado()
+        self.tick(220)
+        self.observador.observacion = replace(observacion(), base='f' * 40)
+        self.tick(340)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.tick(460)
+        nuevo = self.estado().trenes[-1].id
+        self.assertNotEqual(nuevo, viejo)
+        self.assert_llamadas(self.reserva(viejo, 100, 'suite-linux'),
+                             self.reserva(viejo, 220, 'suite-linux'),
+                             self.recorte(viejo, 340, 640, 'suite-linux'),
+                             self.recorte(viejo, 460, 640, 'suite-linux'),
+                             self.reserva(nuevo, 460, 'suite-linux'),
+                             self.liberacion(viejo, 460))
         self.assert_ultimo_estado_guardado()
 
     def test_lectura_incierta_de_lote_vencido_libera_la_reserva(self):

@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
@@ -17,6 +18,9 @@ from adaptadores.ejecucion_jale import guardar
 from git_ops import FalloGit, sha
 from ledger import directorio_estado
 from operador import FalloSnapshot
+
+
+ESPERA_BOAT_S = 180
 
 
 @dataclass(frozen=True)
@@ -146,9 +150,13 @@ class Hasito:
     firma_distingue_fallo = False
 
     def __init__(self, lanzador, git, runner=None, estado=None, *, resolver_lanzador=True,
-                 prelanzar=False):
+                 prelanzar=False, reserva_boat=False, boat_esperar_s=ESPERA_BOAT_S):
         if type(prelanzar) is not bool:
             raise ValueError("prelanzar-invalido")
+        if type(reserva_boat) is not bool:
+            raise ValueError("reserva-boat-invalida")
+        if reserva_boat and (type(boat_esperar_s) is not int or not 0 <= boat_esperar_s <= 600):
+            raise ValueError("boat-esperar-invalido")
         self.lanzador = str(Path(lanzador).resolve()) if resolver_lanzador else str(lanzador)
         self.lanzador_configurado = str(lanzador)
         self._operador = None
@@ -157,6 +165,8 @@ class Hasito:
         self.estado = (Path(estado) if estado is not None else
                        directorio_estado() / "hasito").expanduser().resolve()
         self.prelanzar_habilitado = prelanzar
+        self.clases_boat = ("suite-linux",) if reserva_boat else ()
+        self.boat_esperar_s = boat_esperar_s
         self.procesos = []
 
     @property
@@ -184,14 +194,19 @@ class Hasito:
     def adelantos(self, tren_id):
         return self.raiz_adelantos() / clave("suite", tren_id)
 
-    def opciones_lanzador(self, pila, argv, registro):
+    def opciones_lanzador(self, pila, argv, registro, *, suite=False):
         env = self.operador.entorno_lanzador(argv[1]) if self.operador is not None else None
-        if env is None:
-            return {}
-        candado = pila.enter_context((registro / "candado").open("a"))
-        # El lanzador conserva el flock aunque muera este tick.
-        fcntl.flock(candado, fcntl.LOCK_SH)
-        return {"env": env, "pass_fds": (candado.fileno(),)}
+        opciones = {}
+        if env is not None:
+            candado = pila.enter_context((registro / "candado").open("a"))
+            # El lanzador conserva el flock aunque muera este tick.
+            fcntl.flock(candado, fcntl.LOCK_SH)
+            opciones.update(env=env, pass_fds=(candado.fileno(),))
+        if suite and self.clases_boat:
+            opciones["env"] = dict(os.environ if env is None else env,
+                                   SEN_BOAT_PRIORIDAD="tren",
+                                   SEN_BOAT_ESPERAR=str(self.boat_esperar_s))
+        return opciones
 
     def fijar_lanzador(self, argv, tren_id, recibo):
         if self.operador is not None and self.operador.checkout is not None:
@@ -236,7 +251,7 @@ class Hasito:
                 argv = self.fijar_lanzador(argv, tren_id, registro / "cancelacion.json")
                 guardar(solicitud, {"tren": tren_id, "B": candidato.B, "C": candidato.C,
                                     "argv": list(argv)})
-            opciones = self.opciones_lanzador(pila, argv, registro)
+            opciones = self.opciones_lanzador(pila, argv, registro, suite=True)
             self.proceso_duradero(pila, argv, opciones, vivo, registro / "lanzador.log")
 
     def pedir_cancelaciones(self, raiz, excepto=None):
@@ -397,7 +412,9 @@ class Hasito:
         opciones = {"capture_output": True, "text": True, "check": False}
         try:
             with ExitStack() as pila:
-                opciones.update(self.opciones_lanzador(pila, argv, adelanto or registro))
+                # La repetición no desborda al desk: pide Boat igual que la suite.
+                opciones.update(self.opciones_lanzador(pila, argv, adelanto or registro,
+                                                       suite=True))
                 resultado = self.runner(list(argv), **opciones)
         except (OSError, subprocess.SubprocessError):
             raise ResultadoInvalido("lanzador-no-disponible") from None

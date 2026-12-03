@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 
 import test_aterrizaje as git_fixtures
 from test_tren import Aislado
+from adaptadores import seleccionar
 from adaptadores.hasito import (ErrorResultado, Hasito, ResultadoInvalido,
                                 leer_repeticion, leer_suite)
 from atribucion import planificar
@@ -362,6 +364,76 @@ class HasitoTests(Aislado):
 
     def test_sen7030_abortar(self):
         verificar_rechazo(self, "iniciar-suite", self.configurar_rechazo, decision="abortar")
+
+    def seleccionar_hasito(self, **config):
+        adaptador = seleccionar(dict(lanzador=str(self.raiz / "run.sh"), **config), self.git)
+        adaptador.runner = Mock(side_effect=self.runner)
+        return adaptador
+
+    def test_reserva_boat_apagada_conserva_argv_y_entorno_heredado(self):
+        for indice, config in enumerate(({}, {"reserva_boat": False},
+                                         {"reserva_boat": False, "boat_esperar_s": None})):
+            with self.subTest(config=config):
+                adaptador = self.seleccionar_hasito(**config)
+                lote = f"lote-{indice}"
+                adaptador.suite(CANDIDATO, lote)
+                argv = ["bash", adaptador.lanzador, "--suite", C, "--perfil", "final",
+                        "--base", B, "--worktree", str(self.git.worktree(C)), "--evidencia",
+                        str(adaptador.estado / clave("suite", lote) / "evidencia"),
+                        "--nombre", "suite-" + lote]
+                adaptador.runner.assert_called_once_with(argv, capture_output=True,
+                                                        text=True, check=False)
+                self.assertEqual(adaptador.clases_boat, ())
+
+    def test_reserva_boat_activa_inicia_y_reanuda_la_suite(self):
+        adaptador = self.seleccionar_hasito(reserva_boat=True)
+        self.runner.responder = lambda argv: suite_fixture(codigo=75, fallos=())
+        with patch.dict(os.environ, {"SEN_BOAT_PRIORIDAD": "suite", "SEN_BOAT_ESPERAR": "0"}):
+            entorno = dict(os.environ, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="180")
+            _, resultado = adaptador.suite(CANDIDATO, "lote")
+            adaptador.suite(CANDIDATO, "lote", intento=1, reanudar=resultado.reanudar)
+            inicio, reanudacion = adaptador.runner.call_args_list
+            self.assertTrue(inicio.kwargs.get("env") == entorno, "entorno de inicio incorrecto")
+            self.assertTrue(reanudacion.kwargs.get("env") == entorno, "entorno de reanudación incorrecto")
+            self.assertEqual(reanudacion.args[0], [*inicio.args[0], "--reanudar"])
+            self.assertEqual(os.environ["SEN_BOAT_PRIORIDAD"], "suite")
+        self.assertEqual(adaptador.clases_boat, ("suite-linux",))
+
+    def test_reserva_boat_activa_relanzamiento_de_suite_con_espera_configurada(self):
+        adaptador = self.seleccionar_hasito(reserva_boat=True, boat_esperar_s=600)
+        adaptador.runner.side_effect = None
+        adaptador.runner.return_value = subprocess.CompletedProcess([], 75, "", "despacho en curso")
+        with self.assertRaisesRegex(ResultadoInvalido, "despacho-aplazado"):
+            adaptador.suite(CANDIDATO, "lote")
+        adaptador.runner.side_effect = self.runner
+        _, resultado = adaptador.suite(CANDIDATO, "lote")
+        self.assertEqual(resultado.veredicto, "verde")
+        inicio, relanzamiento = adaptador.runner.call_args_list
+        self.assertEqual(inicio.args[0], relanzamiento.args[0])
+        for llamada in (inicio, relanzamiento):
+            entorno = dict(os.environ, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="600")
+            self.assertTrue(llamada.kwargs.get("env") == entorno, "entorno de suite incorrecto")
+
+    def test_reserva_boat_activa_da_prioridad_de_tren_a_la_repeticion(self):
+        self.adaptador = self.seleccionar_hasito(reserva_boat=True)
+        estado, efectos, _ = self.iniciar()
+        self.assertEqual(efectos[0].tipo, "repetir")
+        self.runner.responder = lambda argv: repeticion_fixture(
+            Path(argv[argv.index("--repetir") + 1]), argv[argv.index("--sha") + 1])
+        entorno = dict(os.environ, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="180")
+        ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador)
+        repeticion = self.adaptador.runner.call_args
+        self.assertIn("--repetir", repeticion.args[0])
+        self.assertTrue(repeticion.kwargs.get("env") == entorno, "entorno de repetición incorrecto")
+
+    def test_reserva_boat_rechaza_tipos_invalidos_y_caja_no_usa_la_clave(self):
+        for valor in ("true", 1, None):
+            with self.subTest(valor=valor), self.assertRaisesRegex(ValueError, "reserva-boat-invalida"):
+                self.seleccionar_hasito(reserva_boat=valor)
+        for espera in (True, "180", -1, 601):
+            with self.subTest(espera=espera), self.assertRaisesRegex(ValueError, "boat-esperar-invalido"):
+                self.seleccionar_hasito(reserva_boat=True, boat_esperar_s=espera)
+        self.assertEqual(self.seleccionar_hasito(adaptador="caja", reserva_boat=True).clases_boat, ())
 
     def test_sen7030_recuperar_reanudar(self):
         verificar_rechazo(self, "reanudar-suite", self.configurar_rechazo, recuperacion=True)
