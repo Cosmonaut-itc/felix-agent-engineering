@@ -414,6 +414,18 @@ class HasitoTests(Aislado):
             entorno = dict(os.environ, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="600")
             self.assertTrue(llamada.kwargs.get("env") == entorno, "entorno de suite incorrecto")
 
+    def test_reserva_boat_activa_da_prioridad_de_tren_a_la_repeticion(self):
+        self.adaptador = self.seleccionar_hasito(reserva_boat=True)
+        estado, efectos, _ = self.iniciar()
+        self.assertEqual(efectos[0].tipo, "repetir")
+        self.runner.responder = lambda argv: repeticion_fixture(
+            Path(argv[argv.index("--repetir") + 1]), argv[argv.index("--sha") + 1])
+        entorno = dict(os.environ, SEN_BOAT_PRIORIDAD="tren", SEN_BOAT_ESPERAR="180")
+        ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador)
+        repeticion = self.adaptador.runner.call_args
+        self.assertIn("--repetir", repeticion.args[0])
+        self.assertTrue(repeticion.kwargs.get("env") == entorno, "entorno de repetición incorrecto")
+
     def test_reserva_boat_rechaza_tipos_invalidos_y_caja_no_usa_la_clave(self):
         for valor in ("true", 1, None):
             with self.subTest(valor=valor), self.assertRaisesRegex(ValueError, "reserva-boat-invalida"):
