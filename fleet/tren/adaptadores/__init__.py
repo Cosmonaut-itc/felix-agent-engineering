@@ -1,7 +1,7 @@
 """Selección desde la configuración privada de cada repositorio."""
 from pathlib import Path
 
-from adaptadores.hasito import Hasito
+from adaptadores.hasito import ESPERA_BOAT_S as ESPERA_BOAT_HASITO_S, Hasito
 from ledger import directorio_estado
 from operador import checkout_configurado
 
@@ -21,7 +21,10 @@ def seleccionar(config, git):
     resolver = checkout_configurado(config) is None
     if nombre in CONTRATO_HASITO:
         return Hasito(lanzador, git, estado=directorio_estado() / nombre, resolver_lanzador=resolver,
-                      prelanzar=config.get('prelanzar', False) if nombre == 'hasito' else False)
+                      prelanzar=config.get('prelanzar', False) if nombre == 'hasito' else False,
+                      reserva_boat=config.get('reserva_boat', False) if nombre == 'hasito' else False,
+                      boat_esperar_s=config.get('boat_esperar_s', ESPERA_BOAT_HASITO_S)
+                      if nombre == 'hasito' else ESPERA_BOAT_HASITO_S)
     from adaptadores.jale import ESPERA_BOAT_S, Jale, MODOS
     from adaptadores.salud_desk import GRUPOS_DESK
     return Jale(lanzador, git, host=config.get('host', 'auto'), modos=config.get('modos', MODOS),
