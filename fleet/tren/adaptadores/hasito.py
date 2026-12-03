@@ -412,8 +412,9 @@ class Hasito:
         opciones = {"capture_output": True, "text": True, "check": False}
         try:
             with ExitStack() as pila:
+                # La repetición no desborda al desk: pide Boat igual que la suite.
                 opciones.update(self.opciones_lanzador(pila, argv, adelanto or registro,
-                                                       suite=not repeticion))
+                                                       suite=True))
                 resultado = self.runner(list(argv), **opciones)
         except (OSError, subprocess.SubprocessError):
             raise ResultadoInvalido("lanzador-no-disponible") from None

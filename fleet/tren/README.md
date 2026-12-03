@@ -2318,13 +2318,21 @@ pendientes se siguen reintentando hasta el 0.
 La opción `"reserva_boat": true` en el bloque del repositorio de Hasito
 reserva la clase `suite-linux` al formar el lote, antes del CI. Está apagada
 por omisión. Primero integra en la rama principal de Hasito el lanzador
-que admite `SEN_BOAT_PRIORIDAD` y `SEN_BOAT_ESPERAR`. Después activa la opción.
+que admite `SEN_BOAT_PRIORIDAD` y `SEN_BOAT_ESPERAR`. Después activa la opción
+entre dos lotes: un lote ya formado conserva el snapshot del lanzador anterior.
 Un lanzador anterior pide con prioridad `suite` y el cupo reservado puede
 impedir que arranquen todas sus partes.
 Con la reserva activa, el tren pasa `SEN_BOAT_PRIORIDAD=tren` y
 `SEN_BOAT_ESPERAR=180` al lanzar, relanzar o reanudar la suite, incluido el
-prelanzamiento. `boat_esperar_s` permite configurar la espera del pedido de
-Boat con un entero de 0 a 600 segundos.
+prelanzamiento, y al lanzar o reanudar una repetición. `boat_esperar_s`
+permite configurar la espera del pedido de Boat con un entero de 0 a 600
+segundos.
+
+Mientras la reserva sigue viva, el pool guarda un lugar de `suite-linux`
+para el lote y los pedidos ajenos al tren ceden. Una suite de sesión entra en
+un solo lugar y sus demás partes van al desk. Una dirigida lanzada a mano a
+Boat sale con 75 aunque quede un lugar físico libre, y se relanza en el desk
+o al cerrar el lote.
 
 El lanzador devuelve tal cual sólo un resultado 0 o 1 ya publicado. Un
 adelanto que salió con 64 o 75 no deja resultado reutilizable: en verde,
