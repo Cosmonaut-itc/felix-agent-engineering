@@ -82,12 +82,15 @@ def leer_suite(r, commit, base):
         sobre(p, "suite-resultado@1", commit, base)
         exigir(p["veredicto"] in ((0, 1, 75) if r["veredicto"] == 1 else (0,)), "parte-incompleta")
         exigir(isinstance(p.get("origen"), str) and p["origen"])
+        # Los fallos nombran la parte por `id_parte` (`mini-gate-repo`, `boat-1`); los resultados viejos no lo traen.
+        id_parte = p.get("id_parte", p["origen"])
+        exigir(isinstance(id_parte, str) and id_parte)
         for etapa in p["etapas"]:
             exigir(isinstance(etapa, dict) and isinstance(etapa.get("checks"), list))
             for check in etapa["checks"]:
                 exigir(isinstance(check, dict) and numero(check.get("segundos")))
                 exigir(isinstance(check.get("id"), str))
-                tiempos[(p.get("origen", ""), check["id"])] = check["segundos"]
+                tiempos[(id_parte, check["id"])] = check["segundos"]
     # Una parte cortada sólo se lee si el corte quedó declarado como no acreditado.
     exigir(all(p["veredicto"] != 75 for p in r["partes"]) or r["sospecha_arnes"] or r["restantes"],
            "parte-incompleta")
