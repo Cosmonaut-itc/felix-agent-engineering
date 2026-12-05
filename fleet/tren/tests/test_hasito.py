@@ -706,6 +706,17 @@ class HasitoTests(Aislado):
         r["solo_candidato"][0].pop("firma")
         self.assertEqual(leer_suite(r, C, B).fallos[0].firma, F.firma)
 
+    def test_duracion_del_fallo_sale_de_su_parte_aunque_no_coincida_con_el_origen(self):
+        for id_parte in ("parte-1-gate", None):
+            with self.subTest(id_parte=id_parte):
+                r = suite_fixture()
+                if id_parte is not None:
+                    r["partes"][0]["id_parte"] = id_parte
+                    r["solo_candidato"][0]["parte"] = id_parte
+                fallo, = leer_suite(r, C, B).fallos
+                self.assertEqual(fallo.duracion_s, 10)
+                self.assertEqual(planificar((fallo,), (1, 2, 3), (), 3600).siguiente.objetivo, "C")
+
     def test_resultados_ajenos_no_cambian_estado(self):
         estado, _, obs = self.iniciar()
         llegada = replace(obs, tren_id="ajeno", resultado_suite=Completo("verde"))
