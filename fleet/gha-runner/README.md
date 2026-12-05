@@ -304,6 +304,14 @@ la versión en `github.com/actions/runner/releases`.
   para los trabajos de la tabla; los pesados van a Boat o a `remote-run`. Con
   `guard-2` y `tren` pueden correr tres trabajos del guard a la vez. El runner
   `hasito-noche` se reserva para el gate nocturno completo de Hasito.
+- **Prioridad en la Mini.** El LaunchAgent de cada runner declara `ProcessType`
+  `Standard`, la clase que launchd da a `pueued` (`local.pao.pueue-mini.daemon`
+  no declara ninguna). Un trabajo de un runner y una tarea de Pueue compiten
+  así con la misma prioridad. Hasta el 2026-12-05 los runners declaraban
+  `Interactive`: sus trabajos corrían con prioridad 33 y las tareas de Pueue
+  con 20 (`ps -o pri`), y la carga de la Mini subía cuando corría un trabajo de
+  Jale (SEN-8870). A diferencia del desk, los runners no bajan por debajo de
+  Pueue: el guard de Jale abre paso a sus trabajos de Boat y tarda segundos.
 - **Servicios de la Mini a la vista.** Un trabajo alcanza los puertos locales,
   como el Postgres de pruebas en `127.0.0.1:5435`. Un workflow que corre aquí
   no debe apuntar a ellos.
