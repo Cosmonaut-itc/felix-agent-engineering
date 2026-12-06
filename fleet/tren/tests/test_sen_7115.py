@@ -61,7 +61,7 @@ class TrenIntermitentes:
     juicio = juicios.JuicioTests.juicio
 
     def preparar(self, repeticiones, *, restantes=(), base_vieja=False, firma_base=None,
-                 fallo=F, firma_repeticion=None, adaptador=HasitoConFirma):
+                 fallo=F, firma_repeticion=None, adaptador=HasitoConFirma, testigo="junit"):
         self.contexto.config["costo_suite_sana_s"] = 600
         trabajos = Counter()
         gh = self.contexto.observador.ejecutar
@@ -88,7 +88,8 @@ class TrenIntermitentes:
                 candidato = Candidato(self.B, (), json.loads(origen.read_text())["sha"], "")
                 valores = repeticiones[unidad][int(commit == self.B)]
                 fallo_repetido = replace(fallo, unidad=unidad)
-                resultado = repeticion_fixture(origen, commit, candidato, fallo_repetido, valores)
+                resultado = repeticion_fixture(origen, commit, candidato, fallo_repetido, valores,
+                                               testigo=testigo)
                 firma = firma_base if firma_base is not None and commit == self.B else firma_repeticion
                 if firma is not None:
                     for intento in resultado["unidades"][0]["intentos"]:
@@ -181,8 +182,15 @@ class TrenIntermitentes:
 
 
 class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
-    def test_caso_1_pausa_con_ambos_commits_en_verde(self):
-        self.pausa_original({UNIDAD: (PASA, PASA)})
+    def test_caso_1_absuelve_con_ambos_commits_en_verde(self):
+        trabajos = self.preparar({UNIDAD: (PASA, PASA)}, adaptador=Hasito)
+        estado = self.avanzar(lambda fase: isinstance(fase, Certificado))
+        self.assertIsNone(estado.pausa)
+        cert = estado.trenes[-1].fase
+        self.assertIsInstance(cert, Certificado)
+        self.assertEqual(json.loads(Path(cert.suite).read_text())["sha"], cert.C)
+        self.assertEqual([e["caso"] for e in self.eventos()], [1])
+        self.assertEqual(trabajos, {"suite": 1, "repeticion": 2})
 
     def test_caso_2_certifica_si_github_conserva_la_base_anterior(self):
         self.absuelve_caso_2(base_vieja=True)
@@ -278,7 +286,7 @@ class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
         self.pausa_original({UNIDAD: (FALLA, MIXTO)}, "confirmacion-base")
 
     def test_snapshot_anterior_se_sigue_leyendo(self):
-        self.preparar({UNIDAD: (PASA, PASA)})
+        self.preparar({UNIDAD: (PASA, PASA)}, testigo="codigo")
         guardado = self.avanzar(lambda fase: isinstance(fase, Diagnosticando) and fase.evidencias)
         anterior = datos(guardado)
         evidencias = anterior["trenes"][-1]["fase"]["evidencias"]
