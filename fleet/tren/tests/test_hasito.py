@@ -607,27 +607,35 @@ class HasitoTests(Aislado):
         self.assertEqual((payload["caso"], payload["unidad"]), (1, F.unidad))
         self.assertEqual(len(self.runner.llamadas), 3)
 
-    def test_sin_cuatro_pases_junit_del_caso_se_conserva_la_pausa(self):
-        pasa = ("pasa", "pasa")
-        archivo = replace(F, unidad=F.unidad.split("::", 1)[0])
+    def verificar_pausa_sin_pases_acreditados(self, testigo, fallo, en_c, acreditados):
         self.obs = replace(self.obs, archivos_lote=("producto.py",))
-        for testigo, fallo, en_c, acreditados in (
-            ("codigo", F, pasa, (False, False, False, False)),
-            ("junit", archivo, pasa, (False, False, False, False)),
-            ("junit", F, ("pasa", "omitida"), (True, False, True, True)),
-            ("junit", F, ("pasa", "ausente"), (True, False, True, True)),
-        ):
-            with self.subTest(testigo=testigo, unidad=fallo.unidad, en_c=en_c):
-                estado, efectos, solicitudes = self.diagnosticar(
-                    lambda objetivo: en_c if objetivo == "C" else pasa,
-                    suite=suite_fixture(fallos=(fallo,)), fallo=fallo, testigo=testigo)
-                self.assertEqual(solicitudes, ["C", "B"])
-                self.assertEqual(estado.pausa.motivo, "necesita-juicio")
-                self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + fallo.unidad)
-                self.assertEqual(efectos, ())
-                evidencias = estado.trenes[0].fase.evidencias
-                self.assertEqual(tuple(i.caso_ejecutado for e in evidencias
-                                       for i in e.resultado.unidades[0].intentos), acreditados)
+        estado, efectos, solicitudes = self.diagnosticar(
+            lambda objetivo: en_c if objetivo == "C" else ("pasa", "pasa"),
+            suite=suite_fixture(fallos=(fallo,)), fallo=fallo, testigo=testigo)
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertEqual(estado.pausa.motivo, "necesita-juicio")
+        self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + fallo.unidad)
+        self.assertEqual(efectos, ())
+        evidencias = estado.trenes[0].fase.evidencias
+        self.assertEqual(tuple(i.caso_ejecutado for e in evidencias
+                               for i in e.resultado.unidades[0].intentos), acreditados)
+
+    def test_testigo_codigo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "codigo", F, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_junit_de_archivo_conserva_la_pausa(self):
+        archivo = replace(F, unidad=F.unidad.split("::", 1)[0])
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", archivo, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_intento_omitido_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "omitida"), (True, False, True, True))
+
+    def test_intento_ausente_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "ausente"), (True, False, True, True))
 
     def test_interaccion_ab_devuelve_a_ambos_y_c_sobrevive(self):
         estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:
