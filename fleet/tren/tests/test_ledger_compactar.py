@@ -166,15 +166,6 @@ class CompactarLedgerTests(Aislado):
         distintos = len({fila[4] for fila in eventos})
         self.assertEqual(self.consultar("SELECT count(*) FROM event_payloads"), [(distintos,)])
 
-    def test_ledger_nuevo_distingue_texto_de_blob_y_aplica_afinidad(self):
-        with closing(Ledger(self.raiz / "nuevo")) as ledger:
-            for valor in ("42", 42, b"42", b"42"):
-                ledger.db.execute(INSERTAR, (REPO, "sql", AHORA, valor))
-            self.assertEqual([tuple(fila) for fila in ledger.db.execute(
-                "SELECT typeof(payload), payload FROM events ORDER BY seq")],
-                [("text", "42"), ("text", "42"), ("blob", b"42"), ("blob", b"42")])
-            self.assertEqual(ledger.db.execute("SELECT count(*) FROM event_payloads").fetchone()[0], 2)
-
         args = cli.parser().parse_args(("tick", "--repo", SEGUNDO_REPO))
         for instante in (AHORA, AHORA + 1):
             codigo, informe = cli.ejecutar(args, ahora=instante, git=GitTren(str(self.raiz / "git")),
@@ -193,6 +184,15 @@ class CompactarLedgerTests(Aislado):
             "SELECT tipo, json_extract(payload, '$.cuerpo') FROM events WHERE seq=503"),
             [("sql", json.loads(self.payload)["cuerpo"])])
         self.assertEqual(self.consultar("SELECT count(*) FROM event_payloads"), [(distintos,)])
+
+    def test_ledger_nuevo_distingue_texto_de_blob_y_aplica_afinidad(self):
+        with closing(Ledger(self.raiz / "nuevo")) as ledger:
+            for valor in ("42", 42, b"42", b"42"):
+                ledger.db.execute(INSERTAR, (REPO, "sql", AHORA, valor))
+            self.assertEqual([tuple(fila) for fila in ledger.db.execute(
+                "SELECT typeof(payload), payload FROM events ORDER BY seq")],
+                [("text", "42"), ("text", "42"), ("blob", b"42"), ("blob", b"42")])
+            self.assertEqual(ledger.db.execute("SELECT count(*) FROM event_payloads").fetchone()[0], 2)
 
     def test_seco_e_idempotencia_no_escriben(self):
         antes = self.archivo()
