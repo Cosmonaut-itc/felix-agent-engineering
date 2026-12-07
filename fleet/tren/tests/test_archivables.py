@@ -61,14 +61,15 @@ class ArchivablesTests(Aislado):
         rep = self.escribir(self.hasito / clave("repetir", viejo.id, "diagnostico") / "recibo.json")
         adelanto = self.escribir(self.hasito / "adelantos" / clave("repo", REPO) /
                                  clave("suite", viejo.id) / "registro/recibo.json")
-        entrega = self.estado / "archivables" / REPO
+        entrega = self.estado / "archivables" / REPO.replace("/", "__")
         conservar = [self.evidencia(i) for i in ("vivo", "joven", "desconocido")]
         jale = self.escribir(self.estado / "jale" / clave("suite", viejo.id) / "recibo.json")
         self.pasada()
         for origen in (suite.parent.parent, rep.parent, adelanto.parent.parent):
             self.assertFalse(origen.exists())
+        # El archivador externo toma exactamente archivables/*/*.
         manifiestos = [json.loads(ruta.read_text()) for ruta in
-                       entrega.glob("*/.pao-tren-origen.json")]
+                       (self.estado / "archivables").glob("*/*/.pao-tren-origen.json")]
         self.assertEqual({m["ruta_original"] for m in manifiestos},
                          {str(suite.parent.parent), str(rep.parent), str(adelanto.parent.parent)})
         self.assertTrue((entrega / suite.parent.parent.name / "evidencia/recibo.json").is_file())

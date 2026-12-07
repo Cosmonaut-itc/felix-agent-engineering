@@ -173,9 +173,15 @@ def destino_seguro(raiz, destino):
     destino.parent.mkdir(parents=True, exist_ok=True)
 
 
+def grupo_entrega(repo):
+    # El archivador externo toma cada archivables/<grupo>/<carpeta>; owner/nombre
+    # como dos niveles le daría el repo entero como una sola carpeta.
+    return repo.replace("/", "__")
+
+
 def archivar_estado(raiz, repo, ruta, tren, ahora):
-    destino = raiz / ENTREGA / repo / ruta.name
-    # Un repo es owner/nombre; un adelanto puede compartir basename con su suite.
+    destino = raiz / ENTREGA / grupo_entrega(repo) / ruta.name
+    # Un adelanto puede compartir basename con su suite.
     if os.path.lexists(destino):
         destino = con_sufijo(destino, ahora)
     destino_seguro(raiz, destino)

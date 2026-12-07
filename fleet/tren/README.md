@@ -477,7 +477,10 @@ carga también esta unidad.
   pasada posterior se entregan cuando llevan más de una hora sin cambios
   y ningún proceso los tiene abiertos.
 
-`archivables/` es el punto de entrega para un archivador externo.
+`archivables/` es el punto de entrega para un archivador externo. Cada
+entrega es una carpeta en `archivables/<grupo>/<carpeta>/`, siempre dos
+niveles: el grupo es `owner__nombre` para la evidencia de un repo y
+`launchd` para los logs rotados.
 
 ### Instalar un paquete
 
