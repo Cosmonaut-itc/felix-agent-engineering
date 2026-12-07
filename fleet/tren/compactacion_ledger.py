@@ -46,13 +46,20 @@ def estimar(db):
 
 def convertir(db):
     """Transforma la copia conservando los valores y el contador AUTOINCREMENT."""
+    db.execute("PRAGMA foreign_keys=ON")
     with db:
         db.execute("BEGIN IMMEDIATE")
         secuencia = db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
         db.execute("ALTER TABLE events RENAME TO events_anteriores")
         crear_eventos(db)
-        db.execute("INSERT INTO events SELECT seq, repo, tipo, instante, payload "
-                   "FROM events_anteriores ORDER BY seq")
+        secuencias = db.execute("SELECT seq FROM events_anteriores ORDER BY seq")
+        # SQLite materializa el SELECT antes de llamar al trigger. Acota ese
+        # temporal por tanda aunque la historia completa tenga varios GiB.
+        while tanda := secuencias.fetchmany(64):
+            db.execute("INSERT INTO events SELECT seq, repo, tipo, instante, payload "
+                       "FROM events_anteriores WHERE seq BETWEEN ? AND ? ORDER BY seq",
+                       (tanda[0][0], tanda[-1][0]))
+        secuencias.close()
         db.execute("DROP TABLE events_anteriores")
         if secuencia is not None:
             db.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='event_rows'", secuencia)

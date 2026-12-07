@@ -57,6 +57,7 @@ class CompactarLedgerTests(Aislado):
                 db.execute("VACUUM")
 
             recibo = ledger.entregar(entrega(), INICIO + 10)
+            siguiente = ledger.entregar(entrega(2), INICIO + 15)
             estado = ledger.estado(REPO)
             lote = Tren("cerrado", (recibo,), Congelado(BASE))
             estado = replace(estado, trenes=(lote,))
@@ -67,7 +68,7 @@ class CompactarLedgerTests(Aislado):
             for instante in (INICIO + 110, INICIO + 120):
                 ledger.guardar_paso(pausado, (), instante)
             terminal = replace(lote, fase=Terminal("ATERRIZADO"))
-            vigente = Tren("vigente", (), Congelado(BASE))
+            vigente = Tren("vigente", (siguiente,), Congelado(BASE))
             ledger.guardar_paso(replace(estado, trenes=(terminal, vigente)), (), INICIO + 200)
             ledger.guardar_paso(Estado(SEGUNDO_REPO), (), INICIO + 220)
 
@@ -165,6 +166,15 @@ class CompactarLedgerTests(Aislado):
         distintos = len({fila[4] for fila in eventos})
         self.assertEqual(self.consultar("SELECT count(*) FROM event_payloads"), [(distintos,)])
 
+    def test_ledger_nuevo_distingue_texto_de_blob_y_aplica_afinidad(self):
+        with closing(Ledger(self.raiz / "nuevo")) as ledger:
+            for valor in ("42", 42, b"42", b"42"):
+                ledger.db.execute(INSERTAR, (REPO, "sql", AHORA, valor))
+            self.assertEqual([tuple(fila) for fila in ledger.db.execute(
+                "SELECT typeof(payload), payload FROM events ORDER BY seq")],
+                [("text", "42"), ("text", "42"), ("blob", b"42"), ("blob", b"42")])
+            self.assertEqual(ledger.db.execute("SELECT count(*) FROM event_payloads").fetchone()[0], 2)
+
         args = cli.parser().parse_args(("tick", "--repo", SEGUNDO_REPO))
         for instante in (AHORA, AHORA + 1):
             codigo, informe = cli.ejecutar(args, ahora=instante, git=GitTren(str(self.raiz / "git")),
@@ -219,11 +229,20 @@ class CompactarLedgerTests(Aislado):
             db.execute("INSERT INTO carga VALUES (zeroblob(3 * 1024 * 1024))")
         antes = self.ruta.read_bytes()
         guion = """import os, sqlite3, sys
+from contextlib import closing
 sys.path.insert(0, sys.argv[1])
 import compactacion_ledger as modulo
 copiar = modulo.copiar
 def inyectar(origen, destino):
     if origen.execute('PRAGMA user_version').fetchone()[0] == 2:
+        with closing(sqlite3.connect(sys.argv[2], timeout=0)) as otro:
+            try:
+                otro.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as exc:
+                if str(exc) != 'database is locked':
+                    raise
+            else:
+                raise AssertionError('SQLite dejó escribir durante la conversión')
         def cortar(estado, restantes, total):
             if 0 < restantes < total:
                 os._exit(17)
@@ -233,7 +252,7 @@ def inyectar(origen, destino):
 modulo.copiar = inyectar
 modulo.compactar()
 """
-        proc = subprocess.run([sys.executable, "-I", "-c", guion, str(RAIZ)],
+        proc = subprocess.run([sys.executable, "-I", "-c", guion, str(RAIZ), str(self.ruta)],
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(proc.returncode, 17, proc.stdout + proc.stderr)
         self.assertEqual(self.consultar("PRAGMA user_version"), [(1,)])
