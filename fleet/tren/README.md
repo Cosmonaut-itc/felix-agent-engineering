@@ -464,10 +464,11 @@ retención. `instalar.py --archivables` prepara la pasada horaria, que
 empieza en el primer intervalo tras cargarla. La instalación del paquete
 carga también esta unidad.
 
-- La evidencia de Hasito se queda en la MacBook al menos 24 h después del
-  cierre del lote. Las carpetas sin dueño identificado y las rutas que
-  todavía usa el tren se conservan. Esto incluye las cancelaciones de
-  Hasito sin acuse y los recibos referenciados por snapshots del operador.
+- La evidencia de Hasito se queda en la máquina del tren al menos 24 h
+  después del cierre del lote. Las carpetas sin dueño identificado y las
+  rutas que todavía usa el tren se conservan. Esto incluye las
+  cancelaciones de Hasito sin acuse y los recibos referenciados por
+  snapshots del operador.
 - Jale se conserva en su ubicación actual, incluidos su caché y los
   recibos a los que apuntan sus punteros.
 - La pasada poda los checkouts del tren con al menos 24 h de edad cuando
@@ -900,7 +901,10 @@ las pruebas usan siempre un runner falso. Cada clave conserva un recibo
 local; un intento interrumpido se reengancha al coordinador existente.
 `GitTren.worktree(SHA)` crea desde su bare un checkout desacoplado en
 `pao-tren/worktrees/<hash-del-bare>/<SHA40>`, valida HEAD, almacén y limpieza
-antes de reutilizarlo y nunca lo retira. La evidencia vive en `pao-tren/hasito`.
+antes de reutilizarlo. Si la ruta falta, poda el registro de Git y lo vuelve a
+crear. La evidencia vive en `pao-tren/hasito` hasta que `pao-tren archivables`
+la entrega y poda el checkout, como describe «Entrega de evidencia y poda de
+checkouts».
 
 Los lectores aceptan `suite-resultado@1` y `suite-repeticion@1`. Cruzan SHA,
 base, origen, código de salida, selección, cobertura e intentos; los errores
