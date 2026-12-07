@@ -535,30 +535,11 @@ terminar la orden, y un `ledger.sqlite3-journal` junto al original.
 No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
-La conversión no tiene vuelta atrás dentro del programa: una versión
-anterior del tren rechaza el formato 2 (`versión de ledger no
-soportada`), tanto al leer como en un tick. Antes de convertir, guarda
-un respaldo consistente con la API de backup de SQLite y compruébalo:
-
-```sh
-sqlite3 <ledger> ".backup '<respaldo>'"
-sqlite3 '<respaldo>' "PRAGMA integrity_check"
-```
-
-No copies el archivo con `cp` mientras el tren corre: la copia puede
-mezclar páginas de transacciones distintas. El respaldo devuelve el
-ledger al instante en que se tomó. Restaurarlo descarta todo lo escrito
-después, también lo escrito entre el respaldo y la conversión: ticks,
-entregas, ventanas y anotaciones de la guardia. Para volver atrás:
-
-1. Con la versión que lee los dos formatos todavía instalada, guarda
-   también un respaldo del ledger convertido.
-2. Restaura bajo el candado del programa, con la misma API:
-   `pao-tren candado -- sqlite3 <ledger> ".restore '<respaldo>'"`. Los
-   ticks se omiten. Los demás escritores esperan al candado de SQLite
-   hasta su plazo y, si vence, fallan esa vez. Si la restauración sale
-   con `database is locked`, repítela.
-3. Instala después la versión anterior.
+La conversión no tiene vuelta atrás: el programa no trae una orden que
+devuelva un ledger al formato 1, y una versión anterior del tren rechaza
+el formato 2 (`versión de ledger no soportada`), tanto al leer como en
+un tick. Después de convertir, instala sólo versiones que lean el
+formato 2.
 
 ### Instalar un paquete
 
