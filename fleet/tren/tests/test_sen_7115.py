@@ -15,7 +15,7 @@ from adaptadores.jale import Jale
 from atribucion import Absolucion, Plan, planificar
 from dominio import (Candidato, Certificado, Diagnosticando, Evidencia, Intento, Pausa,
                      Promoviendo, Repeticion, Reproduccion, Terminal, UnidadRepetida, datos)
-from test_hasito import F, PLUGIN_PYTEST, repeticion_fixture, suite_fixture
+from test_hasito import F, repeticion_fixture, suite_fixture
 from test_jale import FIRMA as FIRMA_JALE, PRODUCTOR
 
 
@@ -45,12 +45,9 @@ class TrenIntermitentes:
     def setUp(self):
         activo.ActivoTests.setUp(self, self.preparar_git)
 
-    def preparar_git(self, *, plugin_pytest=False):
+    def preparar_git(self):
         self.B_pr = self.B
-        archivos = {"comun": "base\n", ARCHIVO: "prueba original\n"}
-        if plugin_pytest:
-            archivos[PLUGIN_PYTEST] = "# plugin\n"
-        self.B = self.commit(archivos,
+        self.B = self.commit({"comun": "base\n", ARCHIVO: "prueba original\n"},
                              padres=(self.B,), mensaje="main avanza con los PR abiertos")
         self.push(self.B, "refs/heads/main")
 
@@ -64,7 +61,7 @@ class TrenIntermitentes:
     juicio = juicios.JuicioTests.juicio
 
     def preparar(self, repeticiones, *, restantes=(), base_vieja=False, firma_base=None,
-                 fallo=F, firma_repeticion=None, adaptador=HasitoConFirma, testigo="junit"):
+                 fallo=F, firma_repeticion=None, adaptador=HasitoConFirma, protocolo=None):
         self.contexto.config["costo_suite_sana_s"] = 600
         trabajos = Counter()
         gh = self.contexto.observador.ejecutar
@@ -92,7 +89,7 @@ class TrenIntermitentes:
                 valores = repeticiones[unidad][int(commit == self.B)]
                 fallo_repetido = replace(fallo, unidad=unidad)
                 resultado = repeticion_fixture(origen, commit, candidato, fallo_repetido, valores,
-                                               testigo=testigo)
+                                               protocolo=protocolo)
                 firma = firma_base if firma_base is not None and commit == self.B else firma_repeticion
                 if firma is not None:
                     for intento in resultado["unidades"][0]["intentos"]:
@@ -185,11 +182,9 @@ class TrenIntermitentes:
 
 
 class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
-    def preparar_git(self):
-        super().preparar_git(plugin_pytest=True)
-
     def test_caso_1_absuelve_con_ambos_commits_en_verde(self):
-        trabajos = self.preparar({UNIDAD: (PASA, PASA)}, adaptador=Hasito)
+        trabajos = self.preparar({UNIDAD: (PASA, PASA)}, adaptador=Hasito,
+                                 protocolo="pytest-fases")
         estado = self.avanzar(lambda fase: isinstance(fase, Certificado))
         self.assertIsNone(estado.pausa)
         cert = estado.trenes[-1].fase
@@ -292,7 +287,7 @@ class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
         self.pausa_original({UNIDAD: (FALLA, MIXTO)}, "confirmacion-base")
 
     def test_snapshot_anterior_se_sigue_leyendo(self):
-        self.preparar({UNIDAD: (PASA, PASA)}, testigo="codigo")
+        self.preparar({UNIDAD: (PASA, PASA)})
         guardado = self.avanzar(lambda fase: isinstance(fase, Diagnosticando) and fase.evidencias)
         anterior = datos(guardado)
         evidencias = anterior["trenes"][-1]["fase"]["evidencias"]

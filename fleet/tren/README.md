@@ -1370,9 +1370,10 @@ con esa firma en B (caso 2). En ambos casos exige dos intentos observados en
 cada commit y la misma definición. Para el caso 1, el recibo debe traer la
 identidad de cada caso que falló en la suite y su resultado en cada repetición
 de C y de B, con un pase para cada caso en los cuatro intentos. Jale lo acredita
-con el campo `casos` del recibo. Hasito acredita un intento `pasa` con testigo
-`junit` para un caso de pytest si B contiene el plugin de protocolo de SEN-8907.
-Si Hasito renombra o retira ese archivo, el tren vuelve a pausar en `confirmacion-candidato`.
+con el campo `casos` del recibo. En Hasito, el tren acredita un intento `pasa`
+con testigo `junit` para un caso de pytest sólo si el recibo declara
+`cobertura.protocolo: "pytest-fases"`. Si Hasito deja de declararlo, el tren
+vuelve a pausar en `confirmacion-candidato`.
 Para el caso 2, el adaptador debe declarar que la firma del recibo distingue
 fallos distintos del mismo caso. Ningún adaptador habilita hoy el caso 2.
 Las firmas de Hasito y Jale pueden coincidir para errores
