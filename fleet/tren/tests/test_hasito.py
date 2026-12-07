@@ -22,9 +22,10 @@ from dominio import (LIMITE_LOTE, Admitido, Candidato, Certificado, Completo, Co
                      Terminal, Tren, UnidadRepetida, VistaPR, clave, datos, desde_datos, paso,
                      siguiente_lote)
 from efectos import EfectoFallido, ejecutar
-from git_ops import Publicado
+from git_ops import FalloGit, Publicado
 
 B, C, T = "b" * 40, "c" * 40, "d" * 40
+PLUGIN_PYTEST = "scripts/mini/suite_pytest/_hasito_suite_protocolo_2a3f5955.py"
 F = Fallo("tests/test_producto.py::test_caso[a, b=1]", "AssertionError: valor", "solo-candidato",
           "prueba", "validar", "parte-1", 10)
 CANDIDATO = Candidato(B, tuple((i, str(i) * 40, str(i + 3) * 40) for i in (1, 2, 3)), C, T)
@@ -78,9 +79,17 @@ class GitFalso:
         self.raiz = raiz
         self.armados = []
         self.commits = {}
+        self.plugin_en_base = True
 
     def worktree(self, commit):
         return self.raiz / "worktrees" / commit
+
+    def texto(self, *args):
+        if args != ("cat-file", "-t", f"{B}:{PLUGIN_PYTEST}"):
+            raise AssertionError(args)
+        if not self.plugin_en_base:
+            raise FalloGit("operacion-git-fallida")
+        return "blob"
 
     def publicar(self, tren_id, commit):
         return Publicado("refs/heads/tren/" + tren_id, commit)
@@ -613,6 +622,7 @@ class HasitoTests(Aislado):
             lambda objetivo: en_c if objetivo == "C" else ("pasa", "pasa"),
             suite=suite_fixture(fallos=(fallo,)), fallo=fallo, testigo=testigo)
         self.assertEqual(solicitudes, ["C", "B"])
+        self.assertIsNotNone(estado.pausa)
         self.assertEqual(estado.pausa.motivo, "necesita-juicio")
         self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + fallo.unidad)
         self.assertEqual(efectos, ())
@@ -623,6 +633,17 @@ class HasitoTests(Aislado):
     def test_testigo_codigo_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
             "codigo", F, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_cuatro_pases_junit_sin_plugin_en_b_conservan_la_pausa(self):
+        self.git.plugin_en_base = False
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_cuatro_pases_junit_con_git_no_disponible_conservan_la_pausa(self):
+        with patch.object(self.git, "texto", side_effect=FalloGit("git-no-disponible")) as git:
+            self.verificar_pausa_sin_pases_acreditados(
+                "junit", F, ("pasa", "pasa"), (False, False, False, False))
+        self.assertEqual(git.call_count, 2)
 
     def test_junit_de_archivo_conserva_la_pausa(self):
         archivo = replace(F, unidad=F.unidad.split("::", 1)[0])
@@ -721,7 +742,7 @@ class HasitoTests(Aislado):
             r = deepcopy(correcto)
             mutar(r)
             with self.assertRaises(ResultadoInvalido):
-                leer_repeticion(r, C, origen, C, B, F)
+                leer_repeticion(r, C, origen, C, B, F, base_con_plugin_pytest=True)
         for r in (dict(esquema="desconocido"), dict(suite_fixture(), veredicto=2),
                   dict(suite_fixture(codigo=0, fallos=()), partes=[])):
             with self.assertRaises(ResultadoInvalido):

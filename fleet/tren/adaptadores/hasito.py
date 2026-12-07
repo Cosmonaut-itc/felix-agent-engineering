@@ -21,6 +21,8 @@ from operador import FalloSnapshot
 
 
 ESPERA_BOAT_S = 180
+# SEN-8907 incorporó este plugin al motor que verifica las fases de pytest.
+PLUGIN_PROTOCOLO_PYTEST = "scripts/mini/suite_pytest/_hasito_suite_protocolo_2a3f5955.py"
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ def leer_suite(r, commit, base):
                           for f in r["restantes"] + r["sospecha_arnes"]))
 
 
-def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
+def leer_repeticion(r, commit, origen, origen_sha, base, fallo, *, base_con_plugin_pytest):
     sobre(r, "suite-repeticion@1", commit)
     exigir(isinstance(r.get("origen"), dict))
     o = r["origen"]
@@ -132,7 +134,8 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(all(isinstance(u.get(k), str) and u[k] for k in ("check", "unidad", "parte", "definicion")))
         exigir(isinstance(u.get("intentos"), list) and len(u["intentos"]) == 2)
         archivo, _, caso = u["unidad"].partition("::")
-        testigo_caso = c["testigo"] == "junit" and archivo.endswith(".py") and bool(caso)
+        testigo_caso = (base_con_plugin_pytest and c["testigo"] == "junit"
+                        and archivo.endswith(".py") and bool(caso))
         intentos = []
         for i in u["intentos"]:
             exigir(isinstance(i, dict) and type(i.get("n")) is int and i["n"] in (1, 2))
@@ -505,7 +508,13 @@ class Hasito:
                 return RechazoLanzador(str(ruta))
             r = leer_json(ruta)
             exigir(isinstance(r, dict) and r.get("veredicto") == codigo, "salida-no-corresponde")
-            resultado = leer_repeticion(r, commit, suite, candidato.C, candidato.B, solicitud.fallo)
+            try:
+                base_con_plugin_pytest = self.git.texto(
+                    "cat-file", "-t", f"{candidato.B}:{PLUGIN_PROTOCOLO_PYTEST}") == "blob"
+            except FalloGit:
+                base_con_plugin_pytest = False
+            resultado = leer_repeticion(r, commit, suite, candidato.C, candidato.B, solicitud.fallo,
+                                       base_con_plugin_pytest=base_con_plugin_pytest)
             if isinstance(resultado, Repeticion):
                 resultado = replace(resultado, comando=tuple(a for a in argv if a != "--reanudar"))
             return resultado

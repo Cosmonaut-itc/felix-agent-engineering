@@ -15,7 +15,7 @@ from adaptadores.jale import Jale
 from atribucion import Absolucion, Plan, planificar
 from dominio import (Candidato, Certificado, Diagnosticando, Evidencia, Intento, Pausa,
                      Promoviendo, Repeticion, Reproduccion, Terminal, UnidadRepetida, datos)
-from test_hasito import F, repeticion_fixture, suite_fixture
+from test_hasito import F, PLUGIN_PYTEST, repeticion_fixture, suite_fixture
 from test_jale import FIRMA as FIRMA_JALE, PRODUCTOR
 
 
@@ -47,7 +47,8 @@ class TrenIntermitentes:
 
     def preparar_git(self):
         self.B_pr = self.B
-        self.B = self.commit({"comun": "base\n", ARCHIVO: "prueba original\n"},
+        self.B = self.commit({"comun": "base\n", ARCHIVO: "prueba original\n",
+                              PLUGIN_PYTEST: "# plugin\n"},
                              padres=(self.B,), mensaje="main avanza con los PR abiertos")
         self.push(self.B, "refs/heads/main")
 
