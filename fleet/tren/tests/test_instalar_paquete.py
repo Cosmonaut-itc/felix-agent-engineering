@@ -160,7 +160,7 @@ class InstalarPaqueteTests(Aislado):
         self.assertEqual(self.head(), self.antes)
         self.assertEqual(self.instalar().returncode, 0)
         agentes = self.home / "Library/LaunchAgents"
-        self.assertEqual(len(list(agentes.glob("*.plist"))), 3)
+        self.assertEqual(len(list(agentes.glob("*.plist"))), 4)
 
     def test_otro_paquete_instalado_durante_la_espera_no_se_deshace(self):
         # Un paquete más nuevo llega mientras este espera: la primera consulta del hueco lo instala.
