@@ -59,14 +59,18 @@ def suite_cortada_fixture():
     return r
 
 
-def repeticion_fixture(origen, commit, candidato=CANDIDATO, fallo=F, valores=("falla", "falla")):
+def repeticion_fixture(origen, commit, candidato=CANDIDATO, fallo=F, valores=("falla", "falla"),
+                       *, testigo="junit", protocolo=None):
+    cobertura = dict(pedidos=2, observados=2, testigo=testigo, completa=True)
+    if protocolo is not None:
+        cobertura["protocolo"] = protocolo
     return dict(esquema="suite-repeticion@1", sha=commit,
         origen=dict(ruta=str(origen), sha256=hashlib.sha256(Path(origen).read_bytes()).hexdigest(),
                     sha=candidato.C, base=candidato.B), veces=2, nombre="diag-fixture", veredicto=
                     1 if "falla" in valores else 0, completa=True, reanudar=None,
         unidades=[dict(unidad=fallo.unidad, check=fallo.check, etapa=fallo.etapa, parte=fallo.parte,
             firma_origen=fallo.firma, definicion="f" * 64,
-            cobertura=dict(pedidos=2, observados=2, testigo="junit", completa=True),
+            cobertura=cobertura,
             intentos=[dict(n=n, veredicto=v, firma=fallo.firma if v == "falla" else "", duracion_s=3,
                 parte=fallo.parte, destino="destino-1", huella_entorno="a" * 64, motivo="", ensayo=str(n) * 16)
                 for n, v in enumerate(valores, 1)])])
@@ -450,7 +454,8 @@ class HasitoTests(Aislado):
         estado, efectos = paso(esperando, llegada.observacion)
         return estado, efectos, llegada.observacion
 
-    def diagnosticar(self, funcion, restantes=(), suite=None):
+    def diagnosticar(self, funcion, restantes=(), suite=None, *, fallo=F, testigo="junit",
+                     protocolo=None):
         estado, efectos, obs = self.iniciar(restantes=restantes, suite=suite)
         original = estado
         solicitudes = []
@@ -459,7 +464,8 @@ class HasitoTests(Aislado):
             commit = argv[argv.index("--sha") + 1]
             objetivo = "C" if commit == C else "B" if commit == B else self.git.commits[commit]
             solicitudes.append(objetivo)
-            return repeticion_fixture(origen, commit, valores=funcion(objetivo))
+            return repeticion_fixture(origen, commit, fallo=fallo, valores=funcion(objetivo),
+                                      testigo=testigo, protocolo=protocolo)
         self.runner.responder = responder
         for _ in range(40):
             if estado.pausa or isinstance(estado.trenes[0].fase, (Certificado, Terminal)):
@@ -593,6 +599,64 @@ class HasitoTests(Aislado):
         self.assertIn("confirmacion-candidato", estado.pausa.detalle)
         self.assertEqual(solicitudes, ["C", "B"])
         self.assertEqual(efectos, ())
+
+    def test_cuatro_pases_junit_del_caso_absuelven_y_certifican_la_suite(self):
+        self.obs = replace(self.obs, archivos_lote=("producto.py",))
+        estado, efectos, solicitudes = self.diagnosticar(lambda _: ("pasa", "pasa"),
+                                                          protocolo="pytest-fases")
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertIsNone(estado.pausa)
+        self.assertIsInstance(estado.trenes[0].fase, Certificado)
+        self.assertEqual([e.tipo for e in efectos], ["registrar-absolucion"])
+        payload = json.loads(efectos[0].datos[1])
+        self.assertEqual((payload["caso"], payload["unidad"]), (1, F.unidad))
+        self.assertEqual(len(self.runner.llamadas), 3)
+
+    def verificar_pausa_sin_pases_acreditados(self, testigo, fallo, en_c, acreditados,
+                                             *, protocolo=None):
+        self.obs = replace(self.obs, archivos_lote=("producto.py",))
+        estado, efectos, solicitudes = self.diagnosticar(
+            lambda objetivo: en_c if objetivo == "C" else ("pasa", "pasa"),
+            suite=suite_fixture(fallos=(fallo,)), fallo=fallo, testigo=testigo,
+            protocolo=protocolo)
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertIsNotNone(estado.pausa)
+        self.assertEqual(estado.pausa.motivo, "necesita-juicio")
+        self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + fallo.unidad)
+        self.assertEqual(efectos, ())
+        evidencias = estado.trenes[0].fase.evidencias
+        self.assertEqual(tuple(i.caso_ejecutado for e in evidencias
+                               for i in e.resultado.unidades[0].intentos), acreditados)
+
+    def test_testigo_codigo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "codigo", F, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="pytest-fases")
+
+    def test_cuatro_pases_junit_sin_protocolo_conservan_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_cuatro_pases_junit_con_otro_protocolo_conservan_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="otro")
+
+    def test_junit_de_archivo_conserva_la_pausa(self):
+        archivo = replace(F, unidad=F.unidad.split("::", 1)[0])
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", archivo, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="pytest-fases")
+
+    def test_intento_omitido_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "omitida"), (True, False, True, True),
+            protocolo="pytest-fases")
+
+    def test_intento_ausente_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", F, ("pasa", "ausente"), (True, False, True, True),
+            protocolo="pytest-fases")
 
     def test_interaccion_ab_devuelve_a_ambos_y_c_sobrevive(self):
         estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:

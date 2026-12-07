@@ -131,6 +131,9 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(isinstance(c.get("testigo"), str) and bool(c["testigo"]))
         exigir(all(isinstance(u.get(k), str) and u[k] for k in ("check", "unidad", "parte", "definicion")))
         exigir(isinstance(u.get("intentos"), list) and len(u["intentos"]) == 2)
+        archivo, _, caso = u["unidad"].partition("::")
+        testigo_caso = (c.get("protocolo") == "pytest-fases" and c["testigo"] == "junit"
+                        and archivo.endswith(".py") and bool(caso))
         intentos = []
         for i in u["intentos"]:
             exigir(isinstance(i, dict) and type(i.get("n")) is int and i["n"] in (1, 2))
@@ -139,7 +142,8 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
             exigir(all(isinstance(i.get(k), str) and i[k] for k in
                         ("parte", "destino", "huella_entorno", "ensayo")))
             exigir(i["parte"] == u["parte"])
-            intentos.append(Intento(i["n"], i["veredicto"], i["firma"], i["duracion_s"], i["ensayo"]))
+            intentos.append(Intento(i["n"], i["veredicto"], i["firma"], i["duracion_s"], i["ensayo"],
+                                    caso_ejecutado=testigo_caso and i["veredicto"] == "pasa"))
         exigir({i.n for i in intentos} == {1, 2}, "intentos-duplicados")
         unidades.append(UnidadRepetida(u["check"], u["unidad"], u["parte"], u["definicion"],
                                        tuple(sorted(intentos, key=lambda i: i.n))))
