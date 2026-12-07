@@ -503,9 +503,10 @@ pao-tren ledger compactar
 
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
 payloads antes y después. El ahorro estimado excluye índices, metadatos
-y páginas de SQLite. En seco no se toma ningún candado, pero se lee el
-ledger entero en una sola transacción de lectura: un tick que quiera
-confirmar mientras tanto espera hasta 30 s.
+y páginas de SQLite. En seco no se toma `programa.lock`, pero se lee el
+ledger entero en una sola transacción de lectura, con el candado de
+lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
+como mucho su plazo de 30 s.
 
 La conversión toma `programa.lock` en exclusivo y el candado exclusivo de
 SQLite. Si coincide con un tick o si SQLite está ocupado al tomar el
@@ -513,10 +514,13 @@ candado, usa el código 75 para indicar que se puede reintentar. El
 ledger queda bloqueado durante toda la orden, no sólo durante la copia:
 
 - los ticks y `archivables` se omiten;
-- el panel, la vigía y la guardia registran una lectura fallida en las
-  pasadas que coinciden, sin avisar ni actuar, y vuelven a leer en la
-  pasada siguiente;
-- `ventanas` espera hasta 30 s y después falla esa pasada;
+- la vigía y la guardia registran una lectura fallida en las pasadas que
+  coinciden, sin avisar ni actuar, y vuelven a leer en la pasada
+  siguiente;
+- el panel publica un documento de error, y el rack muestra «No se pudo
+  leer: ledger» hasta la publicación siguiente;
+- `ventanas` espera hasta 30 s por repo; si el plazo vence, anota la
+  ventana fallida de ese repo, sigue con los demás y sale con 2;
 - `resumen` sale con 2 y no escribe; no la corras cerca de las 06:10.
 
 Con fotos repetidas, la conversión de un ledger de unos 4 GB tarda unos
@@ -527,15 +531,34 @@ ledger convertido. La publicación es una transacción SQLite y deja
 `auto_vacuum=INCREMENTAL`. Un segundo intento sobre un ledger convertido
 devuelve `ya-compactado`. Una interrupción abrupta puede dejar un
 directorio temporal `.compactar-ledger-*`, que puede retirarse al
-terminar la orden, y un `ledger.sqlite3-journal` que SQLite usa para
-recuperar el original en la primera conexión que escribe.
+terminar la orden, y un `ledger.sqlite3-journal` junto al original.
+No borres ese journal: SQLite decide si lo necesita para recuperar el
+original.
 
 La conversión no tiene vuelta atrás dentro del programa: una versión
 anterior del tren rechaza el formato 2 (`versión de ledger no
 soportada`), tanto al leer como en un tick. Antes de convertir, guarda
-una copia del ledger. Para volver a una versión anterior después de
-convertir, restaura esa copia con los ticks detenidos; los eventos
-escritos después de convertir se pierden.
+un respaldo consistente con la API de backup de SQLite y compruébalo:
+
+```sh
+sqlite3 <ledger> ".backup '<respaldo>'"
+sqlite3 '<respaldo>' "PRAGMA integrity_check"
+```
+
+No copies el archivo con `cp` mientras el tren corre: la copia puede
+mezclar páginas de transacciones distintas. El respaldo devuelve el
+ledger al instante en que se tomó. Restaurarlo descarta todo lo escrito
+después, también lo escrito entre el respaldo y la conversión: ticks,
+entregas, ventanas y anotaciones de la guardia. Para volver atrás:
+
+1. Con la versión que lee los dos formatos todavía instalada, guarda
+   también un respaldo del ledger convertido.
+2. Restaura bajo el candado del programa, con la misma API:
+   `pao-tren candado -- sqlite3 <ledger> ".restore '<respaldo>'"`. Los
+   ticks se omiten. Los demás escritores esperan al candado de SQLite
+   hasta su plazo y, si vence, fallan esa vez. Si la restauración sale
+   con `database is locked`, repítela.
+3. Instala después la versión anterior.
 
 ### Instalar un paquete
 
