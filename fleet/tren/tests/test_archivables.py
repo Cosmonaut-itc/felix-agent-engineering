@@ -70,8 +70,10 @@ class ArchivablesTests(Aislado):
         # El archivador externo toma exactamente archivables/*/*.
         manifiestos = [json.loads(ruta.read_text()) for ruta in
                        (self.estado / "archivables").glob("*/*/.pao-tren-origen.json")]
+        # La pasada resuelve la raíz del estado; en macOS /var es un enlace a /private/var.
         self.assertEqual({m["ruta_original"] for m in manifiestos},
-                         {str(suite.parent.parent), str(rep.parent), str(adelanto.parent.parent)})
+                         {str(ruta.resolve()) for ruta in
+                          (suite.parent.parent, rep.parent, adelanto.parent.parent)})
         self.assertTrue((entrega / suite.parent.parent.name / "evidencia/recibo.json").is_file())
         self.assertTrue(all(p.is_file() for p in [*conservar, jale]))
 
@@ -115,7 +117,7 @@ class ArchivablesTests(Aislado):
         joven = pasada(ahora=time.time(), inspeccionar=lambda ruta: False)
         self.assertEqual(joven["checkouts"]["menos-de-24h"]["cantidad"], 1)
         self.assertTrue(wt.is_dir())
-        ocupado = pasada(ahora=self.ahora, inspeccionar=lambda ruta: ruta == wt)
+        ocupado = pasada(ahora=self.ahora, inspeccionar=lambda ruta: ruta == wt.resolve())
         self.assertEqual(ocupado["checkouts"]["ocupado"]["cantidad"], 1)
         self.assertTrue(wt.is_dir())
 
