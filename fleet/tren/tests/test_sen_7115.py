@@ -45,10 +45,12 @@ class TrenIntermitentes:
     def setUp(self):
         activo.ActivoTests.setUp(self, self.preparar_git)
 
-    def preparar_git(self):
+    def preparar_git(self, *, plugin_pytest=False):
         self.B_pr = self.B
-        self.B = self.commit({"comun": "base\n", ARCHIVO: "prueba original\n",
-                              PLUGIN_PYTEST: "# plugin\n"},
+        archivos = {"comun": "base\n", ARCHIVO: "prueba original\n"}
+        if plugin_pytest:
+            archivos[PLUGIN_PYTEST] = "# plugin\n"
+        self.B = self.commit(archivos,
                              padres=(self.B,), mensaje="main avanza con los PR abiertos")
         self.push(self.B, "refs/heads/main")
 
@@ -183,6 +185,9 @@ class TrenIntermitentes:
 
 
 class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
+    def preparar_git(self):
+        super().preparar_git(plugin_pytest=True)
+
     def test_caso_1_absuelve_con_ambos_commits_en_verde(self):
         trabajos = self.preparar({UNIDAD: (PASA, PASA)}, adaptador=Hasito)
         estado = self.avanzar(lambda fase: isinstance(fase, Certificado))
