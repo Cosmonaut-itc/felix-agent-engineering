@@ -398,7 +398,7 @@ else:
         for argv, mensaje in ((["--guardia", "--repo", REPO], todas),
                               (["--guardia", "--activo"], todas), (["--guardia", "--vigia"], todas),
                               (["--guardia", "--resumen"], todas), (["--guardia", "--ventanas"], todas),
-                              ([], "--repo es obligatorio sin --guardia ni --ventanas")):
+                              ([], "--repo es obligatorio sin --guardia, --ventanas ni --archivables")):
             salida = io.StringIO()
             with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:
                 instalador.main(argv)

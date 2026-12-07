@@ -457,6 +457,32 @@ máquina: corre `pao-tren resumen --dia ayer --escribir` a las 06:10 locales
 y al cargar, con logs en `pao-tren/launchd/local.pao.tren.resumen/`. No exige
 `--activo`. Con `--retirar --resumen` también se retira esa unidad.
 
+#### Entrega de evidencia y poda de checkouts
+
+`pao-tren archivables --seco` muestra cantidades, tamaños y motivos de
+retención. `instalar.py --archivables` prepara la pasada horaria, que
+empieza en el primer intervalo tras cargarla. La instalación del paquete
+carga también esta unidad.
+
+- La evidencia de Hasito se queda en la máquina del tren al menos 24 h
+  después del cierre del lote. Las carpetas sin dueño identificado y las
+  rutas que todavía usa el tren se conservan. Esto incluye las
+  cancelaciones de Hasito sin acuse y los recibos referenciados por
+  snapshots del operador.
+- Jale se conserva en su ubicación actual, incluidos su caché y los
+  recibos a los que apuntan sus punteros.
+- La pasada poda los checkouts del tren con al menos 24 h de edad cuando
+  su ruta y SHA están libres de referencias y ningún proceso los usa.
+  El próximo tick que los necesite los vuelve a crear.
+- Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una
+  pasada posterior se entregan cuando llevan más de una hora sin cambios
+  y ningún proceso los tiene abiertos.
+
+`archivables/` es el punto de entrega para un archivador externo. Cada
+entrega es una carpeta en `archivables/<grupo>/<carpeta>/`, siempre dos
+niveles: el grupo es `owner__nombre` para la evidencia de un repo y
+`launchd` para los logs rotados.
+
 ### Instalar un paquete
 
 Quien construye un paquete del tren lo instala con `instalar-paquete.sh`
@@ -875,7 +901,10 @@ las pruebas usan siempre un runner falso. Cada clave conserva un recibo
 local; un intento interrumpido se reengancha al coordinador existente.
 `GitTren.worktree(SHA)` crea desde su bare un checkout desacoplado en
 `pao-tren/worktrees/<hash-del-bare>/<SHA40>`, valida HEAD, almacén y limpieza
-antes de reutilizarlo y nunca lo retira. La evidencia vive en `pao-tren/hasito`.
+antes de reutilizarlo. Si la ruta falta, poda el registro de Git y lo vuelve a
+crear. La evidencia vive en `pao-tren/hasito` hasta que `pao-tren archivables`
+la entrega y poda el checkout, como describe «Entrega de evidencia y poda de
+checkouts».
 
 Los lectores aceptan `suite-resultado@1` y `suite-repeticion@1`. Cruzan SHA,
 base, origen, código de salida, selección, cobertura e intentos; los errores

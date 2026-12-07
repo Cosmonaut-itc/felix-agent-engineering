@@ -90,6 +90,8 @@ dentro() {
     extra=()
     faltan=("${faltan[@]:1}")
   done
+  python3 -I "$checkout/fleet/tren/instalar.py" --archivables --cargar ||
+    { echo "A_MEDIAS tren=$sha antes=$antes paso=archivables faltan=archivables" >&2; exit 3; }
   printf 'INSTALADO tren=%s antes=%s a %s\n' "$sha" "$antes" "$(date -u +%FT%TZ)"
 }
 export -f dentro libre comprobar

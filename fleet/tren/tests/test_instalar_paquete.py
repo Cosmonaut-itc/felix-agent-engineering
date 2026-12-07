@@ -91,11 +91,15 @@ class InstalarPaqueteTests(Aislado):
         agentes = self.home / "Library/LaunchAgents"
         resumen = plistlib.loads((agentes / "local.pao.tren.resumen.plist").read_bytes())
         self.assertEqual(resumen["ProgramArguments"][1:], ["resumen", "--dia", "ayer", "--escribir"])
+        archivables = plistlib.loads((agentes / "local.pao.tren.archivables.plist").read_bytes())
+        self.assertEqual(archivables["ProgramArguments"][1:], ["archivables"])
+        self.assertEqual(archivables["StartInterval"], 3600)
+        self.assertNotIn("RunAtLoad", archivables)
         self.assertEqual(len(list(agentes.glob("*.vigia.plist"))), 1)
         cargas = [l for l in self.llamadas.read_text().splitlines() if l.startswith("bootstrap")]
-        self.assertEqual(len(cargas), 3)
+        self.assertEqual(len(cargas), 4)
         # El repo en sombra no se instala.
-        self.assertEqual(len(list(agentes.glob("*.plist"))), 3)
+        self.assertEqual(len(list(agentes.glob("*.plist"))), 4)
 
     def test_sin_hueco_sale_con_75_sin_tocar_el_checkout(self):
         (self.espera / "reserva").write_text("x")
@@ -156,7 +160,7 @@ class InstalarPaqueteTests(Aislado):
         self.assertEqual(self.head(), self.antes)
         self.assertEqual(self.instalar().returncode, 0)
         agentes = self.home / "Library/LaunchAgents"
-        self.assertEqual(len(list(agentes.glob("*.plist"))), 3)
+        self.assertEqual(len(list(agentes.glob("*.plist"))), 4)
 
     def test_otro_paquete_instalado_durante_la_espera_no_se_deshace(self):
         # Un paquete más nuevo llega mientras este espera: la primera consulta del hueco lo instala.
