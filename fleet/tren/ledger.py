@@ -10,6 +10,7 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
+from almacenamiento_eventos import crear_eventos
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
@@ -106,7 +107,8 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
 
 
 class Ledger:
-    VERSION = 1
+    VERSION = 2
+    VERSIONES = (1, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -118,9 +120,11 @@ class Ledger:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
+            if self.db.execute("PRAGMA page_count").fetchone()[0] == 0:
+                self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             with self.transaccion():
                 version = self.db.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, self.VERSION):
+                if version != 0 and version not in self.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
                 if version == 0:
                     # No executescript: it would implicitly commit the migration.
@@ -129,13 +133,12 @@ class Ledger:
                         "CREATE TABLE entries (recibo TEXT PRIMARY KEY REFERENCES requests(recibo), repo TEXT NOT NULL, payload TEXT NOT NULL)",
                         "CREATE TABLE trains (id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL)",
                         "CREATE TABLE effects (clave TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL)",
-                        "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, tipo TEXT NOT NULL, instante REAL NOT NULL, payload TEXT NOT NULL)",
                         "CREATE TABLE outbox (clave TEXT PRIMARY KEY REFERENCES effects(clave), estado TEXT NOT NULL)",
-                        "CREATE INDEX events_repo ON events(repo, seq)",
                     ):
                         self.db.execute(sql)
-                    self.db.execute("PRAGMA user_version=1")
-                # Extensión aditiva del esquema 1: los eventos/snapshots antiguos
+                    crear_eventos(self.db)
+                    self.db.execute(f"PRAGMA user_version={self.VERSION}")
+                # Extensiones aditivas de los dos esquemas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
                                 "clave TEXT PRIMARY KEY REFERENCES effects(clave), "
@@ -469,7 +472,7 @@ def lectura_medicion(directorio=None, *, timeout=5.0):
     with closing(sqlite3.connect(ruta.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
-        if db.execute("PRAGMA user_version").fetchone()[0] != Ledger.VERSION:
+        if db.execute("PRAGMA user_version").fetchone()[0] not in Ledger.VERSIONES:
             raise ValueError("versión de ledger no soportada")
         yield db
 

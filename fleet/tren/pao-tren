@@ -131,6 +131,10 @@ def parser():
     resumen.add_argument("--escribir", action="store_true")
     archivar = comandos.add_parser("archivables", help="entregar evidencia y podar checkouts sin uso")
     archivar.add_argument("--seco", action="store_true")
+    ledger = comandos.add_parser("ledger", help="mantenimiento del ledger local")
+    operaciones = ledger.add_subparsers(dest="operacion", required=True)
+    compactar = operaciones.add_parser("compactar", help="guardar cada payload de evento una vez")
+    compactar.add_argument("--seco", action="store_true", help="contar eventos, payloads y bytes")
     fases = comandos.add_parser("fases")
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
@@ -159,6 +163,9 @@ def parser():
 
 def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, frontera=None,
              escritor=None, instalando=False):
+    if args.comando == "ledger":
+        from compactacion_ledger import compactar
+        return compactar(seco=args.seco)
     if args.comando == "guardia":
         from guardia import pasada
         reporte = pasada(args.repo, seco=args.seco)

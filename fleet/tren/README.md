@@ -483,6 +483,36 @@ entrega es una carpeta en `archivables/<grupo>/<carpeta>/`, siempre dos
 niveles: el grupo es `owner__nombre` para la evidencia de un repo y
 `launchd` para los logs rotados.
 
+#### Compactar el ledger
+
+El formato 2 conserva una fila por evento en `event_rows` y una sola
+copia de cada payload exacto en `event_payloads`, compartida entre repos
+y tipos. La vista `events` conserva las columnas `seq`, `repo`, `tipo`,
+`instante` y `payload`, y admite los INSERT habituales. Los informes
+históricos conservan todos los ticks y sus secuencias.
+
+Después de actualizar el programa, convierte un ledger de formato 1 a
+mano con estas órdenes:
+
+```sh
+pao-tren ledger compactar --seco
+pao-tren ledger compactar
+```
+
+En seco se cuentan filas, payloads distintos y bytes lógicos de los
+payloads antes y después. El ahorro estimado excluye índices, metadatos
+y páginas de SQLite. Los ledgers nuevos nacen en el formato 2.
+
+La conversión toma `programa.lock` en exclusivo. Si coincide con un tick
+o si SQLite está ocupado al tomar el candado, usa el código 75 para
+indicar que se puede reintentar. Durante la copia, el acceso al ledger
+queda bloqueado. Reserva espacio en el mismo volumen para una copia
+temporal del archivo y los archivos de trabajo de SQLite. La publicación
+es una transacción SQLite y deja `auto_vacuum=INCREMENTAL`. Un segundo
+intento sobre un ledger convertido devuelve `ya-compactado`. Una
+interrupción abrupta puede dejar un directorio temporal
+`.compactar-ledger-*`, que puede retirarse al terminar la orden.
+
 ### Instalar un paquete
 
 Quien construye un paquete del tren lo instala con `instalar-paquete.sh`
