@@ -52,17 +52,20 @@ def con_sufijo(ruta, ahora, *, extension="", reservado=""):
     return destino
 
 
-def bytes_logicos(ruta):
+def bytes_logicos(ruta, dispositivo=None):
     metadatos = ruta.lstat()
+    if dispositivo is not None and metadatos.st_dev != dispositivo:
+        raise ValueError("checkout cruza sistemas de archivos")
     if not stat.S_ISDIR(metadatos.st_mode):
         return metadatos.st_size
     with os.scandir(ruta) as entradas:
-        return sum(bytes_logicos(Path(entrada.path)) for entrada in entradas)
+        return sum(bytes_logicos(Path(entrada.path), dispositivo) for entrada in entradas)
 
 
-def informar(datos, clave, ruta):
+def informar(datos, clave, ruta, medir=True):
     datos[clave]["cantidad"] += 1
-    datos[clave]["bytes"] += bytes_logicos(ruta)
+    if medir:
+        datos[clave]["bytes"] += bytes_logicos(ruta)
 
 
 def clase(acciones=()):
@@ -105,10 +108,11 @@ def cierres(db, repo):
     # La proyección trains no lleva fecha de cierre. El primer snapshot terminal
     # fija el instante, aun si ticks posteriores vuelven a guardar el mismo tren.
     return dict(db.execute(
-        "SELECT json_extract(t.value, '$.id'), MIN(e.instante) FROM events e, "
-        "json_each(e.payload, '$.estado.trenes') t "
-        "WHERE e.repo=? AND e.tipo='operativo' "
-        "AND json_extract(t.value, '$.fase._tipo')='Terminal' GROUP BY 1", (repo,)))
+        "SELECT cierre.tren, primero.instante FROM ("
+        "SELECT json_extract(t.value, '$.id') tren, MIN(e.seq) seq FROM events e, "
+        "json_each(e.payload, '$.estado.trenes') t WHERE e.repo=? AND e.tipo='operativo' "
+        "AND json_extract(t.value, '$.fase._tipo')='Terminal' GROUP BY 1"
+        ") cierre JOIN events primero USING (seq)", (repo,)))
 
 
 def referencias_vivas(raiz, db, trenes, carpetas, efectos, repo):
@@ -152,12 +156,14 @@ def referencias_vivas(raiz, db, trenes, carpetas, efectos, repo):
                         raise ValueError("ruta de cancelación no absoluta")
                     rutas.add(ruta)
                 shas.update(valor for valor in argv if sha(valor))
-    return {ruta.resolve() for ruta in rutas}, shas
+    # Un recibo puede llegar por un enlace. Tanto la ruta escrita como su
+    # destino necesitan seguir abriendo después de la pasada.
+    return rutas | {ruta.resolve() for ruta in rutas}, shas
 
 
 def referenciada(ruta, referencias):
-    ruta = ruta.resolve()
-    return any(ref == ruta or ruta in ref.parents or ref in ruta.parents for ref in referencias)
+    return any(ref == candidata or candidata in ref.parents or ref in candidata.parents
+               for candidata in {ruta, ruta.resolve()} for ref in referencias)
 
 
 def destino_seguro(raiz, destino):
@@ -219,9 +225,9 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
         if json.loads(marca.read_text(encoding="utf-8")) != almacen:
             continue
         if referenciada(ruta, referencias) or inspeccionar(ruta):
-            informar(conteo, "ocupado", ruta)
+            informar(conteo, "ocupado", ruta, medir=seco)
             continue
-        peso = bytes_logicos(ruta)
+        peso = bytes_logicos(ruta, pendientes.stat().st_dev)
         if not seco:
             git.texto("worktree", "prune", "--expire=now")
             shutil.rmtree(ruta)
@@ -249,8 +255,13 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
             motivo = "ocupado"
         else:
             motivo = "borrar"
-        if motivo != "borrar" or seco:
-            informar(conteo, motivo, ruta)
+        if motivo != "borrar":
+            informar(conteo, motivo, ruta, medir=seco)
+            continue
+        peso = bytes_logicos(ruta, worktrees.stat().st_dev)
+        if seco:
+            conteo["borrar"]["cantidad"] += 1
+            conteo["borrar"]["bytes"] += peso
             continue
         destino = con_sufijo(pendientes / ruta.name, ahora, reservado=".json")
         marca = pendientes / (destino.name + ".json")
@@ -259,9 +270,9 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
         os.rename(ruta, destino)
         git.texto("worktree", "prune", "--expire=now")
         if inspeccionar(destino):
-            informar(conteo, "ocupado", destino)
+            informar(conteo, "ocupado", destino, medir=False)
             continue
-        peso = bytes_logicos(destino)
+        peso = bytes_logicos(destino, pendientes.stat().st_dev)
         shutil.rmtree(destino)
         marca.unlink()
         conteo["borrar"]["cantidad"] += 1
@@ -272,7 +283,7 @@ def rotar_logs(raiz, ahora, seco, conteo, umbral, inspeccionar):
     for etiqueta in directorios(raiz / "launchd"):
         if not etiqueta.name.startswith("local.pao.tren."):
             continue
-        for ruta in etiqueta.iterdir():
+        for ruta in list(etiqueta.iterdir()):
             info = ruta.lstat()
             if not stat.S_ISREG(info.st_mode):
                 continue
@@ -315,7 +326,10 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
         try:
             # Serializa también las pasadas manuales con el LaunchAgent.
             with candado_repo(raiz, "archivables", PLAZO_CANDADO, solo_lectura=seco):
-                archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
+                try:
+                    archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                    informe["estado_omitido"] = "inventario-no-verificable"
                 rotar_logs(raiz, ahora, seco, logs, umbral, inspeccionar)
         except CandadoOcupado:
             return {**informe, "omitido": "pasada-en-curso"}
@@ -328,7 +342,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
     for repo in directorios(hasito / "adelantos"):
         carpetas.update(directorios(repo))
     for carpeta in directorios(raiz / "jale"):
-        informar(estado, "jale-excluido", carpeta)
+        informar(estado, "jale-excluido", carpeta, medir=seco)
     config = raiz / "config.json"
     repos = json.loads(config.read_text(encoding="utf-8"))["repos"] if config.exists() else {}
     remotos = Counter(c.get("remoto") for c in repos.values())
@@ -352,7 +366,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                         referencias, shas = referencias_vivas(
                             raiz, db, trenes, dueños_repo, efectos, repo)
                         fechas = cierres(db, repo) if propios else {}
-                    for ruta in sorted(propios):
+                    for ruta in sorted(propios, key=lambda ruta: (len(ruta.parts), ruta)):
                         tren = dueños_repo[ruta]
                         if trenes[tren]["_tipo"] != "Terminal":
                             motivo = "tren-vivo"
@@ -364,9 +378,13 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                             motivo = "menos-de-24h"
                         else:
                             motivo = "mover"
-                        informar(estado, motivo, ruta)
                         if motivo == "mover" and not seco:
+                            peso = bytes_logicos(ruta)
                             archivar_estado(raiz, repo, ruta, tren, ahora)
+                            estado[motivo]["cantidad"] += 1
+                            estado[motivo]["bytes"] += peso
+                        else:
+                            informar(estado, motivo, ruta, medir=seco)
                     git = almacenes.get(repo)
                     if git is not None and not git.ruta.is_symlink() and git.ruta.is_dir():
                         podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar)
@@ -376,9 +394,9 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                 omitidos[repo] = "estado-o-git-no-verificable"
     if not omitidos:
         for resto in carpetas - conocidos:
-            informar(estado, "dueno-desconocido", resto)
+            informar(estado, "dueno-desconocido", resto, medir=seco)
     almacenes_conocidos = {clave(str(git.ruta.resolve())) for git in almacenes.values()}
     for almacen in directorios(raiz / "worktrees"):
         if almacen.name != ".podando" and almacen.name not in almacenes_conocidos:
             for ruta in directorios(almacen):
-                informar(checkouts, "dueno-desconocido", ruta)
+                informar(checkouts, "dueno-desconocido", ruta, medir=seco)

@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import time
+from unittest import skipUnless
 from unittest.mock import patch
 
 from test_tren import Aislado, BASE, REPO, cli
@@ -136,6 +138,29 @@ class ArchivablesTests(Aislado):
         self.pasada()
         self.assertEqual(list(podando.iterdir()), [])
         self.assertTrue(wt.is_dir())
+
+    def test_git_worktree_repara_el_registro_cuando_falta_el_checkout(self):
+        wt = self.checkout()
+        anterior = wt.with_name("interrumpido")
+        wt.rename(anterior)
+        self.assertEqual(self.git.worktree(wt.name), wt)
+        self.assertTrue(anterior.is_dir())
+        self.assertTrue(wt.is_dir())
+
+    @skipUnless(shutil.which("lsof"), "requiere lsof")
+    def test_detecta_archivo_abierto_y_cwd_dentro_del_checkout(self):
+        from archivables import ocupado
+        wt = self.checkout()
+        archivo = self.escribir(wt / "carpeta/abierto")
+        with archivo.open():
+            self.assertTrue(ocupado(wt))
+        anterior = Path.cwd()
+        try:
+            os.chdir(archivo.parent)
+            self.assertTrue(ocupado(wt))
+        finally:
+            os.chdir(anterior)
+        self.assertFalse(ocupado(wt))
 
     def test_rotacion_conserva_el_inode_y_espera_una_hora_para_entregar(self):
         carpeta = self.estado / "launchd/local.pao.tren.prueba"
