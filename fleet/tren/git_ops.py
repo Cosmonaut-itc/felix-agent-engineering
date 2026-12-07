@@ -262,13 +262,14 @@ class GitTren:
         return campos[0]
 
     def worktree(self, commit):
-        """Checkout desacoplado durable por almacén/SHA; sin borrar ni moverlo."""
+        """Checkout desacoplado por almacén/SHA, recreable tras la poda."""
         if not sha(commit):
             raise FalloGit("worktree-sha-invalido")
         self.preparar()
         ruta = directorio_estado() / "worktrees" / clave(str(self.ruta.resolve())) / commit
         ruta.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         if not ruta.exists():
+            self.texto("worktree", "prune", "--expire=now")
             self.texto("worktree", "add", "--detach", str(ruta), commit)
         def leer(*args):
             resultado = self.ejecutar(["git", "--no-replace-objects", "-c",

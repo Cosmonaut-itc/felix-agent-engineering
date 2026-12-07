@@ -129,6 +129,8 @@ def parser():
     resumen.add_argument("--dia", required=True, type=dia)
     resumen.add_argument("--repo", action="append", type=repositorio)
     resumen.add_argument("--escribir", action="store_true")
+    archivar = comandos.add_parser("archivables", help="entregar evidencia y podar checkouts sin uso")
+    archivar.add_argument("--seco", action="store_true")
     fases = comandos.add_parser("fases")
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
@@ -194,6 +196,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
     if args.comando == "resumen":
         from resumen import resumir
         return 0, resumir(args.dia, args.repo, time.time() if ahora is None else ahora, args.escribir)
+    if args.comando == "archivables":
+        from archivables import pasada
+        return 0, pasada(seco=args.seco, ahora=ahora)
     if args.comando == "fases":
         from fases import medir_fases
         from ledger import filas_fases

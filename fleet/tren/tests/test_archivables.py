@@ -1,0 +1,187 @@
+"""SEN-8939: prueba la pasada sobre un ledger y checkouts de Git reales."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import plistlib
+import time
+from unittest.mock import patch
+
+from test_tren import Aislado, BASE, REPO, cli
+from dominio import Congelado, Efecto, Estado, Terminal, Tren, clave
+from git_ops import FalloGit, GitTren
+from instalar import main as instalar
+
+
+class ArchivablesTests(Aislado):
+    def setUp(self):
+        super().setUp()
+        self.db = self.ledger()
+        self.estado = self.db.directorio
+        self.hasito = self.estado / "hasito"
+        self.ahora = time.time() + 3 * 86400
+        self.git = GitTren(str(self.raiz / "remoto"))
+        (self.estado / "config.json").write_text(json.dumps(
+            {"repos": {REPO: {"remoto": self.git.remoto}}}))
+
+    def pasada(self, **opciones):
+        from archivables import pasada
+        return pasada(ahora=self.ahora, inspeccionar=lambda ruta: False, **opciones)
+
+    def lotes(self, *trenes, hace=48, efectos=()):
+        self.db.guardar_paso(Estado(REPO, trenes=trenes), efectos, self.ahora - hace * 3600)
+
+    def escribir(self, ruta, valor="evidencia"):
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text(valor)
+        return ruta
+
+    def evidencia(self, tren):
+        return self.escribir(self.hasito / clave("suite", tren) / "evidencia/recibo.json")
+
+    def checkout(self):
+        self.git.preparar()
+        arbol = self.git.texto("mktree", input="")
+        commit = self.git.texto("commit-tree", arbol, "-m", "candidato", env_extra={
+            "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        return self.git.worktree(commit)
+
+    def test_mueve_suite_repeticion_y_adelanto_con_manifiesto_y_conserva_los_demas(self):
+        viejo = Tren("viejo", (), Terminal("ABORTADO"))
+        joven = Tren("joven", (), Terminal("ABORTADO"))
+        vivo = Tren("vivo", (), Congelado(BASE))
+        efecto = Efecto("efecto", "repetir", (viejo.id, "diagnostico"))
+        self.lotes(viejo, vivo, efectos=(efecto,))
+        self.lotes(viejo, vivo, joven, hace=2)
+        suite = self.evidencia(viejo.id)
+        rep = self.escribir(self.hasito / clave("repetir", viejo.id, "diagnostico") / "recibo.json")
+        adelanto = self.escribir(self.hasito / "adelantos" / clave("repo", REPO) /
+                                 clave("suite", viejo.id) / "registro/recibo.json")
+        entrega = self.estado / "archivables" / REPO
+        conservar = [self.evidencia(i) for i in ("vivo", "joven", "desconocido")]
+        jale = self.escribir(self.estado / "jale" / clave("suite", viejo.id) / "recibo.json")
+        self.pasada()
+        for origen in (suite.parent.parent, rep.parent, adelanto.parent.parent):
+            self.assertFalse(origen.exists())
+        manifiestos = [json.loads(ruta.read_text()) for ruta in
+                       entrega.glob("*/.pao-tren-origen.json")]
+        self.assertEqual({m["ruta_original"] for m in manifiestos},
+                         {str(suite.parent.parent), str(rep.parent), str(adelanto.parent.parent)})
+        self.assertTrue((entrega / suite.parent.parent.name / "evidencia/recibo.json").is_file())
+        self.assertTrue(all(p.is_file() for p in [*conservar, jale]))
+
+    def test_cancelacion_sin_acuse_conserva_evidencia_y_checkout_hasta_el_acuse(self):
+        wt = self.checkout()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        evidencia = self.evidencia("viejo")
+        registro = self.hasito / "adelantos" / clave("repo", REPO) / clave("suite", "viejo") / "r"
+        self.escribir(registro / "cancelar.json", "true")
+        self.escribir(registro / "solicitud.json", json.dumps({"argv": [
+            "bash", "/lanzador", "--suite", wt.name,
+            "--worktree", str(wt), "--evidencia", str(evidencia.parent)]}))
+        self.pasada()
+        self.assertTrue(evidencia.is_file())
+        self.assertTrue(wt.is_dir())
+        self.assertTrue(registro.is_dir())
+        self.escribir(registro / "cancelacion.json", "true")
+        self.pasada()
+        self.assertFalse(evidencia.exists())
+        self.assertFalse(wt.exists())
+        self.assertFalse(registro.exists())
+        self.assertTrue(self.git.worktree(wt.name).is_dir())
+
+    def test_referencia_del_operador_protege_el_recibo(self):
+        evidencia = self.evidencia("referenciado")
+        self.lotes(Tren("referenciado", (), Terminal("ABORTADO")))
+        self.db.db.execute("INSERT INTO snapshots_operador VALUES (?, ?, ?)",
+                           ("/operador/arbol", REPO, "/operador/checkout"))
+        self.db.db.execute("INSERT INTO snapshots_lanzamientos VALUES (?, ?, ?)",
+                           ("/operador/arbol", "referenciado", str(evidencia)))
+        self.pasada()
+        self.assertTrue(evidencia.is_file())
+
+    def test_checkout_vivo_reciente_y_ocupado(self):
+        from archivables import pasada
+        wt = self.checkout()
+        self.lotes(Tren("vivo", (), Congelado(wt.name)))
+        self.pasada()
+        self.assertTrue(wt.is_dir())
+        self.lotes(Tren("vivo", (), Terminal("ABORTADO")))
+        joven = pasada(ahora=time.time(), inspeccionar=lambda ruta: False)
+        self.assertEqual(joven["checkouts"]["menos-de-24h"]["cantidad"], 1)
+        self.assertTrue(wt.is_dir())
+        ocupado = pasada(ahora=self.ahora, inspeccionar=lambda ruta: ruta == wt)
+        self.assertEqual(ocupado["checkouts"]["ocupado"]["cantidad"], 1)
+        self.assertTrue(wt.is_dir())
+
+    def test_poda_interrumpida_recrea_el_checkout_y_limpia_la_cuarentena(self):
+        wt = self.checkout()
+        self.lotes(Tren("vivo", (), Congelado(BASE)))
+        texto = GitTren.texto
+
+        def interrumpir(git, *args, **opciones):
+            if args[:2] == ("worktree", "prune"):
+                raise FalloGit("prune-interrumpido")
+            return texto(git, *args, **opciones)
+
+        with patch.object(GitTren, "texto", interrumpir):
+            self.pasada()
+        self.assertFalse(wt.exists())
+        podando = self.estado / "worktrees" / ".podando"
+        self.assertEqual(len(list(podando.iterdir())), 2)
+        self.assertEqual(self.git.worktree(wt.name), wt)
+        self.lotes(Tren("vivo", (), Congelado(wt.name)))
+        self.pasada()
+        self.assertEqual(list(podando.iterdir()), [])
+        self.assertTrue(wt.is_dir())
+
+    def test_rotacion_conserva_el_inode_y_espera_una_hora_para_entregar(self):
+        carpeta = self.estado / "launchd/local.pao.tren.prueba"
+        log = self.escribir(carpeta / "stdout.log", "abcde")
+        with log.open("a") as salida:
+            self.pasada(umbral=4)
+            self.assertFalse(log.exists())
+            (rotado,) = carpeta.glob("stdout-*.log")
+            salida.write("f")
+        self.assertEqual(rotado.read_text(), "abcdef")
+        salida = self.estado / "archivables/launchd"
+        os.utime(rotado, (self.ahora - 1,) * 2)
+        self.pasada(umbral=4)
+        self.assertTrue(rotado.is_file())
+        self.assertFalse(salida.exists())
+        os.utime(rotado, (self.ahora - 3601,) * 2)
+        self.pasada(umbral=4)
+        self.assertFalse(rotado.exists())
+        self.assertEqual([p.read_text() for p in salida.glob("*/*.log")], ["abcdef"])
+
+    def test_modo_seco_y_candado(self):
+        archivo = self.evidencia("viejo")
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        antes = {p.relative_to(self.estado): p.stat().st_mtime_ns
+                 for p in self.estado.rglob("*")}
+        resultado = self.pasada(seco=True)
+        self.assertEqual(resultado["estado"]["mover"], {"cantidad": 1, "bytes": 9})
+        self.assertEqual(antes, {p.relative_to(self.estado): p.stat().st_mtime_ns
+                                for p in self.estado.rglob("*")})
+        with self.db.candado(REPO):
+            resultado = self.pasada()
+        self.assertEqual(resultado["repos_omitidos"], {REPO: "candado-ocupado"})
+        self.assertTrue(archivo.exists())
+        self.assertFalse((self.estado / "archivables").exists())
+
+    def test_cli_y_launchagent_horario_sin_ejecucion_al_cargar(self):
+        salida = self.cli("archivables", "--seco")
+        self.assertEqual(salida.returncode, 0, salida.stdout + salida.stderr)
+        self.assertTrue(json.loads(salida.stdout)["seco"])
+        binario = self.home / ".local/bin/pao-tren"
+        binario.parent.mkdir(parents=True)
+        binario.symlink_to(Path(cli.__file__))
+        with patch("instalar.shutil.which", return_value="/usr/bin/git"), redirect_stdout(io.StringIO()):
+            self.assertEqual(instalar(["--archivables"]), 0)
+        plist = self.home / "Library/LaunchAgents/local.pao.tren.archivables.plist"
+        unidad = plistlib.loads(plist.read_bytes())
+        self.assertEqual(unidad["ProgramArguments"], [str(binario), "archivables"])
+        self.assertEqual(unidad["StartInterval"], 3600)
+        self.assertNotIn("RunAtLoad", unidad)

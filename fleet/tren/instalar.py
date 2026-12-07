@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Prepara un LaunchAgent por repo para tick --seco, o tick activo con --activo; cargar es explícito.
-
-`--ventanas` prepara en cambio el agente común de ventanas de migración."""
+"""Prepara LaunchAgents del tren; cargar es explícito."""
 from __future__ import annotations
 
 import argparse
@@ -215,6 +213,30 @@ def instalar_guardia(retirar: bool = False, cargar: bool = False) -> None:
 
 
 ETIQUETA_VENTANAS = "local.pao.tren.ventanas"
+ETIQUETA_ARCHIVABLES = "local.pao.tren.archivables"
+
+
+def instalar_archivables(retirar=False, cargar=False):
+    home = Path.home()
+    variables = entorno(home)
+    estado = Path(variables["XDG_STATE_HOME"]) / "pao-tren"
+    ruta = home / "Library/LaunchAgents" / (ETIQUETA_ARCHIVABLES + ".plist")
+    dominio = "gui/" + str(os.getuid())
+    with bloquear(estado, ETIQUETA_ARCHIVABLES):
+        if retirar:
+            retirar_unidad(ruta, dominio)
+            return
+        binario = home / ".local/bin/pao-tren"
+        if not binario.is_file() or not os.access(binario, os.X_OK):
+            raise ValueError("instala primero pao-tren con bin/pao sync --no-plugins --no-schedule")
+        logs = estado / "launchd" / ETIQUETA_ARCHIVABLES
+        unidad = {"Label": ETIQUETA_ARCHIVABLES,
+                  "ProgramArguments": [str(binario), "archivables"],
+                  "StartInterval": 3600,
+                  "StandardOutPath": str(logs / "stdout.log"),
+                  "StandardErrorPath": str(logs / "stderr.log"),
+                  "EnvironmentVariables": variables}
+        instalar_unidad(unidad, ruta, dominio, cargar)
 
 
 def renderizar_ventanas(home: Path) -> dict:
@@ -265,7 +287,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                              "si el tren queda detenido sin regla")
     parser.add_argument("--ventanas", action="store_true",
                         help="instalar el agente de ventanas de migración, común a todos los repos")
+    parser.add_argument("--archivables", action="store_true",
+                        help="instalar o retirar la pasada horaria (sin --repo)")
     args = parser.parse_args(argv)
+    if args.archivables:
+        if args.repo or args.activo or args.vigia or args.resumen or args.ventanas or args.guardia:
+            parser.error("--archivables se instala por separado")
+        try:
+            instalar_archivables(args.retirar, args.cargar)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            parser.exit(2, "error de instalación: " + str(exc) + "\n")
+        return 0
     if args.guardia:
         if args.repo or args.activo or args.vigia or args.resumen or args.ventanas:
             parser.error("--guardia no se combina con --repo, --activo, --vigia, --resumen ni --ventanas")
@@ -277,7 +309,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.ventanas and (args.repo or args.activo or args.vigia or args.resumen):
         parser.error("--ventanas no se combina con --repo, --activo, --vigia ni --resumen")
     if not args.ventanas and args.repo is None:
-        parser.error("--repo es obligatorio sin --guardia ni --ventanas")
+        parser.error("--repo es obligatorio sin --guardia, --ventanas ni --archivables")
     if args.activo and args.retirar:
         parser.error("--activo no se combina con --retirar")
     if args.vigia and not args.activo:

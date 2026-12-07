@@ -26,7 +26,7 @@ def codificar(valor):
 
 
 @contextmanager
-def candado_programa(exclusivo):
+def candado_programa(exclusivo, solo_lectura=False):
     """Candado entre instalar (exclusivo) y los ticks (compartido).
 
     Nunca espera: rinde falso, sin tomar nada, si el candado está ocupado.
@@ -37,7 +37,10 @@ def candado_programa(exclusivo):
         yield True
         return
     # Append/open preserves the inode; never retire lock files.
-    with (raiz / "programa.lock").open("a") as handle:
+    with abrir_candado(raiz / "programa.lock", solo_lectura) as handle:
+        if handle is None:
+            yield True
+            return
         try:
             fcntl.flock(handle, (fcntl.LOCK_EX if exclusivo else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -70,6 +73,36 @@ def tomar_con_plazo(handle, plazo, al_esperar):
                 al_esperar()
                 al_esperar = None
             time.sleep(min(INTERVALO_CANDADO_S, restante))
+
+
+@contextmanager
+def abrir_candado(ruta, solo_lectura):
+    try:
+        handle = ruta.open("rb" if solo_lectura else "a")
+    except FileNotFoundError:
+        if not solo_lectura:
+            raise
+        # La simulación puede leer sin crear el primer archivo de candado.
+        yield None
+        return
+    with handle:
+        yield handle
+
+
+@contextmanager
+def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=False):
+    with abrir_candado(directorio / (clave("repo", repo) + ".lock"), solo_lectura) as handle:
+        if handle is None:
+            yield None
+            return
+        if plazo is None:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        else:
+            tomar_con_plazo(handle, plazo, al_esperar)
+        try:
+            yield handle.fileno()
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class Ledger:
@@ -142,18 +175,12 @@ class Ledger:
 
         al_esperar corre una vez, sólo si el candado está tomado al llegar.
         """
-        # Append/open preserves the inode; never retire lock files.
-        with (self.directorio / (clave("repo", repo) + ".lock")).open("a") as handle:
-            if plazo is None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            else:
-                tomar_con_plazo(handle, plazo, al_esperar)
-            self.fd_candado = handle.fileno()
+        with candado_repo(self.directorio, repo, plazo, al_esperar) as descriptor:
+            self.fd_candado = descriptor
             try:
                 yield
             finally:
                 self.fd_candado = None
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
     def entregar(self, entrega, ahora, sombra_entrega=None):
         with self.transaccion():
