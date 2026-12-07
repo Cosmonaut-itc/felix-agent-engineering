@@ -21,7 +21,9 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 `estado --juicio` incluye el expediente, los comandos admitidos y el historial
 durable de decisiones con su resultado; véase U15 al final.
 
-Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`, esquema 1.
+Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
+ledger nuevo nace en el formato 2. Uno creado por una versión anterior sigue
+en el formato 1 hasta que se convierte; véase «Compactar el ledger».
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
 entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
@@ -501,17 +503,39 @@ pao-tren ledger compactar
 
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
 payloads antes y después. El ahorro estimado excluye índices, metadatos
-y páginas de SQLite. Los ledgers nuevos nacen en el formato 2.
+y páginas de SQLite. En seco no se toma ningún candado, pero se lee el
+ledger entero en una sola transacción de lectura: un tick que quiera
+confirmar mientras tanto espera hasta 30 s.
 
-La conversión toma `programa.lock` en exclusivo. Si coincide con un tick
-o si SQLite está ocupado al tomar el candado, usa el código 75 para
-indicar que se puede reintentar. Durante la copia, el acceso al ledger
-queda bloqueado. Reserva espacio en el mismo volumen para una copia
-temporal del archivo y los archivos de trabajo de SQLite. La publicación
-es una transacción SQLite y deja `auto_vacuum=INCREMENTAL`. Un segundo
-intento sobre un ledger convertido devuelve `ya-compactado`. Una
-interrupción abrupta puede dejar un directorio temporal
-`.compactar-ledger-*`, que puede retirarse al terminar la orden.
+La conversión toma `programa.lock` en exclusivo y el candado exclusivo de
+SQLite. Si coincide con un tick o si SQLite está ocupado al tomar el
+candado, usa el código 75 para indicar que se puede reintentar. El
+ledger queda bloqueado durante toda la orden, no sólo durante la copia:
+
+- los ticks y `archivables` se omiten;
+- el panel, la vigía y la guardia registran una lectura fallida en las
+  pasadas que coinciden, sin avisar ni actuar, y vuelven a leer en la
+  pasada siguiente;
+- `ventanas` espera hasta 30 s y después falla esa pasada;
+- `resumen` sale con 2 y no escribe; no la corras cerca de las 06:10.
+
+Con fotos repetidas, la conversión de un ledger de unos 4 GB tarda unos
+minutos. Reserva en el volumen del ledger unas 3,5 veces su tamaño para
+la copia de trabajo y sus journals. El temporal de `VACUUM` cae donde
+SQLite lo pone (`SQLITE_TMPDIR` o `TMPDIR`) y ocupa del orden del
+ledger convertido. La publicación es una transacción SQLite y deja
+`auto_vacuum=INCREMENTAL`. Un segundo intento sobre un ledger convertido
+devuelve `ya-compactado`. Una interrupción abrupta puede dejar un
+directorio temporal `.compactar-ledger-*`, que puede retirarse al
+terminar la orden, y un `ledger.sqlite3-journal` que SQLite usa para
+recuperar el original en la primera conexión que escribe.
+
+La conversión no tiene vuelta atrás dentro del programa: una versión
+anterior del tren rechaza el formato 2 (`versión de ledger no
+soportada`), tanto al leer como en un tick. Antes de convertir, guarda
+una copia del ledger. Para volver a una versión anterior después de
+convertir, restaura esa copia con los ticks detenidos; los eventos
+escritos después de convertir se pierden.
 
 ### Instalar un paquete
 
