@@ -11,8 +11,9 @@ import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
 from almacenamiento_eventos import conectar_ledger, crear_eventos
-from archivo_foto import (VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
-                          eventos_completos, guardar_foto, leer_archivo, leer_estado, ultima_foto)
+from archivo_foto import (TIPOS_FOTO, VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
+                          eventos_completos, existe_archivo, guardar_foto, leer_archivo,
+                          leer_estado, limites_archivo, ultima_foto)
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
@@ -461,7 +462,7 @@ class Ledger:
 
 
 def eventos_recientes(filas, cambios):
-    for evento in reversed(list(eventos_completos(filas, cambios))):
+    for evento in reversed(list(eventos_completos(((filas, cambios),)))):
         del evento["repo"]
         yield evento
 
@@ -495,13 +496,71 @@ def lectura_medicion(directorio=None, *, timeout=5.0):
         yield db
 
 
+TRAMO_EVENTOS = 8
+
+
+class EventosHistoria:
+    """Prefijo reiterable, capturado junto a las otras filas del informe."""
+
+    def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), piso=0,
+                 columnas="*", abrir=None):
+        self.repo = repo
+        self.directorio = directorio
+        self.filtro = filtro
+        self.args = args
+        self.piso = piso
+        self.columnas = columnas
+        self.abrir = abrir or lectura_medicion
+        self.techo, = db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE repo=?",
+                                 (repo,)).fetchone()
+        self.carriles = carriles if carriles and existe_archivo(db) else ()
+
+    def tramos(self):
+        piso = self.piso
+        rango = " FROM events WHERE repo=? AND seq>? AND seq<=?"
+        acotar_archivo = bool(self.carriles and self.filtro)
+        while piso < self.techo:
+            with self.abrir(self.directorio) as db:
+                techo = self.techo
+                if acotar_archivo:
+                    # También acota los límites que caen entre dos fotos
+                    # seleccionadas, aun cuando un tramo entero quede fuera.
+                    techo, = db.execute(
+                        "SELECT max(seq) FROM (SELECT seq" + rango + " ORDER BY seq LIMIT ?)",
+                        (self.repo, piso, techo, TRAMO_EVENTOS)).fetchone()
+                    if techo is None:
+                        return
+                filas = db.execute(
+                    "SELECT " + self.columnas + rango + " "
+                    + self.filtro + " ORDER BY seq LIMIT ?",
+                    (self.repo, piso, techo, *self.args, TRAMO_EVENTOS)).fetchall()
+                if not filas and not acotar_archivo:
+                    return
+                ultimo = techo if acotar_archivo else filas[-1]["seq"]
+                # Un tick posterior sólo puede abrir o cerrar un intervalo
+                # en su propia seq. El prefijo fijado conserva su proyección.
+                cambios = (limites_archivo(db, self.repo, self.carriles, piso, ultimo)
+                           if self.carriles else ())
+            yield filas, cambios
+            piso = ultimo
+
+    def __iter__(self):
+        if self.carriles:
+            return eventos_completos(self.tramos())
+        return (dict(fila) for filas, _ in self.tramos() for fila in filas)
+
+
+def eventos_en_orden(filas):
+    # Los proyectores puros también admiten filas desordenadas de otros orígenes.
+    return filas if isinstance(filas, EventosHistoria) else sorted(filas, key=lambda f: f["seq"])
+
+
 def filas_medicion(repo, directorio=None):
     with lectura_medicion(directorio) as db:
         requests = db.execute(
             "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,)).fetchall()
-        events = db.execute("SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,)).fetchall()
-        cambios = cambios_archivo(db, repo, events)
-    return [dict(r) for r in requests], list(eventos_completos(events, cambios))
+        events = EventosHistoria(db, repo, directorio, carriles=TIPOS_FOTO)
+    return [dict(r) for r in requests], events
 
 
 def efectos_en_ejecucion(repo):
@@ -517,40 +576,38 @@ def filas_latencia(repo, hasta, directorio=None):
         requests = db.execute(
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
             (repo, hasta)).fetchall()
-        events = db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
-            "AND instante < ? ORDER BY seq",
-            (repo, hasta)).fetchall()
+        events = EventosHistoria(db, repo, directorio,
+                                 filtro="AND tipo IN ('operativo', 'lote-relegado') AND instante<?",
+                                 args=(hasta,), carriles=("operativo",))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",
             (repo,)).fetchall()
-        cambios = cambios_archivo(db, repo, events, ("operativo",))
-    yield iter(requests), eventos_completos(events, cambios), iter(effects)
+    yield iter(requests), iter(events), iter(effects)
 
 
 def filas_pausas(repo, desde, hasta, directorio=None):
     """Sólo la pausa de cada tick: json_extract evita decodificar el estado completo."""
     with lectura_medicion(directorio) as db:
-        filas = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, json_extract(payload, '$.estado.pausa') FROM events "
-            "WHERE repo=? AND tipo='operativo' AND instante >= ? AND instante < ? ORDER BY seq",
-            (repo, desde - 86400, hasta))]
-        juicios = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, json_extract(payload, '$.decision') FROM events "
-            "WHERE repo=? AND tipo='juicio-registrado' AND instante >= ? AND instante < ? ORDER BY seq",
-            (repo, desde - 86400, hasta))]
-        automaticos = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, tipo FROM events WHERE repo=? AND tipo IN "
-            "('relanzamiento-automatico', 'lote-relegado', 'intermitente-absuelto') "
-            "AND instante >= ? AND instante < ? ORDER BY seq", (repo, desde - 86400, hasta))]
+        eventos = EventosHistoria(
+            db, repo, directorio, args=(desde - 86400, hasta),
+            filtro="AND instante >= ? AND instante < ? AND tipo IN "
+                   "('operativo', 'juicio-registrado', 'relanzamiento-automatico', "
+                   "'lote-relegado', 'intermitente-absuelto')",
+            columnas="seq, instante, tipo, CASE tipo "
+                     "WHEN 'operativo' THEN json_extract(payload, '$.estado.pausa') "
+                     "WHEN 'juicio-registrado' THEN json_extract(payload, '$.decision') "
+                     "ELSE tipo END AS valor")
+    filas, juicios, automaticos = [], [], []
+    destinos = {"operativo": filas, "juicio-registrado": juicios}
+    for fila in eventos:
+        destinos.get(fila["tipo"], automaticos).append((fila["instante"], fila["valor"]))
     return filas, juicios, automaticos
 
 
 def filas_fases(repo, directorio=None):
     with lectura_medicion(directorio) as db:
-        events = [dict(r) for r in db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo IN "
-            "('operativo', 'efecto-iniciado', 'efecto-resultado') ORDER BY seq", (repo,))]
+        events = EventosHistoria(db, repo, directorio, filtro="AND tipo IN "
+                                 "('operativo', 'efecto-iniciado', 'efecto-resultado')")
         effects = [dict(r) for r in db.execute(
             "SELECT * FROM effects WHERE repo=?", (repo,))]
     return events, effects

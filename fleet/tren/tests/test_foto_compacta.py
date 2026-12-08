@@ -24,10 +24,10 @@ ORIGEN = 1735689600
 CUT = ORIGEN + DIA_S
 
 
-def cerrados(cantidad):
+def cerrados(cantidad, resultado="ATERRIZADO"):
     entradas = tuple(Entrada(entrega(pr), ORIGEN - 10, Admitido(), ORIGEN - 9,
                              tren=clave("cerrado", pr)) for pr in range(1, cantidad + 1))
-    trenes = tuple(Tren(e.tren, (e.entrega.recibo,), Terminal("ATERRIZADO")) for e in entradas)
+    trenes = tuple(Tren(e.tren, (e.entrega.recibo,), Terminal(resultado)) for e in entradas)
     return Estado(REPO, entradas, trenes)
 
 
@@ -211,11 +211,13 @@ class FotoCompactaTests(Aislado):
         self.assertEqual(respuesta["plan"]["estado"], datos(esperado))
         self.assertEqual(ledger.estado(REPO, sombra=True, doble_camino=True, historia=True), esperado)
 
+    @patch("ledger.TRAMO_EVENTOS", 1)
     def test_lectores_reconstruyen_fuera_de_la_transaccion(self):
         import archivo_foto
 
         ledger = self.ledger()
-        estado = cerrados(1)
+        estado = cerrados(1, resultado="REARMAR")
+        visible = replace(estado, pausa=Pausa("escritor-externo"))
         ledger.guardar_paso(estado, (), ORIGEN)
         ledger.guardar_paso(estado, (), CUT + 1)
         self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
@@ -223,15 +225,16 @@ class FotoCompactaTests(Aislado):
         ledger.db.execute("PRAGMA busy_timeout=500")
 
         def medicion():
-            return filas_medicion(REPO)[1]
+            return list(filas_medicion(REPO)[1])
 
         def latencia():
             with filas_latencia(REPO, CUT + 10) as (_, eventos, _):
                 return list(eventos)
 
         escritor = current_thread()
-        for instante, leer in enumerate((medicion, latencia), CUT + 2):
+        for instante, leer in zip((CUT + 3, CUT + 5), (medicion, latencia)):
             with self.subTest(lector=leer.__name__):
+                ledger.guardar_paso(estado, (), instante - 1)
                 reconstruyendo, escribio = Event(), Event()
 
                 def demorar(volcado, **opciones):
@@ -246,13 +249,17 @@ class FotoCompactaTests(Aislado):
                         lectura = ejecutor.submit(leer)
                         try:
                             self.assertTrue(reconstruyendo.wait(5), "el lector no reconstruyó")
-                            ledger.guardar_paso(estado, (), instante)
+                            # Cierra un intervalo mientras aún quedan tramos
+                            # por leer. La fecha anterior al corte es elegible,
+                            # pero su secuencia queda fuera del prefijo.
+                            ledger.guardar_paso(visible, (), instante)
                         finally:
                             escribio.set()
                         eventos = lectura.result(timeout=5)
                 self.assertEqual(eventos[-1]["instante"], instante - 1)
                 self.assertEqual(json.loads(eventos[-1]["payload"])["estado"], datos(estado))
 
+    @patch("ledger.TRAMO_EVENTOS", 1)
     def test_historia_reconstruye_intervalos_y_posiciones_por_carril(self):
         ledger = self.ledger()
         estado = cerrados(3)
@@ -274,6 +281,7 @@ class FotoCompactaTests(Aislado):
             return [plan["estado"] for plan in planes]
 
         _, eventos = filas_medicion(REPO)
+        eventos = list(eventos)
         self.assertEqual([evento["tipo"] for evento in eventos], list(tipos) * len(versiones))
         esperados = [datos(version) for _, version in versiones for _ in tipos]
         self.assertEqual(estados(eventos), esperados)

@@ -59,13 +59,15 @@ class SombraTests(Aislado):
         self.entregar(2, 200, ci="pendiente")
         self.entregar(3, 300, base="otra")
         filas = filas_medicion(REPO)
+        eventos = list(filas[1])
         informe = medir(*filas, REPO, 0, 4000)
         self.assertEqual([d["admision"] for d in informe["entregas"]], [
             {"estado": "admitido", "motivo": "admision-d7"},
             {"estado": "retenido", "motivo": "ci-no-verde"},
             {"estado": "rechazado", "motivo": "base-no-main"}])
         self.entregar(1, 500, ci="pendiente")
-        self.assertEqual(filas_medicion(REPO), filas)
+        requests, finales = filas_medicion(REPO)
+        self.assertEqual((requests, list(finales)), (filas[0], eventos))
         ledger = self.ledger()
         self.assertIsInstance(ledger.estado(REPO).entradas[0].admision, Retenido)
         self.assertIsInstance(ledger.estado(REPO, sombra=True).entradas[0].admision, Admitido)
@@ -456,6 +458,7 @@ class MedicionTests(Aislado):
         for entrada in entradas:
             ledger.entregar(entrada.entrega, entrada.recibida, entrada)
         requests, events = filas_medicion(REPO)
+        events = list(events)
         informe = medir(requests, events, REPO, 0, 10000)
         self.assertEqual(informe["distribucion"], {"1": 2, "2": 0, "3": 0, "4": 0, "5": 1})
         self.assertEqual(informe["lotes"][-1]["prs"], [7])

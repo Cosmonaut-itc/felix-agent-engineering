@@ -88,10 +88,14 @@ def estado_completo(estado, archivo):
 def intercalar_filas(estado, posiciones):
     completo = dict(estado)
     for campo, por_posicion in posiciones.items():
-        vigentes = iter(estado[campo])
-        completo[campo] = [por_posicion[i] if i in por_posicion else next(vigentes)
-                           for i in range(len(estado[campo]) + len(por_posicion))]
+        completo[campo] = intercalar(estado[campo], por_posicion)
     return completo
+
+
+def intercalar(filas, por_posicion):
+    vigentes = iter(filas)
+    return [por_posicion[i] if i in por_posicion else next(vigentes)
+            for i in range(len(filas) + len(por_posicion))]
 
 
 def leer_estado(db, fila):
@@ -113,46 +117,80 @@ def cambios_archivo(db, repo, filas, tipos=TIPOS_FOTO):
     # En un límite de intervalo salen las posiciones antiguas antes de entrar las nuevas.
     return db.execute(
         "SELECT tipo, CASE abre WHEN 0 THEN hasta ELSE desde END AS seq, campo, pos, "
-        "CASE abre WHEN 1 THEN payload END "
+        "CASE abre WHEN 1 THEN payload END, abre "
         "FROM archivo_fotos CROSS JOIN (SELECT 0 AS abre UNION ALL SELECT 1) "
         f"WHERE repo=? AND tipo IN ({marcas}) AND desde<=? AND (hasta IS NULL OR hasta>?) "
         "AND (abre=1 OR hasta<=?) ORDER BY seq, abre",
         (repo, *tipos, ultima, primera, ultima)).fetchall()
 
 
-def eventos_completos(filas, cambios):
-    """Recorre eventos por seq y aplica cada límite de archivo sólo una vez."""
-    limites = iter(cambios)
-    cambio = next(limites, None)
+def limites_archivo(db, repo, tipos, piso, techo):
+    marcas = ", ".join("?" for _ in tipos)
+    args = (repo, *tipos, piso, techo)
+    base = f" FROM archivo_fotos WHERE repo=? AND tipo IN ({marcas})"
+    return db.execute(
+        "SELECT tipo, hasta AS seq, campo, pos, NULL AS payload, 0 AS abre"
+        + base + " AND hasta>? AND hasta<=? UNION ALL "
+        "SELECT tipo, desde, campo, pos, payload, 1"
+        + base + " AND desde>? AND desde<=? ORDER BY seq, abre", args + args).fetchall()
+
+
+def objeto_json(campos):
+    return "{" + ", ".join(f"{json.dumps(k)}: {v}" for k, v in sorted(campos.items())) + "}"
+
+
+def serializar_foto(plan, posiciones):
+    """El archivo ya guarda cada fila en el JSON canónico del evento."""
+    estado = plan["estado"]
+    campos = {k: json.dumps(v, sort_keys=True) for k, v in estado.items() if k not in posiciones}
+    for campo, archivo in posiciones.items():
+        vivas = [json.dumps(fila, sort_keys=True) for fila in estado[campo]]
+        campos[campo] = "[" + ", ".join(intercalar(vivas, archivo)) + "]"
+    return objeto_json({k: objeto_json(campos) if k == "estado" else json.dumps(v, sort_keys=True)
+                        for k, v in plan.items()})
+
+
+def eventos_completos(tramos):
+    """Aplica cada límite una vez y conserva la proyección entre tramos."""
     posiciones = {}
     anteriores = {}
-    for fila in filas:
-        evento = dict(fila)
-        tipo, seq = evento["tipo"], evento["seq"]
-        while cambio is not None and cambio[1] <= seq:
-            carril, _, campo, pos, payload = cambio
-            if carril not in posiciones:
-                posiciones[carril] = {campo: {} for campo in CAMPOS_FOTO}
-            if payload is None:
-                del posiciones[carril][campo][pos]
-            else:
-                posiciones[carril][campo][pos] = json.loads(payload)
-            anteriores.pop(carril, None)
-            cambio = next(limites, None)
 
-        if tipo in posiciones:
-            # Los ticks idénticos comparten el JSON reconstruido mientras el archivo no cambie.
-            bruto = evento["payload"]
-            anterior = anteriores.get(tipo)
-            if anterior is not None and anterior[0] == bruto:
-                evento["payload"] = anterior[1]
-            else:
-                plan = json.loads(bruto)
-                if plan.pop(MARCA_ARCHIVO, False):
-                    plan["estado"] = intercalar_filas(plan["estado"], posiciones[tipo])
-                    evento["payload"] = json.dumps(plan, sort_keys=True)
-                anteriores[tipo] = (bruto, evento["payload"])
-        yield evento
+    def aplicar(cambio):
+        carril, _, campo, pos, payload, _ = cambio
+        if carril not in posiciones:
+            posiciones[carril] = {campo: {} for campo in CAMPOS_FOTO}
+        if payload is None:
+            del posiciones[carril][campo][pos]
+        else:
+            posiciones[carril][campo][pos] = payload
+        anteriores.pop(carril, None)
+
+    for filas, cambios in tramos:
+        limites = iter(cambios)
+        cambio = next(limites, None)
+        for fila in filas:
+            evento = dict(fila)
+            tipo, seq = evento["tipo"], evento["seq"]
+            while cambio is not None and cambio[1] <= seq:
+                aplicar(cambio)
+                cambio = next(limites, None)
+
+            if tipo in posiciones:
+                # Los ticks idénticos comparten el JSON mientras el archivo no cambie.
+                bruto = evento["payload"]
+                anterior = anteriores.get(tipo)
+                if anterior is not None and anterior[0] == bruto:
+                    evento["payload"] = anterior[1]
+                else:
+                    plan = json.loads(bruto)
+                    if plan.pop(MARCA_ARCHIVO, False):
+                        evento["payload"] = serializar_foto(plan, posiciones[tipo])
+                    anteriores[tipo] = (bruto, evento["payload"])
+            yield evento
+        if cambio is not None:
+            aplicar(cambio)
+            for cambio in limites:
+                aplicar(cambio)
 
 
 def guardar_foto(db, evento, estado, tipo, ahora, plan, efectos_pendientes=()):
@@ -184,6 +222,10 @@ def guardar_foto(db, evento, estado, tipo, ahora, plan, efectos_pendientes=()):
                    "PRIMARY KEY (repo, tipo, campo, id, desde)) WITHOUT ROWID")
         db.execute("CREATE UNIQUE INDEX IF NOT EXISTS archivo_fotos_vigente "
                    "ON archivo_fotos(repo, tipo, campo, id) WHERE hasta IS NULL")
+        db.execute("CREATE INDEX IF NOT EXISTS archivo_fotos_desde "
+                   "ON archivo_fotos(repo, tipo, desde)")
+        db.execute("CREATE INDEX IF NOT EXISTS archivo_fotos_hasta "
+                   "ON archivo_fotos(repo, tipo, hasta) WHERE hasta IS NOT NULL")
     seq = ultima_foto(db, estado.repo, tipo)["seq"]
     lote = (estado.repo, tipo)
     db.executemany("UPDATE archivo_fotos SET hasta=? "
