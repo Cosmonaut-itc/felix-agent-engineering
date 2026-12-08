@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from test_hasito import GitFalso
-from test_tren import Aislado, BASE, HEAD, REPO, cli, entrega, observacion
+from test_tren import Aislado, BASE, HEAD, RAIZ, REPO, cli, entrega, observacion
 from adaptadores import seleccionar
 from adaptadores.jale import Jale
 from coordinadores import ejecutar_tick
@@ -61,11 +61,13 @@ class ReservaBoatTests(Aislado):
         programa = binario.with_suffix('.py')
         sqlite = self.registro.directorio / 'ledger.sqlite3'
         programa.write_text(f"""import json
-import sqlite3
 import sys
 import time
 
-with sqlite3.connect({str(sqlite)!r}) as db:
+sys.path.insert(0, {str(RAIZ)!r})
+from ledger import conectar_ledger
+
+with conectar_ledger({str(sqlite)!r}) as db:
     fila = db.execute("SELECT instante, payload FROM events WHERE tipo='operativo' "
                       "ORDER BY seq DESC LIMIT 1").fetchone()
 instante, estado = (fila[0], json.loads(fila[1])['estado']) if fila else (None, None)

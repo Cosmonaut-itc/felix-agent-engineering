@@ -1,32 +1,52 @@
 """Esquema de eventos compartido por un ledger nuevo y la migración."""
 
+import sqlite3
 
-def huella(valor):
-    blob = f"CAST({valor} AS BLOB)"
-    # Prefijo, sufijo y longitud acotan la búsqueda sin indexar el JSON entero.
-    # La selección final siempre compara el valor completo.
-    return (f"length({blob})", f"substr({blob}, 1, 32)", f"substr({blob}, -32)")
+from sqlar import registrar_sqlar
+
+
+def conectar_ledger(ruta, **opciones):
+    db = sqlite3.connect(ruta, **opciones)
+    try:
+        registrar_sqlar(db)
+    except BaseException:
+        db.close()
+        raise
+    return db
 
 
 def crear_eventos(db):
-    """Mantiene las cinco columnas públicas y admite INSERT desde SQLite sin UDF."""
-    indice = ", ".join(huella("payload"))
-    condiciones = " AND ".join(f"{columna} = {nuevo}" for columna, nuevo in
-                               zip(huella("payload"), huella("NEW.payload")))
-    buscar = ("SELECT id FROM event_payloads WHERE " + condiciones +
-              " AND payload = NEW.payload COLLATE BINARY")
+    """Almacena bytes y conserva el tipo y la afinidad de inserción de events."""
+    tipo = "CASE typeof(NEW.payload) WHEN 'blob' THEN 'blob' ELSE 'text' END"
+    blob = ("CAST(CASE typeof(NEW.payload) WHEN 'blob' THEN NEW.payload "
+            "ELSE CAST(NEW.payload AS TEXT) END AS BLOB)")
+    # El índice acota los candidatos por los bytes originales. La comparación
+    # completa distingue incluso los valores con el mismo prefijo y sufijo.
+    buscar = f"""SELECT id FROM event_payloads
+        WHERE tipo = {tipo} AND tamano = length({blob})
+          AND prefijo = substr({blob}, 1, 32) AND sufijo = substr({blob}, -32)
+          AND sqlar_uncompress(payload, tamano) = {blob}"""
     for sql in (
-        "CREATE TABLE event_payloads (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)",
-        f"CREATE INDEX event_payloads_huella ON event_payloads({indice})",
+        """CREATE TABLE event_payloads (
+            id INTEGER PRIMARY KEY, payload BLOB NOT NULL, tamano INTEGER NOT NULL,
+            tipo TEXT NOT NULL, prefijo BLOB NOT NULL, sufijo BLOB NOT NULL)""",
+        "CREATE INDEX event_payloads_huella ON event_payloads(tipo, tamano, prefijo, sufijo)",
         "CREATE TABLE event_rows (seq INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, "
         "tipo TEXT NOT NULL, instante REAL NOT NULL, payload_id INTEGER NOT NULL "
         "REFERENCES event_payloads(id))",
         "CREATE INDEX event_rows_repo ON event_rows(repo, seq)",
-        "CREATE VIEW events AS SELECT e.seq, e.repo, e.tipo, e.instante, p.payload "
-        "FROM event_rows e CROSS JOIN event_payloads p WHERE p.id=e.payload_id",
-        "CREATE TRIGGER events_insertar INSTEAD OF INSERT ON events BEGIN "
-        f"INSERT INTO event_payloads(payload) SELECT NEW.payload WHERE NOT EXISTS ({buscar}); "
-        "INSERT INTO event_rows(seq, repo, tipo, instante, payload_id) "
-        f"VALUES (NEW.seq, NEW.repo, NEW.tipo, NEW.instante, ({buscar})); END",
+        """CREATE VIEW events AS
+            SELECT e.seq, e.repo, e.tipo, e.instante,
+                CASE p.tipo WHEN 'text' THEN CAST(sqlar_uncompress(p.payload, p.tamano) AS TEXT)
+                    ELSE sqlar_uncompress(p.payload, p.tamano) END AS payload
+            FROM event_rows e CROSS JOIN event_payloads p WHERE p.id=e.payload_id""",
+        f"""CREATE TRIGGER events_insertar INSTEAD OF INSERT ON events BEGIN
+            INSERT INTO event_payloads(payload, tamano, tipo, prefijo, sufijo)
+                SELECT sqlar_compress({blob}), length({blob}), {tipo},
+                       substr({blob}, 1, 32), substr({blob}, -32)
+                WHERE NOT EXISTS ({buscar});
+            INSERT INTO event_rows(seq, repo, tipo, instante, payload_id)
+                VALUES (NEW.seq, NEW.repo, NEW.tipo, NEW.instante, ({buscar}));
+        END""",
     ):
         db.execute(sql)

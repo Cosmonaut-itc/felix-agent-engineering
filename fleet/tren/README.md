@@ -22,8 +22,8 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 durable de decisiones con su resultado; véase U15 al final.
 
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
-ledger nuevo nace en el formato 2. Uno creado por una versión anterior sigue
-en el formato 1 hasta que se convierte; véase «Compactar el ledger».
+ledger nuevo nace en el formato 3. Los formatos 1 y 2 siguen operativos
+hasta que se convierten. Véase «Compactar el ledger».
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
 entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
@@ -487,14 +487,18 @@ niveles: el grupo es `owner__nombre` para la evidencia de un repo y
 
 #### Compactar el ledger
 
-El formato 2 conserva una fila por evento en `event_rows` y una sola
+El formato 3 conserva una fila por evento en `event_rows` y una sola
 copia de cada payload exacto en `event_payloads`, compartida entre repos
-y tipos. La vista `events` conserva las columnas `seq`, `repo`, `tipo`,
-`instante` y `payload`, y admite los INSERT habituales. Los informes
-históricos conservan todos los ticks y sus secuencias.
+y tipos de evento. Guarda los bytes comprimidos con zlib según SQLar.
+Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
+`events` conserva las columnas `seq`, `repo`, `tipo`, `instante` y
+`payload` y devuelve cada payload con su tipo original de SQLite
+(`TEXT` o `BLOB`). La CLI `sqlite3` de macOS puede leer la vista.
+Las conexiones con las funciones de SQLar admiten los INSERT habituales.
+Los informes históricos conservan todos los ticks y sus secuencias.
 
-Después de actualizar el programa, convierte un ledger de formato 1 a
-mano con estas órdenes:
+Después de actualizar el programa, usa estas órdenes para convertir un
+ledger del formato 1 o 2 al formato 3.
 
 ```sh
 pao-tren ledger compactar --seco
@@ -502,8 +506,9 @@ pao-tren ledger compactar
 ```
 
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
-payloads antes y después. El ahorro estimado excluye índices, metadatos
-y páginas de SQLite. En seco no se toma `programa.lock`, pero se lee el
+payloads originales, únicos y comprimidos. El ahorro estimado por
+deduplicación excluye índices, metadatos y páginas de SQLite.
+En seco no se toma `programa.lock`, pero se lee el
 ledger entero en una sola transacción de lectura, con el candado de
 lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
 como mucho su plazo de 30 s.
@@ -523,8 +528,8 @@ ledger queda bloqueado durante toda la orden, no sólo durante la copia:
   ventana fallida de ese repo, sigue con los demás y sale con 2;
 - `resumen` sale con 2 y no escribe; no la corras cerca de las 06:10.
 
-Con fotos repetidas, la conversión de un ledger de unos 4 GB tarda unos
-minutos. Reserva en el volumen del ledger unas 3,5 veces su tamaño para
+El tiempo de conversión depende del volumen y la compresión de los
+payloads. Reserva en el volumen del ledger unas 3,5 veces su tamaño para
 la copia de trabajo y sus journals. El temporal de `VACUUM` cae donde
 SQLite lo pone (`SQLITE_TMPDIR` o `TMPDIR`) y ocupa del orden del
 ledger convertido. La publicación es una transacción SQLite y deja
@@ -535,11 +540,8 @@ terminar la orden, y un `ledger.sqlite3-journal` junto al original.
 No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
-La conversión no tiene vuelta atrás: el programa no trae una orden que
-devuelva un ledger al formato 1, y una versión anterior del tren rechaza
-el formato 2 (`versión de ledger no soportada`), tanto al leer como en
-un tick. Después de convertir, instala sólo versiones que lean el
-formato 2.
+La conversión es irreversible. Después de convertir, usa una versión del
+tren compatible con el formato 3.
 
 ### Instalar un paquete
 

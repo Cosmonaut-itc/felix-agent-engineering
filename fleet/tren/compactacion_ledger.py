@@ -1,11 +1,11 @@
-"""Conversión explícita del ledger local al almacenamiento deduplicado."""
+"""Conversión explícita del ledger local al almacenamiento comprimido."""
 
 from contextlib import closing
 from hashlib import sha256
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from almacenamiento_eventos import crear_eventos
+from almacenamiento_eventos import conectar_ledger, crear_eventos
 from ledger import Ledger, candado_programa, directorio_estado, lectura_medicion
 
 
@@ -21,27 +21,31 @@ def estimar(db):
     """Cuenta bytes lógicos de payload; conserva sólo huellas y secuencias en memoria."""
     if db.execute("PRAGMA user_version").fetchone()[0] == Ledger.VERSION:
         filas = db.execute("SELECT count(*) FROM event_rows").fetchone()[0]
-        distintos, bytes_unicos = db.execute(
-            "SELECT count(*), coalesce(sum(length(CAST(payload AS BLOB))), 0) "
+        distintos, bytes_unicos, bytes_comprimidos = db.execute(
+            "SELECT count(*), coalesce(sum(tamano), 0), coalesce(sum(length(payload)), 0) "
             "FROM event_payloads").fetchone()
         bytes_actuales, = db.execute(
-            "SELECT coalesce(sum(length(CAST(payload AS BLOB))), 0) FROM events").fetchone()
+            "SELECT coalesce(sum(p.tamano), 0) FROM event_rows e "
+            "JOIN event_payloads p ON p.id=e.payload_id").fetchone()
     else:
-        filas = distintos = bytes_actuales = bytes_unicos = 0
+        filas = distintos = bytes_actuales = bytes_unicos = bytes_comprimidos = 0
         vistos = {}
-        for seq, payload in db.execute("SELECT seq, payload FROM events ORDER BY seq"):
-            contenido = payload.encode("utf-8") if isinstance(payload, str) else payload
+        for seq, tipo, contenido in db.execute(
+                "SELECT seq, typeof(payload), CAST(payload AS BLOB) FROM events ORDER BY seq"):
             filas += 1
             bytes_actuales += len(contenido)
-            candidatos = vistos.setdefault((type(payload), sha256(contenido).digest()), [])
-            if any(db.execute("SELECT payload FROM events WHERE seq=?", (previo,)).fetchone()[0]
-                   == payload for previo in candidatos):
+            candidatos = vistos.setdefault((tipo, sha256(contenido).digest()), [])
+            if any(db.execute("SELECT CAST(payload AS BLOB) FROM events WHERE seq=?",
+                              (previo,)).fetchone()[0] == contenido for previo in candidatos):
                 continue
             candidatos.append(seq)
             distintos += 1
             bytes_unicos += len(contenido)
+            comprimido, = db.execute("SELECT length(sqlar_compress(?))", (contenido,)).fetchone()
+            bytes_comprimidos += comprimido
     return {"filas": filas, "payloads_distintos": distintos, "bytes_payloads_actuales": bytes_actuales,
-            "bytes_payloads_unicos": bytes_unicos, "bytes_ahorro_estimado": bytes_actuales - bytes_unicos}
+            "bytes_payloads_unicos": bytes_unicos, "bytes_payloads_comprimidos": bytes_comprimidos,
+            "bytes_ahorro_estimado": bytes_actuales - bytes_unicos}
 
 
 def convertir(db):
@@ -49,18 +53,36 @@ def convertir(db):
     db.execute("PRAGMA foreign_keys=ON")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        secuencia = db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
-        db.execute("ALTER TABLE events RENAME TO events_anteriores")
+        version, = db.execute("PRAGMA user_version").fetchone()
+        tabla = "events" if version == 1 else "event_rows"
+        secuencia = db.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (tabla,)).fetchone()
+        if version == 1:
+            db.execute("ALTER TABLE events RENAME TO events_anteriores")
+            origen = "events_anteriores"
+            filas = "SELECT seq, repo, tipo, instante, payload FROM events_anteriores"
+            rango = "seq"
+        else:
+            db.execute("DROP VIEW events")
+            db.execute("DROP INDEX event_rows_repo")
+            db.execute("DROP INDEX event_payloads_huella")
+            db.execute("ALTER TABLE event_rows RENAME TO event_rows_anteriores")
+            db.execute("ALTER TABLE event_payloads RENAME TO event_payloads_anteriores")
+            origen = "event_rows_anteriores"
+            filas = ("SELECT e.seq, e.repo, e.tipo, e.instante, p.payload "
+                     "FROM event_rows_anteriores e CROSS JOIN event_payloads_anteriores p "
+                     "ON p.id=e.payload_id")
+            rango = "e.seq"
         crear_eventos(db)
-        secuencias = db.execute("SELECT seq FROM events_anteriores ORDER BY seq")
+        secuencias = db.execute(f"SELECT seq FROM {origen} ORDER BY seq")
         # SQLite materializa el SELECT antes de llamar al trigger. Acota ese
         # temporal por tanda aunque la historia completa tenga varios GiB.
         while tanda := secuencias.fetchmany(64):
-            db.execute("INSERT INTO events SELECT seq, repo, tipo, instante, payload "
-                       "FROM events_anteriores WHERE seq BETWEEN ? AND ? ORDER BY seq",
+            db.execute(f"INSERT INTO events {filas} WHERE {rango} BETWEEN ? AND ? ORDER BY {rango}",
                        (tanda[0][0], tanda[-1][0]))
         secuencias.close()
-        db.execute("DROP TABLE events_anteriores")
+        db.execute(f"DROP TABLE {origen}")
+        if version == 2:
+            db.execute("DROP TABLE event_payloads_anteriores")
         if secuencia is not None:
             db.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='event_rows'", secuencia)
             db.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'event_rows', ? "
@@ -90,7 +112,7 @@ def compactar(seco=False):
         if not libre:
             return 75, {"candado": "ocupado"}
         try:
-            with closing(sqlite3.connect(ruta.as_uri() + "?mode=rw", uri=True,
+            with closing(conectar_ledger(ruta.as_uri() + "?mode=rw", uri=True,
                                          isolation_level=None, timeout=0.2)) as db:
                 db.execute("PRAGMA synchronous=FULL")
                 # En modo exclusivo se conserva el lock SQLite después del COMMIT.
@@ -104,7 +126,7 @@ def compactar(seco=False):
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
                 with TemporaryDirectory(prefix=".compactar-ledger-", dir=ruta.parent) as temporal:
-                    with closing(sqlite3.connect(temporal + "/ledger.sqlite3")) as copia:
+                    with closing(conectar_ledger(temporal + "/ledger.sqlite3")) as copia:
                         copiar(db, copia)
                         convertir(copia)
                         # La API de backup instala la copia como una transacción en

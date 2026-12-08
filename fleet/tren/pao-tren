@@ -22,7 +22,8 @@ from cache_github import CacheGitHub
 from dominio import (MAX_MINUTOS_PAUSA, Terminal, Admitido, Decision, Entrada, Entrega, Estado, Observacion,
                      admision_entrada, datos, reducir)
 from inscripcion import activacion, modo
-from ledger import (CandadoOcupado, Ledger, candado_programa, directorio_estado, filas_medicion,
+from ledger import (CandadoOcupado, Ledger, candado_programa, conectar_ledger, directorio_estado,
+                    filas_medicion,
                     lectura_medicion)
 from medicion import decision_json, instante_iso, medir
 from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion, sha
@@ -474,8 +475,8 @@ def anotar_corte(repo, corte):
     try:
         # mode=rw no crea el ledger: un repo sin estado no lo abre.
         ruta = (directorio_estado() / "ledger.sqlite3").resolve().as_uri() + "?mode=rw"
-        with closing(sqlite3.connect(ruta, uri=True, isolation_level=None,
-                                     timeout=PLAZO_ANOTAR_S)) as db:
+        with closing(conectar_ledger(ruta, uri=True, isolation_level=None,
+                                    timeout=PLAZO_ANOTAR_S)) as db:
             # Ledger() prepara el esquema con su propio plazo; aquí sólo se lee y se anexa.
             ledger = Ledger.__new__(Ledger)
             ledger.db = db
