@@ -43,8 +43,8 @@ class CompactarLedgerTests(Aislado):
         self.ruta = self.directorio / "ledger.sqlite3"
         with closing(Ledger()) as ledger:
             db = ledger.db
-            # Reconstruye la tabla v1 vacía también cuando Ledger crea el formato 2.
-            if db.execute("PRAGMA user_version").fetchone()[0] == 2:
+            # Reconstruye la tabla de eventos del formato 1 a partir de un ledger nuevo.
+            if db.execute("PRAGMA user_version").fetchone()[0] != 1:
                 db.execute("DROP VIEW events")
                 db.execute("DROP TABLE event_rows")
                 db.execute("DROP TABLE event_payloads")
@@ -160,6 +160,7 @@ class CompactarLedgerTests(Aislado):
         self.assertLess(self.ruta.stat().st_size, original.st_size)
         self.assertEqual(self.lectores(), antes)
         self.assertEqual(self.eventos(), eventos)
+        self.assertEqual(self.consultar("PRAGMA user_version"), [(3,)])
         self.assertEqual(self.consultar("PRAGMA auto_vacuum"), [(2,)])
         self.assertEqual(self.consultar("PRAGMA integrity_check"), [("ok",)])
         self.assertEqual(self.consultar("PRAGMA foreign_key_check"), [])
@@ -193,6 +194,26 @@ class CompactarLedgerTests(Aislado):
                 "SELECT typeof(payload), payload FROM events ORDER BY seq")],
                 [("text", "42"), ("text", "42"), ("blob", b"42"), ("blob", b"42")])
             self.assertEqual(ledger.db.execute("SELECT count(*) FROM event_payloads").fetchone()[0], 2)
+
+    def test_formato_uno_guarda_fotos_enteras_hasta_compactar(self):
+        from test_foto_compacta import DIA_S, cerrados, payload
+
+        estado = cerrados(3)
+        inicio = INICIO + DIA_S
+        ultimo = inicio + DIA_S + 1
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(estado, (), inicio)
+            ledger.guardar_paso(estado, (), ultimo)
+            self.assertNotIn("foto_compacta", json.loads(payload(ledger)))
+            self.assertEqual(ledger.estado_operativo_hasta(REPO, ultimo), estado)
+        self.assertEqual(self.consultar("PRAGMA user_version"), [(1,)])
+        self.assertEqual(self.compactar()["estado"], "compactado")
+        self.assertEqual(self.consultar("PRAGMA user_version"), [(3,)])
+
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(estado, (), ultimo + 1)
+            self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+            self.assertEqual(ledger.estado_operativo_hasta(REPO, ultimo + 1), estado)
 
     def test_seco_e_idempotencia_no_escriben(self):
         antes = self.archivo()
@@ -232,9 +253,10 @@ class CompactarLedgerTests(Aislado):
 from contextlib import closing
 sys.path.insert(0, sys.argv[1])
 import compactacion_ledger as modulo
+from ledger import Ledger
 copiar = modulo.copiar
 def inyectar(origen, destino):
-    if origen.execute('PRAGMA user_version').fetchone()[0] == 2:
+    if origen.execute('PRAGMA user_version').fetchone()[0] == Ledger.VERSION:
         with closing(sqlite3.connect(sys.argv[2], timeout=0)) as otro:
             try:
                 otro.execute('BEGIN IMMEDIATE')

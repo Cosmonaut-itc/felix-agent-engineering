@@ -1,6 +1,6 @@
 """Ledger local, transacciones atómicas y simulación de sombra separada."""
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 import fcntl
 import json
@@ -11,8 +11,8 @@ import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
 from almacenamiento_eventos import crear_eventos
-from archivo_foto import (estado_completo, evento_completo, guardar_foto,
-                          leer_archivo, leer_estado, ultima_foto)
+from archivo_foto import (VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
+                          eventos_completos, guardar_foto, leer_archivo, leer_estado, ultima_foto)
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
@@ -109,8 +109,8 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
 
 
 class Ledger:
-    VERSION = 2
-    VERSIONES = (1, VERSION)
+    VERSION = VERSION_FOTOS_COMPACTAS
+    VERSIONES = (1, 2, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -139,8 +139,11 @@ class Ledger:
                     ):
                         self.db.execute(sql)
                     crear_eventos(self.db)
+                if version in (0, 2):
+                    # El formato 2 ya tiene el mismo esquema de eventos. La
+                    # barrera queda publicada antes de escribir fotos compactas.
                     self.db.execute(f"PRAGMA user_version={self.VERSION}")
-                # Extensiones aditivas de los dos esquemas: los snapshots antiguos
+                # Extensiones aditivas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
                                 "clave TEXT PRIMARY KEY REFERENCES effects(clave), "
@@ -442,15 +445,25 @@ class Ledger:
                          "sombra-doble-camino" if doble_camino else "sombra", ahora, plan)
         return plan
 
-    def ultimos_eventos(self, repo):
-        eventos = []
-        for fila in self.db.execute(
+    def leer_ultimos_eventos(self, repo):
+        """Captura la cola dentro de la transacción y difiere su reconstrucción."""
+        filas = self.db.execute(
                 "SELECT seq, repo, tipo, instante, payload FROM events "
-                "WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,)):
-            evento = evento_completo(self.db, fila)
-            del evento["repo"]
-            eventos.append(evento)
-        return eventos
+                "WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,)).fetchall()
+        filas.reverse()
+        return eventos_recientes(filas, cambios_archivo(self.db, repo, filas))
+
+    def ultimos_eventos(self, repo):
+        lectura = nullcontext() if self.db.in_transaction else self.transaccion(escritura=False)
+        with lectura:
+            eventos = self.leer_ultimos_eventos(repo)
+        return list(eventos)
+
+
+def eventos_recientes(filas, cambios):
+    for evento in reversed(list(eventos_completos(filas, cambios))):
+        del evento["repo"]
+        yield evento
 
 
 def firma_pausa(estado):
@@ -484,11 +497,11 @@ def lectura_medicion(directorio=None, *, timeout=5.0):
 
 def filas_medicion(repo, directorio=None):
     with lectura_medicion(directorio) as db:
-        requests = [dict(r) for r in db.execute(
-            "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,))]
-        events = [evento_completo(db, r) for r in db.execute(
-            "SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,))]
-    return requests, events
+        requests = db.execute(
+            "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,)).fetchall()
+        events = db.execute("SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,)).fetchall()
+        cambios = cambios_archivo(db, repo, events)
+    return [dict(r) for r in requests], list(eventos_completos(events, cambios))
 
 
 def efectos_en_ejecucion(repo):
@@ -503,15 +516,16 @@ def filas_latencia(repo, hasta, directorio=None):
     with lectura_medicion(directorio) as db:
         requests = db.execute(
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
-            (repo, hasta))
-        events = (evento_completo(db, r) for r in db.execute(
+            (repo, hasta)).fetchall()
+        events = db.execute(
             "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
             "AND instante < ? ORDER BY seq",
-            (repo, hasta)))
+            (repo, hasta)).fetchall()
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",
-            (repo,))
-        yield requests, events, effects
+            (repo,)).fetchall()
+        cambios = cambios_archivo(db, repo, events, ("operativo",))
+    yield iter(requests), eventos_completos(events, cambios), iter(effects)
 
 
 def filas_pausas(repo, desde, hasta, directorio=None):

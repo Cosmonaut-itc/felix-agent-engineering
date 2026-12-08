@@ -7,6 +7,9 @@ from dominio import clave, datos
 
 VENTANA_FOTO_S = 24 * 60 * 60
 MARCA_ARCHIVO = "foto_compacta"
+VERSION_FOTOS_COMPACTAS = 3
+TIPOS_FOTO = ("operativo", "sombra", "sombra-doble-camino")
+CAMPOS_FOTO = ("trenes", "entradas")
 
 
 def recibo_entrada(entrada):
@@ -76,10 +79,15 @@ def leer_archivo(db, fila, plan):
 def estado_completo(estado, archivo):
     if not archivo:
         return estado
+    posiciones = {campo: {} for campo in CAMPOS_FOTO}
+    for (campo, _), (pos, payload) in archivo.items():
+        posiciones[campo][pos] = json.loads(payload)
+    return intercalar_filas(estado, posiciones)
+
+
+def intercalar_filas(estado, posiciones):
     completo = dict(estado)
-    for campo in ("trenes", "entradas"):
-        por_posicion = {pos: json.loads(payload) for (nombre, _), (pos, payload) in archivo.items()
-                        if nombre == campo}
+    for campo, por_posicion in posiciones.items():
         vigentes = iter(estado[campo])
         completo[campo] = [por_posicion[i] if i in por_posicion else next(vigentes)
                            for i in range(len(estado[campo]) + len(por_posicion))]
@@ -91,18 +99,70 @@ def leer_estado(db, fila):
     return estado_completo(plan["estado"], leer_archivo(db, fila, plan))
 
 
-def evento_completo(db, fila):
-    evento = dict(fila)
-    if fila["tipo"] in ("operativo", "sombra", "sombra-doble-camino"):
-        plan = json.loads(fila["payload"])
-        if plan.pop(MARCA_ARCHIVO, False):
-            plan["estado"] = leer_estado(db, fila)
-            evento["payload"] = json.dumps(plan, sort_keys=True)
-    return evento
+def existe_archivo(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='archivo_fotos' "
+                      "AND type='table'").fetchone() is not None
+
+
+def cambios_archivo(db, repo, filas, tipos=TIPOS_FOTO):
+    """Captura los cambios de cada carril entre la primera y la última fila."""
+    if not filas or not existe_archivo(db):
+        return ()
+    primera, ultima = filas[0]["seq"], filas[-1]["seq"]
+    marcas = ", ".join("?" for _ in tipos)
+    # En un límite de intervalo salen las posiciones antiguas antes de entrar las nuevas.
+    return db.execute(
+        "SELECT tipo, CASE abre WHEN 0 THEN hasta ELSE desde END AS seq, campo, pos, "
+        "CASE abre WHEN 1 THEN payload END "
+        "FROM archivo_fotos CROSS JOIN (SELECT 0 AS abre UNION ALL SELECT 1) "
+        f"WHERE repo=? AND tipo IN ({marcas}) AND desde<=? AND (hasta IS NULL OR hasta>?) "
+        "AND (abre=1 OR hasta<=?) ORDER BY seq, abre",
+        (repo, *tipos, ultima, primera, ultima)).fetchall()
+
+
+def eventos_completos(filas, cambios):
+    """Recorre eventos por seq y aplica cada límite de archivo sólo una vez."""
+    limites = iter(cambios)
+    cambio = next(limites, None)
+    posiciones = {}
+    anteriores = {}
+    for fila in filas:
+        evento = dict(fila)
+        tipo, seq = evento["tipo"], evento["seq"]
+        while cambio is not None and cambio[1] <= seq:
+            carril, _, campo, pos, payload = cambio
+            if carril not in posiciones:
+                posiciones[carril] = {campo: {} for campo in CAMPOS_FOTO}
+            if payload is None:
+                del posiciones[carril][campo][pos]
+            else:
+                posiciones[carril][campo][pos] = json.loads(payload)
+            anteriores.pop(carril, None)
+            cambio = next(limites, None)
+
+        if tipo in posiciones:
+            # Los ticks idénticos comparten el JSON reconstruido mientras el archivo no cambie.
+            bruto = evento["payload"]
+            anterior = anteriores.get(tipo)
+            if anterior is not None and anterior[0] == bruto:
+                evento["payload"] = anterior[1]
+            else:
+                plan = json.loads(bruto)
+                if plan.pop(MARCA_ARCHIVO, False):
+                    plan["estado"] = intercalar_filas(plan["estado"], posiciones[tipo])
+                    evento["payload"] = json.dumps(plan, sort_keys=True)
+                anteriores[tipo] = (bruto, evento["payload"])
+        yield evento
 
 
 def guardar_foto(db, evento, estado, tipo, ahora, plan, efectos_pendientes=()):
     """Guarda la foto y el cambio de archivo en la transacción del llamador."""
+    if db.execute("PRAGMA user_version").fetchone()[0] != VERSION_FOTOS_COMPACTAS:
+        # El formato legado sigue escribiendo fotos enteras hasta que se convierta.
+        if existe_archivo(db):
+            raise ValueError("convierte el ledger con fotos compactas antes de guardar fotos")
+        evento(estado.repo, tipo, ahora, dict(plan, estado=datos(estado)))
+        return
     previo = ultima_foto(db, estado.repo, tipo)
     antigua = ultima_foto(db, estado.repo, tipo, corte=ahora - VENTANA_FOTO_S)
     plan_previo = json.loads(previo["payload"]) if previo is not None else {}

@@ -19,7 +19,7 @@ class LedgerOcupado(Exception):
 
 def estimar(db):
     """Cuenta bytes lógicos de payload; conserva sólo huellas y secuencias en memoria."""
-    if db.execute("PRAGMA user_version").fetchone()[0] == Ledger.VERSION:
+    if db.execute("PRAGMA user_version").fetchone()[0] in (2, Ledger.VERSION):
         filas = db.execute("SELECT count(*) FROM event_rows").fetchone()[0]
         distintos, bytes_unicos = db.execute(
             "SELECT count(*), coalesce(sum(length(CAST(payload AS BLOB))), 0) "
@@ -99,7 +99,7 @@ def compactar(seco=False):
                 db.execute("BEGIN EXCLUSIVE")
                 db.execute("COMMIT")
                 version, = db.execute("PRAGMA user_version").fetchone()
-                if version == Ledger.VERSION:
+                if version in (2, Ledger.VERSION):
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")

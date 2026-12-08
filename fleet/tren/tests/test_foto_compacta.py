@@ -1,16 +1,20 @@
 """SEN-8955: retiro por carril y continuidad de los lectores."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
+from threading import Event, current_thread
 from unittest.mock import patch
 
 from test_tren import Aislado, BASE, REPO, cli, entrega, observacion, vista
 from dominio import (Admitido, Congelado, Efecto, Entrada, Estado, Motivo, Pausa,
                      Rechazado, Terminal, Tren, clave, datos, paso, rearmar)
-from ledger import Ledger, directorio_estado
+from git_ops import GitTren
+from ledger import Ledger, directorio_estado, filas_latencia, filas_medicion, lectura_medicion
 from observador import Falso
 from sombra import paso_sombra
 
@@ -35,6 +39,23 @@ def payload(ledger, tipo="operativo"):
 
 
 class FotoCompactaTests(Aislado):
+    def test_ledger_v2_se_actualiza_antes_de_guardar_una_foto_compacta(self):
+        estado = cerrados(1)
+        with closing(Ledger()) as ledger:
+            ledger.db.execute("PRAGMA user_version=2")
+            ledger.guardar_paso(estado, (), ORIGEN)
+        ruta = directorio_estado() / "ledger.sqlite3"
+        antes = ruta.read_bytes()
+        with lectura_medicion() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(ruta.read_bytes(), antes)
+
+        with closing(Ledger()) as ledger:
+            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 3)
+            ledger.guardar_paso(estado, (), CUT + 1)
+            self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+            self.assertEqual(ledger.estado(REPO, historia=True), estado)
+
     def test_retiro_no_reimporta_custodia_ni_acepta_otra_evidencia(self):
         ledger = self.ledger()
         estado = cerrados(1)
@@ -81,6 +102,37 @@ class FotoCompactaTests(Aislado):
         self.assertEqual(plan["estado"]["trenes"][-1]["recibos"], recibos)
         self.assertTrue({e["clave"] for e in plan["efectos"]}.isdisjoint(
             e.clave for e in efectos))
+
+    def test_tick_activo_continua_desde_foto_compacta(self):
+        ledger = self.ledger()
+        estado = cerrados(3)
+        for entrada in estado.entradas:
+            ledger.entregar(entrada.entrega, entrada.recibida)
+        ledger.guardar_paso(estado, (), ORIGEN)
+        ledger.guardar_paso(estado, (), CUT + 1)
+        self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+        self.assertEqual(ledger.estado(REPO), Estado(REPO))
+
+        config = self.raiz / "config"
+        inscritos = config / "pao-tren/inscritos"
+        inscritos.parent.mkdir(parents=True)
+        inscritos.write_text(f"{REPO} activo\n")
+        args = cli.parser().parse_args(("tick", "--repo", REPO))
+        instante = CUT + 2
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(config)):
+            codigo, respuesta = cli.ejecutar(args, Falso(observacion(0, ahora=instante)),
+                                             instante, GitTren(str(self.raiz / "git")),
+                                             adaptador=object())
+        self.assertEqual(codigo, 0, respuesta)
+        self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+        self.assertEqual(ledger.estado(REPO, historia=True), estado)
+        instante_guardado, = ledger.db.execute(
+            "SELECT max(instante) FROM events WHERE repo=? AND tipo='operativo'", (REPO,)).fetchone()
+        self.assertEqual(instante_guardado, instante)
+        primera = estado.entradas[0].entrega
+        eventos = ledger.ultimos_eventos(REPO)
+        self.assertEqual(ledger.entregar(primera, CUT + 3), primera.recibo)
+        self.assertEqual(ledger.ultimos_eventos(REPO), eventos)
 
     def test_foto_del_mismo_tamano_con_mas_historia_terminal(self):
         ledger = self.ledger()
@@ -135,8 +187,90 @@ class FotoCompactaTests(Aislado):
         self.assertEqual(respuesta["plan"]["estado"], datos(esperado))
         self.assertEqual(ledger.estado(REPO, sombra=True, doble_camino=True, historia=True), esperado)
 
+    def test_lectores_reconstruyen_fuera_de_la_transaccion(self):
+        import archivo_foto
 
-def salidas_lectores(destino):
+        ledger = self.ledger()
+        estado = cerrados(1)
+        ledger.guardar_paso(estado, (), ORIGEN)
+        ledger.guardar_paso(estado, (), CUT + 1)
+        self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+        self.assertEqual(ledger.db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        ledger.db.execute("PRAGMA busy_timeout=500")
+
+        def medicion():
+            return filas_medicion(REPO)[1]
+
+        def latencia():
+            with filas_latencia(REPO, CUT + 10) as (_, eventos, _):
+                return list(eventos)
+
+        escritor = current_thread()
+        for instante, leer in enumerate((medicion, latencia), CUT + 2):
+            with self.subTest(lector=leer.__name__):
+                reconstruyendo, escribio = Event(), Event()
+
+                def demorar(volcado, **opciones):
+                    if current_thread() is not escritor and not reconstruyendo.is_set():
+                        reconstruyendo.set()
+                        self.assertTrue(escribio.wait(5), "el escritor no terminó")
+                    return json.dumps(volcado, **opciones)
+
+                with patch.object(archivo_foto, "json", wraps=json) as codec:
+                    codec.dumps.side_effect = demorar
+                    with ThreadPoolExecutor(max_workers=1) as ejecutor:
+                        lectura = ejecutor.submit(leer)
+                        try:
+                            self.assertTrue(reconstruyendo.wait(5), "el lector no reconstruyó")
+                            ledger.guardar_paso(estado, (), instante)
+                        finally:
+                            escribio.set()
+                        eventos = lectura.result(timeout=5)
+                self.assertEqual(eventos[-1]["instante"], instante - 1)
+                self.assertEqual(json.loads(eventos[-1]["payload"])["estado"], datos(estado))
+
+    def test_historia_reconstruye_intervalos_y_posiciones_por_carril(self):
+        ledger = self.ledger()
+        estado = cerrados(3)
+        rearmado = replace(estado.trenes[1], fase=Terminal("REARMAR"))
+        estado = replace(estado, trenes=(estado.trenes[0], rearmado, estado.trenes[2]))
+        visible = replace(estado, pausa=Pausa("escritor-externo"))
+        invertido = replace(estado, trenes=estado.trenes[::-1], entradas=estado.entradas[::-1])
+        versiones = ((ORIGEN, estado), (CUT + 1, estado), (CUT + 20, visible),
+                     (CUT + 2, estado), (CUT + 3, invertido))
+        tipos = ("operativo", "sombra", "sombra-doble-camino")
+        for instante, version in versiones:
+            ledger.guardar_paso(version, (), instante)
+            ledger.sombra(version, (), instante)
+            ledger.sombra(version, (), instante, doble_camino=True)
+
+        def estados(eventos):
+            planes = [json.loads(evento["payload"]) for evento in eventos]
+            self.assertTrue(all("foto_compacta" not in plan for plan in planes))
+            return [plan["estado"] for plan in planes]
+
+        _, eventos = filas_medicion(REPO)
+        self.assertEqual([evento["tipo"] for evento in eventos], list(tipos) * len(versiones))
+        esperados = [datos(version) for _, version in versiones for _ in tipos]
+        self.assertEqual(estados(eventos), esperados)
+        self.assertEqual(estados(ledger.ultimos_eventos(REPO)), esperados[-10:][::-1])
+        with filas_latencia(REPO, CUT + 4) as (_, prefijo, _):
+            self.assertEqual(estados(prefijo), [datos(estado)] * 3 + [datos(invertido)])
+
+    def test_diez_lectores_coinciden_con_y_sin_retiro(self):
+        config = self.raiz / "config"
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(config)):
+            with patch("archivo_foto.separar_foto", side_effect=lambda estado, *_: (estado, {})):
+                completas = salidas_lectores()
+            shutil.rmtree(directorio_estado())
+            compactas = salidas_lectores()
+            with closing(Ledger()) as ledger:
+                self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+        self.assertEqual(len(completas), 10)
+        self.assertEqual(completas, compactas)
+
+
+def salidas_lectores():
     """Fixture común a la base y al candidato, ejecutado en el mismo directorio."""
     from test_ledger_compactar import AHORA, INICIO, CompactarLedgerTests
 
@@ -169,5 +303,4 @@ def salidas_lectores(destino):
     evidencia = carpeta / "hasito" / clave("suite", historia.trenes[0].id)
     evidencia.mkdir(parents=True)
     (evidencia / "evidencia").write_text("lote cerrado")
-    for lector, salida in CompactarLedgerTests("lectores").lectores().items():
-        (destino / (lector + ".json")).write_bytes(salida)
+    return CompactarLedgerTests("lectores").lectores()
