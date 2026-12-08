@@ -19,7 +19,7 @@ class LedgerOcupado(Exception):
 
 def estimar(db):
     """Cuenta bytes lógicos de payload; conserva sólo huellas y secuencias en memoria."""
-    if db.execute("PRAGMA user_version").fetchone()[0] == Ledger.VERSION:
+    if db.execute("PRAGMA user_version").fetchone()[0] in (3, Ledger.VERSION):
         filas = db.execute("SELECT count(*) FROM event_rows").fetchone()[0]
         distintos, bytes_unicos, bytes_comprimidos = db.execute(
             "SELECT count(*), coalesce(sum(tamano), 0), coalesce(sum(length(payload)), 0) "
@@ -54,6 +54,8 @@ def convertir(db):
     with db:
         db.execute("BEGIN IMMEDIATE")
         version, = db.execute("PRAGMA user_version").fetchone()
+        if version not in (1, 2):
+            raise ValueError("la conversión de eventos requiere formato 1 o 2")
         tabla = "events" if version == 1 else "event_rows"
         secuencia = db.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (tabla,)).fetchone()
         if version == 1:
@@ -119,12 +121,16 @@ def compactar(seco=False):
                 # También quedan excluidos los escritores que no toman programa.lock.
                 db.execute("PRAGMA locking_mode=EXCLUSIVE")
                 db.execute("BEGIN EXCLUSIVE")
-                db.execute("COMMIT")
                 version, = db.execute("PRAGMA user_version").fetchone()
                 if version == Ledger.VERSION:
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
+                if version == 3:
+                    db.execute(f"PRAGMA user_version={Ledger.VERSION}")
+                    db.execute("COMMIT")
+                    return 0, {"estado": "compactado"}
+                db.execute("COMMIT")
                 with TemporaryDirectory(prefix=".compactar-ledger-", dir=ruta.parent) as temporal:
                     with closing(conectar_ledger(temporal + "/ledger.sqlite3")) as copia:
                         copiar(db, copia)

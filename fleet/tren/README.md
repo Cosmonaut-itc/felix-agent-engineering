@@ -22,12 +22,37 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 durable de decisiones con su resultado; véase U15 al final.
 
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
-ledger nuevo nace en el formato 3. Los formatos 1 y 2 siguen operativos
-hasta que se convierten. Véase «Compactar el ledger».
+ledger nuevo nace en el formato 4. Tras instalar este paquete, la primera
+apertura mediante `Ledger` (por ejemplo, en un tick) eleva el formato 3 a 4
+sin reescribir eventos. Los formatos 1 y 2 siguen guardando fotos enteras
+hasta que se convierten con `ledger compactar`.
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
 entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
 Un head nuevo exige otra entrega. Las rutas relativas se fijan al entregar.
+
+### Fotos del estado
+
+Las fotos de `operativo`, `sombra` y `sombra-doble-camino` retiran los
+lotes terminales y las entradas cerradas o rechazadas cuando su fila ya era
+igual en la última foto del carril y en una anterior al corte de 24 horas.
+La regla también incluye las entradas asignadas a cualquier lote terminal.
+La foto conserva los recibos de los lotes visibles, las referencias de efectos
+pendientes y el último rearme durante una pausa por escritor externo.
+
+La tabla `archivo_fotos` conserva esas filas por carril y secuencia, con
+un intervalo nuevo por cambio de sus datos o de su posición, o si la fila
+vuelve a archivarse después de pasar por una foto visible. El tick guarda la
+foto y los cambios del archivo en la misma transacción. La custodia distingue los
+recibos archivados de las entregas nuevas. `requests` sigue guardando los
+recibos para reconocer entregas repetidas.
+
+El reductor puede consultar los lotes usados, sus miembros y los antecedentes
+de relegación. La sombra reconstruye el FIFO desde las primeras admisiones.
+`estado`, el panel y los informes que necesitan la historia leen la vista
+completa al consultar la foto. Los hitos siguen en sus eventos originales.
+Si se copia el ledger, se copia la base completa, con `archivo_fotos`. Los
+lectores de fotos deben usar una versión que reconozca esa tabla.
 
 `tick --seco` toma un flock por repo, observa y guarda un evento `sombra` con
 estado propuesto y efectos con clave idempotente. El siguiente tick continúa
@@ -487,9 +512,9 @@ niveles: el grupo es `owner__nombre` para la evidencia de un repo y
 
 #### Compactar el ledger
 
-El formato 3 conserva una fila por evento en `event_rows` y una sola
+Los formatos 3 y 4 conservan una fila por evento en `event_rows` y una sola
 copia de cada payload exacto en `event_payloads`, compartida entre repos
-y tipos de evento. Guarda los bytes comprimidos con zlib según SQLar.
+y tipos de evento. Guardan los bytes comprimidos con zlib según SQLar.
 Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
 `events` conserva las columnas `seq`, `repo`, `tipo`, `instante` y
 `payload` y devuelve cada payload con su tipo original de SQLite
@@ -499,7 +524,8 @@ Las conexiones con las funciones de SQLar admiten los INSERT habituales.
 Los informes históricos conservan todos los ticks y sus secuencias.
 
 Después de actualizar el programa, usa estas órdenes para convertir un
-ledger del formato 1 o 2 al formato 3.
+ledger del formato 1 o 2 al formato 4. En formato 3, la orden sólo eleva
+la versión. El primer tick también puede aplicar esa subida.
 
 ```sh
 pao-tren ledger compactar --seco
@@ -541,8 +567,9 @@ terminar la orden, y un `ledger.sqlite3-journal` junto al original.
 No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
-La conversión es irreversible. Después de convertir, usa una versión del
-tren compatible con el formato 3.
+La conversión es irreversible. Al abrir un ledger en formato 4 con una
+versión anterior del programa, SQLite se cierra con
+`versión de ledger no soportada`, tanto al leer como en un tick.
 
 ### Instalar un paquete
 
@@ -575,7 +602,8 @@ comprobación previa fallida, sin cambios; 3 instalación a medias: el
 checkout ya se movió o un `instalar.py` falló. La línea
 `A_MEDIAS tren=<sha> antes=<sha> paso=<paso> faltan=<repos>` dice qué repos
 quedaron sin reinstalar. Se repara volviendo a correr el guion con el mismo
-SHA, o con `checkout --detach <antes>` e `instalar.py` para volver atrás. No reinstala el pool de Boat ni compara
+SHA. Una vez que el ledger pasa al formato 4, volver a un SHA anterior
+falla con `versión de ledger no soportada`. No reinstala el pool de Boat ni compara
 `pool.py`: esa parte era de un paquete concreto y su instalación sigue siendo
 la de `fleet/boat-pool/install.sh`.
 

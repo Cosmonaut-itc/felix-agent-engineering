@@ -14,7 +14,7 @@ import time
 from dominio import clave
 from git_ops import FalloGit, GitTren, sha
 from instalar import atomico
-from ledger import (CandadoOcupado, candado_programa, candado_repo,
+from ledger import (CandadoOcupado, EventosHistoria, candado_programa, candado_repo,
                     directorio_estado, lectura_medicion)
 from operador import lanzamiento_activo
 
@@ -104,15 +104,24 @@ def dueños(raiz, db, repo):
     return trenes, carpetas, efectos
 
 
-def cierres(db, repo):
+def cierres(eventos, pendientes):
     # La proyección trains no lleva fecha de cierre. El primer snapshot terminal
     # fija el instante, aun si ticks posteriores vuelven a guardar el mismo tren.
-    return dict(db.execute(
-        "SELECT cierre.tren, primero.instante FROM ("
-        "SELECT json_extract(t.value, '$.id') tren, MIN(e.seq) seq FROM events e, "
-        "json_each(e.payload, '$.estado.trenes') t WHERE e.repo=? AND e.tipo='operativo' "
-        "AND json_extract(t.value, '$.fase._tipo')='Terminal' GROUP BY 1"
-        ") cierre JOIN events primero USING (seq)", (repo,)))
+    fechas = {}
+    anterior = None
+    for fila in eventos:
+        bruto = fila["payload"]
+        if bruto == anterior:
+            continue
+        anterior = bruto
+        for tren in json.loads(bruto).get("estado", {}).get("trenes", ()):
+            ident = tren["id"]
+            if ident in pendientes and tren["fase"]["_tipo"] == "Terminal":
+                fechas[ident] = fila["instante"]
+                pendientes.remove(ident)
+        if not pendientes:
+            break
+    return fechas
 
 
 def referencias_vivas(raiz, db, trenes, carpetas, efectos, repo):
@@ -371,7 +380,11 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                         conocidos.update(propios)
                         referencias, shas = referencias_vivas(
                             raiz, db, trenes, dueños_repo, efectos, repo)
-                        fechas = cierres(db, repo) if propios else {}
+                        terminales = {dueños_repo[ruta] for ruta in propios
+                                      if trenes[dueños_repo[ruta]]["_tipo"] == "Terminal"}
+                        eventos = (EventosHistoria(db, repo, raiz, filtro="AND tipo='operativo'")
+                                   if terminales else ())
+                    fechas = cierres(eventos, terminales)
                     for ruta in sorted(propios, key=lambda ruta: (len(ruta.parts), ruta)):
                         tren = dueños_repo[ruta]
                         if trenes[tren]["_tipo"] != "Terminal":

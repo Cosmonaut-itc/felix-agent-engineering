@@ -318,7 +318,7 @@ def resolver(estado, observacion):
     return estado, (resultado,) + efectos
 
 
-def expediente(ledger, repo, ahora=0, estado=None, pausa_id=None):
+def expediente(ledger, repo, ahora=0, estado=None, pausa_id=None, *, lecturas=None):
     """Proyección local del expediente; nunca lee recibos ni consulta GitHub.
 
     Quien ya leyó el estado o la identidad de la pausa puede pasarlos y ahorrar la relectura.
@@ -348,10 +348,23 @@ def expediente(ledger, repo, ahora=0, estado=None, pausa_id=None):
                     argv += ["--pr", str(pr)]
             argv += ["--motivo", "<motivo>"]
             admitidas.append({"decision": accion, "pr": pr, "comando": shlex.join(argv)})
-    resultados = []
     contexto = tren or next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     miembros = [e.entrega for e in estado.entradas
                 if contexto and e.entrega.recibo in contexto.recibos]
+    resultados, decisiones = (capturar_expediente(ledger, repo, estado)
+                              if lecturas is None else lecturas)
+    return {"pausa_id": pausa_id, "pausa": datos(estado.pausa),
+            "tren": contexto.id if contexto else None,
+            "fase": datos(contexto.fase) if contexto else None,
+            "miembros": [{"pr": e.pr, "head": e.head} for e in miembros],
+            "resultados": resultados, "admitidas": admitidas,
+            "decisiones": decisiones}
+
+
+def capturar_expediente(ledger, repo, estado):
+    contexto = tren_pausado(estado) or next(
+        (t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    resultados = []
     if contexto:
         # El LIKE descarta sin leer los resultados (los pesados) de los efectos de otros trenes.
         for fila in ledger.db.execute(
@@ -364,9 +377,4 @@ def expediente(ledger, repo, ahora=0, estado=None, pausa_id=None):
                     resultado.get("observacion", {}).get("resultado_suite") is not None or
                     resultado.get("observacion", {}).get("repeticion") is not None):
                 resultados.append({"efecto": efecto, "resultado": resultado})
-    return {"pausa_id": pausa_id, "pausa": datos(estado.pausa),
-            "tren": contexto.id if contexto else None,
-            "fase": datos(contexto.fase) if contexto else None,
-            "miembros": [{"pr": e.pr, "head": e.head} for e in miembros],
-            "resultados": resultados, "admitidas": admitidas,
-            "decisiones": ledger.decisiones(repo)}
+    return resultados, ledger.decisiones(repo)

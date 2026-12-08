@@ -1,8 +1,9 @@
 """Ledger local, transacciones atómicas y simulación de sombra separada."""
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,10 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
-from almacenamiento_eventos import conectar_ledger, crear_eventos
+from almacenamiento_eventos import conectar_ledger, crear_eventos, descomprimir_payload
+from archivo_foto import (TIPOS_FOTO, VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
+                          eventos_completos, existe_archivo, guardar_foto, leer_archivo,
+                          leer_estado, limites_archivo, ultima_foto)
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
@@ -107,8 +111,8 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
 
 
 class Ledger:
-    VERSION = 3
-    VERSIONES = (1, 2, VERSION)
+    VERSION = VERSION_FOTOS_COMPACTAS
+    VERSIONES = (1, 2, 3, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -137,6 +141,9 @@ class Ledger:
                     ):
                         self.db.execute(sql)
                     crear_eventos(self.db)
+                if version in (0, 3):
+                    # El formato 3 ya tiene el mismo esquema de eventos. La
+                    # barrera queda publicada antes de escribir fotos compactas.
                     self.db.execute(f"PRAGMA user_version={self.VERSION}")
                 # Extensiones aditivas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
@@ -224,29 +231,24 @@ class Ledger:
         conteo = Counter(json.loads(fila[0])["unidad"] for fila in filas)
         return tuple(sorted(conteo.items()))
 
-    def estado(self, repo, sombra=False, doble_camino=False, operativo=False):
-        estado = inicial(repo)
-        if not sombra:
-            row = self.db.execute(
-                "SELECT payload FROM events WHERE repo=? AND tipo='operativo' ORDER BY seq DESC LIMIT 1",
-                (repo,)).fetchone()
-            if row:
-                estado = desde_datos(json.loads(row[0])["estado"])
-        if sombra:
-            tipo = "sombra-doble-camino" if doble_camino else "sombra"
-            for row in self.db.execute(
-                    "SELECT payload FROM events WHERE repo=? AND tipo=? ORDER BY seq DESC",
-                    (repo, tipo)):
-                estado = desde_datos(json.loads(row[0])["estado"])
-                break
+    def estado(self, repo, sombra=False, doble_camino=False, operativo=False, *, historia=False):
+        tipo = ("sombra-doble-camino" if doble_camino else "sombra") if sombra else "operativo"
+        fila = ultima_foto(self.db, repo, tipo)
+        estado, archivo = inicial(repo), {}
+        if fila is not None:
+            plan = json.loads(fila["payload"])
+            archivo = leer_archivo(self.db, fila, plan)
+            foto = plan["estado"]
+            estado = desde_datos(estado_completo(foto, archivo) if historia else foto)
         recibos = {e.entrega.recibo for e in estado.entradas}
-        nuevas = tuple(desde_datos(json.loads(r[0])) for r in self.db.execute(
-            "SELECT payload FROM entries WHERE repo=? ORDER BY rowid", (repo,)))
+        recibos.update(ident for campo, ident in archivo if campo == "entradas")
+        nuevas = tuple(desde_datos(json.loads(payload)) for recibo, payload in self.db.execute(
+            "SELECT recibo, payload FROM entries WHERE repo=? ORDER BY rowid", (repo,))
+            if recibo not in recibos)
         if sombra or operativo:
             iniciales = {e.entrega.recibo: e for e in map(desde_datos, admisiones_entrega(self.db, repo))}
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
-        return replace(estado, entradas=estado.entradas + tuple(
-            e for e in nuevas if e.entrega.recibo not in recibos))
+        return replace(estado, entradas=estado.entradas + nuevas)
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
@@ -315,21 +317,23 @@ class Ledger:
             from feedback import FEEDBACK
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)}
             cancelados = []
+            pendientes = []
             for fila in self.outbox(estado.repo):
                 efecto = desde_datos(json.loads(fila["payload"]))
                 if (efecto.tipo not in FEEDBACK and efecto.datos and
                         efecto.datos[0] in terminales):
                     self.db.execute("UPDATE outbox SET estado='cancelado' WHERE clave=?", (efecto.clave,))
                     cancelados.append(efecto.clave)
+                else:
+                    pendientes.append(efecto)
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
-            self.evento(estado.repo, "operativo", ahora,
-                        {"estado": datos(estado), "efectos": datos(efectos), "consumido": consumido})
+            guardar_foto(self.db, self.evento, estado, "operativo", ahora,
+                         {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 
     def estado_operativo_hasta(self, repo, instante):
-        fila = self.db.execute("SELECT payload FROM events WHERE repo=? AND tipo='operativo' "
-                               "AND instante<=? ORDER BY seq DESC LIMIT 1", (repo, instante)).fetchone()
-        return inicial(repo) if fila is None else desde_datos(json.loads(fila[0])["estado"])
+        fila = ultima_foto(self.db, repo, "operativo", corte=instante, inclusivo=True)
+        return inicial(repo) if fila is None else desde_datos(leer_estado(self.db, fila))
 
     def relevos_boat(self, repo):
         """Vencimiento por lote, o None si su liberación quedó confirmada."""
@@ -370,7 +374,7 @@ class Ledger:
         """Identidad de la aparición de una pausa, aun si se repite su texto."""
         return self.origen_pausa(repo, estado)[0]
 
-    def origen_pausa(self, repo, estado=None):
+    def origen_pausa(self, repo, estado=None, *, hasta=None):
         """(identidad, instante) de la aparición de la pausa vigente.
 
         Una sucesión de ticks pausados conserva la primera secuencia y su instante.
@@ -382,14 +386,24 @@ class Ledger:
         actual = firma_pausa(estado)
         identificador = clave("pausa-inicial", repo, datos(actual[0]))
         instante = None
-        for fila in self.db.execute(
+        techo = secuencia_repo(self.db, repo) if hasta is None else hasta
+        previo = None
+        while techo > 0:
+            filas = self.db.execute(
                 "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
-                "ORDER BY seq DESC", (repo,)):
-            anterior = desde_datos(json.loads(fila["payload"])["estado"])
-            if firma_pausa(anterior) != actual:
+                "AND seq<=? ORDER BY seq DESC LIMIT ?", (repo, techo, TRAMO_EVENTOS)).fetchall()
+            if not filas:
                 break
-            identificador = clave("pausa", repo, fila["seq"])
-            instante = fila["instante"]
+            for fila in filas:
+                bruto = fila["payload"]
+                if bruto != previo:
+                    anterior = desde_datos(json.loads(bruto)["estado"])
+                    if firma_pausa(anterior) != actual:
+                        return identificador, instante
+                    previo = bruto
+                identificador = clave("pausa", repo, fila["seq"])
+                instante = fila["instante"]
+            techo = filas[-1]["seq"] - 1
         return identificador, instante
 
     def registrar_decision(self, decision):
@@ -439,13 +453,29 @@ class Ledger:
         # Its tagged snapshot feeds the next shadow tick and preserves admissions.
         plan = {"estado": datos(estado), "efectos": datos(efectos)}
         with self.transaccion():
-            self.evento(estado.repo, "sombra-doble-camino" if doble_camino else "sombra",
-                        ahora, plan)
+            guardar_foto(self.db, self.evento, estado,
+                         "sombra-doble-camino" if doble_camino else "sombra", ahora, plan)
         return plan
 
+    def leer_ultimos_eventos(self, repo):
+        """Captura la cola dentro de la transacción y difiere su reconstrucción."""
+        filas = self.db.execute(
+                "SELECT seq, repo, tipo, instante, payload FROM events "
+                "WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,)).fetchall()
+        filas.reverse()
+        return eventos_recientes(filas, cambios_archivo(self.db, repo, filas))
+
     def ultimos_eventos(self, repo):
-        return [dict(r) for r in self.db.execute(
-            "SELECT seq, tipo, instante, payload FROM events WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,))]
+        lectura = nullcontext() if self.db.in_transaction else self.transaccion(escritura=False)
+        with lectura:
+            eventos = self.leer_ultimos_eventos(repo)
+        return list(eventos)
+
+
+def eventos_recientes(filas, cambios):
+    for evento in reversed(list(eventos_completos(((filas, cambios),)))):
+        del evento["repo"]
+        yield evento
 
 
 def firma_pausa(estado):
@@ -465,25 +495,124 @@ def admisiones_entrega(db, repo):
 
 
 @contextmanager
-def lectura_medicion(directorio=None, *, timeout=5.0):
-    """SQLite mode=ro: sin mkdir, migraciones, candado ni pragmas de escritura."""
+def conectar_lectura(directorio=None, *, timeout=5.0):
     raiz = Path(directorio) if directorio is not None else directorio_estado()
     ruta = (raiz / "ledger.sqlite3").resolve()
     with closing(conectar_ledger(ruta.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
+        yield db
+
+
+@contextmanager
+def transaccion_lectura(db):
+    db.execute("BEGIN")
+    try:
         if db.execute("PRAGMA user_version").fetchone()[0] not in Ledger.VERSIONES:
             raise ValueError("versión de ledger no soportada")
         yield db
+    finally:
+        db.execute("ROLLBACK")
+
+
+@contextmanager
+def lectura_medicion(directorio=None, *, timeout=5.0):
+    """SQLite mode=ro: sin mkdir, migraciones, candado ni pragmas de escritura."""
+    with conectar_lectura(directorio, timeout=timeout) as db, transaccion_lectura(db):
+        yield db
+
+
+TRAMO_EVENTOS = 8
+
+
+def secuencia_repo(db, repo):
+    return db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE repo=?", (repo,)).fetchone()[0]
+
+
+class EventosHistoria:
+    """Prefijo reiterable, capturado junto a las otras filas del informe."""
+
+    def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), previo=0,
+                 columnas="*", plazo=None):
+        self.repo = repo
+        self.directorio = (Path(directorio) if directorio is not None else directorio_estado()).resolve()
+        self.filtro = filtro
+        self.args = args
+        self.columnas = columnas
+        self.plazo = plazo
+        self.techo = secuencia_repo(db, repo)
+        self.piso = previo if previo <= self.techo else 0
+        self.carriles = carriles if carriles and existe_archivo(db) else ()
+        self.comprimidos = (columnas == "*" and db.execute("PRAGMA user_version").fetchone()[0] >= 3
+                            and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8")
+
+    def tramos(self):
+        # Se reutiliza la conexión y sus sentencias. Cada tramo suelta el
+        # candado SQLite antes de expandir payloads o entregar filas.
+        with conectar_lectura(self.directorio) as db:
+            yield from self.leer_tramos(db)
+
+    def leer_tramos(self, db):
+        piso = self.piso
+        rango = " FROM events WHERE repo=? AND seq>? AND seq<=?"
+        consulta = "SELECT " + self.columnas + rango
+        if self.comprimidos:
+            consulta = ("SELECT * FROM (SELECT e.seq, e.repo, e.tipo, e.instante, e.payload_id, "
+                        "p.payload, p.tamano, p.tipo AS tipo_payload "
+                        "FROM event_rows e CROSS JOIN event_payloads p ON p.id=e.payload_id) "
+                        "WHERE repo=? AND seq>? AND seq<=?")
+
+        @lru_cache(maxsize=8)
+        def recuperar(ident, payload, tamano, tipo):
+            return descomprimir_payload(payload, tamano, tipo)
+
+        acotar_archivo = bool(self.carriles and self.filtro)
+        while piso < self.techo:
+            if self.plazo is not None:
+                db.execute(f"PRAGMA busy_timeout={int(self.plazo() * 1000)}")
+            with transaccion_lectura(db):
+                techo = self.techo
+                if acotar_archivo:
+                    # También acota los límites que caen entre dos fotos
+                    # seleccionadas, aun cuando un tramo entero quede fuera.
+                    techo, = db.execute(
+                        "SELECT max(seq) FROM (SELECT seq" + rango + " ORDER BY seq LIMIT ?)",
+                        (self.repo, piso, techo, TRAMO_EVENTOS)).fetchone()
+                    if techo is None:
+                        return
+                filas = db.execute(
+                    consulta + " " + self.filtro + " ORDER BY seq LIMIT ?",
+                    (self.repo, piso, techo, *self.args, TRAMO_EVENTOS)).fetchall()
+                if not filas and not acotar_archivo:
+                    return
+                ultimo = techo if acotar_archivo else filas[-1]["seq"]
+                # Un tick posterior sólo puede abrir o cerrar un intervalo
+                # en su propia seq. El prefijo fijado conserva su proyección.
+                cambios = (limites_archivo(db, self.repo, self.carriles, piso, ultimo)
+                           if self.carriles else ())
+            if self.comprimidos:
+                filas = (dict(seq=seq, repo=repo, tipo=tipo, instante=instante,
+                              payload=recuperar(ident, payload, tamano, tipo_payload))
+                         for seq, repo, tipo, instante, ident, payload, tamano, tipo_payload in filas)
+            yield filas, cambios
+            piso = ultimo
+
+    def __iter__(self):
+        if self.carriles:
+            return eventos_completos(self.tramos())
+        return (fila if self.comprimidos else dict(fila) for filas, _ in self.tramos() for fila in filas)
+
+
+def eventos_en_orden(filas):
+    # Los proyectores puros también admiten filas desordenadas de otros orígenes.
+    return filas if isinstance(filas, EventosHistoria) else sorted(filas, key=lambda f: f["seq"])
 
 
 def filas_medicion(repo, directorio=None):
     with lectura_medicion(directorio) as db:
-        requests = [dict(r) for r in db.execute(
-            "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,))]
-        events = [dict(r) for r in db.execute(
-            "SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,))]
-    return requests, events
+        requests = db.execute(
+            "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,)).fetchall()
+        events = EventosHistoria(db, repo, directorio, carriles=TIPOS_FOTO)
+    return [dict(r) for r in requests], events
 
 
 def efectos_en_ejecucion(repo):
@@ -498,40 +627,39 @@ def filas_latencia(repo, hasta, directorio=None):
     with lectura_medicion(directorio) as db:
         requests = db.execute(
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
-            (repo, hasta))
-        events = db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
-            "AND instante < ? ORDER BY seq",
-            (repo, hasta))
+            (repo, hasta)).fetchall()
+        events = EventosHistoria(db, repo, directorio,
+                                 filtro="AND tipo IN ('operativo', 'lote-relegado') AND instante<?",
+                                 args=(hasta,), carriles=("operativo",))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",
-            (repo,))
-        yield requests, events, effects
+            (repo,)).fetchall()
+    yield iter(requests), iter(events), iter(effects)
 
 
 def filas_pausas(repo, desde, hasta, directorio=None):
     """Sólo la pausa de cada tick: json_extract evita decodificar el estado completo."""
     with lectura_medicion(directorio) as db:
-        filas = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, json_extract(payload, '$.estado.pausa') FROM events "
-            "WHERE repo=? AND tipo='operativo' AND instante >= ? AND instante < ? ORDER BY seq",
-            (repo, desde - 86400, hasta))]
-        juicios = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, json_extract(payload, '$.decision') FROM events "
-            "WHERE repo=? AND tipo='juicio-registrado' AND instante >= ? AND instante < ? ORDER BY seq",
-            (repo, desde - 86400, hasta))]
-        automaticos = [(r[0], r[1]) for r in db.execute(
-            "SELECT instante, tipo FROM events WHERE repo=? AND tipo IN "
-            "('relanzamiento-automatico', 'lote-relegado', 'intermitente-absuelto') "
-            "AND instante >= ? AND instante < ? ORDER BY seq", (repo, desde - 86400, hasta))]
+        eventos = EventosHistoria(
+            db, repo, directorio, args=(desde - 86400, hasta),
+            filtro="AND instante >= ? AND instante < ? AND tipo IN "
+                   "('operativo', 'juicio-registrado', 'relanzamiento-automatico', "
+                   "'lote-relegado', 'intermitente-absuelto')",
+            columnas="seq, instante, tipo, CASE tipo "
+                     "WHEN 'operativo' THEN json_extract(payload, '$.estado.pausa') "
+                     "WHEN 'juicio-registrado' THEN json_extract(payload, '$.decision') "
+                     "ELSE tipo END AS valor")
+    filas, juicios, automaticos = [], [], []
+    destinos = {"operativo": filas, "juicio-registrado": juicios}
+    for fila in eventos:
+        destinos.get(fila["tipo"], automaticos).append((fila["instante"], fila["valor"]))
     return filas, juicios, automaticos
 
 
 def filas_fases(repo, directorio=None):
     with lectura_medicion(directorio) as db:
-        events = [dict(r) for r in db.execute(
-            "SELECT * FROM events WHERE repo=? AND tipo IN "
-            "('operativo', 'efecto-iniciado', 'efecto-resultado') ORDER BY seq", (repo,))]
+        events = EventosHistoria(db, repo, directorio, filtro="AND tipo IN "
+                                 "('operativo', 'efecto-iniciado', 'efecto-resultado')")
         effects = [dict(r) for r in db.execute(
             "SELECT * FROM effects WHERE repo=?", (repo,))]
     return events, effects

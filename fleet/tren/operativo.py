@@ -188,7 +188,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     # Sólo para entregas aún no incorporadas: conserva la primera admisión
     # muestreada en custodia, sin importar ningún lote simulado de sombra.
     decision = ledger.siguiente_decision(repo)
-    estado = actualizar_plazos(ledger, ledger.estado(repo, operativo=True), ahora, decision)
+    estado = actualizar_plazos(ledger, ledger.estado(repo, operativo=True, historia=True),
+                               ahora, decision)
     trenes_antes = estado.trenes
     config = getattr(observador, "config", {})
     snapshots = Snapshots(ledger, repo, git, config, ahora)

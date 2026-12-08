@@ -8,11 +8,12 @@ import sqlite3
 import time
 
 from adaptadores.jale import MODOS
+from archivo_foto import leer_estado, recibo_entrada
 from dominio import MAX_MINUTOS_PAUSA, Motivo, clave, datos, inicial
 from fases import SUITES, medir_fases
 from inscripcion import modo
 from instalar import atomico
-from ledger import admisiones_entrega, directorio_estado, lectura_medicion
+from ledger import EventosHistoria, admisiones_entrega, directorio_estado, lectura_medicion
 
 ETAPAS = {
     "Congelado": "lote", "Armado": "lote", "EsperandoCI": "ci",
@@ -59,11 +60,6 @@ def miembro(entrada):
     pr, head = entrega["pr"], entrega["head"]
     if type(pr) is int and 1 <= pr <= 10**7 and coincide(head, r"[0-9a-f]{40}"):
         return dict(pr=pr, head=head[:7])
-
-
-def recibo_entrada(entrada):
-    entrega = entrada["entrega"]
-    return clave("entrega", entrega["repo"], entrega["pr"], entrega["head"])
 
 
 def espera(entradas, ahora):
@@ -255,17 +251,16 @@ def leer_cursor(ruta, identidad):
     return dict(ledger=identidad, repos={}, publicados={})
 
 
-def leer_hitos(db, repo, tipo, ultimo, previo, estado, efectos):
+def leer_hitos(eventos, previo, estado, efectos):
+    ultimo = eventos.techo
     if not previo or previo["seq"] > ultimo:
         previo = dict(seq=0, pausa=[None, None], trenes={}, inicios={}, consumos={})
     vigentes = {t["id"] for t in estado["trenes"]}
     for campo, llaves in (("trenes", vigentes), ("inicios", efectos), ("consumos", efectos)):
         previo[campo] = {k: v for k, v in previo[campo].items() if k in llaves}
-    tipos = (tipo, "efecto-iniciado") if efectos else (tipo,)
-    consulta = ("SELECT seq, tipo, instante, payload FROM events WHERE repo=? "
-                f"AND seq>? AND seq<=? AND tipo IN ({','.join('?' for _ in tipos)}) ORDER BY seq")
     anterior = None
-    for seq, clase, instante, raw in db.execute(consulta, (repo, previo["seq"], ultimo, *tipos)):
+    for fila in eventos:
+        seq, clase, instante, raw = (fila[k] for k in ("seq", "tipo", "instante", "payload"))
         if clase == "efecto-iniciado":
             llave = json.loads(raw)["clave"]
             if llave in efectos:
@@ -302,7 +297,7 @@ def efectos_suite(db, repo, tren):
     return {fila["clave"]: dict(fila) for fila in db.execute(consulta, (repo, tren["id"], *SUITES))}
 
 
-def leer_devoluciones(db, estado, historia, ahora):
+def capturar_devoluciones(db, estado):
     devoluciones = {}
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='effect_results'").fetchone():
         return devoluciones
@@ -310,15 +305,21 @@ def leer_devoluciones(db, estado, historia, ahora):
                 "WHERE e.clave=?")
     for tren in estado["trenes"]:
         ident = tren["id"]
-        if (tren["fase"].get("resultado") != "DEVUELTO"
-                or historia["trenes"][ident][-1][1] < ahora - VENTANA):
+        if tren["fase"].get("resultado") != "DEVUELTO":
             continue
         for recibo in tren["recibos"]:
             fila = db.execute(consulta, (clave("devolver", ident, recibo),)).fetchone()
             if fila:
-                efecto, resultado = fila
-                detalle = json.loads(json.loads(efecto)["datos"][2])
-                devoluciones[ident, recibo] = (detalle, json.loads(resultado) if resultado else {})
+                devoluciones[ident, recibo] = fila
+    return devoluciones
+
+
+def leer_devoluciones(captura, historia, ahora):
+    devoluciones = {}
+    for (ident, recibo), (efecto, resultado) in captura.items():
+        if historia["trenes"][ident][-1][1] >= ahora - VENTANA:
+            detalle = json.loads(json.loads(efecto)["datos"][2])
+            devoluciones[ident, recibo] = (detalle, json.loads(resultado) if resultado else {})
     return devoluciones
 
 
@@ -340,7 +341,7 @@ def leer_entradas(db, repo, estado):
     return entradas
 
 
-def leer_repo(db, nombres, modo_repo, cache, ahora):
+def capturar_repo(db, raiz, nombres, modo_repo, cache, plazo):
     tipo = TIPO_TICK[modo_repo]
     consulta = "SELECT seq, repo FROM events WHERE repo=? AND tipo=? ORDER BY seq DESC LIMIT 1"
     # events_repo permite buscar hacia atrás por cada nombre y devolver sólo su último tick.
@@ -351,15 +352,25 @@ def leer_repo(db, nombres, modo_repo, cache, ahora):
         estado = datos(inicial(repo if modo_repo == "activo" else ""))
     else:
         repo = ultimo["repo"]
-        raw, = db.execute("SELECT payload FROM events WHERE seq=?", (ultimo["seq"],)).fetchone()
-        estado = json.loads(raw)["estado"]
+        fila = db.execute("SELECT * FROM events WHERE seq=?", (ultimo["seq"],)).fetchone()
+        estado = leer_estado(db, fila)
     efectos = efectos_suite(db, repo, activo(estado))
-    secuencia = db.execute("SELECT max(seq) FROM events WHERE repo=?", (repo,)).fetchone()[0] or 0
     llave = repo + ":" + modo_repo
-    historia = leer_hitos(db, repo, tipo, secuencia, cache.get(llave), estado, efectos)
-    cache[llave] = historia
+    previo = cache.get(llave)
+    tipos = (tipo, "efecto-iniciado") if efectos else (tipo,)
+    eventos = EventosHistoria(
+        db, repo, raiz, filtro=f"AND tipo IN ({','.join('?' for _ in tipos)})",
+        args=tipos, previo=previo["seq"] if previo else 0, plazo=plazo)
     entradas = leer_entradas(db, repo, estado)
-    devoluciones = leer_devoluciones(db, estado, historia, ahora)
+    devoluciones = capturar_devoluciones(db, estado)
+    return repo, modo_repo, estado, entradas, efectos, eventos, llave, previo, devoluciones
+
+
+def leer_repo(captura, cache, ahora):
+    repo, modo_repo, estado, entradas, efectos, eventos, llave, previo, devueltos = captura
+    historia = leer_hitos(eventos, previo, estado, efectos)
+    cache[llave] = historia
+    devoluciones = leer_devoluciones(devueltos, historia, ahora)
     return repo, modo_repo, estado, entradas, historia, tuple(efectos.values()), devoluciones
 
 
@@ -448,13 +459,19 @@ def leer_ledger(raiz, ruta, seleccion, ahora):
         # El lector puede haber actualizado hitos en memoria antes de fallar.
         cursor = leer_cursor(ruta, identidad)
         restante = max(0, limite - time.monotonic())
+
+        def plazo_tramo():
+            plazo = max(0, limite - time.monotonic())
+            return plazo if intento else min(plazo, 0.1)
+
         try:
             with lectura_medicion(raiz, timeout=restante if intento else min(restante, 0.1)) as db:
                 grafias = {}
                 for nombre, in db.execute("SELECT DISTINCT repo FROM events ORDER BY repo"):
                     grafias.setdefault(nombre.lower(), []).append(nombre)
-                filas = [leer_repo(db, grafias.get(r.lower(), [r]), m, cursor["repos"], ahora)
-                         for r, m in seleccion]
+                capturas = [capturar_repo(db, raiz, grafias.get(r.lower(), [r]), m,
+                                          cursor["repos"], plazo_tramo) for r, m in seleccion]
+            filas = [leer_repo(captura, cursor["repos"], ahora) for captura in capturas]
             return filas, cursor
         except sqlite3.OperationalError as exc:
             bloqueo = str(exc).partition(":")[0] in (

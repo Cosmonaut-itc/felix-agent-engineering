@@ -5,6 +5,7 @@ import json
 import math
 
 from dominio import LIMITE_LOTE, Admitido, Entrada, Rechazado, desde_datos, orden_fifo
+from ledger import eventos_en_orden
 from sombra import lotes_fifo
 
 
@@ -42,7 +43,7 @@ def medir(requests, events, repo, desde, hasta):
     pendientes = ()
     trenes_vistos, despachados = set(), set()
     lotes = []
-    for row in sorted(events, key=lambda r: r["seq"]):
+    for row in eventos_en_orden(events):
         instante, tipo = row["instante"], row["tipo"]
         if row["repo"] != repo or instante >= hasta:
             continue

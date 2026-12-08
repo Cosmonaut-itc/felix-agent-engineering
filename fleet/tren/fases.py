@@ -3,6 +3,7 @@ from collections import Counter
 import json
 import math
 
+from ledger import eventos_en_orden
 from medicion import instante_iso
 
 
@@ -54,7 +55,7 @@ def medir_fases(events, effects, repo, desde, hasta):
 
     vistos = set()
     trenes = {}
-    for fila in sorted(events, key=lambda r: r["seq"]):
+    for fila in eventos_en_orden(events):
         tipo, instante = fila["tipo"], fila["instante"]
         if fila["repo"] != repo:
             continue

@@ -330,7 +330,7 @@ def vivas_ledger(repo):
     ledger = Ledger()
     try:
         with ledger.transaccion(escritura=False):
-            estado = ledger.estado(repo)
+            estado = ledger.estado(repo, historia=True)
     finally:
         ledger.close()
     return sorted({(e.entrega.pr, e.entrega.head, e.entrega.apto) for e in estado.entradas
