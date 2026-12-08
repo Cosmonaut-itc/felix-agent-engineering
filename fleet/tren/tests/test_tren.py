@@ -515,9 +515,13 @@ class LedgerTests(Aislado):
 
     def test_schema_y_tablas(self):
         ledger = self.ledger()
-        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 2)
         tablas = {r[0] for r in ledger.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertTrue({"requests", "entries", "trains", "effects", "events", "outbox"}.issubset(tablas))
+        self.assertTrue({"requests", "entries", "trains", "effects", "event_rows",
+                         "event_payloads", "outbox"}.issubset(tablas))
+        self.assertEqual(ledger.db.execute(
+            "SELECT type FROM sqlite_master WHERE name='events'").fetchone()[0], "view")
+        self.assertEqual(ledger.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
 
     def test_schema_futuro_rechazado(self):
         ledger = Ledger()

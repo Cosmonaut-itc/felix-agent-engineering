@@ -403,7 +403,7 @@ class JuicioTests(unittest.TestCase):
         antes = self.rojo()
         self.juicio("expulsar", 2)
         with self.ledger() as ledger:
-            ledger.db.execute("CREATE TRIGGER fallar BEFORE INSERT ON events "
+            ledger.db.execute("CREATE TRIGGER fallar BEFORE INSERT ON event_rows "
                               "WHEN NEW.tipo='operativo' BEGIN SELECT RAISE(ABORT, 'inyectado'); END")
         with self.assertRaises(sqlite3.IntegrityError):
             self.contexto.tick(8000)

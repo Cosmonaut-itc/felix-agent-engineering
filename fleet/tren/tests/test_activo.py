@@ -681,7 +681,7 @@ class ActivoTests(unittest.TestCase):
         antes = self.estado()
         with self.ledger() as ledger:
             previo = ledger.outbox(REPO)
-            ledger.db.execute("CREATE TRIGGER fallar BEFORE INSERT ON events "
+            ledger.db.execute("CREATE TRIGGER fallar BEFORE INSERT ON event_rows "
                               "WHEN NEW.tipo='operativo' BEGIN SELECT RAISE(ABORT, 'inyectado'); END")
         with self.assertRaises(sqlite3.IntegrityError):
             self.contexto.tick(300)
