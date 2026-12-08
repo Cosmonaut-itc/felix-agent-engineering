@@ -23,8 +23,7 @@ from dominio import (MAX_MINUTOS_PAUSA, Terminal, Admitido, Decision, Entrada, E
                      admision_entrada, datos, reducir)
 from inscripcion import activacion, modo
 from ledger import (CandadoOcupado, Ledger, candado_programa, conectar_ledger, directorio_estado,
-                    filas_medicion,
-                    lectura_medicion)
+                    filas_medicion, lectura_medicion)
 from medicion import decision_json, instante_iso, medir
 from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion, sha
 from sombra import paso_sombra

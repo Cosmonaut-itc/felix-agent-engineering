@@ -20,11 +20,14 @@ def crear_eventos(db):
     tipo = "CASE typeof(NEW.payload) WHEN 'blob' THEN 'blob' ELSE 'text' END"
     blob = ("CAST(CASE typeof(NEW.payload) WHEN 'blob' THEN NEW.payload "
             "ELSE CAST(NEW.payload AS TEXT) END AS BLOB)")
+    # En algunas versiones de SQLite, substr de un BLOB vacío devuelve NULL.
+    prefijo = f"coalesce(substr({blob}, 1, 32), X'')"
+    sufijo = f"coalesce(substr({blob}, -32), X'')"
     # El índice acota los candidatos por los bytes originales. La comparación
     # completa distingue incluso los valores con el mismo prefijo y sufijo.
     buscar = f"""SELECT id FROM event_payloads
         WHERE tipo = {tipo} AND tamano = length({blob})
-          AND prefijo = substr({blob}, 1, 32) AND sufijo = substr({blob}, -32)
+          AND prefijo = {prefijo} AND sufijo = {sufijo}
           AND sqlar_uncompress(payload, tamano) = {blob}"""
     for sql in (
         """CREATE TABLE event_payloads (
@@ -42,8 +45,7 @@ def crear_eventos(db):
             FROM event_rows e CROSS JOIN event_payloads p WHERE p.id=e.payload_id""",
         f"""CREATE TRIGGER events_insertar INSTEAD OF INSERT ON events BEGIN
             INSERT INTO event_payloads(payload, tamano, tipo, prefijo, sufijo)
-                SELECT sqlar_compress({blob}), length({blob}), {tipo},
-                       substr({blob}, 1, 32), substr({blob}, -32)
+                SELECT sqlar_compress({blob}), length({blob}), {tipo}, {prefijo}, {sufijo}
                 WHERE NOT EXISTS ({buscar});
             INSERT INTO event_rows(seq, repo, tipo, instante, payload_id)
                 VALUES (NEW.seq, NEW.repo, NEW.tipo, NEW.instante, ({buscar}));

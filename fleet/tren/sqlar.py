@@ -2,6 +2,7 @@
 
 import _sqlite3
 import ctypes as C
+from ctypes.util import find_library
 import sqlite3
 import sys
 import zlib
@@ -14,8 +15,11 @@ def _funcion(biblioteca, nombre, resultado, *argumentos):
     return funcion
 
 
-_sqlite = C.CDLL(_sqlite3.__file__)
-_zlib = C.CDLL(zlib.__file__)
+_sqlite = C.CDLL(getattr(_sqlite3, "__file__", None))
+# Un módulo incluido en el ejecutable de Python carece de __file__.
+_zlib = C.CDLL(getattr(zlib, "__file__", None))
+if not hasattr(_zlib, "compress"):
+    _zlib = C.CDLL(find_library("z"))
 _ptr = C.c_void_p
 _callback = C.CFUNCTYPE(None, _ptr, C.c_int, C.POINTER(_ptr))
 _registrar = _funcion(_sqlite, "sqlite3_create_function_v2", C.c_int,
