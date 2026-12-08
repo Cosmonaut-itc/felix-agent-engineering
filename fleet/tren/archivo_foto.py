@@ -59,7 +59,9 @@ def ultima_foto(db, repo, tipo, *, corte=None, inclusivo=False):
     if corte is not None:
         consulta += " AND instante<=?" if inclusivo else " AND instante<?"
         args += (corte,)
-    return db.execute(consulta + " ORDER BY seq DESC LIMIT 1", args).fetchone()
+    fila = db.execute(consulta + " ORDER BY seq DESC LIMIT 1", args).fetchone()
+    # Anotar un corte de cadena reutiliza Ledger sin configurar row_factory.
+    return dict(zip(("seq", "repo", "tipo", "payload"), fila)) if fila is not None else None
 
 
 def leer_archivo(db, fila, plan):
