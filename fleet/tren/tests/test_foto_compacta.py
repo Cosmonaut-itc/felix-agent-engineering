@@ -39,22 +39,46 @@ def payload(ledger, tipo="operativo"):
 
 
 class FotoCompactaTests(Aislado):
-    def test_ledger_v2_se_actualiza_antes_de_guardar_una_foto_compacta(self):
+    def test_ledger_nuevo_guarda_fotos_compactas_en_v4(self):
+        ledger = self.ledger()
+        estado = cerrados(1)
+        ledger.guardar_paso(estado, (), ORIGEN)
+        ledger.guardar_paso(estado, (), CUT + 1)
+        self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
+        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 4)
+
+    def test_ledger_v3_se_actualiza_antes_de_guardar_una_foto_compacta(self):
         estado = cerrados(1)
         with closing(Ledger()) as ledger:
-            ledger.db.execute("PRAGMA user_version=2")
+            ledger.db.execute("PRAGMA user_version=3")
             ledger.guardar_paso(estado, (), ORIGEN)
+            self.assertNotIn("foto_compacta", json.loads(payload(ledger)))
         ruta = directorio_estado() / "ledger.sqlite3"
         antes = ruta.read_bytes()
         with lectura_medicion() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(ruta.read_bytes(), antes)
 
         with closing(Ledger()) as ledger:
-            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 4)
             ledger.guardar_paso(estado, (), CUT + 1)
             self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
             self.assertEqual(ledger.estado(REPO, historia=True), estado)
+
+    def test_compactar_v3_solo_eleva_la_version(self):
+        from compactacion_ledger import compactar
+
+        with closing(Ledger()) as ledger:
+            ledger.db.execute("PRAGMA user_version=3")
+            ledger.guardar_paso(cerrados(1), (), ORIGEN)
+            tablas = list(ledger.db.iterdump())
+        estimacion = compactar(seco=True)
+        self.assertEqual(compactar(), (0, {"estado": "compactado"}))
+        with lectura_medicion() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(list(db.iterdump()), tablas)
+        self.assertEqual(compactar(seco=True), estimacion)
+        self.assertEqual(compactar(), (0, {"estado": "ya-compactado"}))
 
     def test_retiro_no_reimporta_custodia_ni_acepta_otra_evidencia(self):
         ledger = self.ledger()

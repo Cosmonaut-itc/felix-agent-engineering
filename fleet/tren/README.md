@@ -22,9 +22,14 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 durable de decisiones con su resultado; véase U15 al final.
 
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
-ledger nuevo nace en el formato 3. El formato 2 pasa a 3 en la primera
-apertura mediante `Ledger`, sin reescribir los eventos. El formato 1 sigue
-guardando fotos enteras hasta que se convierte con `ledger compactar`.
+ledger nuevo nace en el formato 4. Tras instalar este paquete, la primera
+apertura mediante `Ledger` (por ejemplo, en un tick) eleva el formato 3 a 4
+sin reescribir eventos. Los formatos 1 y 2 siguen guardando fotos enteras
+hasta que se convierten con `ledger compactar`.
+Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
+entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
+recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
+Un head nuevo exige otra entrega. Las rutas relativas se fijan al entregar.
 
 ### Fotos del estado
 
@@ -48,10 +53,6 @@ de relegación. La sombra reconstruye el FIFO desde las primeras admisiones.
 completa al consultar la foto. Los hitos siguen en sus eventos originales.
 Si se copia el ledger, se copia la base completa, con `archivo_fotos`. Los
 lectores de fotos deben usar una versión que reconozca esa tabla.
-Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
-entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
-recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
-Un head nuevo exige otra entrega. Las rutas relativas se fijan al entregar.
 
 `tick --seco` toma un flock por repo, observa y guarda un evento `sombra` con
 estado propuesto y efectos con clave idempotente. El siguiente tick continúa
@@ -511,14 +512,20 @@ niveles: el grupo es `owner__nombre` para la evidencia de un repo y
 
 #### Compactar el ledger
 
-Los formatos 2 y 3 conservan una fila por evento en `event_rows` y una sola
+Los formatos 3 y 4 conservan una fila por evento en `event_rows` y una sola
 copia de cada payload exacto en `event_payloads`, compartida entre repos
-y tipos. La vista `events` conserva las columnas `seq`, `repo`, `tipo`,
-`instante` y `payload`, y admite los INSERT habituales. Los informes
-históricos conservan todos los ticks y sus secuencias.
+y tipos de evento. Guardan los bytes comprimidos con zlib según SQLar.
+Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
+`events` conserva las columnas `seq`, `repo`, `tipo`, `instante` y
+`payload` y devuelve cada payload con su tipo original de SQLite
+(`TEXT` o `BLOB`). La CLI de macOS, `/usr/bin/sqlite3`, puede leer la
+vista. Otra `sqlite3` del PATH puede no traer `sqlar_uncompress`.
+Las conexiones con las funciones de SQLar admiten los INSERT habituales.
+Los informes históricos conservan todos los ticks y sus secuencias.
 
-Después de actualizar el programa, convierte a formato 3 el ledger de
-formato 1 con estas órdenes:
+Después de actualizar el programa, usa estas órdenes para convertir un
+ledger del formato 1 o 2 al formato 4. En formato 3, la orden sólo eleva
+la versión. El primer tick también puede aplicar esa subida.
 
 ```sh
 pao-tren ledger compactar --seco
@@ -526,8 +533,9 @@ pao-tren ledger compactar
 ```
 
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
-payloads antes y después. El ahorro estimado excluye índices, metadatos
-y páginas de SQLite. En seco no se toma `programa.lock`, pero se lee el
+payloads originales, únicos y comprimidos. El ahorro estimado por
+deduplicación excluye índices, metadatos y páginas de SQLite.
+En seco no se toma `programa.lock`, pero se lee el
 ledger entero en una sola transacción de lectura, con el candado de
 lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
 como mucho su plazo de 30 s.
@@ -547,8 +555,8 @@ ledger queda bloqueado durante toda la orden, no sólo durante la copia:
   ventana fallida de ese repo, sigue con los demás y sale con 2;
 - `resumen` sale con 2 y no escribe; no la corras cerca de las 06:10.
 
-Con fotos repetidas, la conversión de un ledger de unos 4 GB tarda unos
-minutos. Reserva en el volumen del ledger unas 3,5 veces su tamaño para
+El tiempo de conversión depende del volumen y la compresión de los
+payloads. Reserva en el volumen del ledger unas 3,5 veces su tamaño para
 la copia de trabajo y sus journals. El temporal de `VACUUM` cae donde
 SQLite lo pone (`SQLITE_TMPDIR` o `TMPDIR`) y ocupa del orden del
 ledger convertido. La publicación es una transacción SQLite y deja
@@ -559,10 +567,9 @@ terminar la orden, y un `ledger.sqlite3-journal` junto al original.
 No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
-La conversión no tiene vuelta atrás: el programa no trae una orden que
-devuelva un ledger al formato 1. Las versiones anteriores a este cambio
-rechazan el formato 3 (`versión de ledger no soportada`), tanto al leer
-como en un tick.
+La conversión es irreversible. Al abrir un ledger en formato 4 con una
+versión anterior del programa, SQLite se cierra con
+`versión de ledger no soportada`, tanto al leer como en un tick.
 
 ### Instalar un paquete
 
@@ -595,7 +602,7 @@ comprobación previa fallida, sin cambios; 3 instalación a medias: el
 checkout ya se movió o un `instalar.py` falló. La línea
 `A_MEDIAS tren=<sha> antes=<sha> paso=<paso> faltan=<repos>` dice qué repos
 quedaron sin reinstalar. Se repara volviendo a correr el guion con el mismo
-SHA. Una vez que el ledger pasa al formato 3, volver a un SHA anterior
+SHA. Una vez que el ledger pasa al formato 4, volver a un SHA anterior
 falla con `versión de ledger no soportada`. No reinstala el pool de Boat ni compara
 `pool.py`: esa parte era de un paquete concreto y su instalación sigue siendo
 la de `fleet/boat-pool/install.sh`.

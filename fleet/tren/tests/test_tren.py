@@ -515,7 +515,7 @@ class LedgerTests(Aislado):
 
     def test_schema_y_tablas(self):
         ledger = self.ledger()
-        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 4)
         tablas = {r[0] for r in ledger.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"requests", "entries", "trains", "effects", "event_rows",
                          "event_payloads", "outbox"}.issubset(tablas))

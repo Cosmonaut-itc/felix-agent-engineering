@@ -20,7 +20,7 @@ from dominio import (Admitido, Candidato, Certificado, Congelado, Corriendo,
                      Motivo, Observacion, Pausa, Rechazado, Reproduccion, Retenido,
                      Terminal, Tren, clave, datos, paso)
 from feedback import EscritorGitHub
-from ledger import directorio_estado
+from ledger import conectar_ledger, directorio_estado
 from observador import Falso
 import panel
 from sombra import paso_sombra
@@ -535,7 +535,7 @@ class PanelTests(Aislado):
 
         def escribir():
             try:
-                with closing(sqlite3.connect(str(ruta), isolation_level=None, timeout=2)) as db:
+                with closing(conectar_ledger(ruta, isolation_level=None, timeout=2)) as db:
                     for i in range(12):
                         db.execute("BEGIN EXCLUSIVE" if i == 1 else "BEGIN IMMEDIATE")
                         db.execute("INSERT INTO events(repo,tipo,instante,payload) VALUES (?,?,?,?)",
@@ -604,7 +604,7 @@ class PanelTests(Aislado):
         antes = ruta.stat().st_mtime_ns
         # El lector reutilizado debe abrir exactamente con mode=ro, también
         # en un host de pruebas cuyo usuario pueda saltarse el permiso del archivo.
-        with patch("ledger.sqlite3.connect", wraps=sqlite3.connect) as conectar:
+        with patch("almacenamiento_eventos.sqlite3.connect", wraps=sqlite3.connect) as conectar:
             self.proyectar("--repo", REPO)
         uri, = conectar.call_args.args
         self.assertTrue(uri.endswith("?mode=ro"))

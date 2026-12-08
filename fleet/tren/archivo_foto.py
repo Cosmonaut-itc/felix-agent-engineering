@@ -7,7 +7,7 @@ from dominio import clave, datos
 
 VENTANA_FOTO_S = 24 * 60 * 60
 MARCA_ARCHIVO = "foto_compacta"
-VERSION_FOTOS_COMPACTAS = 3
+VERSION_FOTOS_COMPACTAS = 4
 TIPOS_FOTO = ("operativo", "sombra", "sombra-doble-camino")
 CAMPOS_FOTO = ("trenes", "entradas")
 

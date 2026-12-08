@@ -10,7 +10,7 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
-from almacenamiento_eventos import crear_eventos
+from almacenamiento_eventos import conectar_ledger, crear_eventos
 from archivo_foto import (VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
                           eventos_completos, guardar_foto, leer_archivo, leer_estado, ultima_foto)
 
@@ -110,14 +110,14 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
 
 class Ledger:
     VERSION = VERSION_FOTOS_COMPACTAS
-    VERSIONES = (1, 2, VERSION)
+    VERSIONES = (1, 2, 3, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
         self.fd_candado = None
         self.directorio.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.db = sqlite3.connect(str(self.directorio / "ledger.sqlite3"),
-                                  isolation_level=None, timeout=30)
+        self.db = conectar_ledger(str(self.directorio / "ledger.sqlite3"),
+                                 isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
@@ -139,8 +139,8 @@ class Ledger:
                     ):
                         self.db.execute(sql)
                     crear_eventos(self.db)
-                if version in (0, 2):
-                    # El formato 2 ya tiene el mismo esquema de eventos. La
+                if version in (0, 3):
+                    # El formato 3 ya tiene el mismo esquema de eventos. La
                     # barrera queda publicada antes de escribir fotos compactas.
                     self.db.execute(f"PRAGMA user_version={self.VERSION}")
                 # Extensiones aditivas: los snapshots antiguos
@@ -487,7 +487,7 @@ def lectura_medicion(directorio=None, *, timeout=5.0):
     """SQLite mode=ro: sin mkdir, migraciones, candado ni pragmas de escritura."""
     raiz = Path(directorio) if directorio is not None else directorio_estado()
     ruta = (raiz / "ledger.sqlite3").resolve()
-    with closing(sqlite3.connect(ruta.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
+    with closing(conectar_ledger(ruta.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         if db.execute("PRAGMA user_version").fetchone()[0] not in Ledger.VERSIONES:

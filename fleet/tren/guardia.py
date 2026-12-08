@@ -21,7 +21,7 @@ from dominio import LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo, Retenido, clave,
 from inscripcion import activacion
 from instalar import atomico
 from juicios import expediente, politica, tren_pausado
-from ledger import Ledger, directorio_estado, firma_pausa, lectura_medicion
+from ledger import Ledger, conectar_ledger, directorio_estado, firma_pausa, lectura_medicion
 
 PLAYBOOK = Path(__file__).resolve().with_name("guardia-playbook.md")
 PAO_TREN = Path(__file__).resolve().with_name("pao-tren")
@@ -626,7 +626,7 @@ def anotar(repo, tipo, payload, ahora):
     """Evento en el ledger sin tomar el candado del carril, como `cadena-cortada`; False si no pudo."""
     try:
         ruta = (directorio_estado() / "ledger.sqlite3").resolve().as_uri() + "?mode=rw"
-        with closing(sqlite3.connect(ruta, uri=True, isolation_level=None, timeout=2)) as db:
+        with closing(conectar_ledger(ruta, uri=True, isolation_level=None, timeout=2)) as db:
             ledger = Ledger.__new__(Ledger)
             ledger.db = db
             with ledger.transaccion():
