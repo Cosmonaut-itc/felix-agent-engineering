@@ -59,10 +59,11 @@ def crear_eventos_v2(db):
 
 
 def sqlite_con_sqlar(caso):
-    sqlite_cli = shutil.which("sqlite3")
-    if sqlite_cli is None and sys.platform != "darwin":
+    # En macOS se promete la CLI del sistema; el PATH puede traer otra sin sqlar.
+    sqlite_cli = "/usr/bin/sqlite3" if sys.platform == "darwin" else shutil.which("sqlite3")
+    if sqlite_cli is None:
         caso.skipTest("el host no tiene la CLI sqlite3")
-    caso.assertIsNotNone(sqlite_cli, "falta la CLI sqlite3 de macOS")
+    caso.assertTrue(os.path.exists(sqlite_cli), "falta la CLI sqlite3 de macOS")
     sonda = subprocess.run([sqlite_cli, ":memory:",
                             "SELECT sqlar_uncompress(sqlar_compress(X'00'), 1)"],
                            capture_output=True, timeout=10)

@@ -493,7 +493,8 @@ y tipos de evento. Guarda los bytes comprimidos con zlib según SQLar.
 Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
 `events` conserva las columnas `seq`, `repo`, `tipo`, `instante` y
 `payload` y devuelve cada payload con su tipo original de SQLite
-(`TEXT` o `BLOB`). La CLI `sqlite3` de macOS puede leer la vista.
+(`TEXT` o `BLOB`). La CLI de macOS, `/usr/bin/sqlite3`, puede leer la
+vista. Otra `sqlite3` del PATH puede no traer `sqlar_uncompress`.
 Las conexiones con las funciones de SQLar admiten los INSERT habituales.
 Los informes históricos conservan todos los ticks y sus secuencias.
 
