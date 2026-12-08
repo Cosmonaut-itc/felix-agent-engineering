@@ -512,22 +512,17 @@ class PanelTests(Aislado):
     def test_ledger_reintenta_solo_los_bloqueos(self):
         self.db.entregar(self.entrega, self.ahora - 200)
         lectura = panel.lectura_medicion
-        for mensaje, bloqueo in (("database is locked", True), ("no such table: events", False)):
+        for mensaje, intentos in (("database is locked", 2), ("no such table: events", 1)):
             with self.subTest(mensaje=mensaje):
-                def abrir(*args, **kwargs):
-                    if leer.call_count == 1:
-                        raise sqlite3.OperationalError(mensaje)
-                    return lectura(*args, **kwargs)
-
-                with patch.object(panel, "lectura_medicion", side_effect=abrir) as leer:
+                with patch.object(panel, "lectura_medicion",
+                                  side_effect=[sqlite3.OperationalError(mensaje),
+                                               lectura(self.dir)]) as leer:
                     doc = self.proyectar("--repo", REPO)
-                if bloqueo:
-                    # La captura reintenta una vez y el tramo usa su propia lectura.
-                    self.assertEqual(leer.call_count, 3)
+                self.assertEqual(leer.call_count, intentos)
+                if intentos == 2:
                     self.assertEqual(doc["errors"], [])
                     self.assertEqual([fila["pr"] for fila in doc["repos"][0]["espera"]], [1])
                 else:
-                    self.assertEqual(leer.call_count, 1)
                     self.assertEqual(doc["errors"], [
                         dict(stage="ledger", message="Lectura fallida: OperationalError")])
 

@@ -495,15 +495,29 @@ def admisiones_entrega(db, repo):
 
 
 @contextmanager
-def lectura_medicion(directorio=None, *, timeout=5.0):
-    """SQLite mode=ro: sin mkdir, migraciones, candado ni pragmas de escritura."""
+def conectar_lectura(directorio=None, *, timeout=5.0):
     raiz = Path(directorio) if directorio is not None else directorio_estado()
     ruta = (raiz / "ledger.sqlite3").resolve()
     with closing(conectar_ledger(ruta.as_uri() + "?mode=ro", uri=True, timeout=timeout)) as db:
         db.row_factory = sqlite3.Row
-        db.execute("BEGIN")
+        yield db
+
+
+@contextmanager
+def transaccion_lectura(db):
+    db.execute("BEGIN")
+    try:
         if db.execute("PRAGMA user_version").fetchone()[0] not in Ledger.VERSIONES:
             raise ValueError("versión de ledger no soportada")
+        yield db
+    finally:
+        db.execute("ROLLBACK")
+
+
+@contextmanager
+def lectura_medicion(directorio=None, *, timeout=5.0):
+    """SQLite mode=ro: sin mkdir, migraciones, candado ni pragmas de escritura."""
+    with conectar_lectura(directorio, timeout=timeout) as db, transaccion_lectura(db):
         yield db
 
 
@@ -518,13 +532,13 @@ class EventosHistoria:
     """Prefijo reiterable, capturado junto a las otras filas del informe."""
 
     def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), previo=0,
-                 columnas="*", abrir=None):
+                 columnas="*", plazo=None):
         self.repo = repo
         self.directorio = (Path(directorio) if directorio is not None else directorio_estado()).resolve()
         self.filtro = filtro
         self.args = args
         self.columnas = columnas
-        self.abrir = abrir or lectura_medicion
+        self.plazo = plazo
         self.techo = secuencia_repo(db, repo)
         self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
@@ -532,6 +546,12 @@ class EventosHistoria:
                             and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8")
 
     def tramos(self):
+        # Se reutiliza la conexión y sus sentencias. Cada tramo suelta el
+        # candado SQLite antes de expandir payloads o entregar filas.
+        with conectar_lectura(self.directorio) as db:
+            yield from self.leer_tramos(db)
+
+    def leer_tramos(self, db):
         piso = self.piso
         rango = " FROM events WHERE repo=? AND seq>? AND seq<=?"
         consulta = "SELECT " + self.columnas + rango
@@ -547,7 +567,9 @@ class EventosHistoria:
 
         acotar_archivo = bool(self.carriles and self.filtro)
         while piso < self.techo:
-            with self.abrir(self.directorio) as db:
+            if self.plazo is not None:
+                db.execute(f"PRAGMA busy_timeout={int(self.plazo() * 1000)}")
+            with transaccion_lectura(db):
                 techo = self.techo
                 if acotar_archivo:
                     # También acota los límites que caen entre dos fotos
@@ -568,9 +590,9 @@ class EventosHistoria:
                 cambios = (limites_archivo(db, self.repo, self.carriles, piso, ultimo)
                            if self.carriles else ())
             if self.comprimidos:
-                filas = [dict(seq=seq, repo=repo, tipo=tipo, instante=instante,
+                filas = (dict(seq=seq, repo=repo, tipo=tipo, instante=instante,
                               payload=recuperar(ident, payload, tamano, tipo_payload))
-                         for seq, repo, tipo, instante, ident, payload, tamano, tipo_payload in filas]
+                         for seq, repo, tipo, instante, ident, payload, tamano, tipo_payload in filas)
             yield filas, cambios
             piso = ultimo
 

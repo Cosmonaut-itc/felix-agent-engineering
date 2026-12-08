@@ -341,7 +341,7 @@ def leer_entradas(db, repo, estado):
     return entradas
 
 
-def capturar_repo(db, raiz, nombres, modo_repo, cache, abrir):
+def capturar_repo(db, raiz, nombres, modo_repo, cache, plazo):
     tipo = TIPO_TICK[modo_repo]
     consulta = "SELECT seq, repo FROM events WHERE repo=? AND tipo=? ORDER BY seq DESC LIMIT 1"
     # events_repo permite buscar hacia atrás por cada nombre y devolver sólo su último tick.
@@ -360,7 +360,7 @@ def capturar_repo(db, raiz, nombres, modo_repo, cache, abrir):
     tipos = (tipo, "efecto-iniciado") if efectos else (tipo,)
     eventos = EventosHistoria(
         db, repo, raiz, filtro=f"AND tipo IN ({','.join('?' for _ in tipos)})",
-        args=tipos, previo=previo["seq"] if previo else 0, abrir=abrir)
+        args=tipos, previo=previo["seq"] if previo else 0, plazo=plazo)
     entradas = leer_entradas(db, repo, estado)
     devoluciones = capturar_devoluciones(db, estado)
     return repo, modo_repo, estado, entradas, efectos, eventos, llave, previo, devoluciones
@@ -460,9 +460,9 @@ def leer_ledger(raiz, ruta, seleccion, ahora):
         cursor = leer_cursor(ruta, identidad)
         restante = max(0, limite - time.monotonic())
 
-        def abrir_tramo(directorio):
+        def plazo_tramo():
             plazo = max(0, limite - time.monotonic())
-            return lectura_medicion(directorio, timeout=plazo if intento else min(plazo, 0.1))
+            return plazo if intento else min(plazo, 0.1)
 
         try:
             with lectura_medicion(raiz, timeout=restante if intento else min(restante, 0.1)) as db:
@@ -470,7 +470,7 @@ def leer_ledger(raiz, ruta, seleccion, ahora):
                 for nombre, in db.execute("SELECT DISTINCT repo FROM events ORDER BY repo"):
                     grafias.setdefault(nombre.lower(), []).append(nombre)
                 capturas = [capturar_repo(db, raiz, grafias.get(r.lower(), [r]), m,
-                                          cursor["repos"], abrir_tramo) for r, m in seleccion]
+                                          cursor["repos"], plazo_tramo) for r, m in seleccion]
             filas = [leer_repo(captura, cursor["repos"], ahora) for captura in capturas]
             return filas, cursor
         except sqlite3.OperationalError as exc:
