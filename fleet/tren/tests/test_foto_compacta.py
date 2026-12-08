@@ -304,7 +304,7 @@ class FotoCompactaTests(Aislado):
 
 def salidas_lectores():
     """Fixture común a la base y al candidato, ejecutado en el mismo directorio."""
-    from test_ledger_compactar import AHORA, INICIO, CompactarLedgerTests
+    from test_ledger_compactar import AHORA, INICIO, CompactarLedgerV1Tests
 
     inscritos = Path(os.environ["XDG_CONFIG_HOME"]) / "pao-tren/inscritos"
     inscritos.parent.mkdir(parents=True, exist_ok=True)
@@ -335,4 +335,4 @@ def salidas_lectores():
     evidencia = carpeta / "hasito" / clave("suite", historia.trenes[0].id)
     evidencia.mkdir(parents=True)
     (evidencia / "evidencia").write_text("lote cerrado")
-    return CompactarLedgerTests("lectores").lectores()
+    return CompactarLedgerV1Tests("lectores").lectores()

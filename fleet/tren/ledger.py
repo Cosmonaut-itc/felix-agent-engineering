@@ -502,17 +502,17 @@ TRAMO_EVENTOS = 8
 class EventosHistoria:
     """Prefijo reiterable, capturado junto a las otras filas del informe."""
 
-    def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), piso=0,
+    def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), previo=0,
                  columnas="*", abrir=None):
         self.repo = repo
         self.directorio = directorio
         self.filtro = filtro
         self.args = args
-        self.piso = piso
         self.columnas = columnas
         self.abrir = abrir or lectura_medicion
         self.techo, = db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE repo=?",
                                  (repo,)).fetchone()
+        self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
 
     def tramos(self):
