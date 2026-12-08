@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,7 +22,7 @@ import ventanas  # noqa: E402
 import ventanas_referencia as referencia  # noqa: E402
 from dominio import Entrega  # noqa: E402
 from feedback import EscritorGitHub  # noqa: E402
-from ledger import Ledger, candado_programa  # noqa: E402
+from ledger import Ledger, candado_programa, conectar_ledger  # noqa: E402
 
 REPO = "example/project"
 AHORA = calendar.timegm((2026, 12, 1, 12, 0, 0))
@@ -167,7 +166,7 @@ class Base(unittest.TestCase):
         return json.loads(self.config.read_text())["repos"][REPO]["heads_autorizados"]
 
     def eventos(self, *tipos):
-        db = sqlite3.connect(str(self.raiz / "state/pao-tren/ledger.sqlite3"))
+        db = conectar_ledger(self.raiz / "state/pao-tren/ledger.sqlite3")
         try:
             filas = db.execute("SELECT tipo, payload FROM events ORDER BY seq").fetchall()
         finally:

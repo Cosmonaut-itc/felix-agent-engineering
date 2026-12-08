@@ -22,7 +22,7 @@ import guardia
 from dominio import (Admitido, Candidato, Certificado, Corriendo, Decision, Diagnosticando, Entrada, Entrega,
                      Estado, Fallo, Motivo, Pausa, Promoviendo, Rechazado, Retenido, Tren, clave, paso)
 from feedback import EscritorGitHub
-from ledger import Ledger, lectura_medicion
+from ledger import Ledger, conectar_ledger, lectura_medicion
 
 PODAR = guardia.podar
 T0 = 1_800_000_000.0
@@ -174,7 +174,7 @@ class GuardiaBase(unittest.TestCase):
         return [caso for repo in reporte["guardia"] for caso in repo.get("casos", [])]
 
     def eventos(self):
-        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+        with closing(conectar_ledger(self.directorio / "ledger.sqlite3")) as db:
             return [(tipo, json.loads(payload)) for tipo, payload in db.execute(
                 "SELECT tipo, payload FROM events WHERE tipo LIKE 'guardia-%' ORDER BY seq")]
 
@@ -849,7 +849,7 @@ class MotivoPublicoTests(GuardiaBase):
         self.pasar(self.pausar(25))
         self.assertEqual(self.juicios[0][-1], self.plantilla("absolver", 25))
         self.assertNotIn(LIBRE, json.dumps(self.juicios))
-        with closing(sqlite3.connect(str(self.directorio / "ledger.sqlite3"))) as db:
+        with closing(conectar_ledger(self.directorio / "ledger.sqlite3")) as db:
             registrado = "\n".join(p for p, in db.execute("SELECT payload FROM events"))
         self.assertNotIn(LIBRE, registrado)
 
