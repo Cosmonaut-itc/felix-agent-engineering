@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 from adaptadores.jale import MODOS
+from archivo_foto import leer_estado, recibo_entrada
 from dominio import MAX_MINUTOS_PAUSA, Motivo, clave, datos, inicial
 from fases import SUITES, medir_fases
 from inscripcion import modo
@@ -59,11 +60,6 @@ def miembro(entrada):
     pr, head = entrega["pr"], entrega["head"]
     if type(pr) is int and 1 <= pr <= 10**7 and coincide(head, r"[0-9a-f]{40}"):
         return dict(pr=pr, head=head[:7])
-
-
-def recibo_entrada(entrada):
-    entrega = entrada["entrega"]
-    return clave("entrega", entrega["repo"], entrega["pr"], entrega["head"])
 
 
 def espera(entradas, ahora):
@@ -351,8 +347,8 @@ def leer_repo(db, nombres, modo_repo, cache, ahora):
         estado = datos(inicial(repo if modo_repo == "activo" else ""))
     else:
         repo = ultimo["repo"]
-        raw, = db.execute("SELECT payload FROM events WHERE seq=?", (ultimo["seq"],)).fetchone()
-        estado = json.loads(raw)["estado"]
+        fila = db.execute("SELECT * FROM events WHERE seq=?", (ultimo["seq"],)).fetchone()
+        estado = leer_estado(db, fila)
     efectos = efectos_suite(db, repo, activo(estado))
     secuencia = db.execute("SELECT max(seq) FROM events WHERE repo=?", (repo,)).fetchone()[0] or 0
     llave = repo + ":" + modo_repo

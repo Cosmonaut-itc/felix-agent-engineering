@@ -330,7 +330,7 @@ def leer(repo, ahora, rachas, vigencia_tick=True):
             return lectura
         ledger = Ledger.__new__(Ledger)
         ledger.db = db
-        estado = ledger.estado(repo, operativo=True)
+        estado = ledger.estado(repo, operativo=True, historia=True)
         lectura["decision_pendiente"] = ledger.siguiente_decision(repo) is not None
     pausa = estado.pausa
     activas = set()

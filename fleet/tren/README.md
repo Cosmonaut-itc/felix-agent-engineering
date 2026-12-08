@@ -24,6 +24,28 @@ durable de decisiones con su resultado; véase U15 al final.
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
 ledger nuevo nace en el formato 2. Uno creado por una versión anterior sigue
 en el formato 1 hasta que se convierte; véase «Compactar el ledger».
+
+### Fotos del estado
+
+Las fotos de `operativo`, `sombra` y `sombra-doble-camino` retiran los
+lotes terminales y las entradas cerradas o rechazadas cuando su fila ya era
+igual en la última foto del carril y en una anterior al corte de 24 horas.
+También salen las entradas asignadas a esos lotes terminales. La foto conserva
+los miembros de los lotes visibles, las referencias de efectos pendientes y
+el último rearme durante una pausa por escritor externo.
+
+La tabla `archivo_fotos` conserva esas filas por carril y secuencia, con
+una versión por cambio de sus datos o de su posición. El tick guarda la foto
+y los cambios del archivo en la misma transacción. La custodia distingue los
+recibos archivados de las entregas nuevas. `requests` sigue guardando los
+recibos para reconocer entregas repetidas.
+
+El reductor puede consultar los lotes usados, sus miembros y los antecedentes
+de relegación. La sombra reconstruye el FIFO desde las primeras admisiones.
+`estado`, el panel y los informes que necesitan la historia leen la vista
+completa al consultar la foto. Los hitos siguen en sus eventos originales.
+Si se copia el ledger, se copia la base completa, con `archivo_fotos`. Los
+lectores de fotos deben usar una versión que reconozca esa tabla.
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
 entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.

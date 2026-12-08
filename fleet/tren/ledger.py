@@ -11,6 +11,8 @@ import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
 from almacenamiento_eventos import crear_eventos
+from archivo_foto import (estado_completo, evento_completo, guardar_foto,
+                          leer_archivo, leer_estado, ultima_foto)
 
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
@@ -224,29 +226,24 @@ class Ledger:
         conteo = Counter(json.loads(fila[0])["unidad"] for fila in filas)
         return tuple(sorted(conteo.items()))
 
-    def estado(self, repo, sombra=False, doble_camino=False, operativo=False):
-        estado = inicial(repo)
-        if not sombra:
-            row = self.db.execute(
-                "SELECT payload FROM events WHERE repo=? AND tipo='operativo' ORDER BY seq DESC LIMIT 1",
-                (repo,)).fetchone()
-            if row:
-                estado = desde_datos(json.loads(row[0])["estado"])
-        if sombra:
-            tipo = "sombra-doble-camino" if doble_camino else "sombra"
-            for row in self.db.execute(
-                    "SELECT payload FROM events WHERE repo=? AND tipo=? ORDER BY seq DESC",
-                    (repo, tipo)):
-                estado = desde_datos(json.loads(row[0])["estado"])
-                break
+    def estado(self, repo, sombra=False, doble_camino=False, operativo=False, *, historia=False):
+        tipo = ("sombra-doble-camino" if doble_camino else "sombra") if sombra else "operativo"
+        fila = ultima_foto(self.db, repo, tipo)
+        estado, archivo = inicial(repo), {}
+        if fila is not None:
+            plan = json.loads(fila["payload"])
+            archivo = leer_archivo(self.db, fila, plan)
+            foto = plan["estado"]
+            estado = desde_datos(estado_completo(foto, archivo) if historia else foto)
         recibos = {e.entrega.recibo for e in estado.entradas}
-        nuevas = tuple(desde_datos(json.loads(r[0])) for r in self.db.execute(
-            "SELECT payload FROM entries WHERE repo=? ORDER BY rowid", (repo,)))
+        recibos.update(ident for campo, ident in archivo if campo == "entradas")
+        nuevas = tuple(desde_datos(json.loads(payload)) for recibo, payload in self.db.execute(
+            "SELECT recibo, payload FROM entries WHERE repo=? ORDER BY rowid", (repo,))
+            if recibo not in recibos)
         if sombra or operativo:
             iniciales = {e.entrega.recibo: e for e in map(desde_datos, admisiones_entrega(self.db, repo))}
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
-        return replace(estado, entradas=estado.entradas + tuple(
-            e for e in nuevas if e.entrega.recibo not in recibos))
+        return replace(estado, entradas=estado.entradas + nuevas)
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
@@ -315,21 +312,23 @@ class Ledger:
             from feedback import FEEDBACK
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)}
             cancelados = []
+            pendientes = []
             for fila in self.outbox(estado.repo):
                 efecto = desde_datos(json.loads(fila["payload"]))
                 if (efecto.tipo not in FEEDBACK and efecto.datos and
                         efecto.datos[0] in terminales):
                     self.db.execute("UPDATE outbox SET estado='cancelado' WHERE clave=?", (efecto.clave,))
                     cancelados.append(efecto.clave)
+                else:
+                    pendientes.append(efecto)
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
-            self.evento(estado.repo, "operativo", ahora,
-                        {"estado": datos(estado), "efectos": datos(efectos), "consumido": consumido})
+            guardar_foto(self.db, self.evento, estado, "operativo", ahora,
+                         {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 
     def estado_operativo_hasta(self, repo, instante):
-        fila = self.db.execute("SELECT payload FROM events WHERE repo=? AND tipo='operativo' "
-                               "AND instante<=? ORDER BY seq DESC LIMIT 1", (repo, instante)).fetchone()
-        return inicial(repo) if fila is None else desde_datos(json.loads(fila[0])["estado"])
+        fila = ultima_foto(self.db, repo, "operativo", corte=instante, inclusivo=True)
+        return inicial(repo) if fila is None else desde_datos(leer_estado(self.db, fila))
 
     def relevos_boat(self, repo):
         """Vencimiento por lote, o None si su liberación quedó confirmada."""
@@ -439,13 +438,19 @@ class Ledger:
         # Its tagged snapshot feeds the next shadow tick and preserves admissions.
         plan = {"estado": datos(estado), "efectos": datos(efectos)}
         with self.transaccion():
-            self.evento(estado.repo, "sombra-doble-camino" if doble_camino else "sombra",
-                        ahora, plan)
+            guardar_foto(self.db, self.evento, estado,
+                         "sombra-doble-camino" if doble_camino else "sombra", ahora, plan)
         return plan
 
     def ultimos_eventos(self, repo):
-        return [dict(r) for r in self.db.execute(
-            "SELECT seq, tipo, instante, payload FROM events WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,))]
+        eventos = []
+        for fila in self.db.execute(
+                "SELECT seq, repo, tipo, instante, payload FROM events "
+                "WHERE repo=? ORDER BY seq DESC LIMIT 10", (repo,)):
+            evento = evento_completo(self.db, fila)
+            del evento["repo"]
+            eventos.append(evento)
+        return eventos
 
 
 def firma_pausa(estado):
@@ -481,7 +486,7 @@ def filas_medicion(repo, directorio=None):
     with lectura_medicion(directorio) as db:
         requests = [dict(r) for r in db.execute(
             "SELECT * FROM requests WHERE repo=? ORDER BY recibida, recibo", (repo,))]
-        events = [dict(r) for r in db.execute(
+        events = [evento_completo(db, r) for r in db.execute(
             "SELECT * FROM events WHERE repo=? ORDER BY seq", (repo,))]
     return requests, events
 
@@ -499,10 +504,10 @@ def filas_latencia(repo, hasta, directorio=None):
         requests = db.execute(
             "SELECT recibo, repo, pr, head, recibida FROM requests WHERE repo=? AND recibida < ?",
             (repo, hasta))
-        events = db.execute(
+        events = (evento_completo(db, r) for r in db.execute(
             "SELECT * FROM events WHERE repo=? AND tipo IN ('operativo', 'lote-relegado') "
             "AND instante < ? ORDER BY seq",
-            (repo, hasta))
+            (repo, hasta)))
         effects = db.execute(
             "SELECT repo, payload FROM effects WHERE repo=? AND payload LIKE '%\"devolver\"%'",
             (repo,))

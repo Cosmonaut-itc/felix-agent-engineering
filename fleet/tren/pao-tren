@@ -317,8 +317,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
             from preaterrizaje import resumen_cancelaciones
             # Snapshot SQLite consistente, legible incluso con IO bajo flock.
             with ledger.transaccion(escritura=False):
-                resultado = {"estado": datos(ledger.estado(args.repo)),
+                resultado = {"estado": datos(ledger.estado(args.repo, historia=True)),
                            "sombra": datos(ledger.estado(args.repo, sombra=True,
+                                                         historia=True,
                                                          doble_camino=modo(args.repo) == "sombra")),
                            "outbox": resumen_outbox(ledger, args.repo),
                            "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo),
@@ -362,7 +363,8 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 return 0, tick(ledger, args.repo, observador, ahora, git, adaptador, frontera,
                                escritor, reloj=time.time if reloj_real else None)
             doble_camino = modo(args.repo) == "sombra"
-            estado = ledger.estado(args.repo, sombra=True, doble_camino=doble_camino)
+            estado = ledger.estado(args.repo, sombra=True, doble_camino=doble_camino,
+                                   historia=True)
             if observador is None:
                 ruta = args.config or ledger.directorio / "config.json"
                 observador = GitHubGit(configuracion(ruta, args.repo), sombra=doble_camino,
@@ -429,7 +431,7 @@ def huella(repo):
         ledger = Ledger()
         try:
             with ledger.transaccion(escritura=False):
-                estado = ledger.estado(repo, operativo=True)
+                estado = ledger.estado(repo, operativo=True, historia=True)
                 return (estado.pausa is None, estado.hueco,
                         tuple((t.id, type(t.fase).__name__) for t in estado.trenes),
                         # Un efecto fallido sigue pendiente: su reintento no es avance.
