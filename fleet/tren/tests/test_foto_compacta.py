@@ -39,6 +39,15 @@ def payload(ledger, tipo="operativo"):
 
 
 class FotoCompactaTests(Aislado):
+    @patch("ledger.TRAMO_EVENTOS", 1)
+    def test_los_tramos_conservan_el_payload_de_la_vista(self):
+        ledger = self.ledger()
+        for valor in ("é" * 64, b"\xff" * 64, "", b"", "é" * 64):
+            ledger.db.execute("INSERT INTO events(repo,tipo,instante,payload) VALUES (?,?,?,?)",
+                              (REPO, "prueba", ORIGEN, valor))
+        originales = [dict(fila) for fila in ledger.db.execute("SELECT * FROM events ORDER BY seq")]
+        self.assertEqual(list(filas_medicion(REPO)[1]), originales)
+
     def test_ledger_nuevo_guarda_fotos_compactas_en_v4(self):
         ledger = self.ledger()
         estado = cerrados(1)

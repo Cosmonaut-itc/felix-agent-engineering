@@ -3,6 +3,7 @@ from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
-from almacenamiento_eventos import conectar_ledger, crear_eventos
+from almacenamiento_eventos import conectar_ledger, crear_eventos, descomprimir_payload
 from archivo_foto import (TIPOS_FOTO, VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
                           eventos_completos, existe_archivo, guardar_foto, leer_archivo,
                           leer_estado, limites_archivo, ultima_foto)
@@ -527,10 +528,23 @@ class EventosHistoria:
         self.techo = secuencia_repo(db, repo)
         self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
+        self.comprimidos = (columnas == "*" and db.execute("PRAGMA user_version").fetchone()[0] >= 3
+                            and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8")
 
     def tramos(self):
         piso = self.piso
         rango = " FROM events WHERE repo=? AND seq>? AND seq<=?"
+        consulta = "SELECT " + self.columnas + rango
+        if self.comprimidos:
+            consulta = ("SELECT * FROM (SELECT e.seq, e.repo, e.tipo, e.instante, e.payload_id, "
+                        "p.payload, p.tamano, p.tipo AS tipo_payload "
+                        "FROM event_rows e CROSS JOIN event_payloads p ON p.id=e.payload_id) "
+                        "WHERE repo=? AND seq>? AND seq<=?")
+
+        @lru_cache(maxsize=8)
+        def recuperar(ident, payload, tamano, tipo):
+            return descomprimir_payload(payload, tamano, tipo)
+
         acotar_archivo = bool(self.carriles and self.filtro)
         while piso < self.techo:
             with self.abrir(self.directorio) as db:
@@ -544,8 +558,7 @@ class EventosHistoria:
                     if techo is None:
                         return
                 filas = db.execute(
-                    "SELECT " + self.columnas + rango + " "
-                    + self.filtro + " ORDER BY seq LIMIT ?",
+                    consulta + " " + self.filtro + " ORDER BY seq LIMIT ?",
                     (self.repo, piso, techo, *self.args, TRAMO_EVENTOS)).fetchall()
                 if not filas and not acotar_archivo:
                     return
@@ -554,13 +567,17 @@ class EventosHistoria:
                 # en su propia seq. El prefijo fijado conserva su proyección.
                 cambios = (limites_archivo(db, self.repo, self.carriles, piso, ultimo)
                            if self.carriles else ())
+            if self.comprimidos:
+                filas = [dict(seq=seq, repo=repo, tipo=tipo, instante=instante,
+                              payload=recuperar(ident, payload, tamano, tipo_payload))
+                         for seq, repo, tipo, instante, ident, payload, tamano, tipo_payload in filas]
             yield filas, cambios
             piso = ultimo
 
     def __iter__(self):
         if self.carriles:
             return eventos_completos(self.tramos())
-        return (dict(fila) for filas, _ in self.tramos() for fila in filas)
+        return (fila if self.comprimidos else dict(fila) for filas, _ in self.tramos() for fila in filas)
 
 
 def eventos_en_orden(filas):

@@ -2,7 +2,7 @@
 
 import sqlite3
 
-from sqlar import registrar_sqlar
+from sqlar import _sqlar_uncompress, registrar_sqlar
 
 
 def conectar_ledger(ruta, **opciones):
@@ -13,6 +13,12 @@ def conectar_ledger(ruta, **opciones):
         db.close()
         raise
     return db
+
+
+def descomprimir_payload(payload, tamano, tipo):
+    """Recupera el valor de la vista events para un ledger UTF-8."""
+    bruto = _sqlar_uncompress(payload, tamano)
+    return bruto.decode("utf-8") if tipo == "text" else bruto
 
 
 def crear_eventos(db):
