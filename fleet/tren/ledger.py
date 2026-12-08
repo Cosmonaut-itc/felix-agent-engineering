@@ -373,7 +373,7 @@ class Ledger:
         """Identidad de la aparición de una pausa, aun si se repite su texto."""
         return self.origen_pausa(repo, estado)[0]
 
-    def origen_pausa(self, repo, estado=None):
+    def origen_pausa(self, repo, estado=None, *, hasta=None):
         """(identidad, instante) de la aparición de la pausa vigente.
 
         Una sucesión de ticks pausados conserva la primera secuencia y su instante.
@@ -385,14 +385,24 @@ class Ledger:
         actual = firma_pausa(estado)
         identificador = clave("pausa-inicial", repo, datos(actual[0]))
         instante = None
-        for fila in self.db.execute(
+        techo = secuencia_repo(self.db, repo) if hasta is None else hasta
+        previo = None
+        while techo > 0:
+            filas = self.db.execute(
                 "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
-                "ORDER BY seq DESC", (repo,)):
-            anterior = desde_datos(json.loads(fila["payload"])["estado"])
-            if firma_pausa(anterior) != actual:
+                "AND seq<=? ORDER BY seq DESC LIMIT ?", (repo, techo, TRAMO_EVENTOS)).fetchall()
+            if not filas:
                 break
-            identificador = clave("pausa", repo, fila["seq"])
-            instante = fila["instante"]
+            for fila in filas:
+                bruto = fila["payload"]
+                if bruto != previo:
+                    anterior = desde_datos(json.loads(bruto)["estado"])
+                    if firma_pausa(anterior) != actual:
+                        return identificador, instante
+                    previo = bruto
+                identificador = clave("pausa", repo, fila["seq"])
+                instante = fila["instante"]
+            techo = filas[-1]["seq"] - 1
         return identificador, instante
 
     def registrar_decision(self, decision):
@@ -499,19 +509,22 @@ def lectura_medicion(directorio=None, *, timeout=5.0):
 TRAMO_EVENTOS = 8
 
 
+def secuencia_repo(db, repo):
+    return db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE repo=?", (repo,)).fetchone()[0]
+
+
 class EventosHistoria:
     """Prefijo reiterable, capturado junto a las otras filas del informe."""
 
     def __init__(self, db, repo, directorio, *, filtro="", args=(), carriles=(), previo=0,
                  columnas="*", abrir=None):
         self.repo = repo
-        self.directorio = directorio
+        self.directorio = (Path(directorio) if directorio is not None else directorio_estado()).resolve()
         self.filtro = filtro
         self.args = args
         self.columnas = columnas
         self.abrir = abrir or lectura_medicion
-        self.techo, = db.execute("SELECT coalesce(max(seq), 0) FROM events WHERE repo=?",
-                                 (repo,)).fetchone()
+        self.techo = secuencia_repo(db, repo)
         self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
 

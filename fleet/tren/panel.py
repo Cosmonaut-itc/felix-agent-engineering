@@ -297,7 +297,7 @@ def efectos_suite(db, repo, tren):
     return {fila["clave"]: dict(fila) for fila in db.execute(consulta, (repo, tren["id"], *SUITES))}
 
 
-def leer_devoluciones(db, estado, historia, ahora):
+def capturar_devoluciones(db, estado):
     devoluciones = {}
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='effect_results'").fetchone():
         return devoluciones
@@ -305,15 +305,21 @@ def leer_devoluciones(db, estado, historia, ahora):
                 "WHERE e.clave=?")
     for tren in estado["trenes"]:
         ident = tren["id"]
-        if (tren["fase"].get("resultado") != "DEVUELTO"
-                or historia["trenes"][ident][-1][1] < ahora - VENTANA):
+        if tren["fase"].get("resultado") != "DEVUELTO":
             continue
         for recibo in tren["recibos"]:
             fila = db.execute(consulta, (clave("devolver", ident, recibo),)).fetchone()
             if fila:
-                efecto, resultado = fila
-                detalle = json.loads(json.loads(efecto)["datos"][2])
-                devoluciones[ident, recibo] = (detalle, json.loads(resultado) if resultado else {})
+                devoluciones[ident, recibo] = fila
+    return devoluciones
+
+
+def leer_devoluciones(captura, historia, ahora):
+    devoluciones = {}
+    for (ident, recibo), (efecto, resultado) in captura.items():
+        if historia["trenes"][ident][-1][1] >= ahora - VENTANA:
+            detalle = json.loads(json.loads(efecto)["datos"][2])
+            devoluciones[ident, recibo] = (detalle, json.loads(resultado) if resultado else {})
     return devoluciones
 
 
@@ -356,14 +362,15 @@ def capturar_repo(db, raiz, nombres, modo_repo, cache, abrir):
         db, repo, raiz, filtro=f"AND tipo IN ({','.join('?' for _ in tipos)})",
         args=tipos, previo=previo["seq"] if previo else 0, abrir=abrir)
     entradas = leer_entradas(db, repo, estado)
-    return repo, modo_repo, estado, entradas, efectos, eventos, llave, previo
+    devoluciones = capturar_devoluciones(db, estado)
+    return repo, modo_repo, estado, entradas, efectos, eventos, llave, previo, devoluciones
 
 
 def leer_repo(captura, cache, ahora):
-    repo, modo_repo, estado, entradas, efectos, eventos, llave, previo = captura
+    repo, modo_repo, estado, entradas, efectos, eventos, llave, previo, devueltos = captura
     historia = leer_hitos(eventos, previo, estado, efectos)
     cache[llave] = historia
-    devoluciones = leer_devoluciones(db, estado, historia, ahora)
+    devoluciones = leer_devoluciones(devueltos, historia, ahora)
     return repo, modo_repo, estado, entradas, historia, tuple(efectos.values()), devoluciones
 
 

@@ -325,8 +325,15 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                            "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo)}
                 eventos = ledger.leer_ultimos_eventos(args.repo)
                 if args.juicio:
-                    from juicios import expediente
-                    resultado["juicio"] = expediente(ledger, args.repo, ahora)
+                    from juicios import capturar_expediente, expediente
+                    from ledger import secuencia_repo
+                    estado_juicio = ledger.estado(args.repo, operativo=True)
+                    lecturas = capturar_expediente(ledger, args.repo, estado_juicio)
+                    techo = secuencia_repo(ledger.db, args.repo)
+            if args.juicio:
+                pausa_id, _ = ledger.origen_pausa(args.repo, estado_juicio, hasta=techo)
+                resultado["juicio"] = expediente(ledger, args.repo, ahora, estado_juicio,
+                                                 pausa_id, lecturas=lecturas)
             resultado["eventos"] = list(eventos)
             return 0, resultado
         # El tick en seco no espera: durante la suite la admisión se lee con `estado`.
