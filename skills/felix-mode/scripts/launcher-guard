@@ -42,7 +42,8 @@ def warning(path):
     context = (f"El lanzador de este checkout ({relative}) va {count} {noun} detrás de {ref}; "
                f"el más reciente es {sha[:7]} «{subject}». Un lanzador viejo no trae los arreglos "
                "de fila, espera y cancelación, y el host no puede corregirlo. "
-               f"Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión.")
+               f"Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión. "
+               "El doc ~/.agents/docs/ejecucion-remota.md explica qué hacer si el lanzador falla en segundos.")
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": context},
             "systemMessage": f"launcher-guard: lanzador detrás de {ref}"}
 

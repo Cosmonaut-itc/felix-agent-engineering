@@ -115,6 +115,7 @@ El [vigilante Windows](scripts/desktop/README.md) observa carga nativa con Power
 | [`docs/agent-routing.md`](docs/agent-routing.md) | Tabla de modelos, esfuerzo, escalado, review y UI/UX. |
 | [`docs/flujo-de-trabajo.md`](docs/flujo-de-trabajo.md) | Fuente de verdad del flujo: capas, recorrido de una tarea, revisión, pausas y skills. |
 | [`docs/native-subagents.md`](docs/native-subagents.md) | Contexto, configuración y seguimiento de subagentes nativos en Codex y Claude Code. |
+| [`docs/ejecucion-remota.md`](docs/ejecucion-remota.md) | Detalle de ejecución remota: host por repositorio, colas, carril rápido, esperas y reanudación. Los entrypoints lo citan sin cargarlo. |
 | [`docs/opencode-workers.md`](docs/opencode-workers.md) | Despacho programático de cheap coders Go: CLI/HTTP, modelo, controles y cierre. |
 | [`docs/t3-delegation.md`](docs/t3-delegation.md) | Mecanismo común de `delegate_task` de T3 Code, primera opción en las rutas Claude Code → GPT y Codex → Claude. |
 | [`configs/codex/`](configs/codex/AGENTS.md) | Entry point global de Codex, con el contrato inlineado, y guía Codex → Claude. |
@@ -143,8 +144,8 @@ el primer turno sin una lectura previa. `docs/orchestration.md` es la fuente
 canónica: al editarlo, replica el cambio en ambos entrypoints.
 
 El [routing](docs/agent-routing.md) es la única fuente para elegir modelo,
-esfuerzo y pases de review. Los entrypoints apuntan a esa política y copian
-su tabla de modelos, que debe mantenerse sincronizada; las guías
+esfuerzo y pases de review. Los entrypoints apuntan a esa política y no
+copian su tabla de modelos; las guías
 describen cómo ejecutarla en cada entorno.
 
 ## Rutas de ejecución
