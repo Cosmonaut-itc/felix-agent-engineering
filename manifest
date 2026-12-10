@@ -8,6 +8,7 @@ file bin/pao-worktree ~/.local/bin/pao-worktree
 file docs/orchestration.md ~/.agents/docs/orchestration.md
 file docs/agent-routing.md ~/.agents/docs/agent-routing.md
 file docs/native-subagents.md ~/.agents/docs/native-subagents.md
+file docs/ejecucion-remota.md ~/.agents/docs/ejecucion-remota.md
 file docs/opencode-workers.md ~/.agents/docs/opencode-workers.md
 file docs/t3-delegation.md ~/.agents/docs/t3-delegation.md
 file configs/codex/AGENTS.md ~/.codex/AGENTS.md

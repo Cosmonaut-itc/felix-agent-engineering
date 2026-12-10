@@ -891,7 +891,8 @@ def check(cwd, command, count=0, ref='origin/HEAD', sha=None, subject=None, path
     expected = (f'El lanzador de este checkout ({path}) va {count} {noun} detrás de {ref}; '
                 f'el más reciente es {sha[:7]} «{subject}». Un lanzador viejo no trae los arreglos '
                 'de fila, espera y cancelación, y el host no puede corregirlo. '
-                f'Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión.')
+                f'Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión. '
+                'El doc ~/.agents/docs/ejecucion-remota.md explica qué hacer si el lanzador falla en segundos.')
     assert value == {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': expected},
                      'systemMessage': f'launcher-guard: lanzador detrás de {ref}'}, value
 
@@ -996,7 +997,7 @@ laptop_warnings() {
 import json, sys
 value = json.load(sys.stdin)
 assert "permissionDecision" not in value["hookSpecificOutput"]
-assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, como diga el AGENTS.md del repositorio. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
+assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
 assert value["systemMessage"] == "laptop-guard: trabajo pesado en la MacBook"
 '
     done

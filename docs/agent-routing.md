@@ -4,8 +4,8 @@ Política común para seleccionar trabajadores y revisores.
 
 ## Modelos
 
-Elige siempre dentro de esta tabla; los entrypoints globales llevan una
-copia, así que al cambiarla replícala en ambos. Las puntuaciones son preferencias
+Elige siempre dentro de esta tabla; es la única copia, y los entrypoints
+globales apuntan aquí. Las puntuaciones son preferencias
 operativas (10 = mejor; en costo, más económico) y se ajustan con resultados
 observados. Inteligencia y gusto de los modelos Go, de gpt-6.2-astra,
 gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5, son

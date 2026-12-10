@@ -37,7 +37,8 @@ REGISTRY = [
     for pattern in (
         "manifest", "bin/*", "skills/*", "vendor/*", "configs/*",
         "docs/orchestration.md", "docs/agent-routing.md", "docs/native-subagents.md",
-        "docs/opencode-workers.md", "docs/t3-delegation.md", "fleet/rack/rack-inspeccionar",
+        "docs/opencode-workers.md", "docs/t3-delegation.md", "docs/ejecucion-remota.md",
+        "fleet/rack/rack-inspeccionar",
         # pao-tren importa los módulos de su directorio: todo fleet/tren es código instalado.
         "fleet/tren/*")
 ]

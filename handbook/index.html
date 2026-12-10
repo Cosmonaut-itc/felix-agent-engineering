@@ -369,19 +369,20 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
       <tr><td><code>~/.agents/skills/&lt;matt&gt;</code></td><td>Las 21 skills de Matt Pocock en uso. Enlazan a <code>vendor/mattpocock</code>, la copia del último release.</td></tr>
       <tr><td><code>~/.agents/docs/agent-routing.md</code></td><td>Modelos, esfuerzo, revisión, roles de pstack y transporte. Es la fuente.</td></tr>
       <tr><td><code>~/.agents/docs/orchestration.md</code></td><td>El contrato Despachar, Recoger, Vetar y Cerrar. Es la fuente.</td></tr>
-      <tr><td><code>~/.claude/CLAUDE.md</code></td><td>Copia del contrato, tabla de modelos y la sección «Flujo de ingeniería» que activa <code>felix-mode</code>.</td></tr>
+      <tr><td><code>~/.claude/CLAUDE.md</code></td><td>Copia del contrato y la sección «Flujo de ingeniería» que activa <code>felix-mode</code>.</td></tr>
       <tr><td><code>~/.codex/AGENTS.md</code></td><td>Lo mismo para Codex.</td></tr>
       <tr><td><code>~/.claude/pstack-models.md</code></td><td>El asiento Claude de cada rol de pstack. <code>session hook: off</code>.</td></tr>
       <tr><td><code>~/.codex/pstack-models.md</code></td><td>Sólo apaga el hook del plugin.</td></tr>
       <tr><td><code>~/.claude/docs/codex-delegation.md</code></td><td>Cómo Claude despacha a GPT, primero por T3 Code y si no por la CLI con proxy.</td></tr>
       <tr><td><code>~/.codex/docs/claude-workers.md</code></td><td>Cómo Codex despacha a Claude, primero por T3 Code y si no por <code>claude -p</code>.</td></tr>
       <tr><td><code>~/.agents/docs/opencode-workers.md</code></td><td>Cómo despachar a OpenCode Go.</td></tr>
+      <tr><td><code>~/.agents/docs/ejecucion-remota.md</code></td><td>Host por repositorio, colas, carril rápido, esperas y reanudación. Se lee antes de lanzar una corrida.</td></tr>
       <tr><td><code>~/.agents/docs/t3-delegation.md</code></td><td>Cómo delegar por T3 Code entre Claude y Codex.</td></tr>
       <tr><td><code>~/.local/state/pao/status</code></td><td>Resultado de la última actualización. <code>pao status</code> lo muestra.</td></tr>
       <tr><td><code>~/.claude/settings.json</code>, <code>~/.codex/config.toml</code></td><td>No los gestiona <code>pao</code>. Tienen <code>CODEX_HOME</code> del proxy, pstack encendido, Superpowers apagado y, en Claude Code, los hooks <code>duplicate-session-guard</code>, <code>laptop-guard</code> y <code>store-guard</code>.</td></tr>
     </tbody>
   </table>
-  <div class="callout"><b>Copias que van juntas.</b> <code>CLAUDE.md</code> y <code>orchestration.md</code>. La tabla de modelos del routing, <code>CLAUDE.md</code> y <code>AGENTS.md</code>. Los roles del routing y <code>pstack-models.md</code>. Al cambiar una, cambia la otra.</div>
+  <div class="callout"><b>Copias que van juntas.</b> <code>CLAUDE.md</code> y <code>orchestration.md</code>. Los roles del routing y <code>pstack-models.md</code>. Al cambiar una, cambia la otra.</div>
 </section>
 
 <section id="mantenimiento">
