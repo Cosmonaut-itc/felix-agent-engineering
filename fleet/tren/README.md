@@ -1731,8 +1731,10 @@ publicada exactos **antes** de elegir el mayor id por nombre. Un check de la
 ref anterior, aunque termine después de reanudar, no sirve. Sin checks de
 la solicitud vigente ni evidencia negativa, la lectura es pendiente y
 corre el plazo nuevo. Con CI declarado vacío (`checks_esperados: []`) no hay
-check que esperar: la solicitud es verde si ningún status del C la bloquea,
-y un rearme tras vencer el plazo de suite vuelve a la suite. Los commit statuses
+check que esperar: la solicitud es verde si ningún status del C la bloquea
+y, en una solicitud numerada, si su ref existe y apunta a C (sin checks,
+nada más prueba que Git la aceptó). Un rearme tras vencer el plazo de suite
+vuelve a la suite. Los commit statuses
 identifican únicamente C. En solicitudes positivas se toma el último
 status de cada contexto. Cualquier estado distinto de `success` bloquea
 el verde hasta que ese contexto publique un `success` o venza el plazo.

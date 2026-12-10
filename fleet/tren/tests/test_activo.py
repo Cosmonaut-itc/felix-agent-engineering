@@ -69,6 +69,12 @@ class Contexto:
         main = self.git_texto(self.config["remoto"], "rev-parse", "main")
         if "/git/ref/heads/main" in endpoint:
             valor = {"object": {"sha": main}}
+        elif "/git/matching-refs/heads/" in endpoint:
+            prefijo = "refs/heads/" + endpoint.split("/git/matching-refs/heads/", 1)[1]
+            filas = self.git_texto(self.config["remoto"], "for-each-ref",
+                                   "--format=%(refname) %(objectname)", prefijo).splitlines()
+            valor = [{"ref": ref, "object": {"sha": objeto}}
+                     for ref, objeto in (fila.split() for fila in filas)]
         elif "/check-suites?" in endpoint or (
                 "/check-runs?" in endpoint and "&filter=all" in endpoint):
             head = endpoint.split("/")[4]

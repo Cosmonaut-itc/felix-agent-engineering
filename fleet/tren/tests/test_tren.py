@@ -21,7 +21,7 @@ from dominio import (Admitido, Armado, Aterrizado, Candidato, Completo, Congelad
                      Evidencia, Fallo, Intento, LIMITE_LOTE, Motivo, Observacion,
                      Pausa, Rechazado, Repeticion, Reproduccion, Retenido, Terminal, Tren,
                      UnidadRepetida, VistaPR, clave, datos, desde_datos, inicial, paso,
-                     recibo_ci)
+                     rama_ci, recibo_ci)
 from ledger import Ledger, directorio_estado
 from observador import Falso, GitHubGit, categorias_sensibles, configuracion
 from sombra import paso_sombra
@@ -281,11 +281,22 @@ class RearmeCITests(unittest.TestCase):
         en_ci, efectos = paso(armado, replace(obs, ahora=5002))
         nuevo = en_ci.trenes[-1]
         self.assertEqual((nuevo.fase.solicitud, [e.tipo for e in efectos]), (1, ['solicitar-ci']))
+        rama = 'tren/' + rama_ci(nuevo)
         lector = GitHubGit({'checks_esperados': []}, activo=True)
-        lector.api = lambda endpoint, paginado=False: (
-            [{'check_runs': []}] if '/check-runs' in endpoint else
-            [{'check_suites': []}] if '/check-suites' in endpoint else
-            [[{'context': 'Vercel – mitote-diseno', 'state': 'success'}]])
+        def api(refs):
+            return lambda endpoint, paginado=False: (
+                [{'check_runs': []}] if '/check-runs' in endpoint else
+                [{'check_suites': []}] if '/check-suites' in endpoint else
+                refs if endpoint.endswith('/git/matching-refs/heads/' + rama) else
+                [[{'context': 'Vercel – mitote-diseno', 'state': 'success'}]])
+        # Si Git rechazó la ref numerada, C sólo es visible por la anterior: se espera.
+        lector.api = api([])
+        ident, ci = lector.ci_candidato(en_ci)
+        self.assertEqual((ident, ci.estado), (nuevo, 'pendiente'))
+        _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,
+                                         ci_recibo=recibo_ci(nuevo), ci_candidato=ci.estado))
+        self.assertNotIn('iniciar-suite', [e.tipo for e in efectos])
+        lector.api = api([{'ref': 'refs/heads/' + rama, 'object': {'sha': c}}])
         ident, ci = lector.ci_candidato(en_ci)
         self.assertEqual((ident, ci.estado), (nuevo, 'verde'))
         _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,

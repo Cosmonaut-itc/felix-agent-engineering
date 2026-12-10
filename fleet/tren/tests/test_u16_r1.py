@@ -457,15 +457,24 @@ class LecturaActionsTests(unittest.TestCase):
         self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, 'verde')
 
     def test_status_solo_no_autoriza_solicitud_salvo_con_ci_configurado_vacio(self):
-        for esperados, estado, lectura in (
-                (None, 'success', 'pendiente'), (['gate'], 'success', 'pendiente'),
-                ([], 'success', 'verde'), ([], 'pending', 'pendiente'), ([], None, 'verde')):
-            with self.subTest(esperados=esperados, estado=estado):
+        # Sin checks, sólo la ref numerada en C prueba que Git aceptó la solicitud.
+        publicada = [{'ref': 'refs/heads/tren/actual-ci-1', 'object': {'sha': 'a' * 40}}]
+        for esperados, estado, refs, lectura in (
+                (None, 'success', publicada, 'pendiente'), (['gate'], 'success', publicada, 'pendiente'),
+                ([], 'success', publicada, 'verde'), ([], 'pending', publicada, 'pendiente'),
+                ([], None, publicada, 'verde'), ([], 'success', [], 'pendiente'),
+                ([], None, [], 'pendiente'),
+                ([], 'success', [{'ref': 'refs/heads/tren/actual-ci-1', 'object': {'sha': 'b' * 40}}],
+                 'pendiente'),
+                ([], 'success', [{'ref': 'refs/heads/tren/actual-ci-10', 'object': {'sha': 'a' * 40}}],
+                 'pendiente')):
+            with self.subTest(esperados=esperados, estado=estado, refs=refs):
                 lector = GitHubGit({'checks_esperados': esperados} if esperados is not None else {},
                                    activo=True)
-                lector.api = lambda endpoint, paginado=False: (
+                lector.api = lambda endpoint, paginado=False, refs=refs, estado=estado: (
                     [{'check_runs': []}] if '/check-runs?' in endpoint else
                     [{'check_suites': []}] if '/check-suites?' in endpoint else
+                    refs if '/git/matching-refs/heads/tren/actual-ci-1' in endpoint else
                     [[status(estado, 101)] if estado else []])
                 self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, lectura)
 
