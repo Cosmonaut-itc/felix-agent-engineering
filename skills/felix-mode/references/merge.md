@@ -50,7 +50,7 @@ En sombra no edites `heads_autorizados`.
    Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que
    tienes. Si
    no trae los dos veredictos sobre el SHA que vas a entregar, pide el que
-   falte sobre ese SHA, como fija el **APTO doble** de `SKILL.md`. Pasa así
+   falte sobre ese SHA, como fija el **APTO doble** de [Revisión](revision.md). Pasa así
    si la última ronda tuvo un solo revisor, o si el head cambió después,
    también por una sincronización con `APTO vigente`. Decide si el PR es
    uno de esos por su diff, contra esos patrones y la clasificación de
@@ -142,7 +142,7 @@ sobre commits que sólo mezclaban `main` (medido el 2026-11-16).
   - la rama necesita un cambio que ya está en el destino: un arreglo del
     que depende tu prueba, o la infraestructura de pruebas que un lanzador
     exige al fallar con un código de admisión;
-  - `scripts/risk-classify` lo pide, como dice **Riesgo**.
+  - `scripts/risk-classify` lo pide, como dice **Riesgo** de [Revisión](revision.md).
 
   Esa sincronización viaja en el mismo push que las correcciones
   pendientes.
@@ -236,7 +236,7 @@ Estas condiciones deben cumplirse juntas:
 
 - La unidad cumple su condición de terminado. En un acumulador, todos los
   tickets están integrados y existe la review final del conjunto.
-- **APTO.** La última ronda de **Revisión** dio APTO para el head actual y
+- **APTO.** La última ronda de [Revisión](revision.md) dio APTO para el head actual y
   la base evaluada, o ese APTO sigue vigente por el paso 3. En una ronda
   completa lo dan todos los revisores del nivel, que en alto riesgo son A y
   B. En una ronda delta lo da su revisor. El veto del orquestador deja cero
@@ -294,7 +294,7 @@ restantes y la separación entre propietario, verificador y stacker.
      es el diff de su resolución y la lista incluye los archivos en
      conflicto. Corre una ronda delta sobre esos archivos y ese diff. Es una
      ronda de sincronización.
-   - `Ronda`, o un error del script: corre la ronda que fija **Rondas**.
+   - `Ronda`, o un error del script: corre la ronda que fija **Rondas** de [Revisión](revision.md).
 
    Una ronda de sincronización no cuenta para el límite de **Rondas**. Las
    demás rondas sí cuentan. Un veredicto de

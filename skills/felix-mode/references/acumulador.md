@@ -18,7 +18,7 @@ exigida por `AGENTS.md` mantiene sus controles y su precedencia.
    la rama de integración, su worktree, la rama de entrega y el único
    propietario de la integración. Usa Orchestrate para el programa largo
    y el playbook Feature de pstack para cada ticket, con `tdd` de pstack,
-   **Verificación**, routing y **Revisión** de felix-mode.
+   **Verificación**, routing y [Revisión](revision.md) de felix-mode.
 2. Lee la spec y todos sus tickets y obtén el grafo de tareas antes del
    primer despacho. Registra cada ticket en `units.tsv`, sin inventar un
    PR por ticket. En este flujo sus filas representan partes de la unidad
@@ -44,7 +44,7 @@ exigida por `AGENTS.md` mantiene sus controles y su precedencia.
    y devuelve el SHA candidato, esa base y las pruebas. Conserva el trabajo
    de su checkout tal como está, sin reset ni rebase. La integración, los
    PRs y los merges quedan para el integrador y el orquestador. El
-   orquestador veta la entrega y obtiene la **Revisión** independiente de
+   orquestador veta la entrega y obtiene la [Revisión](revision.md) independiente de
    ese ticket sobre su candidato fijo.
 6. El único integrador incorpora un ticket a la vez. Si integración sigue
    en la base verificada, incorpora el SHA aprobado sin modificarlo. Si
@@ -76,13 +76,13 @@ viven en sus informes del store. La verificación final del acumulador va en
    delega los conflictos. Ejecuta los gates del conjunto y sus pruebas de
    integración sobre ese candidato. Publica sin reescribir integración.
    Ningún trabajador pendiente puede modificar el candidato que se revisa.
-9. Obtén la **Revisión** final del acumulador sobre ese head y su base. Da
+9. Obtén la [Revisión](revision.md) final del acumulador sobre ese head y su base. Da
    al panel el diff completo, la spec y las evidencias por ticket. Centra
    el trabajo nuevo en composición, contratos compartidos, conflictos,
    criterios de la spec y cambios que aún no tengan review. Cada revisor
    emite APTO para el conjunto. Clasifica el riesgo del diff completo.
    Las correcciones repiten los gates y la review afectados, con el límite
-   de **Rondas** aplicado al acumulador como cambio propio. Si el
+   de **Rondas** (en [Revisión](revision.md)) aplicado al acumulador como cambio propio. Si el
    acumulador nace de dividir un cambio, sigue el conteo de ese cambio.
 10. Con la spec completa, APTO final y verde, sigue [Merge](merge.md).
     Aplica también la comprobación de la base contra cambios de otras

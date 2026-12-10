@@ -2,7 +2,7 @@
 
 El consejo reúne a tres modelos para revisar un cambio o para opinar sobre
 una decisión. Corre sólo cuando el usuario lo pide con «consejo» o
-«council». Sin ese pedido, la review sigue **Revisión** de felix-mode.
+«council». Sin ese pedido, la review sigue [Revisión](revision.md) de felix-mode.
 
 ## Miembros
 
@@ -17,11 +17,11 @@ routing, con contexto nuevo y sin permiso de edición. Ningún miembro abre
 subagentes. Si fable-5.2 no puede correr, entra gpt-6.2-astra en `high`,
 como dice el fallback del routing. Si otro miembro no puede correr, informa
 cuál y por qué, y no lo sustituyas. Esa ronda no da APTO de consejo. La
-puerta del nivel sigue **Revisión** con los miembros que sí corrieron.
+puerta del nivel sigue [Revisión](revision.md) con los miembros que sí corrieron.
 
 ## Review de un cambio
 
-1. Prepara la ronda como pide **Revisión**: riesgo, pre-vuelo y registro.
+1. Prepara la ronda como pide [Revisión](revision.md): riesgo, pre-vuelo y registro.
 2. Envía a cada miembro el mismo brief. En alto riesgo usa el brief de
    `interrogate` y añade la línea `Clase`, el formato de hallazgo de abajo
    sin `Diferible`, `Nits descartados` y la línea `NOTA`. En nivel normal
@@ -48,7 +48,8 @@ puerta del nivel sigue **Revisión** con los miembros que sí corrieron.
    <id> [critical|warning|nit] <archivo>:<línea> <hallazgo>. Probabilidad: <alta|media|baja>. Gravedad: <alta|media|baja>. Disparador: <qué lo produce>. Diferible: <no | sí, previo | sí, raro>. Arreglo: <propuesta>
    ```
 
-3. Veta los hallazgos con **Prueba** y atiéndelos con **Hallazgos**. Un
+3. Veta los hallazgos con **Prueba** y atiéndelos con **Hallazgos**, ambas de
+   [Revisión](revision.md). Un
    hallazgo que amplía el objetivo es otra unidad.
 4. Repite dentro del límite de **Rondas**. Cada ronda la juzgan los tres.
    Desde la ronda 2 reciben el brief de **Ronda delta**, o el diff completo
