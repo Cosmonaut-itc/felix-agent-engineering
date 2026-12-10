@@ -55,7 +55,7 @@ crea_desde_base_limpia() {
     assert test "$(git -C "$dir/wt" branch --show-current)" = rama-nueva
     assert test "$base" != "$dir/principal"
     assert test -z "$(git -C "$base" status --porcelain)"
-    git -C "$dir/principal" worktree list --porcelain | grep -A4 "^worktree $base\$" | grep -q '^locked'
+    grep -q '^locked' < <(git -C "$dir/principal" worktree list --porcelain | grep -A4 "^worktree $base\$")
 }
 
 avanza_la_base() {
