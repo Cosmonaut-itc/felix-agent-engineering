@@ -114,7 +114,7 @@ configuración global. [Precedencia](https://opencode.ai/docs/config/).
 |---|---|
 | DeepSeek V4.1 Flash | `--variant low` de inicio; `high` si hace falta. Verificar que se transmite `reasoning_effort`; DeepSeek mapea medium a high. |
 | MiniMax M3 | `--variant thinking` para coding; `none` sólo para encargos apropiados. OpenCode traduce thinking a modo adaptativo, no a un nivel high. |
-| Kimi K3 | `reasoningEffort: "low"` en el perfil; variantes explícitas low/high. Usar `--variant low` de inicio y high al escalar; max/xhigh deshabilitados. Envío y aceptación verificados en Go. |
+| Kimi K3 | `reasoningEffort: "low"` en el perfil; variantes explícitas low/high. Usar `--variant low` de inicio y high al escalar; max/xhigh deshabilitados. Envío y aceptación verificados en Go; la limitación del esfuerzo interno está en [Estado de validación](#estado-de-validación). |
 
 Fuentes: [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/),
 [transformaciones de OpenCode](https://github.com/anomalyco/opencode/blob/dev/packages/opencode/src/provider/transform.ts),
