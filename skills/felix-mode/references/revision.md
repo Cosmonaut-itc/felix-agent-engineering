@@ -164,8 +164,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   demás nits, sin describirlos. Descarta esos nits sin registrarlos. La clase sale de **Clase**, también en documentación. En la
   review de UI la fija [Menos es más](menos-es-mas.md). Corrige
   cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Escribe tú la
-  corrección de la ronda si cabe en el umbral de «Delegación» del routing.
-  Si lo supera, o si corrige un candidato del
+  corrección de la ronda si cabe en el umbral de «Delegación» del routing, o
+  si declaras la excepción que fija esa sección. Si lo supera sin excepción,
+  o si corrige un candidato del
   [acumulador](acumulador.md), despáchala. Lo que pide trabajo
   fuera del objetivo sigue **Unidades** y el
   [procedimiento de merge](merge.md).
