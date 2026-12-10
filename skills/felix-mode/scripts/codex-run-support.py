@@ -401,9 +401,11 @@ def worker(out):
     try:
         with (out / "brief.md").open("rb") as brief, (out / "events.jsonl").open("ab") as output:
             if not stopped:
-                env = dict(os.environ, CODEX_HOME=spec["home"])
                 atomic_text(out / "launching", "launching\n")
                 launched = time.monotonic()
+                inicio = int(time.time())
+                env = dict(os.environ, CODEX_HOME=spec["home"], CODEX_RUN_INICIO=str(inicio),
+                           CODEX_RUN_LIMITE=str(inicio + spec["timeout"]))
                 try:
                     child = subprocess.Popen(spec["command"], cwd=spec["cwd"], env=env,
                                              stdin=brief, stdout=output, start_new_session=True)

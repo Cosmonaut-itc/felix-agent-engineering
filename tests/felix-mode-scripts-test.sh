@@ -58,6 +58,7 @@ log.mkdir(parents=True, exist_ok=True)
 (log / 'args.json').write_text(json.dumps(args), encoding='utf-8')
 (log / 'cwd').write_text(os.getcwd(), encoding='utf-8')
 (log / 'home').write_text(os.environ['CODEX_HOME'], encoding='utf-8')
+(log / 'reloj').write_text(os.environ.get('CODEX_RUN_INICIO', '') + ' ' + os.environ.get('CODEX_RUN_LIMITE', ''), encoding='utf-8')
 def emit(event):
     print(json.dumps(event), flush=True)
 if os.environ.get('FAKE_NO_SESSION') != '1':
@@ -131,6 +132,8 @@ validation() {
     run --help > "$TEST_TMP/help"
     assert grep -q 'gpt-6.2-sol --effort high --ephemeral' "$TEST_TMP/help"
     assert grep -q 'gpt-6.2-sol --effort medium --write' "$TEST_TMP/help"
+    assert grep -q 'CODEX_RUN_INICIO' "$TEST_TMP/help"
+    assert grep -q 'CODEX_RUN_LIMITE' "$TEST_TMP/help"
 }
 
 lifecycle() {
@@ -157,6 +160,12 @@ lifecycle() {
     assert cmp -s "$FAKE_LOG/stdin" "$OUT/brief.md"
     assert test "$(cat "$FAKE_LOG/home")" = "$CODEX_RUN_HOME"
     assert test "$(cat "$FAKE_LOG/cwd")" = "$(cd "$TEST_TMP/cwd space" && pwd -P)"
+    python3 - "$FAKE_LOG/reloj" <<'PY'
+import sys, time
+inicio, limite = map(int, open(sys.argv[1]).read().split())
+assert limite - inicio == 3600, (inicio, limite)
+assert abs(time.time() - inicio) < 120, inicio
+PY
     python3 - "$FAKE_LOG/args.json" <<'PY'
 import json, sys
 args = json.load(open(sys.argv[1]))
@@ -1158,9 +1167,11 @@ canonical = ("Ejecuta el merge en una llamada propia, con valores literales y si
              "--squash --match-head-commit <head aprobado>.")
 unparsed = ("Este comando menciona gh pr merge y merge-guard no puede analizarlo. " + canonical +
             " Si sólo buscas o citas el texto, escríbelo de otra forma, como gh pr merg[e], o pásalo en un archivo.")
+nobody = ("Si nadie responde, deja el PR en merge-ready, reporta su URL y su head, y sigue con "
+          "el resto del trabajo. No reintentes el merge por otra vía.")
 crash = ("merge-guard falló al revisar este comando, que menciona gh pr merge. Revisa que lleve "
          "el head aprobado y que el PR tenga tu autorización si toca CI, dependencias o gobernanza "
-         "de agentes. ¿Lo ejecuto?")
+         "de agentes. ¿Lo ejecuto? " + nobody)
 no_head = ("gh pr merge necesita --match-head-commit <head aprobado>, para que GitHub rechace "
            "el merge si el head cambió después de la review. Usa el head que aprobaron "
            "la review y el CI, no el que leas ahora del PR. Procedimiento: references/merge.md de felix-mode.")
@@ -1233,18 +1244,18 @@ elif mode == "ask":
                            (".claude/settings.json", "gobernanza de agentes"),
                            ("skills/felix-mode/SKILL.md", "gobernanza de agentes")):
         files([path])
-        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?"
+        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody
         decision(invoke(f"gh pr merge 30 {head}"), "sensible", reason)
     paths = [".github/workflows/check.yml", "apps/web/package.json", "AGENTS.md",
              "apps/api/CLAUDE.md", ".claude/settings.json", "skills/x/run.sh", "manifest"]
     files(paths)
     decision(invoke(f"gh pr merge 30 {head}"), "sensible",
              f"El PR {url} toca CI, dependencias, gobernanza de agentes: " + ", ".join(paths[:5]) +
-             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?")
+             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     assert reason == ("No pude comprobar si este PR toca CI, dependencias o gobernanza de agentes "
-                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge?")
+                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "0"
     files(["runner.py"], count=2)
     assert "(lista de archivos incompleta)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
@@ -1253,7 +1264,7 @@ elif mode == "ask":
         assert "(respuesta JSON incompleta o inválida)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     files(["AGENTS.md"])
     reason = decision(invoke(f"gh pr merge 30 {head}; gh pr merge 31 {head}"), "sensible")
-    assert len(calls()) == 2 and len(reason.splitlines()) == 2
+    assert len(calls()) == 2 and len(reason.splitlines()) == 2 and reason.count(nobody) == 1
 elif mode == "invalid_utf8":
     env["MERGE_INVALID_UTF8"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
@@ -1531,6 +1542,7 @@ def invoke(command, denied):
         output = json.loads(result.stdout)["hookSpecificOutput"]
         assert output["permissionDecision"] == "deny", (command, output)
         assert "repo inscrito en el tren: usa pao-tren entregar" in output["permissionDecisionReason"], (command, output)
+        assert "Si nadie responde" not in output["permissionDecisionReason"], (command, output)
     else:
         assert not result.stdout, (command, result.stdout)
 

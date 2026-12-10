@@ -52,6 +52,9 @@ CANONICAL = ("Ejecuta el merge en una llamada propia, con valores literales y si
 FORMAT = ("Este comando menciona gh pr merge y merge-guard no puede analizarlo. " + CANONICAL +
           " Si sólo buscas o citas el texto, escríbelo de otra forma, como gh pr merg[e], o pásalo en un archivo.")
 
+NOBODY = ("Si nadie responde, deja el PR en merge-ready, reporta su URL y su head, y sigue con "
+          "el resto del trabajo. No reintentes el merge por otra vía.")
+
 CRASH = ("merge-guard falló al revisar este comando, que menciona gh pr merge. Revisa que lleve "
          "el head aprobado y que el PR tenga tu autorización si toca CI, dependencias o gobernanza "
          "de agentes. ¿Lo ejecuto?")
@@ -73,9 +76,12 @@ def emit(findings):
     labels = [CAUSES[cause][1] for cause in causes]
     message = ("merge-guard: " + "; ".join(labels) if decision == "deny"
                else "merge-guard: necesita la confirmación de Felix porque " + " y ".join(labels))
+    reasons = [reason for _, reason in findings]
+    if decision == "ask":
+        reasons[-1] += " " + NOBODY
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
           "permissionDecision": decision,
-          "permissionDecisionReason": "\n".join(reason for _, reason in findings)},
+          "permissionDecisionReason": "\n".join(reasons)},
           "systemMessage": message}, ensure_ascii=False))
 
 
