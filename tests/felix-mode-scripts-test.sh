@@ -2841,6 +2841,30 @@ apto_vigente_object_store() {
     assert test "alterno: ${output%%:*}" = 'alterno: APTO vigente'
 }
 
+friccion_registrar() {
+    local fr="$SCRIPTS/friccion-registrar" reg="$XDG_STATE_HOME/friccion/registro.tsv" i
+    rm -rf "$XDG_STATE_HOME/friccion"
+    assert "$fr" 2026-12-09 mini codex-run gpt-6.2-sol credencial 'token vencido'
+    assert test "$(head -1 "$reg")" = "$(printf 'fecha\thost\truta\tmodelo\tclase\tevidencia')"
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 2
+    # Tabuladores y saltos de línea de la evidencia no rompen la fila.
+    assert "$fr" 2026-12-09 mini codex-run gpt-6.2-sol espera-o-limite "$(printf 'a\tb\nc')"
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 3
+    assert test "$(tail -1 "$reg" | awk -F'\t' '{print NF" "$6}')" = '6 a b c'
+    # Clase fuera de la lista, campos vacíos y argumentos de menos fallan sin escribir.
+    if "$fr" 2026-12-09 mini codex-run gpt-6.2-sol otra x 2>/dev/null; then return 1; fi
+    if "$fr" 2026-12-09 mini codex-run gpt-6.2-sol credencial '' 2>/dev/null; then return 1; fi
+    if "$fr" 2026-12-09 mini 2>/dev/null; then return 1; fi
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 3
+    # Escritores simultáneos sobre un archivo nuevo: una cabecera y cada fila entera.
+    rm -rf "$XDG_STATE_HOME/friccion"
+    for i in 1 2 3 4 5 6 7 8; do "$fr" 2026-12-09 mini ruta modelo acceso-ausente "fila $i" & done
+    wait
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 9
+    assert test "$(grep -c '^fecha' "$reg")" = 1
+    assert test "$(awk -F'\t' 'NF != 6' "$reg" | wc -l | tr -d ' ')" = 0
+}
+
 TEST_CASES=(validation)
 case "$(uname)" in
     MINGW*|MSYS*|CYGWIN*)
@@ -2848,7 +2872,7 @@ case "$(uname)" in
         ;;
     *) TEST_CASES+=(lifecycle write_options resume_run resume_rejections stop_and_wait_timeout stop_without_supervisor done_after_leftover_child resume_while_resuming execution_timeout stop_tool timeout_tool normal_exit_tool killed_supervisor_tool concurrent_stop impossible_confirmation post_launch_exception popen_failure codex_without_snapshot state_during_launch foreign_group launch_window foreign_supervisor_pid concurrent_resume lost_and_nonzero default_out_and_home store_warnings store_silent launcher_guard merge_train_regressions) ;;
 esac
-TEST_CASES+=(rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
+TEST_CASES+=(friccion_registrar rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
 # Permite repetir sólo las regresiones contra una copia temporal de otra versión.
 if [ -n "${CODEX_RUN_TEST_CASES:-}" ]; then
     read -r -a TEST_CASES <<< "$CODEX_RUN_TEST_CASES"
