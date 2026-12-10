@@ -2885,10 +2885,11 @@ apto_vigente_cierre() {
 
     # No vale: el destino cambió un archivo del parche.
     git -C "$repo" checkout -q destino
-    printf 'z\n' >> "$repo/parche.js"
-    git -C "$repo" commit -q -am toca-parche
+    printf 'z\n' > "$repo/parche.js"
+    git -C "$repo" add parche.js
+    git -C "$repo" commit -q -m toca-parche
     git -C "$repo" checkout -q -b conflictivo cierre
-    git -C "$repo" merge -q --no-edit destino > /dev/null 2>&1 || git -C "$repo" merge --abort
+    git -C "$repo" merge -q -X ours --no-edit destino
     output=$(apto "$repo" destino cierre conflictivo)
     assert test "${output%%:*}" = 'Ronda delta'
 }
