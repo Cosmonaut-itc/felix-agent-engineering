@@ -208,8 +208,9 @@ Observados en Codex CLI 0.145 a 0.153.
   routing en vez de reintentar.
 - **Timeouts.** Con `codex-run`, usa `--timeout`. A mano, envuelve siempre en
   `timeout --signal=KILL`. El `timeout` del
-  Bash de Claude Code se limita a 600 s, y `run_in_background` muere a los
-  ~20 min con su hijo. Para runs largos, daemoniza con `python3` +
+  Bash de Claude Code llega a 600 s en primer plano. Con `run_in_background`
+  el plazo por defecto es de 30 min y el máximo de 2 h. Para runs que deban
+  durar más o sobrevivir a la sesión, daemoniza con `python3` +
   `subprocess.Popen(..., start_new_session=True)` (macOS no tiene `setsid`),
   deja un done-file y sondea con Monitor. El tell del cuelgue real es 0 % CPU,
   no el tiempo transcurrido; un timeout que mata un run productivo cuesta más

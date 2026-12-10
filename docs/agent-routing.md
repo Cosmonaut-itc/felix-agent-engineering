@@ -18,7 +18,7 @@ gusto.
 | gpt-6.2-astra | 5     | 10           | 7     | Problemas más complejos que Sol no resolvió o que claramente lo superan. |
 | gpt-6.2-sol   | 9     | 9            | 6     | Opción habitual para ejecución técnica; reviews de cambios en high. |
 | gpt-6.1-terra | 10    | 8            | 6     | Computer Use y QA con usuarios simulados (`launch-qa`); cuesta la mitad que gpt-6.2-sol. |
-| gpt-6-luna    | 10    | 7            | 4     | Primera opción Codex para encargos claros y fáciles de verificar; cuesta la mitad que gpt-5.6-luna. |
+| gpt-6-luna    | 10    | 7            | 4     | Primera opción Codex para encargos claros y fáciles de verificar. |
 | opus-5.5      | 8     | 9            | 9     | Gusto visual y decisiones de producto. |
 | sonnet-5.5    | 6     | 7            | 7     | Trabajo en el entorno Claude que no requiera el juicio de Opus. |
 | haiku-5.5     | 10    | 6            | 4     | Exploración, lectura y extracción de alto volumen, y encargos mecánicos fáciles de verificar en el entorno Claude. |
@@ -36,8 +36,7 @@ Claude y Go**. Los modelos de una misma suscripción Go comparten cuota:
 cambiar de perfil no recupera presupuesto agotado. Considera cuota disponible,
 tarifa, caché y reintentos al estimar el coste del encargo completo.
 
-gpt-6-luna cuesta la mitad que gpt-5.6-luna, al que sustituye. Dentro del
-presupuesto Codex, gpt-6-luna y gpt-6.2-sol son el punto de partida para
+Dentro del presupuesto Codex, gpt-6-luna y gpt-6.2-sol son el punto de partida para
 ejecución: luna si el encargo es claro y verificable, sol si pide más criterio.
 
 Para ejecución, parte del modelo más barato que plausiblemente dé la talla y
@@ -90,10 +89,9 @@ comprueba el valor efectivo. Si la ruta no permite fijarlo, usa otra ruta o
 resuelve directamente, salvo la excepción Go siguiente.
 
 **Go:** DeepSeek y Kimi K3 parten de low y escalan a high; ambos conservan el
-tope high. K3 está habilitado con variantes explícitas low/high. Se verificó
-el envío y la aceptación de ambos valores por Go; el nivel interno aplicado
-no tiene confirmación observable. El dueño autorizó su uso con esta limitación
-y evaluación mediante encargos reales. K3 sustituye al perfil K2.7 de modo fijo.
+tope high. K3 está habilitado con variantes explícitas low/high. Su validación
+y la limitación del esfuerzo interno están en
+[Estado de validación](opencode-workers.md#estado-de-validación).
 
 **Excepción Go para MiniMax M3:** usa none/thinking. Configura y registra el
 modo nativo soportado y el presupuesto de pasos/duración indicado en su guía.
@@ -120,10 +118,11 @@ pendiente.
 Las reviews de cambios las hace un revisor independiente con gpt-6.2-sol en
 esfuerzo `high`. En un cambio de alto riesgo, según lo juzgue el orquestador,
 se suma opus-5.5 en `high` como segundo revisor independiente de las rondas
-completas. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
+completas. En las rutas sensibles de un repositorio inscrito en el tren, el
+APTO doble de `felix-mode` añade un segundo revisor sobre el SHA que se entrega. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
 `high`, opus-5.5 en `high` y fable-5.2 en `high`, con el fallback de «Roles de
 pstack», como define `felix-mode`.
-Ningún otro modelo revisa cambios. El orquestador veta el cambio y los hallazgos.
+Fuera de esos casos, ningún otro modelo revisa cambios. El orquestador veta el cambio y los hallazgos.
 
 UI/UX: primero un prototipo de fidelidad baja o media aprobado por el dueño.
 Si faltan prototipo y guía, diseña opus-5.5. Implementa con los criterios
