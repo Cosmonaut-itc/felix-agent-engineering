@@ -120,8 +120,10 @@ en un issue y en una línea del cuerpo del PR. Lo que el PR rompe y lo que
 explica un gate en rojo se corrige en el PR, y en alto riesgo todo warning
 bloquea. Cada critical o warning trae el
 comando que lo prueba y su salida. El
-orquestador vuelve a correr ese comando y sólo deja abierto el hallazgo que
-reproduce. Si no puede correr ningún revisor independiente, la puerta sigue
+orquestador corre el comando de todo critical, de lo que va a rebatir, bajar
+de clase o diferir, y de lo que no muestra en su salida lo que afirma. Acepta
+los demás warning con esa salida, y su corrección muestra el comando en rojo
+antes y en verde después. Sólo queda abierto el hallazgo que reproduce. Si no puede correr ningún revisor independiente, la puerta sigue
 cerrada. La lectura propia del orquestador no cuenta como review.
 
 ## Pausas
