@@ -378,7 +378,10 @@ class GitHubGit:
         if "infraestructura" in valores.values() or any(
                 c.get("conclusion") == "startup_failure" for c in checks.values()):
             return ResultadoCI("pendiente", infraestructura=True)
-        if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
+        # Sin observaciones se espera. Con CI declarado vacío no hay check que
+        # esperar, tampoco en una solicitud numerada: un status no success
+        # sigue bloqueando, y un check presente decide como siempre.
+        if faltan or (not checks and not estados and esperados != []):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
                            and all(v == "verde" for v in estados.values()) else "pendiente")

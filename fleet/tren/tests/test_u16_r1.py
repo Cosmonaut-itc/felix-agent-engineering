@@ -9,7 +9,10 @@ from unittest.mock import patch
 import test_activo as activo
 from test_u16 import ContextoCI, REPO
 from adaptadores.hasito import ResultadoInvalido
-from dominio import PLAZO_CI, Certificado, EsperandoCI, Pausa, Terminal, paso, rama_ci
+from dominio import (
+    PLAZO_CI, Admitido, Armado, Candidato, Certificado, Corriendo, Entrada, Entrega,
+    EsperandoCI, Estado, Observacion, Pausa, Terminal, Tren, VistaPR, paso, rama_ci, recibo_ci,
+)
 from git_ops import ErrorGit
 from observador import GitHubGit
 
@@ -456,15 +459,49 @@ class LecturaActionsTests(unittest.TestCase):
         lector.api = api
         self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, 'verde')
 
-    def test_status_solo_no_autoriza_solicitud_ni_con_ci_configurado_vacio(self):
-        for estado in ('success', 'pending'):
-            with self.subTest(estado=estado):
-                lector = GitHubGit({'checks_esperados': []}, activo=True)
+    def test_status_solo_no_autoriza_solicitud_salvo_con_ci_configurado_vacio(self):
+        for esperados, estado, lectura in (
+                (None, 'success', 'pendiente'), (['gate'], 'success', 'pendiente'),
+                ([], 'success', 'verde'), ([], 'pending', 'pendiente'), ([], None, 'verde')):
+            with self.subTest(esperados=esperados, estado=estado):
+                lector = GitHubGit({'checks_esperados': esperados} if esperados is not None else {},
+                                   activo=True)
                 lector.api = lambda endpoint, paginado=False: (
                     [{'check_runs': []}] if '/check-runs?' in endpoint else
                     [{'check_suites': []}] if '/check-suites?' in endpoint else
-                    [[status(estado, 101)]])
-                self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, 'pendiente')
+                    [[status(estado, 101)] if estado else []])
+                self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, lectura)
+
+    def test_ci_vacio_rearmado_tras_el_plazo_de_suite_vuelve_a_la_suite(self):
+        # mitote no tiene workflows: la ref numerada del rearme nunca trae checks.
+        b, c = 'a' * 40, 'b' * 40
+        candidato = Candidato(b, ((5, c, c),), c, 'd' * 40)
+        entrega = Entrega(REPO, 5, c, 'apto', 'dirigida')
+        fase = Corriendo(candidato, 'recibo')
+        estado = Estado(REPO, (Entrada(entrega, 0, Admitido(), 0, tren='precedente'),),
+                        (Tren('precedente', (entrega.recibo,), fase, fase_desde=1,
+                              infraestructura_en_fase=True),))
+        obs = Observacion(5000, b, (VistaPR(5, c, apto=True, hallazgos=0, dirigida=True,
+                                            ci='verde', conflicto=False),))
+        relegado, _ = paso(estado, obs)
+        self.assertTrue(relegado.entradas[0].ci_ref_nueva)
+        rearme, _ = paso(relegado, replace(obs, ahora=5001))
+        nuevo = rearme.trenes[-1]
+        armado = replace(rearme, trenes=(*rearme.trenes[:-1], replace(nuevo, fase=Armado(candidato))))
+        en_ci, efectos = paso(armado, replace(obs, ahora=5002))
+        nuevo = en_ci.trenes[-1]
+        self.assertEqual((nuevo.fase.solicitud, [e.tipo for e in efectos]), (1, ['solicitar-ci']))
+        lector = GitHubGit({'checks_esperados': []}, activo=True)
+        lector.api = lambda endpoint, paginado=False: (
+            [{'check_runs': []}] if '/check-runs' in endpoint else
+            [{'check_suites': []}] if '/check-suites' in endpoint else
+            [[{'context': 'Vercel – mitote-diseno', 'state': 'success'}]])
+        ident, ci = lector.ci_candidato(en_ci)
+        self.assertEqual((ident, ci.estado), (nuevo, 'verde'))
+        _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,
+                                         ci_recibo=recibo_ci(nuevo), ci_candidato=ci.estado))
+        self.assertIn('iniciar-suite', [e.tipo for e in efectos])
+        self.assertNotIn('lote-relegado', [e.tipo for e in efectos])
 
     def test_ultimo_status_de_cada_contexto_puede_bloquear_la_ref_sin_dar_rojo(self):
         rama = 'tren/actual-ci-1'
