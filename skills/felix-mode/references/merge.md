@@ -27,7 +27,8 @@ autorizaciones habituales; la suite completa sigue a cargo del ticket.
 Anota `Retenido` o `Rechazado` y su motivo en tu registro sin frenar el merge.
 En sombra no edites `heads_autorizados`.
 
-1. Consigue APTO literal sobre el head actual, cero hallazgos abiertos,
+1. Consigue APTO literal sobre el head actual, o un `Cierre por comando`
+   de **Ronda delta** que lo nombre, cero hallazgos abiertos,
    recibo limpio de la dirigida y CI verde. La base del PR es `main`.
    En alto riesgo exige también **Verificado**. La suite completa la corre
    el tren sobre C, el commit candidato del lote, sólo en modo activo.
@@ -48,7 +49,9 @@ En sombra no edites `heads_autorizados`.
    ```
 
    Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que
-   tienes. Si
+   tienes. Un cierre por comando no es el veredicto de ninguno de los dos
+   revisores, así que cada uno que no dio veredicto sobre el head cerrado lo
+   da ahora. Si
    no trae los dos veredictos sobre el SHA que vas a entregar, pide el que
    falte sobre ese SHA, como fija el **APTO doble** de [Revisión](revision.md). Pasa así
    si la última ronda tuvo un solo revisor, o si el head cambió después,
@@ -279,7 +282,9 @@ restantes y la separación entre propietario, verificador y stacker.
 3. **Renovar APTO.** Un head nuevo o una rama destino que avanzó exigen
    checks nuevos. Para saber si el APTO sigue vigente, corre desde el
    checkout `scripts/apto-vigente <rama destino> <head revisado> <head nuevo>`
-   de esta skill y sigue su primera línea:
+   de esta skill y sigue su primera línea. Si el último acreditado es un
+   cierre por comando, el head revisado es el que nombra su línea
+   `Cierre por comando`:
    - `APTO vigente`: el head nuevo es sólo la mezcla sin conflictos del head
      revisado con la rama destino, y esa rama no cambió archivos del parche.
      También lo conserva si los únicos archivos compartidos son catálogos

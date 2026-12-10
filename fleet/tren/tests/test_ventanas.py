@@ -364,6 +364,40 @@ class VentanasTests(Base):
                                (str(archivo), True)):
             self.assertIs(ventanas.apto_doble(apto, head, AHORA), esperado, apto)
 
+    def test_cierre_por_comando_no_sustituye_al_apto_doble(self):
+        # SEN-9220: el cierre por comando no es un veredicto de revisor. El
+        # autorizador sólo lee `revisores` sobre el head que se entrega.
+        head = self.pr_con_alta("a", extra=["AGENTS.md"])
+        previo = "b" * 40
+
+        def con(revisores, extra=None):
+            d = json.loads(self.apto(head, []))
+            d["revisores"] = revisores
+            d.update(extra or {})
+            return json.dumps(d)
+
+        def r(modelo, sobre):
+            return {"modelo": modelo, "esfuerzo": "high", "veredicto": "APTO", "head": sobre}
+
+        cierre = {"modelo": "comando", "esfuerzo": "high", "veredicto": "APTO", "head": head}
+        casos = (
+            # Los dos revisores sobre el head entregado, con o sin cierre en el JSON.
+            ([r("gpt-6.2-sol", head), r("opus-5.5", head)], None, True),
+            ([r("gpt-6.2-sol", head), r("opus-5.5", head), cierre], {"cierre": "comando"}, True),
+            # Revisores de un head anterior: el cierre por comando no los renueva.
+            ([r("gpt-6.2-sol", previo), r("opus-5.5", previo)], {"cierre": "comando"}, False),
+            ([r("gpt-6.2-sol", head), r("opus-5.5", previo)], {"cierre": "comando"}, False),
+            ([r("gpt-6.2-sol", previo), r("opus-5.5", head)], {"cierre": "comando"}, False),
+            # Un cierre por comando no ocupa ningún asiento.
+            ([cierre], {"cierre": "comando"}, False),
+            ([r("gpt-6.2-sol", head), cierre], {"cierre": "comando"}, False),
+            ([r("opus-5.5", head), cierre], {"cierre": "comando"}, False),
+        )
+        for revisores, extra, esperado in casos:
+            apto = con(revisores, extra)
+            self.assertIs(ventanas.apto_doble(apto, head, AHORA), esperado, apto)
+            self.assertEqual(bool(self.correr([(101, head, apto)], seco=True)[1]["plan"]), esperado, apto)
+
     def test_dos_directorios_en_un_head(self):
         self.preparar((("packages/a/drizzle/", 3), ("packages/b/drizzle/", 2)))
         independiente = self.pr_con_alta("solo-b", idx=2, carpeta="packages/b/drizzle/")

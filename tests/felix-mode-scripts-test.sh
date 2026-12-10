@@ -2850,6 +2850,49 @@ apto_vigente_object_store() {
     assert test "alterno: ${output%%:*}" = 'alterno: APTO vigente'
 }
 
+# SEN-9220: apto-vigente sólo compara árboles. Un head cerrado por comando es
+# el head revisado que nombra su línea `Cierre por comando`, no el del revisor.
+apto_vigente_cierre() {
+    local repo output cierre
+    repo=$(apto_repo)
+    git -C "$repo" checkout -q -b cierre revisado
+    printf 'corregido\n' >> "$repo/parche.js"
+    git -C "$repo" commit -q -am corregido
+    git -C "$repo" checkout -q destino
+    printf 'y\n' >> "$repo/otro.txt"
+    git -C "$repo" commit -q -am destino
+    git -C "$repo" checkout -q -b sincronizado cierre
+    git -C "$repo" merge -q --no-edit destino
+    cierre=$(git -C "$repo" rev-parse --short cierre)
+
+    # Vale: el head sincronizado es el head cerrado por comando más el destino.
+    output=$(apto "$repo" destino cierre sincronizado)
+    assert test "${output%%:*}" = 'APTO vigente'
+    assert test "$output" = "APTO vigente: $(apto_short "$repo" sincronizado) es $cierre más $(apto_short "$repo" destino), árbol $(git -C "$repo" rev-parse 'sincronizado^{tree}')"
+
+    # No vale: con el head del revisor como revisado, la corrección no está acreditada.
+    output=$(apto "$repo" destino revisado sincronizado)
+    assert test "$output" = 'Ronda: el head nuevo no es la mezcla del head revisado con el destino'
+    output=$(apto "$repo" destino revisado cierre)
+    assert test "$output" = 'Ronda: el head nuevo no es la mezcla del head revisado con el destino'
+
+    # No vale: un cambio después de la mezcla no está acreditado por el cierre.
+    git -C "$repo" checkout -q -b editado sincronizado
+    printf 'otra\n' >> "$repo/parche.js"
+    git -C "$repo" commit -q -am otra
+    output=$(apto "$repo" destino cierre editado)
+    assert test "$output" = 'Ronda: el head nuevo no es la mezcla del head revisado con el destino'
+
+    # No vale: el destino cambió un archivo del parche.
+    git -C "$repo" checkout -q destino
+    printf 'z\n' >> "$repo/parche.js"
+    git -C "$repo" commit -q -am toca-parche
+    git -C "$repo" checkout -q -b conflictivo cierre
+    git -C "$repo" merge -q --no-edit destino > /dev/null 2>&1 || git -C "$repo" merge --abort
+    output=$(apto "$repo" destino cierre conflictivo)
+    assert test "${output%%:*}" = 'Ronda delta'
+}
+
 TEST_CASES=(validation)
 case "$(uname)" in
     MINGW*|MSYS*|CYGWIN*)
@@ -2858,6 +2901,7 @@ case "$(uname)" in
     *) TEST_CASES+=(lifecycle write_options resume_run resume_rejections stop_and_wait_timeout stop_without_supervisor done_after_leftover_child resume_while_resuming execution_timeout stop_tool timeout_tool normal_exit_tool killed_supervisor_tool concurrent_stop impossible_confirmation post_launch_exception popen_failure codex_without_snapshot state_during_launch foreign_group launch_window foreign_supervisor_pid concurrent_resume lost_and_nonzero default_out_and_home store_warnings store_silent launcher_guard merge_train_regressions) ;;
 esac
 TEST_CASES+=(rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
+TEST_CASES+=(apto_vigente_cierre)
 # Permite repetir sólo las regresiones contra una copia temporal de otra versión.
 if [ -n "${CODEX_RUN_TEST_CASES:-}" ]; then
     read -r -a TEST_CASES <<< "$CODEX_RUN_TEST_CASES"
