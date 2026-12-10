@@ -21,7 +21,8 @@ Codex lee su reloj en las variables CODEX_RUN_INICIO y CODEX_RUN_LIMITE, la
 hora de inicio y la hora límite en segundos epoch. Lleva:
   $(( $(date +%s) - CODEX_RUN_INICIO ))   segundos transcurridos
   $(( CODEX_RUN_LIMITE - $(date +%s) ))   segundos restantes
-Cada resume recibe sus propias horas, con el --timeout de ese resume.
+Cada resume recibe sus propias horas, con el --timeout que fijó start
+(resume no admite --timeout).
 Sin --write, el sandbox es read-only. --root y --network exigen --write.
 Requiere python3 y ps en macOS o Linux. Conserva OUT para auditar el run.
 El supervisor aplica --timeout y registra el árbol de procesos en OUT/pids.
