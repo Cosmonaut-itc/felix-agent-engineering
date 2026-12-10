@@ -19,7 +19,7 @@ sys.path.insert(0, str(RAIZ))
 from dominio import (Admitido, Armado, Aterrizado, Candidato, Completo, Congelado, Corriendo,
                      Decision, Diagnosticando, Entrada, Entrega, EscritorExterno, EsperandoCI, Estado,
                      Evidencia, Fallo, Intento, LIMITE_LOTE, Motivo, Observacion,
-                     Pausa, Rechazado, Repeticion, Reproduccion, Retenido, Terminal,
+                     Pausa, Rechazado, Repeticion, Reproduccion, Retenido, Terminal, Tren,
                      UnidadRepetida, VistaPR, clave, datos, desde_datos, inicial, paso,
                      recibo_ci)
 from ledger import Ledger, directorio_estado
@@ -261,6 +261,37 @@ class RearmeCITests(unittest.TestCase):
         rearmado, _ = self.ci(espera, obs)
         lote_nuevo, _ = paso(rearmado, obs)
         return lote_nuevo, obs
+
+    def test_ci_vacio_rearmado_tras_el_plazo_de_suite_vuelve_a_la_suite(self):
+        # mitote no tiene workflows: la ref numerada del rearme nunca trae checks.
+        b, c = 'a' * 40, 'b' * 40
+        candidato = Candidato(b, ((5, c, c),), c, 'd' * 40)
+        entrega = Entrega(REPO, 5, c, 'apto', 'dirigida')
+        fase = Corriendo(candidato, 'recibo')
+        estado = Estado(REPO, (Entrada(entrega, 0, Admitido(), 0, tren='precedente'),),
+                        (Tren('precedente', (entrega.recibo,), fase, fase_desde=1,
+                              infraestructura_en_fase=True),))
+        obs = Observacion(5000, b, (VistaPR(5, c, apto=True, hallazgos=0, dirigida=True,
+                                            ci='verde', conflicto=False),))
+        relegado, _ = paso(estado, obs)
+        self.assertTrue(relegado.entradas[0].ci_ref_nueva)
+        rearme, _ = paso(relegado, replace(obs, ahora=5001))
+        nuevo = rearme.trenes[-1]
+        armado = replace(rearme, trenes=(*rearme.trenes[:-1], replace(nuevo, fase=Armado(candidato))))
+        en_ci, efectos = paso(armado, replace(obs, ahora=5002))
+        nuevo = en_ci.trenes[-1]
+        self.assertEqual((nuevo.fase.solicitud, [e.tipo for e in efectos]), (1, ['solicitar-ci']))
+        lector = GitHubGit({'checks_esperados': []}, activo=True)
+        lector.api = lambda endpoint, paginado=False: (
+            [{'check_runs': []}] if '/check-runs' in endpoint else
+            [{'check_suites': []}] if '/check-suites' in endpoint else
+            [[{'context': 'Vercel – mitote-diseno', 'state': 'success'}]])
+        ident, ci = lector.ci_candidato(en_ci)
+        self.assertEqual((ident, ci.estado), (nuevo, 'verde'))
+        _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,
+                                         ci_recibo=recibo_ci(nuevo), ci_candidato=ci.estado))
+        self.assertIn('iniciar-suite', [e.tipo for e in efectos])
+        self.assertNotIn('lote-relegado', [e.tipo for e in efectos])
 
     def test_primer_rojo_rearma_y_conserva_fifo(self):
         lote, _ = paso(estado(3), observacion(3))
