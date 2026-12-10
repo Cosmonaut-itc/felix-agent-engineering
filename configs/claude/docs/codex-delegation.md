@@ -196,8 +196,9 @@ Observados en Codex CLI 0.145 a 0.153.
   está, procede sin pedir confirmación. Si ya pasó, `resume` con «aprobado,
   procede» conserva el contexto.
 - **Delegación interna.** Sol abre subagentes `collab` por su cuenta y agota
-  el timeout. El brief dice «trabaja tú solo, sin subagentes ni collab, tienes
-  N minutos»; parte lotes grandes.
+  el timeout. El brief dice «trabaja tú solo, sin subagentes ni collab»; parte
+  lotes grandes. El límite de tiempo lo da `codex-run` en `CODEX_RUN_INICIO` y
+  `CODEX_RUN_LIMITE` (`codex-run --help`), no el brief.
 - **Filtro de contenido.** Vocabulario de seguridad («adversarial», «bypass»,
   «atacante», «fail-open», «modelo de amenaza») mata el run con exit 0 o 1 y
   un mensaje de «cybersecurity risk». Redacta en registro de QA e integridad

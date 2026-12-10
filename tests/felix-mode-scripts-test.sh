@@ -58,6 +58,7 @@ log.mkdir(parents=True, exist_ok=True)
 (log / 'args.json').write_text(json.dumps(args), encoding='utf-8')
 (log / 'cwd').write_text(os.getcwd(), encoding='utf-8')
 (log / 'home').write_text(os.environ['CODEX_HOME'], encoding='utf-8')
+(log / 'reloj').write_text(os.environ.get('CODEX_RUN_INICIO', '') + ' ' + os.environ.get('CODEX_RUN_LIMITE', ''), encoding='utf-8')
 def emit(event):
     print(json.dumps(event), flush=True)
 if os.environ.get('FAKE_NO_SESSION') != '1':
@@ -131,6 +132,8 @@ validation() {
     run --help > "$TEST_TMP/help"
     assert grep -q 'gpt-6.2-sol --effort high --ephemeral' "$TEST_TMP/help"
     assert grep -q 'gpt-6.2-sol --effort medium --write' "$TEST_TMP/help"
+    assert grep -q 'CODEX_RUN_INICIO' "$TEST_TMP/help"
+    assert grep -q 'CODEX_RUN_LIMITE' "$TEST_TMP/help"
 }
 
 lifecycle() {
@@ -157,6 +160,12 @@ lifecycle() {
     assert cmp -s "$FAKE_LOG/stdin" "$OUT/brief.md"
     assert test "$(cat "$FAKE_LOG/home")" = "$CODEX_RUN_HOME"
     assert test "$(cat "$FAKE_LOG/cwd")" = "$(cd "$TEST_TMP/cwd space" && pwd -P)"
+    python3 - "$FAKE_LOG/reloj" <<'PY'
+import sys, time
+inicio, limite = map(int, open(sys.argv[1]).read().split())
+assert limite - inicio == 3600, (inicio, limite)
+assert abs(time.time() - inicio) < 120, inicio
+PY
     python3 - "$FAKE_LOG/args.json" <<'PY'
 import json, sys
 args = json.load(open(sys.argv[1]))
