@@ -138,7 +138,8 @@ que demuestra:
   indica [Entrega al tren](references/merge.md#entrega-al-tren). En sombra
   entrega primero y después cumple los gates y el merge habituales del ticket.
 - **Suite completa en repo no inscrito.** Los gates del `AGENTS.md` corren sobre el head que
-  recibió APTO, antes del merge. En `arena` corren sólo sobre la base
+  recibió APTO, o que acredita un cierre por comando de **Ronda delta**,
+  antes del merge. En `arena` corren sólo sobre la base
   elegida después del injerto, y en el acumulador en su paso 8. Si fallan,
   corrige con prueba dirigida; el head nuevo pasa por una ronda delta y
   la suite vuelve a correr sobre él.

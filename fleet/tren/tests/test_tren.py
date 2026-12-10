@@ -717,6 +717,20 @@ class ObservadorTests(Aislado):
         self.assertTrue(self.llamadas)
         self.assertFalse(any("token-de-prueba" in str(args) for args in self.llamadas))
 
+    def test_cierre_por_comando_entrega_el_head_que_nombra(self):
+        # SEN-9220: tras un cierre por comando se entrega el mismo veredicto con el head cerrado.
+        previo = "e" * 40
+        casos = (({"veredicto": "APTO", "head": HEAD}, Admitido),
+                 ({"veredicto": "APTO", "head": previo}, Retenido),
+                 ({"veredicto": "NO APTO", "head": previo}, Retenido),
+                 ({"veredicto": "Cierre por comando", "head": HEAD}, Retenido))
+        for veredicto, esperado in casos:
+            self.apto.write_text(json.dumps(dict(veredicto, hallazgos_abiertos=0)))
+            decision = self.decision()
+            self.assertIsInstance(decision, esperado, veredicto)
+            if esperado is Retenido:
+                self.assertEqual(decision, Retenido(Motivo.APTO), veredicto)
+
     def test_apto_literal_y_head_exacto(self):
         for veredicto, head in (("apto", HEAD), ("NO APTO", HEAD), ("APTO", "e" * 40)):
             self.apto.write_text(json.dumps({"veredicto": veredicto, "head": head, "hallazgos_abiertos": 0}))

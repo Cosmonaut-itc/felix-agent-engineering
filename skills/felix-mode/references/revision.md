@@ -166,7 +166,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   hallazgo afirma o cualquier otra condición incumplida piden la ronda delta
   de arriba. En alto riesgo y en la ronda 1 no rige. En Jale y Hasito no
   sustituye el veredicto de ninguno de los dos revisores del **APTO doble**
-  sobre el SHA que se entrega. La ronda delta siguiente parte del último head
+  sobre el SHA que se entrega. Fuera de ese par, donde este modo o el
+  [procedimiento de merge](merge.md) piden APTO sobre un head, vale el
+  cierre por comando que lo nombra. La ronda delta siguiente parte del último head
   que juzgó un revisor y lleva en su registro los ids cerrados así, para que
   los marque. Ningún revisor lee la corrección hasta la comprobación final,
   y ese es el riesgo que acepta la regla.

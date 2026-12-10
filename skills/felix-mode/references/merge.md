@@ -92,7 +92,10 @@ En sombra no edites `heads_autorizados`.
    ```
 
    En alto riesgo el veredicto añade `"verificado":"Verificado"`. Un formato
-   distinto deja la entrega retenida.
+   distinto deja la entrega retenida. Tras un cierre por comando entregas
+   ese mismo veredicto, con el head que nombra su línea. Lo declaras tú, y
+   la línea `Cierre por comando:` de la **Constancia** del PR lo distingue
+   del veredicto de un revisor.
    Guarda el recibo `estado=custodia`. Después ejecuta:
 
    ```sh
@@ -242,7 +245,9 @@ Estas condiciones deben cumplirse juntas:
 - **APTO.** La última ronda de [Revisión](revision.md) dio APTO para el head actual y
   la base evaluada, o ese APTO sigue vigente por el paso 3. En una ronda
   completa lo dan todos los revisores del nivel, que en alto riesgo son A y
-  B. En una ronda delta lo da su revisor. El veto del orquestador deja cero
+  B. En una ronda delta lo da su revisor. Si esa ronda delta dio NO APTO y
+  la cerró un `Cierre por comando` de **Ronda delta**, vale ese cierre
+  cuando nombra el head actual o sigue vigente por el paso 3. El veto del orquestador deja cero
   critical y cero warning abiertos. Un APTO condicionado a cambios no basta.
 - **Verde.** La **Verificación** y los gates del repositorio pasaron sobre
   ese head. Todos los checks exigidos terminaron con éxito, sin pendientes
@@ -260,7 +265,8 @@ el defecto respecto de la rama destino: di si ya está en ella o si este
 merge lo introduce. Llama «preexistente» sólo a un defecto que la rama
 destino ya tiene.
 
-Sin deploy ni alto riesgo, ese APTO y su evidencia cumplen el veredicto
+Sin deploy ni alto riesgo, ese APTO, o ese cierre por comando, y su
+evidencia cumplen el veredicto
 independiente de Shipping 1. En los demás casos lo cumple **Verificado**.
 La autoridad sustituye la espera del operador en Babysit 9, Shipping,
 Autopilot-full 5 y Autopilot-stack, incluido su permiso para corregir un
