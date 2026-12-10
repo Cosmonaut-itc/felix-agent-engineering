@@ -164,7 +164,7 @@ Cuando intervenga un adaptador, recoge también el resultado del trabajador
 real. La terminación del adaptador no implica que el encargo haya terminado.
 
 Agrega cada fricción reportada, con una llamada por fila, a
-`skills/felix-mode/scripts/friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA`.
+`~/.agents/skills/felix-mode/scripts/friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA`.
 La clase es `herramienta-sin-error`, `acceso-ausente`, `credencial`,
 `instruccion-contradictoria`, `instruccion-sin-efecto` o `espera-o-limite`.
 El guion escribe un TSV de sólo agregar en
