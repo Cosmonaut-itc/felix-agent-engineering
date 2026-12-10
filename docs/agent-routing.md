@@ -81,8 +81,8 @@ despachar, con esta forma literal:
 
 `Excepción de delegación: <escribo|delego> <N> líneas en <M> archivos, porque <motivo>.`
 
-El motivo nombra el contexto que ya se tiene o el límite de contexto que se
-evita. «Es más rápido» no es motivo. La línea permite contar las excepciones
+El motivo nombra el contexto que ya se tiene, el trabajo que se paraleliza o
+el límite de contexto que se evita. «Es más rápido» no es motivo. La línea permite contar las excepciones
 después con `grep "Excepción de delegación:"` sobre las respuestas, y vigilar
 que el orquestador, más caro por token, no absorba implementación grande.
 
