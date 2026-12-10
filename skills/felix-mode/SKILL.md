@@ -201,14 +201,16 @@ independientes: gpt-6.2-sol en `high` y opus-5.5 en `high`. La puerta no se
 abre sin revisor independiente: tu propia lectura no cuenta como review.
 
 Lee [Revisión](references/revision.md) antes de diseñar con `architect` o
-`arena`, antes de pedir la primera ronda de review de un cambio y antes de
-vetar, corregir o registrar un hallazgo. El diseño la necesita porque ahí
-viven las señales de alto riesgo y las reglas **Diseño** y **Diseño
-disputado**, que fijan quién compite y quién juzga. Ahí viven también las
-demás reglas que este archivo cita por su nombre en negrita: **Riesgo**,
-**Alto riesgo**, **Prueba**, **Clase**, **Diferible**, **Rondas**,
-**Ronda delta**, **APTO doble**, **Hallazgos**, **Registro**,
-**Regla por hallazgo**, **Sin revisor** y **Constancia**.
+`arena`, antes de cambiar de enfoque, antes de abrir un PR o editar su
+cuerpo, antes de pedir una ronda de review de un cambio y antes de vetar,
+corregir o registrar un hallazgo. El diseño y el cambio de enfoque la
+necesitan porque ahí viven las señales de alto riesgo y las reglas **Diseño**
+y **Diseño disputado**, que fijan quién compite y quién juzga. El PR la
+necesita por **Constancia**, la línea con que termina su cuerpo. Ahí viven
+también las demás reglas que este archivo cita por su nombre en negrita:
+**Riesgo**, **Alto riesgo**, **Prueba**, **Clase**, **Diferible**,
+**Rondas**, **Ronda delta**, **APTO doble**, **Hallazgos**, **Registro**,
+**Regla por hallazgo** y **Sin revisor**.
 
 ## Merge
 

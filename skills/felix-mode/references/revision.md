@@ -1,8 +1,9 @@
 # Revisión
 
 Procedimiento completo de review de cambios de `felix-mode`. Lo lees antes de
-diseñar con `architect` o `arena`, antes de pedir la primera ronda de un
-cambio y antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no son reglas de este archivo, como
+diseñar con `architect` o `arena`, antes de cambiar de enfoque, antes de abrir
+un PR o editar su cuerpo, antes de pedir una ronda de review de un cambio y
+antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no son reglas de este archivo, como
 **Unidades**, **Autonomía** y **Verificación**, son secciones de
 [SKILL.md](../SKILL.md).
 
