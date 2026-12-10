@@ -1255,7 +1255,7 @@ elif mode == "ask":
         assert "(respuesta JSON incompleta o inválida)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     files(["AGENTS.md"])
     reason = decision(invoke(f"gh pr merge 30 {head}; gh pr merge 31 {head}"), "sensible")
-    assert len(calls()) == 2 and len(reason.splitlines()) == 2
+    assert len(calls()) == 2 and len(reason.splitlines()) == 2 and reason.count(nobody) == 1
 elif mode == "invalid_utf8":
     env["MERGE_INVALID_UTF8"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
@@ -1533,6 +1533,7 @@ def invoke(command, denied):
         output = json.loads(result.stdout)["hookSpecificOutput"]
         assert output["permissionDecision"] == "deny", (command, output)
         assert "repo inscrito en el tren: usa pao-tren entregar" in output["permissionDecisionReason"], (command, output)
+        assert "Si nadie responde" not in output["permissionDecisionReason"], (command, output)
     else:
         assert not result.stdout, (command, result.stdout)
 

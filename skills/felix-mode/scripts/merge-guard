@@ -57,7 +57,7 @@ NOBODY = ("Si nadie responde, deja el PR en merge-ready, reporta su URL y su hea
 
 CRASH = ("merge-guard falló al revisar este comando, que menciona gh pr merge. Revisa que lleve "
          "el head aprobado y que el PR tenga tu autorización si toca CI, dependencias o gobernanza "
-         "de agentes. ¿Lo ejecuto? " + NOBODY)
+         "de agentes. ¿Lo ejecuto?")
 
 CAUSES = {
     "tren": ("deny", "repo inscrito en el tren: usa pao-tren entregar"),
@@ -76,15 +76,18 @@ def emit(findings):
     labels = [CAUSES[cause][1] for cause in causes]
     message = ("merge-guard: " + "; ".join(labels) if decision == "deny"
                else "merge-guard: necesita la confirmación de Felix porque " + " y ".join(labels))
+    reasons = [reason for _, reason in findings]
+    if decision == "ask":
+        reasons[-1] += " " + NOBODY
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
           "permissionDecision": decision,
-          "permissionDecisionReason": "\n".join(reason for _, reason in findings)},
+          "permissionDecisionReason": "\n".join(reasons)},
           "systemMessage": message}, ensure_ascii=False))
 
 
 def failed(detail):
     return ("lectura", "No pude comprobar si este PR toca CI, dependencias o gobernanza de agentes "
-            f"({detail}). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge? " + NOBODY)
+            f"({detail}). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge?")
 
 
 def inspect(selector, repo, env, cwd, deadline):
@@ -141,7 +144,7 @@ def inspect(selector, repo, env, cwd, deadline):
         suffix = f" (y {len(matched) - 5} más)" if len(matched) > 5 else ""
         category_text, path_text = ", ".join(categories), ", ".join(matched[:5])
         return ("sensible", f"El PR {url} toca {category_text}: {path_text}{suffix}. "
-                "felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + NOBODY)
+                "felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?")
     return None
 
 
