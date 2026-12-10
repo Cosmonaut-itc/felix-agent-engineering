@@ -1158,9 +1158,11 @@ canonical = ("Ejecuta el merge en una llamada propia, con valores literales y si
              "--squash --match-head-commit <head aprobado>.")
 unparsed = ("Este comando menciona gh pr merge y merge-guard no puede analizarlo. " + canonical +
             " Si sólo buscas o citas el texto, escríbelo de otra forma, como gh pr merg[e], o pásalo en un archivo.")
+nobody = ("Si nadie responde, deja el PR en merge-ready, reporta su URL y su head, y sigue con "
+          "el resto del trabajo. No reintentes el merge por otra vía.")
 crash = ("merge-guard falló al revisar este comando, que menciona gh pr merge. Revisa que lleve "
          "el head aprobado y que el PR tenga tu autorización si toca CI, dependencias o gobernanza "
-         "de agentes. ¿Lo ejecuto?")
+         "de agentes. ¿Lo ejecuto? " + nobody)
 no_head = ("gh pr merge necesita --match-head-commit <head aprobado>, para que GitHub rechace "
            "el merge si el head cambió después de la review. Usa el head que aprobaron "
            "la review y el CI, no el que leas ahora del PR. Procedimiento: references/merge.md de felix-mode.")
@@ -1233,18 +1235,18 @@ elif mode == "ask":
                            (".claude/settings.json", "gobernanza de agentes"),
                            ("skills/felix-mode/SKILL.md", "gobernanza de agentes")):
         files([path])
-        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?"
+        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody
         decision(invoke(f"gh pr merge 30 {head}"), "sensible", reason)
     paths = [".github/workflows/check.yml", "apps/web/package.json", "AGENTS.md",
              "apps/api/CLAUDE.md", ".claude/settings.json", "skills/x/run.sh", "manifest"]
     files(paths)
     decision(invoke(f"gh pr merge 30 {head}"), "sensible",
              f"El PR {url} toca CI, dependencias, gobernanza de agentes: " + ", ".join(paths[:5]) +
-             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?")
+             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     assert reason == ("No pude comprobar si este PR toca CI, dependencias o gobernanza de agentes "
-                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge?")
+                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "0"
     files(["runner.py"], count=2)
     assert "(lista de archivos incompleta)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
