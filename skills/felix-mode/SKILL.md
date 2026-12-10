@@ -186,7 +186,8 @@ que demuestra:
 - El esfuerzo tiene tope `high`. Donde pstack diga `xhigh` o `max`, usa
   `high`. Su ajuste por tarea sólo baja desde el punto de partida del routing.
 - Quién implementa lo fija la sección «Delegación» del routing. Por encima de
-  su umbral, diseñas, despachas y vetas, y el código lo escribe un trabajador.
+  su umbral, diseñas, despachas y vetas, y el código lo escribe un trabajador,
+  salvo que declares la excepción con la línea que fija esa sección.
 - En Claude Code, despacha a Codex con `delegate_task` de T3 Code cuando
   está disponible, como define `codex-delegation.md`. Si no, usa
   `scripts/codex-run` de esta skill

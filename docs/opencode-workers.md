@@ -52,9 +52,9 @@ autenticado ni probado en esta cuenta.
 Los perfiles y `worker-prompt.md` están en `configs/opencode/` del repositorio.
 Conserva el prompt junto al JSON al instalar. El perfil Kimi está habilitado
 con `disable: false`, low de inicio y high al escalar. El dueño autorizó su
-uso el 2026-09-10 tras verificar envío y aceptación de ambas variantes por Go,
-aceptando que el esfuerzo interno aplicado no tiene confirmación observable.
-Esta limitación no bloquea el despacho; evalúa los resultados de cada encargo.
+uso el 2026-09-10 tras verificar envío y aceptación de ambas variantes por Go.
+La limitación del esfuerzo interno está en [Estado de validación](#estado-de-validación);
+no bloquea el despacho, así que evalúa los resultados de cada encargo.
 
 Los perfiles usan `mode: all`: pueden actuar como agentes directos del
 runtime OpenCode y como subagentes cuando corresponda. Son trabajadores
@@ -114,7 +114,7 @@ configuración global. [Precedencia](https://opencode.ai/docs/config/).
 |---|---|
 | DeepSeek V4.1 Flash | `--variant low` de inicio; `high` si hace falta. Verificar que se transmite `reasoning_effort`; DeepSeek mapea medium a high. |
 | MiniMax M3 | `--variant thinking` para coding; `none` sólo para encargos apropiados. OpenCode traduce thinking a modo adaptativo, no a un nivel high. |
-| Kimi K3 | `reasoningEffort: "low"` en el perfil; variantes explícitas low/high. Usar `--variant low` de inicio y high al escalar; max/xhigh deshabilitados. Envío y aceptación verificados en Go; nivel interno aplicado no observable. |
+| Kimi K3 | `reasoningEffort: "low"` en el perfil; variantes explícitas low/high. Usar `--variant low` de inicio y high al escalar; max/xhigh deshabilitados. Envío y aceptación verificados en Go; la limitación del esfuerzo interno está en [Estado de validación](#estado-de-validación). |
 
 Fuentes: [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/),
 [transformaciones de OpenCode](https://github.com/anomalyco/opencode/blob/dev/packages/opencode/src/provider/transform.ts),
@@ -136,8 +136,8 @@ de opciones. Las respuestas observadas no confirman su semántica interna.
 [Normalización](https://github.com/anomalyco/opencode/blob/dev/packages/core/src/v1/config/agent.ts),
 [SDK compatible 2.0.41](https://unpkg.com/@ai-sdk/openai-compatible@2.0.41/dist/index.mjs),
 [cuerpo de petición Go](https://github.com/anomalyco/opencode/blob/dev/packages/console/app/src/routes/zen/util/requestBody.ts).
-El perfil habitual queda habilitado por autorización del dueño con la
-limitación indicada; conserva modelo y variante en la evidencia del encargo.
+El perfil habitual queda habilitado por autorización del dueño; conserva
+modelo y variante en la evidencia del encargo.
 
 Entre los tres trabajadores seleccionados, K3 ocupa el puesto de mayor
 capacidad. Moonshot lo presenta como su modelo de programación más capaz,
@@ -168,8 +168,8 @@ opencode run \
 Para un encargo K3, conserva el mismo procedimiento y usa
 `--agent cheap-coder-kimi --model opencode-go/kimi-k3 --variant low`; requiere
 perfil y variantes instalados. Al reanudar, conserva
-el ID de sesión y fija nuevamente modelo y esfuerzo; no cambies una sesión
-K2.7 a K3 para empezar el encargo nuevo.
+el ID de sesión y fija nuevamente modelo y esfuerzo; no cambies el modelo ni la variante de la
+sesión para empezar el encargo nuevo.
 
 El lanzador programático debe ejecutar el binario con un **array de argumentos**,
 `cwd` explícito y el archivo de encargo por stdin. Conservar PID o ID del

@@ -49,8 +49,17 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   documentación, el comando muestra las líneas que se contradicen. En un
   warning de probabilidad baja, muestra las líneas que causan el daño
   cuando ocurre el disparador, sin reproducirlo. En el
-  veto vuelves a correr cada comando. Un critical o warning sin comando, o
-  cuyo comando no muestra lo que el hallazgo afirma, no queda abierto.
+  veto lees todos los hallazgos y corres un comando sólo donde su salida
+  puede cambiar tu decisión: el de todo critical, el de todo hallazgo que
+  vas a rebatir, bajar de clase o diferir, y el de todo hallazgo cuya
+  salida pegada no muestra lo que afirma. Un `previo` pide además su
+  comando sobre la base, como fija **Diferible**. Aceptas los demás warning
+  con la salida que pegó el revisor, porque su corrección ya lo reproduce.
+  Esa corrección muestra el comando en rojo sobre el head revisado y con
+  la salida esperada sobre el head nuevo. Si sobre el head revisado el
+  comando no sale en rojo, el hallazgo vuelve al veto y lo rebates con esa
+  evidencia. Un critical o warning sin comando no queda abierto, y tampoco
+  uno cuyo comando, ya corrido por ti, no muestra lo que afirma.
 - **Clase.** El brief de todo revisor copia esta matriz y sus
   definiciones, y pide en cada hallazgo, también en un NO APTO,
   `Probabilidad`, `Gravedad` y el disparador: el llamador, la entrada o el
@@ -188,8 +197,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   demás nits, sin describirlos. Descarta esos nits sin registrarlos. La clase sale de **Clase**, también en documentación. En la
   review de UI la fija [Menos es más](menos-es-mas.md). Corrige
   cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Escribe tú la
-  corrección de la ronda si cabe en el umbral de «Delegación» del routing.
-  Si lo supera, o si corrige un candidato del
+  corrección de la ronda si cabe en el umbral de «Delegación» del routing, o
+  si declaras la excepción que fija esa sección. Si lo supera sin excepción,
+  o si corrige un candidato del
   [acumulador](acumulador.md), despáchala. Lo que pide trabajo
   fuera del objetivo sigue **Unidades** y el
   [procedimiento de merge](merge.md).

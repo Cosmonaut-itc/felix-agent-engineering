@@ -115,12 +115,13 @@ El [vigilante Windows](scripts/desktop/README.md) observa carga nativa con Power
 | [`docs/agent-routing.md`](docs/agent-routing.md) | Tabla de modelos, esfuerzo, escalado, review y UI/UX. |
 | [`docs/flujo-de-trabajo.md`](docs/flujo-de-trabajo.md) | Fuente de verdad del flujo: capas, recorrido de una tarea, revisión, pausas y skills. |
 | [`docs/native-subagents.md`](docs/native-subagents.md) | Contexto, configuración y seguimiento de subagentes nativos en Codex y Claude Code. |
+| [`docs/ejecucion-remota.md`](docs/ejecucion-remota.md) | Detalle de ejecución remota: host por repositorio, colas, carril rápido, esperas y reanudación. Los entrypoints lo citan sin cargarlo. |
 | [`docs/opencode-workers.md`](docs/opencode-workers.md) | Despacho programático de cheap coders Go: CLI/HTTP, modelo, controles y cierre. |
 | [`docs/t3-delegation.md`](docs/t3-delegation.md) | Mecanismo común de `delegate_task` de T3 Code, primera opción en las rutas Claude Code → GPT y Codex → Claude. |
 | [`configs/codex/`](configs/codex/AGENTS.md) | Entry point global de Codex, con el contrato inlineado, y guía Codex → Claude. |
 | [`configs/claude/`](configs/claude/CLAUDE.md) | Entry point global de Claude Code, con el contrato inlineado, y guía Claude Code → GPT. |
 | [`configs/claude/hooks/duplicate-session-guard`](configs/claude/hooks/duplicate-session-guard) | Hook `SessionStart` que avisa a la sesión, y por notificación de macOS, si otro proceso de Claude Code lanzado por un SDK corre la misma conversación, como cuando T3 Code se actualiza y deja vivo el proceso anterior. Se registra a mano en `~/.claude/settings.json`. |
-| [`skills/felix-mode/scripts/`](skills/felix-mode/scripts) | `pstack-refs` comprueba las citas a pasos de pstack contra su registro `pstack-refs.tsv`. `codex-run` despacha trabajadores GPT. `risk-classify` marca el diff como alto riesgo cuando toca un glob de `.agents/high-risk-paths`. `apto-vigente` dice si un APTO sigue vigente cuando el head sólo incorporó la rama destino. Los hooks `laptop-guard` (`PreToolUse`) y `store-guard` (`PostToolUse`) avisan de trabajo pesado en la MacBook y de stores de programa incompletos. `merge-guard` (`PreToolUse`) niega `gh pr merge` sin `--match-head-commit`, con un flag que no admite, como `--admin` o `--auto`, o cuando no puede analizar el comando, y pide confirmación cuando el PR toca CI, dependencias o gobernanza de agentes, o cuando no puede comprobar sus archivos. `rerun-guard` (`PreToolUse`) niega relanzamientos completos de CI y remite a los jobs fallidos. Los hooks se registran a mano en `~/.claude/settings.json`, como dice «Pasos manuales». |
+| [`skills/felix-mode/scripts/`](skills/felix-mode/scripts) | `pstack-refs` comprueba las citas a pasos de pstack contra su registro `pstack-refs.tsv`. `codex-run` despacha trabajadores GPT. `risk-classify` marca el diff como alto riesgo cuando toca un glob de `.agents/high-risk-paths`. `apto-vigente` dice si un APTO sigue vigente cuando el head sólo incorporó la rama destino. Los hooks `laptop-guard` (`PreToolUse`) y `store-guard` (`PostToolUse`) avisan de trabajo pesado en la MacBook y de stores de programa incompletos. `merge-guard` (`PreToolUse`) niega `gh pr merge` sin `--match-head-commit`, con un flag que no admite, como `--admin` o `--auto`, o cuando no puede analizar el comando, y pide confirmación cuando el PR toca CI, dependencias o gobernanza de agentes, o cuando no puede comprobar sus archivos. `friccion-registrar` agrega una fila de fricción del entorno al registro `friccion/registro.tsv` del directorio de estado del usuario, fuera del repositorio. `rerun-guard` (`PreToolUse`) niega relanzamientos completos de CI y remite a los jobs fallidos. Los hooks se registran a mano en `~/.claude/settings.json`, como dice «Pasos manuales». |
 | [`configs/opencode/`](configs/opencode/opencode.json) | Perfiles DeepSeek V4.1 Flash, MiniMax M3 y Kimi K3, con instrucciones compartidas. |
 | [`skills/felix-mode/`](skills/felix-mode/SKILL.md) | Router de ingeniería sobre pstack: precedencia, modelos por rol, revisión y autonomía. |
 | [`skills/android-qa/`](skills/android-qa/SKILL.md) | Pruebas en dispositivos y emuladores Android con la Android CLI. adb queda para lo que la CLI no cubre. |
@@ -143,8 +144,8 @@ el primer turno sin una lectura previa. `docs/orchestration.md` es la fuente
 canónica: al editarlo, replica el cambio en ambos entrypoints.
 
 El [routing](docs/agent-routing.md) es la única fuente para elegir modelo,
-esfuerzo y pases de review. Los entrypoints apuntan a esa política y copian
-su tabla de modelos, que debe mantenerse sincronizada; las guías
+esfuerzo y pases de review. Los entrypoints apuntan a esa política y no
+copian su tabla de modelos; las guías
 describen cómo ejecutarla en cada entorno.
 
 ## Rutas de ejecución

@@ -52,7 +52,7 @@ que el encargo lo pida.
 | 4. Elegir playbook | Sigue los pasos del playbook y aplica los project playbooks del repositorio. | `poteto-mode`, `figure-it-out` si ninguno encaja | Agente |
 | 5. Entender | Explica el subsistema o la historia antes de cambiarlo. | `how`, `why` | Agente |
 | 6. Diseñar | Tipos y firmas antes del código. Un runner opus-5.5 entrega dos candidatos y el orquestador elige. | `architect`, `arena` | Agente |
-| 7. Implementar | Por encima del umbral de «Delegación» del routing, un trabajador escribe el código. En bugs, el test que falla va antes del arreglo. | `tdd`, `swarm` | Agente |
+| 7. Implementar | Por encima del umbral de «Delegación» del routing, un trabajador escribe el código, salvo excepción declarada. En bugs, el test que falla va antes del arreglo. | `tdd`, `swarm` | Agente |
 | 8. Medir | Antes de creer o reportar un número de rendimiento. | `benchmark-checklist` | Agente |
 | 9. Verificar | Prueba sobre el artefacto real con la skill del repositorio. Si falta, sigue sus docs y propone crearla. | `verify` del repositorio, `create-verification-skill` | Agente |
 | 10. Revisar | Revisor independiente gpt-6.2-sol en `high`. En alto riesgo, `interrogate` con sol y opus-5.5. La ronda 1 revisa el diff completo. Las siguientes revisan sólo el delta, con un revisor sol, salvo cuando «Ronda delta» de [`felix-mode`](../skills/felix-mode/references/revision.md) pide otra completa. En nivel normal, un NO APTO delta sin critical se cierra sin revisor si cada hallazgo trae su comando, en rojo sobre el head revisado y con la salida esperada sobre el head nuevo, más la prueba dirigida en verde. En Jale y Hasito el APTO doble sobre el SHA que se entrega sigue igual. Un head nuevo que sólo incorpora la rama destino conserva su APTO si esa rama no tocó los archivos del cambio. El nivel se reclasifica en cada ronda. Desde la ronda 4, tras cada NO APTO el agente decide si la review converge. Converge cuando la ronda deja menos hallazgos abiertos que la anterior y ninguno es otro caso de un defecto ya corregido. Si converge, sigue las rondas que hagan falta. Si no, cambia de enfoque una vez por su cuenta y la ronda siguiente vuelve a ser completa. Si el enfoque nuevo llega a su ronda 4 sin APTO, o haría falta otro cambio de enfoque, espera al dueño. Las rondas que sólo pide el avance de la rama destino, incluido un conflicto de mezcla, son de sincronización y no cuentan. Cada hallazgo mecánico aceptado sigue «Regla por hallazgo» de [`felix-mode`](../skills/felix-mode/references/revision.md). El mismo PR añade la regla que lo impide, probada contra el código anterior, o un issue si no cabe. | `interrogate`, `correct` | Agente |
@@ -120,8 +120,10 @@ en un issue y en una línea del cuerpo del PR. Lo que el PR rompe y lo que
 explica un gate en rojo se corrige en el PR, y en alto riesgo todo warning
 bloquea. Cada critical o warning trae el
 comando que lo prueba y su salida. El
-orquestador vuelve a correr ese comando y sólo deja abierto el hallazgo que
-reproduce. Si no puede correr ningún revisor independiente, la puerta sigue
+orquestador corre el comando de todo critical, de lo que va a rebatir, bajar
+de clase o diferir, y de lo que no muestra en su salida lo que afirma. Acepta
+los demás warning con esa salida, y su corrección muestra el comando en rojo
+antes y en verde después. Sólo queda abierto el hallazgo que reproduce. Si no puede correr ningún revisor independiente, la puerta sigue
 cerrada. La lectura propia del orquestador no cuenta como review.
 
 ## Pausas
@@ -184,7 +186,7 @@ Estas skills no las dispara ningún playbook. Corren cuando las pides.
 | `pstack:poteto-help`, `ask-matt` | Recomiendan qué skill o playbook usar. |
 | `setup-matt-pocock-skills` | Configura un repositorio para las skills de planificación: tracker, etiquetas y docs de dominio. |
 | `improve-codebase-architecture`, `codebase-design` | Buscan oportunidades de profundizar módulos y dan el vocabulario para diseñarlos. |
-| `implement-spec`, `retro` | Implementan una spec y hacen la retrospectiva de una sesión, cuando el `AGENTS.md` del repositorio las pide. |
+| `implement-spec`, `retro` | Implementan una spec y hacen la retrospectiva de una sesión, cuando el `AGENTS.md` del repositorio las pide. `retro` lee también el registro de fricción de la máquina (`friccion/registro.tsv` en el directorio de estado), donde el orquestador acumula lo que estorbó a trabajadores y revisores. |
 | `wizard` | Genera un asistente en bash para pasos que sólo puede hacer una persona. |
 
 ## Duplicados retirados

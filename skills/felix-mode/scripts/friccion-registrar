@@ -1,0 +1,38 @@
+#!/bin/bash
+# Agrega una fila al registro de fricción del entorno de esta máquina.
+# Uso: friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA
+# El registro es un TSV de sólo agregar en ${XDG_STATE_HOME:-$HOME/.local/state}/friccion/registro.tsv,
+# fuera del repositorio. Clases: herramienta-sin-error, acceso-ausente,
+# credencial, instruccion-contradictoria, instruccion-sin-efecto,
+# espera-o-limite. Tabuladores y saltos de línea de la evidencia pasan a espacio.
+set -uo pipefail
+fail() { printf 'friccion-registrar: %s\n' "$1" >&2; exit 2; }
+
+case "${1:-}" in
+    -h|--help) sed -n '2,7s/^# \{0,1\}//p' "$0"; exit 0 ;;
+esac
+[ "$#" = 6 ] || fail 'uso: friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA'
+
+clean() { printf '%s' "$1" | tr '\t\r\n' '   '; }
+fecha=$(clean "$1") host=$(clean "$2") ruta=$(clean "$3") modelo=$(clean "$4") clase=$(clean "$5") evidencia=$(clean "$6")
+for campo in "$fecha" "$host" "$ruta" "$modelo" "$evidencia"; do
+    [ -n "${campo//[[:space:]]/}" ] || fail 'ningún campo puede ir vacío'
+done
+case "$clase" in
+    herramienta-sin-error|acceso-ausente|credencial|instruccion-contradictoria|instruccion-sin-efecto|espera-o-limite) ;;
+    *) fail "clase inválida: $clase" ;;
+esac
+
+dir=${XDG_STATE_HOME:-$HOME/.local/state}/friccion
+registro=$dir/registro.tsv
+mkdir -p "$dir" || fail 'no puedo crear el directorio de estado'
+if [ ! -e "$registro" ]; then
+    # `ln` falla si otro escritor ya creó el archivo: la cabecera sale una vez.
+    tmp=$(mktemp "$dir/cabecera.XXXXXX") || fail 'no puedo crear el temporal'
+    printf 'fecha\thost\truta\tmodelo\tclase\tevidencia\n' > "$tmp"
+    ln "$tmp" "$registro" 2>/dev/null || true
+    rm -f "$tmp"
+fi
+# Una sola escritura en modo append: dos escritores no mezclan filas.
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$fecha" "$host" "$ruta" "$modelo" "$clase" "$evidencia" >> "$registro" \
+    || fail 'no pude agregar la fila'

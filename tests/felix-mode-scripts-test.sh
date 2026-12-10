@@ -891,7 +891,8 @@ def check(cwd, command, count=0, ref='origin/HEAD', sha=None, subject=None, path
     expected = (f'El lanzador de este checkout ({path}) va {count} {noun} detrás de {ref}; '
                 f'el más reciente es {sha[:7]} «{subject}». Un lanzador viejo no trae los arreglos '
                 'de fila, espera y cancelación, y el host no puede corregirlo. '
-                f'Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión.')
+                f'Incorpora {ref} en esta rama antes de lanzar, o di en tu respuesta por qué necesitas esta versión. '
+                'El doc ~/.agents/docs/ejecucion-remota.md explica qué hacer si el lanzador falla en segundos.')
     assert value == {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': expected},
                      'systemMessage': f'launcher-guard: lanzador detrás de {ref}'}, value
 
@@ -996,7 +997,7 @@ laptop_warnings() {
 import json, sys
 value = json.load(sys.stdin)
 assert "permissionDecision" not in value["hookSpecificOutput"]
-assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, como diga el AGENTS.md del repositorio. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
+assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
 assert value["systemMessage"] == "laptop-guard: trabajo pesado en la MacBook"
 '
     done
@@ -1167,9 +1168,11 @@ canonical = ("Ejecuta el merge en una llamada propia, con valores literales y si
              "--squash --match-head-commit <head aprobado>.")
 unparsed = ("Este comando menciona gh pr merge y merge-guard no puede analizarlo. " + canonical +
             " Si sólo buscas o citas el texto, escríbelo de otra forma, como gh pr merg[e], o pásalo en un archivo.")
+nobody = ("Si nadie responde, deja el PR en merge-ready, reporta su URL y su head, y sigue con "
+          "el resto del trabajo. No reintentes el merge por otra vía.")
 crash = ("merge-guard falló al revisar este comando, que menciona gh pr merge. Revisa que lleve "
          "el head aprobado y que el PR tenga tu autorización si toca CI, dependencias o gobernanza "
-         "de agentes. ¿Lo ejecuto?")
+         "de agentes. ¿Lo ejecuto? " + nobody)
 no_head = ("gh pr merge necesita --match-head-commit <head aprobado>, para que GitHub rechace "
            "el merge si el head cambió después de la review. Usa el head que aprobaron "
            "la review y el CI, no el que leas ahora del PR. Procedimiento: references/merge.md de felix-mode.")
@@ -1242,18 +1245,18 @@ elif mode == "ask":
                            (".claude/settings.json", "gobernanza de agentes"),
                            ("skills/felix-mode/SKILL.md", "gobernanza de agentes")):
         files([path])
-        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?"
+        reason = f"El PR {url} toca {category}: {path}. felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody
         decision(invoke(f"gh pr merge 30 {head}"), "sensible", reason)
     paths = [".github/workflows/check.yml", "apps/web/package.json", "AGENTS.md",
              "apps/api/CLAUDE.md", ".claude/settings.json", "skills/x/run.sh", "manifest"]
     files(paths)
     decision(invoke(f"gh pr merge 30 {head}"), "sensible",
              f"El PR {url} toca CI, dependencias, gobernanza de agentes: " + ", ".join(paths[:5]) +
-             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge?")
+             " (y 2 más). felix-mode lo detiene en merge-ready hasta tu autorización explícita. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     assert reason == ("No pude comprobar si este PR toca CI, dependencias o gobernanza de agentes "
-                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge?")
+                      "(gh pr view falló). felix-mode pide tu autorización explícita para esos PR. ¿Autorizas este merge? " + nobody)
     env["MERGE_EXIT"] = "0"
     files(["runner.py"], count=2)
     assert "(lista de archivos incompleta)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
@@ -1262,7 +1265,7 @@ elif mode == "ask":
         assert "(respuesta JSON incompleta o inválida)" in decision(invoke(f"gh pr merge 30 {head}"), "lectura")
     files(["AGENTS.md"])
     reason = decision(invoke(f"gh pr merge 30 {head}; gh pr merge 31 {head}"), "sensible")
-    assert len(calls()) == 2 and len(reason.splitlines()) == 2
+    assert len(calls()) == 2 and len(reason.splitlines()) == 2 and reason.count(nobody) == 1
 elif mode == "invalid_utf8":
     env["MERGE_INVALID_UTF8"] = "1"
     reason = decision(invoke(f"gh pr merge 30 {head}"), "lectura")
@@ -1540,6 +1543,7 @@ def invoke(command, denied):
         output = json.loads(result.stdout)["hookSpecificOutput"]
         assert output["permissionDecision"] == "deny", (command, output)
         assert "repo inscrito en el tren: usa pao-tren entregar" in output["permissionDecisionReason"], (command, output)
+        assert "Si nadie responde" not in output["permissionDecisionReason"], (command, output)
     else:
         assert not result.stdout, (command, result.stdout)
 
@@ -2850,6 +2854,30 @@ apto_vigente_object_store() {
     assert test "alterno: ${output%%:*}" = 'alterno: APTO vigente'
 }
 
+friccion_registrar() {
+    local fr="$SCRIPTS/friccion-registrar" reg="$XDG_STATE_HOME/friccion/registro.tsv" i
+    rm -rf "$XDG_STATE_HOME/friccion"
+    assert "$fr" 2026-12-09 mini codex-run gpt-6.2-sol credencial 'token vencido'
+    assert test "$(head -1 "$reg")" = "$(printf 'fecha\thost\truta\tmodelo\tclase\tevidencia')"
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 2
+    # Tabuladores y saltos de línea de la evidencia no rompen la fila.
+    assert "$fr" 2026-12-09 mini codex-run gpt-6.2-sol espera-o-limite "$(printf 'a\tb\nc')"
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 3
+    assert test "$(tail -1 "$reg" | awk -F'\t' '{print NF" "$6}')" = '6 a b c'
+    # Clase fuera de la lista, campos vacíos y argumentos de menos fallan sin escribir.
+    if "$fr" 2026-12-09 mini codex-run gpt-6.2-sol otra x 2>/dev/null; then return 1; fi
+    if "$fr" 2026-12-09 mini codex-run gpt-6.2-sol credencial '' 2>/dev/null; then return 1; fi
+    if "$fr" 2026-12-09 mini 2>/dev/null; then return 1; fi
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 3
+    # Escritores simultáneos sobre un archivo nuevo: una cabecera y cada fila entera.
+    rm -rf "$XDG_STATE_HOME/friccion"
+    for i in 1 2 3 4 5 6 7 8; do "$fr" 2026-12-09 mini ruta modelo acceso-ausente "fila $i" & done
+    wait
+    assert test "$(wc -l < "$reg" | tr -d ' ')" = 9
+    assert test "$(grep -c '^fecha' "$reg")" = 1
+    assert test "$(awk -F'\t' 'NF != 6' "$reg" | wc -l | tr -d ' ')" = 0
+}
+
 # SEN-9220: apto-vigente sólo compara árboles. Un head cerrado por comando es
 # el head revisado que nombra su línea `Cierre por comando`, no el del revisor.
 apto_vigente_cierre() {
@@ -2901,7 +2929,7 @@ case "$(uname)" in
         ;;
     *) TEST_CASES+=(lifecycle write_options resume_run resume_rejections stop_and_wait_timeout stop_without_supervisor done_after_leftover_child resume_while_resuming execution_timeout stop_tool timeout_tool normal_exit_tool killed_supervisor_tool concurrent_stop impossible_confirmation post_launch_exception popen_failure codex_without_snapshot state_during_launch foreign_group launch_window foreign_supervisor_pid concurrent_resume lost_and_nonzero default_out_and_home store_warnings store_silent launcher_guard merge_train_regressions) ;;
 esac
-TEST_CASES+=(rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
+TEST_CASES+=(friccion_registrar rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
 TEST_CASES+=(apto_vigente_cierre)
 # Permite repetir sólo las regresiones contra una copia temporal de otra versión.
 if [ -n "${CODEX_RUN_TEST_CASES:-}" ]; then
