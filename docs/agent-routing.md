@@ -55,12 +55,39 @@ gusto > costo**. La elección explícita del usuario prevalece.
 
 ## Delegación
 
-El orquestador escribe él mismo sólo cambios pequeños: hasta unas 150 líneas
-de código de producción en hasta 2 archivos, sin contar las pruebas. Por
-encima de ese umbral, un trabajador de la tabla de Modelos implementa, y el
+Delegar sirve para tres cosas: repartir el gasto entre Codex, Claude y Go,
+aislar el contexto del orquestador y paralelizar. Cuesta además un brief, un
+trabajador que redescubre lo que el orquestador ya sabe, la lectura del diff
+completo en el veto y las rondas de corrección.
+
+El umbral es el punto de partida: el orquestador escribe él mismo hasta unas
+150 líneas de código de producción en hasta 2 archivos, sin contar las
+pruebas. Por encima, un trabajador de la tabla de Modelos implementa, y el
 orquestador diseña, despacha y veta. El umbral cuenta el cambio completo de la
 tarea, no cada edición. Las correcciones de una ronda de review se miden
 aparte, por ronda.
+
+El orquestador se aparta del umbral en dos casos:
+
+- **Escribe por encima.** Ya tiene el contexto completo del cambio, por
+  ejemplo porque acaba de diagnosticar el bug, y un trabajador tendría que
+  redescubrirlo. Si el cambio pide diseño que el orquestador aún no tiene,
+  delega.
+- **Delega por debajo.** El trabajo se puede paralelizar, o llenaría el
+  contexto del orquestador.
+
+Cada excepción abre con una línea de la respuesta, antes de escribir o
+despachar, con esta forma literal:
+
+`Excepción de delegación: <escribo|delego> <N> líneas en <M> archivos, porque <motivo>.`
+
+El motivo nombra el contexto que ya se tiene, el trabajo que se paraleliza o
+el límite de contexto que se evita. «Es más rápido» no es motivo. La línea permite contar las excepciones
+después con `grep "Excepción de delegación:"` sobre las respuestas, y vigilar
+que el orquestador, más caro por token, no absorba implementación grande.
+
+La excepción no alcanza a la review. Un cambio que escribe el orquestador pasa
+por el mismo revisor independiente que uno de un trabajador.
 
 ## Esfuerzo
 
