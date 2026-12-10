@@ -35,6 +35,14 @@ Entrega objetivo, contexto imprescindible, alcance, restricciones, criterios
 verificables de aceptación, formato de resultado y presupuesto de trabajo.
 Declara si el encargo permite descendientes.
 
+El presupuesto dice los límites reales, porque un límite que el trabajador
+no ve no le sirve para planear. Declara si hay tope duro y cuál es, qué pasa
+al alcanzarlo (corte sin aviso o no) y si prima terminar rápido o usar lo
+disponible. Sin tope duro, el brief lo dice así y no da minutos orientativos:
+un plazo corto que nada impone hace que el trabajador cierre antes de
+terminar. Si el trabajador no ve la hora, el brief le da la hora de inicio
+y el comando para consultarla, o el lanzador se la entrega.
+
 Registra la ruta y los identificadores devueltos. Esta fase termina cuando
 el lanzamiento queda identificado y puede seguirse. Un recibo de lanzamiento
 no demuestra ejecución ni éxito.
