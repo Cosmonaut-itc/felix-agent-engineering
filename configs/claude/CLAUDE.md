@@ -91,9 +91,24 @@ Entrega objetivo, contexto imprescindible, alcance, restricciones, criterios
 verificables de aceptación, formato de resultado y presupuesto de trabajo.
 Declara si el encargo permite descendientes.
 
+El presupuesto dice los límites reales, porque un límite que el trabajador
+no ve no le sirve para planear. Declara si hay tope duro y cuál es, qué pasa
+al alcanzarlo (corte sin aviso o no) y si prima terminar rápido o usar lo
+disponible. Sin tope duro, el brief lo dice así y no da minutos orientativos:
+un plazo corto que nada impone hace que el trabajador cierre antes de
+terminar. Si el trabajador no ve la hora, el brief le da la hora de inicio
+y el comando para consultarla, o el lanzador se la entrega.
+
 Registra la ruta y los identificadores devueltos. Esta fase termina cuando
 el lanzamiento queda identificado y puede seguirse. Un recibo de lanzamiento
 no demuestra ejecución ni éxito.
+
+El formato de resultado cierra con la sección «Fricción del entorno». El
+trabajador anota ahí hechos observados, o escribe «ninguna». Las clases son:
+herramienta que falló sin error, archivo o acceso ausente, credencial,
+instrucción contradictoria, instrucción que no cambió nada, y espera o límite
+que cortó trabajo. Un trabajador no consulta al orquestador por ello: el
+canal es el reporte final.
 
 ### 2. Recoger
 
@@ -102,6 +117,15 @@ Conserva resultado, evidencia, cambios, errores y pendientes.
 
 Cuando intervenga un adaptador, recoge también el resultado del trabajador
 real. La terminación del adaptador no implica que el encargo haya terminado.
+
+Agrega cada fricción reportada, con una llamada por fila, a
+`~/.agents/skills/felix-mode/scripts/friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA`.
+La clase es `herramienta-sin-error`, `acceso-ausente`, `credencial`,
+`instruccion-contradictoria`, `instruccion-sin-efecto` o `espera-o-limite`.
+El guion escribe un TSV de sólo agregar en
+`${XDG_STATE_HOME:-$HOME/.local/state}/friccion/registro.tsv`, fuera del
+repositorio porque PAO es público y las debilidades del entorno no van en él.
+No edites ese archivo a mano. Un «ninguna» no genera fila.
 
 Esta fase termina con el resultado terminal y la evidencia disponible, o con
 un bloqueo o cancelación identificados explícitamente.

@@ -107,7 +107,7 @@ persona devuelve BLOQUEADO.
    de las personas que lo sufrieron vuelve a sufrirlo. Lista aparte los
    hallazgos nuevos. Si queda un problema aceptado sin resolver o un hallazgo
    nuevo que bloquea, vuelve al paso 5. Las rondas de QA siguen **Rondas** de
-   `felix-mode` con una cuenta propia, y la review de cada arreglo lleva la
+   `felix-mode` ([Revisión](../felix-mode/references/revision.md)) con una cuenta propia, y la review de cada arreglo lleva la
    suya. La ronda del paso 3 es la ronda 1 y cada repetición es la
    siguiente. En esa regla, los problemas aceptados sin resolver y los
    hallazgos nuevos que bloquean cuentan como los critical y warning en
