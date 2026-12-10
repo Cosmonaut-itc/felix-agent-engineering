@@ -11,14 +11,15 @@ Mini, como diga el `AGENTS.md` del repositorio. Si no lo dice, el destino es
 el desk. La Mini recibe lo que exige macOS o nunca ha pasado en Linux, que se
 fija a mano, y el desborde que decide `auto`.
 
-`auto` manda la corrida al desk y desborda a la Mini sólo con el desk atorado
-(no responde, su grupo está en pausa o su fila es vieja) y la Mini libre.
-Imprime el host que eligió y el motivo. Si el desk no responde y la Mini está
-ocupada, sale sin lanzar y lo dice: encola entonces la corrida en la Mini a
-mano. Sin host declarado, `remote-run` y el `run.sh` de Hasito mandan a la
-Mini: declara siempre `auto` o un host. Los umbrales están en la sección
-«`REMOTE_RUN_HOST=auto`» de `scripts/mini/README.md` de Hasito, de donde se
-instala `remote-run`.
+`auto`, en `remote-run` y en los lanzadores de Hasito, manda la corrida al
+desk y desborda a la Mini sólo con el desk atorado (no responde, su grupo está
+en pausa o su fila es vieja) y la Mini libre. Imprime el host que eligió y el
+motivo. Si el desk no responde y la Mini no admite, sale sin lanzar con «no
+hay host que tome la corrida»: fija entonces la Mini, donde la corrida espera
+su turno en la fila. Sin host declarado, `remote-run` y el `run.sh` de Hasito
+mandan a la Mini: declara siempre `auto` o un host. Los umbrales están en la
+sección «`REMOTE_RUN_HOST=auto`» de `scripts/mini/README.md` de Hasito, de
+donde se instala `remote-run`.
 
 El comando depende de si el repositorio tiene grupo propio en el Pueue del
 desk:
@@ -26,15 +27,13 @@ desk:
 - **Con grupo propio (Hasito, Jale y caja).** Usa el lanzador del
   repositorio, que conoce su grupo.
 
-  En Hasito, la prueba dirigida va con `--entorno auto` en
+  En Hasito, la prueba dirigida, corta o larga, va con `--entorno auto` en
   `scripts/mini/verificar.py`, `rojo.py` o `run.sh`, y `--entorno mini` fija
-  la Mini. La suite completa o la corrida de 15 minutos o más va con
-  `scripts/mini/run.sh --entorno desk`; si la admisión sale con 75, va a la
-  Mini.
+  la Mini. La suite completa va con `scripts/mini/run.sh --suite <SHA>`, que
+  reparte sola entre hosts.
 
-  En Jale, toda corrida va con `run-remote.sh desktop`, o con
-  `run-remote.sh auto` en los modos que su `docs/agents/test-hosts.md` deja
-  en `auto`. Si la admisión sale con 75, va a la Mini.
+  En Jale, el host y el comando de cada modo los fija «Run a suite» de su
+  `docs/agents/test-hosts.md`. Su `run-remote.sh auto` tiene selector propio.
 
   Para caja, lanza la suite según su `AGENTS.md` con
   `REMOTE_RUN_PROYECTO=caja REMOTE_RUN_HOST=desk remote-run start ... --script scripts/suite.sh`.
@@ -49,12 +48,14 @@ desk:
 - **Sin grupo propio (los demás).** Todo va con
   `REMOTE_RUN_HOST=auto remote-run start`, y `REMOTE_RUN_HOST=mini` fija la
   Mini. La prueba dirigida de menos de 10 min lleva `--carril rapido`; el
-  resto se encola en el grupo `otros` del desk.
+  resto se encola en el grupo `otros` del desk o, si desborda, en `suites` de
+  la Mini.
 
 Si un lanzador del repositorio falla en segundos con un código de política o de
-admisión (64, o 75 sin haber esperado turno), la rama puede ser anterior al
-último cambio de la infraestructura de pruebas. Actualízala con `origin/main`
-antes de reintentar o de cambiar de host.
+admisión (64, o 75 sin haber esperado turno) y su mensaje no es el de `auto`
+sin host, la rama puede ser anterior al último cambio de la infraestructura de
+pruebas. Actualízala con `origin/main` antes de reintentar o de cambiar de
+host.
 
 Hacia la Mini, `remote-run start` y `scripts/mini/run.sh` encolan la corrida
 en Pueue (grupo `suites`) y `remote-run wait ID` espera su turno y devuelve su
