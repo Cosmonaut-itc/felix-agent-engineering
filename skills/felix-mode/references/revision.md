@@ -125,7 +125,8 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   anterior, y ninguno es otro caso del mismo defecto que una ronda
   anterior ya corrigió, como otra entrada que rompe una validación ya
   corregida. En las rondas 1 a 3 contadas de cada enfoque, tras el veto de
-  un NO APTO corrige y corre la ronda siguiente. En el primer enfoque,
+  un NO APTO corrige y corre la ronda siguiente, salvo el cierre por
+  comando de **Ronda delta**. En el primer enfoque,
   desde su ronda 4 contada, decide antes de corregir si la review
   converge. Si converge, corrige y sigue las rondas que hagan falta. Si no
   converge, cambia de enfoque. Lee y aplica `principle-attack-the-premise`
@@ -141,7 +142,10 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   y sigues. Son las que pide el paso 3 del
   [procedimiento de merge](merge.md) cuando `apto-vigente`
   imprime `Ronda delta`; ese procedimiento define también la excepción de
-  altas disjuntas en catálogos de traducción. En el registro, todas las
+  altas disjuntas en catálogos de traducción. Un cierre por comando tampoco cuenta. No es una ronda de
+  revisor: no entra en la cuenta del enfoque, en `converge` ni en el límite
+  de rondas, y no reinicia nada. No salta la decisión de convergencia ni las
+  pausas de esta regla, y un cambio de enfoque no se cierra por comando. En el registro, todas las
   rondas se numeran en orden, también las de sincronización y las del
   enfoque nuevo.
 - **Ronda delta.** La hace un solo revisor gpt-6.2-sol en `high` con
@@ -157,6 +161,26 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   completa no vio. Un head nuevo que sólo incorpora la rama destino conserva
   su APTO sin ronda cuando lo permite el paso 3 del
   [procedimiento de merge](merge.md).
+
+  **Cierre por comando.** En nivel normal, un NO APTO de una ronda delta que
+  no es de sincronización y no trae ningún critical se cierra sin revisor,
+  porque cada corrección se acredita con su propio comando y la comprobación
+  final sigue después. Vale cuando cada id abierto trae el comando de
+  **Prueba** y la corrección no cambia de enfoque, no añade comportamiento
+  que ningún hallazgo pidió ni toca archivos de producción que la ronda
+  completa no vio. Para cada id, corres su comando sobre el head revisado,
+  donde sale en rojo, y sobre el head nuevo, donde imprime lo que exige la
+  intención. La prueba dirigida del cambio queda en verde sobre el head nuevo.
+  Un hallazgo de juicio sin comando, un comando que no reproduce lo que el
+  hallazgo afirma o cualquier otra condición incumplida piden la ronda delta
+  de arriba. En alto riesgo y en la ronda 1 no rige. En Jale y Hasito no
+  sustituye el veredicto de ninguno de los dos revisores del **APTO doble**
+  sobre el SHA que se entrega. Fuera de ese par, donde este modo o el
+  [procedimiento de merge](merge.md) piden APTO sobre un head, vale el
+  cierre por comando que lo nombra. La ronda delta siguiente parte del último head
+  que juzgó un revisor y lleva en su registro los ids cerrados así, para que
+  los marque. Ningún revisor lee la corrección hasta la comprobación final,
+  y ese es el riesgo que acepta la regla.
 - **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
   [Entrega al tren](merge.md#entrega-al-tren) puede pedir, justo
   antes de entregar, el veredicto que falte de gpt-6.2-sol en `high` o de
@@ -186,7 +210,10 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   cambia entre rondas. El estado es `abierto`, `corregido`, `rebatido`,
   `declinado`, `asumido` o `diferido`. `asumido` y `diferido` existen sólo
   en nivel normal. Si el nivel sube a alto, cada uno vuelve a `abierto`
-  como warning. Un `diferido` lleva en `evidencia` su razón y su issue. Anota
+  como warning. Un `diferido` lleva en `evidencia` su razón y su issue. Un id cerrado por
+  comando queda `corregido` y su `evidencia` empieza con `cierre por comando`
+  y trae el comando, su salida antes y su salida después, con el head de cada
+  una. Conserva su `ronda` de origen. Anota
   la cuenta de `Nits descartados` de cada ronda en una fila con id
   `nits-r<ronda>`, `-` en probabilidad y gravedad, severidad `nit`, estado
   `declinado` y la cuenta en `evidencia`. Anota cada cambio de enfoque en
@@ -233,9 +260,12 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   la ronda que lo juzgará. Una ronda delta se escribe `ronda <n> delta`, y
   una de sincronización `ronda <n> sincronización`. Un
   revisor que sólo corre en rondas completas conserva la línea de su última
-  ronda, y la línea del revisor delta acredita el head actual. Un APTO que
-  sigue vigente por el paso 3 del procedimiento de merge añade
-  `, vigente en <head nuevo>`. En un acumulador sólo cuenta la review final del
+  ronda, y la línea del revisor delta acredita el head actual, salvo tras un cierre
+  por comando. Éste va en su propia línea, después de la del revisor,
+  `Cierre por comando: <ids> sobre <head>`, y nombra el head que acredita. La
+  línea del revisor conserva su NO APTO sobre su head, y sólo la línea de
+  cierre acredita el head nuevo. Un APTO o un cierre que sigue vigente por el
+  paso 3 del procedimiento de merge añade `, vigente en <head nuevo>`. En un acumulador sólo cuenta la review final del
   conjunto. Hasta entonces la línea dice `pendiente`, con los revisores del
   nivel vigente. Quien abre el PR la escribe, el orquestador la actualiza
   tras cada ronda y cambio de head, y quien edita el cuerpo la conserva.
