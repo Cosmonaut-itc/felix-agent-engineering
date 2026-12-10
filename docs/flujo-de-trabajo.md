@@ -186,7 +186,7 @@ Estas skills no las dispara ningún playbook. Corren cuando las pides.
 | `pstack:poteto-help`, `ask-matt` | Recomiendan qué skill o playbook usar. |
 | `setup-matt-pocock-skills` | Configura un repositorio para las skills de planificación: tracker, etiquetas y docs de dominio. |
 | `improve-codebase-architecture`, `codebase-design` | Buscan oportunidades de profundizar módulos y dan el vocabulario para diseñarlos. |
-| `implement-spec`, `retro` | Implementan una spec y hacen la retrospectiva de una sesión, cuando el `AGENTS.md` del repositorio las pide. |
+| `implement-spec`, `retro` | Implementan una spec y hacen la retrospectiva de una sesión, cuando el `AGENTS.md` del repositorio las pide. `retro` lee también el registro de fricción de la máquina (`friccion/registro.tsv` en el directorio de estado), donde el orquestador acumula lo que estorbó a trabajadores y revisores. |
 | `wizard` | Genera un asistente en bash para pasos que sólo puede hacer una persona. |
 
 ## Duplicados retirados

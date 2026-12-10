@@ -156,6 +156,13 @@ Registra la ruta y los identificadores devueltos. Esta fase termina cuando
 el lanzamiento queda identificado y puede seguirse. Un recibo de lanzamiento
 no demuestra ejecución ni éxito.
 
+El formato de resultado cierra con la sección «Fricción del entorno». El
+trabajador anota ahí hechos observados, o escribe «ninguna». Las clases son:
+herramienta que falló sin error, archivo o acceso ausente, credencial,
+instrucción contradictoria, instrucción que no cambió nada, y espera o límite
+que cortó trabajo. Un trabajador no consulta al orquestador por ello: el
+canal es el reporte final.
+
 ### 2. Recoger
 
 Sigue el encargo por sus identificadores hasta obtener un resultado terminal.
@@ -163,6 +170,15 @@ Conserva resultado, evidencia, cambios, errores y pendientes.
 
 Cuando intervenga un adaptador, recoge también el resultado del trabajador
 real. La terminación del adaptador no implica que el encargo haya terminado.
+
+Agrega cada fricción reportada, con una llamada por fila, a
+`~/.agents/skills/felix-mode/scripts/friccion-registrar FECHA HOST RUTA MODELO CLASE EVIDENCIA`.
+La clase es `herramienta-sin-error`, `acceso-ausente`, `credencial`,
+`instruccion-contradictoria`, `instruccion-sin-efecto` o `espera-o-limite`.
+El guion escribe un TSV de sólo agregar en
+`${XDG_STATE_HOME:-$HOME/.local/state}/friccion/registro.tsv`, fuera del
+repositorio porque PAO es público y las debilidades del entorno no van en él.
+No edites ese archivo a mano. Un «ninguna» no genera fila.
 
 Esta fase termina con el resultado terminal y la evidencia disponible, o con
 un bloqueo o cancelación identificados explícitamente.
