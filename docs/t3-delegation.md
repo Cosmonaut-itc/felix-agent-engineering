@@ -88,8 +88,10 @@ original, los hallazgos previos, las respuestas y las objeciones abiertas.
 ## Detener
 
 `task_cancel` con el `taskId` detiene al hijo y a sus descendientes. T3 no
-impone tope de tiempo, y un hijo colgado no despierta al hilo. Los minutos del
-brief orientan al trabajador, pero no lo detienen.
+impone tope de tiempo, y un hijo colgado no despierta al hilo. Un hijo sin
+tope lo dice su brief así, sin minutos orientativos. Para que calcule cuánto
+lleva, el brief trae la hora de inicio (salida de `date -u +%FT%TZ` al
+despachar) y el comando `date -u +%FT%TZ` para consultar la hora.
 
 ## Cerrar
 
