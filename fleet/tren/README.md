@@ -111,7 +111,7 @@ El primer tick con el tren libre forma un lote de hasta cinco PRs de la cola
 FIFO por admisión, con desempate por hora de entrega y recibo. Mientras un
 tren está activo, los admitidos esperan el siguiente lote. Si un PR requiere
 tren propio, el lote se corta antes de él. Cuando llega al frente, sale solo.
-Jale nace en pausa `etapa-1`.
+Jale y mitote nacen en pausa `etapa-1`.
 
 El tick activo ejecuta efectos; `--seco` conserva la simulación sin IO de escritura.
 
@@ -1189,7 +1189,7 @@ contiene IDs de lote/entrega, SHAs y números de PR, motivos de un enum y texto
 fijo; no se transportan otros campos del diagnóstico ni del config privado.
 En Hasito se publica la plantilla `bash scripts/mini/run.sh --repetir <resultado.json>
 --sha <SHA-causal> --worktree <worktree-en-SHA> --veces 2 --unidad check=unidad`.
-En caja se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
+En caja y en mitote se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
 `--evidencia <evidencia> --nombre <nombre>` al final, porque su lanzador los exige.
 En Jale se publica `bash scripts/test-hosts/run-remote.sh <host> <log>
 <modo> <SHA-causal> <unidad>`. Con host `boat` el comando empieza con
@@ -2201,6 +2201,11 @@ repositorio.
   "lanzador": "/path/to/caja/scripts/tren/lanzador"
 }
 ```
+
+mitote (SEN-9205) usa el mismo contrato y el mismo comando de reproducción con
+`"adaptador": "mitote"`. Su lanzador corre la suite en el desk y nombra la parte
+`mitote-desk`. El estado vive en `$XDG_STATE_HOME/pao-tren/mitote`. Como Jale,
+mitote nace con la pausa `etapa-1`, que levanta Felix.
 
 ## Adaptador de Jale (U9)
 

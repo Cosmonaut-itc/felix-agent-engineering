@@ -196,6 +196,9 @@ class DominioTests(Aislado):
 
     def test_pausa_y_jale(self):
         self.assertEqual(inicial("example/Jale").pausa, Pausa("etapa-1"))
+        self.assertEqual(inicial("Cosmonaut-itc/mitote").pausa, Pausa("etapa-1"))
+        self.assertIsNone(inicial("example/Hasito").pausa)
+        self.assertIsNone(inicial("example/mitote-web").pausa)
         nuevo, efectos = paso(replace(estado(3), pausa=Pausa("etapa-1")), observacion(3))
         self.assertFalse(nuevo.trenes)
         self.assertFalse(efectos)

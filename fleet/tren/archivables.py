@@ -27,7 +27,7 @@ PLAZO_CANDADO = .2
 SELLO = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z(?:-[0-9]+)?"
 ROTADO = re.compile(r"(stdout|stderr)-(" + SELLO + r")\.log")
 EN_PODA = re.compile(r"([0-9a-f]{40})-" + SELLO)
-ADAPTADORES_WORKTREE = ("hasito", "caja")
+ADAPTADORES_WORKTREE = ("hasito", "caja", "mitote")
 
 
 def directorios(raiz):

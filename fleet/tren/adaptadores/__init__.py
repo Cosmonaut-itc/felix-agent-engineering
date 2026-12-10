@@ -5,8 +5,8 @@ from adaptadores.hasito import ESPERA_BOAT_S as ESPERA_BOAT_HASITO_S, Hasito
 from ledger import directorio_estado
 from operador import checkout_configurado
 
-# Caja habla el contrato de Hasito (suite-resultado@1); sólo cambia su estado.
-CONTRATO_HASITO = ('hasito', 'caja')
+# Caja y mitote hablan el contrato de Hasito (suite-resultado@1); sólo cambia su estado.
+CONTRATO_HASITO = ('hasito', 'caja', 'mitote')
 
 
 def seleccionar(config, git):

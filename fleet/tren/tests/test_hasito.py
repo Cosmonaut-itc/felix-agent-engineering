@@ -1050,6 +1050,24 @@ class HasitoTests(Aislado):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 seleccionar(config, self.git)
 
+    def test_mitote_usa_el_contrato_de_hasito_con_estado_propio(self):
+        from adaptadores import seleccionar
+        lanzador = str(self.raiz / "run.sh")
+        mitote = seleccionar({"adaptador": "mitote", "lanzador": lanzador, "prelanzar": True,
+                              "reserva_boat": True}, self.git)
+        self.assertIsInstance(mitote, Hasito)
+        self.assertEqual(mitote.estado, (self.raiz / "state" / "pao-tren" / "mitote").resolve())
+        self.assertEqual(mitote.clases_boat, ())
+        mitote.runner = self.runner
+        self.adaptador = mitote
+        estado, _, _ = self.iniciar(0)
+        self.assertIsInstance(estado.trenes[0].fase, Certificado)
+        self.assertTrue(any(mitote.estado.iterdir()))
+        for config in ({"adaptador": "mitote"}, {"adaptador": "mitote", "lanzador_hasito": lanzador},
+                       {"adaptador": "mitote", "lanzador": "relativo"}):
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                seleccionar(config, self.git)
+
 
 class IntegracionGitTests(git_fixtures.AterrizajeTests):
     def test_verde_adaptador_hasta_cas_aterrizado_y_worktrees_durables(self):

@@ -24,6 +24,7 @@ class ComandoFeedbackTests(unittest.TestCase):
                  "contract", "contract", "jale")
     hasito = Fallo("tests/auth.vitest.ts", "abc", "solo-candidato", "vitest")
     caja = Fallo("lint", "abc", "solo-candidato", "lint", "lint", "caja-desk")
+    mitote = Fallo("tipos", "abc", "solo-candidato", "tipos", "tipos", "mitote-desk")
 
     def fase_atribuida(self, fallo, argv):
         solicitud = Reproduccion(clave("reproduccion", (fallo.parte, fallo.check, fallo.unidad),
@@ -121,8 +122,19 @@ class ComandoFeedbackTests(unittest.TestCase):
             + " --worktree '<worktree-en-" + self.causal + ">' --veces 2 --unidad lint=lint"
             " --evidencia '<evidencia>' --nombre '<nombre>'")
 
-    def test_solo_caja_agrega_parte_al_efecto_guardado(self):
-        for fallo, esperado in ((self.caja, {"parte": "caja-desk"}), (self.hasito, {}),
+    def test_mitote_publica_su_lanzador_con_evidencia_y_nombre(self):
+        argv = ("bash", "/privado/mitote/scripts/tren/lanzador", "--repetir", "/privado/resultado.json",
+                "--sha", self.causal, "--worktree", "/privado/arbol", "--veces", "2",
+                "--unidad", "tipos=tipos", "--evidencia", "/privado/evidencia", "--nombre", "repro-x")
+        inicial, efecto = self.atribuir(self.mitote, argv)
+        self.comprobar_atribuido(self.mitote, self.publicar(inicial, efecto),
+            "bash scripts/tren/lanzador --repetir '<resultado.json>' --sha " + self.causal
+            + " --worktree '<worktree-en-" + self.causal + ">' --veces 2 --unidad tipos=tipos"
+            " --evidencia '<evidencia>' --nombre '<nombre>'")
+
+    def test_solo_caja_y_mitote_agregan_parte_al_efecto_guardado(self):
+        for fallo, esperado in ((self.caja, {"parte": "caja-desk"}),
+                                (self.mitote, {"parte": "mitote-desk"}), (self.hasito, {}),
                                 (self.jale, {})):
             with self.subTest(parte=fallo.parte):
                 _, efecto = self.atribuir(fallo, ())
