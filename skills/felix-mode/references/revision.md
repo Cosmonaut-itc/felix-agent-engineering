@@ -239,8 +239,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   **Alto riesgo**, o un diseño cuyos dos candidatos de opus-5.5 empatan en la
   rúbrica sin un ganador claro. En alto riesgo, `arena` corre desde el inicio
   con opus-5.5 y gpt-6.2-sol. En un empate, conserva los dos candidatos de
-  opus-5.5 y suma uno de gpt-6.2-sol. En ambos casos, fable-5.2 en `high` es
-  el juez único de todos los candidatos, con el fallback del routing. En
+  opus-5.5 y suma uno de gpt-6.2-sol. En ambos casos, gpt-6.3-astra en `high`
+  es el juez único de todos los candidatos, con fable-5.2 en `high` como
+  fallback, según el routing. En
   todo diseño disputado corre además el `arena` de implementación del paso 4
   del playbook Feature, con opus-5.5 y gpt-6.2-sol, y produce dos
   implementaciones completas aunque no veas varias formas válidas. Fuera de ese caso, un solo delegado implementa
