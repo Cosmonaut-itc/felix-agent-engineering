@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci. Token por stdin.
+# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones. Token por stdin.
 set +x
 set -euo pipefail
 modo=instalar
 case "${1:-}" in --seco|--retirar) modo=$1; shift ;; esac
 papel=${1:-}
 fallo() { echo "gha-runner: $1" >&2; exit "${2:-1}"; }
-uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci' 2; }
+uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones' 2; }
 [ "$#" -eq 1 ] || uso
 
 encontrado=0
@@ -21,12 +21,14 @@ tren|Darwin arm64|https://github.com/SEN-HASO/Jale|mini-jale-tren|jale-tren|acti
 datos|Darwin arm64|https://github.com/SEN-HASO/Jale|mini-jale-datos|jale-datos|actions-runner-jale-datos|local.pao.gha-runner-jale-datos|-
 hasito-noche|Darwin arm64|https://github.com/SEN-HASO/Hasito|mini-hasito-noche|hasito-noche|actions-runner-hasito-noche|local.pao.gha-runner-hasito-noche|.local/lib/pao-gha-runner/solo-main.sh
 hasito-ci|Darwin arm64,Linux x86_64|https://github.com/SEN-HASO/Hasito|@host@-hasito-ci|hasito-ci|actions-runner-hasito-ci|local.pao.gha-runner-hasito-ci|-
+migraciones|Linux x86_64|https://github.com/SEN-HASO/Jale|desk-jale-migraciones|jale-migraciones|actions-runner-jale-migraciones|local.pao.gha-runner-jale-migraciones|-
 PAPELES
 [ "$encontrado" -eq 1 ] || uso
 
 sistema=$(uname -sm)
 case "$sistemas" in
   'Darwin arm64') destino='la Mini (macOS arm64)' ;;
+  'Linux x86_64') destino='el desk (Linux x64)' ;;
   *) destino='la Mini (macOS arm64) o el desk (Linux x64)' ;;
 esac
 case ",$sistemas," in
@@ -57,6 +59,12 @@ case "$sistema" in
     dominio='systemd de usuario'
     ;;
 esac
+# Con el Git 2.43 de Ubuntu 24.04 fallan las pruebas de migraciones de Jale; git-desk.sh deja aquí uno reciente.
+git_propio=
+if [ "$papel" = migraciones ]; then
+  git_propio="$HOME/.local/opt/git/bin"
+  ruta="$git_propio:$ruta"
+fi
 nombre=${nombre//@host@/$host}
 paquete="actions-runner-$arquitectura-$version.tar.gz"
 fecha=$(date +%Y%m%d-%H%M%S)-$$
@@ -69,6 +77,16 @@ leer_token() {
 
 # config.sh no incluye el token entre las variables que guarda en .env.
 configurar() { (cd "$dir" && PATH="$ruta" ACTIONS_RUNNER_INPUT_TOKEN="$token" ./config.sh "$@"); }
+
+comprobar_git() {
+  local version mayor menor
+  version=$("$git_propio/git" --version 2>/dev/null) || version=
+  version=${version#git version }
+  IFS=. read -r mayor menor _ <<< "$version" || true
+  case "$mayor${menor:=0}" in ''|*[!0-9]*) mayor=0 menor=0 ;; esac
+  [ "$mayor" -gt 2 ] || { [ "$mayor" -eq 2 ] && [ "$menor" -ge 51 ]; } \
+    || fallo "el papel $papel requiere Git 2.51 o posterior en $git_propio y hay ${version:-ninguno}; constrúyelo con git-desk.sh"
+}
 
 comprobar_dependencias() {
   local ldconfig cache lib sonames soname estado disponible faltantes=
@@ -96,6 +114,7 @@ libssl3t64|libssl.so.3 libcrypto.so.3
 zlib1g|libz.so.1
 BIBLIOTECAS
   [ -z "$faltantes" ] || fallo "faltan dependencias de Ubuntu 24.04:$faltantes"
+  [ -z "$git_propio" ] || comprobar_git
 }
 
 soltar_servicio() {
@@ -119,7 +138,7 @@ soltar_servicio() {
 }
 
 cargar_servicio() {
-  local dir_xml log_xml unidad_dir unidad_log ejecutable
+  local dir_xml log_xml unidad_dir unidad_log ejecutable descripcion prioridad
   carga_iniciada=1
   case "$sistema" in
     'Darwin arm64')
@@ -155,9 +174,14 @@ PLIST
       ejecutable=${unidad_dir//\\/\\\\}
       ejecutable=${ejecutable//\"/\\\"}
       ejecutable=${ejecutable//\$/\$\$}
+      # El CI de Hasito cede la CPU a Pueue. Un gate de los PR de Jale no la cede.
+      case "$papel" in
+        hasito-ci) descripcion='Runner de CI de Hasito'; prioridad=$'Nice=10\nCPUWeight=10\n' ;;
+        *) descripcion="Runner $nombre"; prioridad= ;;
+      esac
       cat > "$servicio.tmp" <<UNIDAD
 [Unit]
-Description=Runner de CI de Hasito
+Description=$descripcion
 
 [Service]
 Type=simple
@@ -165,9 +189,7 @@ WorkingDirectory=$unidad_dir
 ExecStart="$ejecutable/runsvc.sh"
 Environment="ACTIONS_RUNNER_SVC=1"
 Environment="PATH=$ruta"
-Nice=10
-CPUWeight=10
-Restart=always
+${prioridad}Restart=always
 RestartSec=5
 KillMode=control-group
 TimeoutStopSec=30
@@ -212,6 +234,7 @@ case "$modo" in
     if [ "$sistema" = 'Linux x86_64' ]; then
       printf 'Comprobar paquetes y bibliotecas de Ubuntu 24.04 con dpkg-query y ldconfig -p antes de registrar\n'
     fi
+    [ -z "$git_propio" ] || printf 'Exigir Git 2.51 o posterior en %s, el de git-desk.sh, y ponerlo primero en el PATH del servicio: %s\n' "$git_propio" "$ruta"
     printf 'Descargar %s, comprobar su sha256 y extraerlo en %s\n' "$paquete" "$dir"
     printf 'Registrar %s en %s con la etiqueta %s\n' "$nombre" "$repo" "$etiqueta"
     if [ -n "$hook" ]; then
