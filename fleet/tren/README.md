@@ -111,7 +111,7 @@ El primer tick con el tren libre forma un lote de hasta cinco PRs de la cola
 FIFO por admisión, con desempate por hora de entrega y recibo. Mientras un
 tren está activo, los admitidos esperan el siguiente lote. Si un PR requiere
 tren propio, el lote se corta antes de él. Cuando llega al frente, sale solo.
-Jale nace en pausa `etapa-1`.
+Jale y mitote nacen en pausa `etapa-1`.
 
 El tick activo ejecuta efectos; `--seco` conserva la simulación sin IO de escritura.
 
@@ -1189,7 +1189,7 @@ contiene IDs de lote/entrega, SHAs y números de PR, motivos de un enum y texto
 fijo; no se transportan otros campos del diagnóstico ni del config privado.
 En Hasito se publica la plantilla `bash scripts/mini/run.sh --repetir <resultado.json>
 --sha <SHA-causal> --worktree <worktree-en-SHA> --veces 2 --unidad check=unidad`.
-En caja se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
+En caja y en mitote se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
 `--evidencia <evidencia> --nombre <nombre>` al final, porque su lanzador los exige.
 En Jale se publica `bash scripts/test-hosts/run-remote.sh <host> <log>
 <modo> <SHA-causal> <unidad>`. Con host `boat` el comando empieza con
@@ -1730,11 +1730,16 @@ default `latest` filtra por `completed_at`), se cruzan por ese id y se exigen C 
 publicada exactos **antes** de elegir el mayor id por nombre. Un check de la
 ref anterior, aunque termine después de reanudar, no sirve. Sin checks de
 la solicitud vigente ni evidencia negativa, la lectura es pendiente y
-corre el plazo nuevo, incluso con `checks_esperados: []`. Los commit statuses
+corre el plazo nuevo. Con CI declarado vacío (`checks_esperados: []`) no hay
+check que esperar: la solicitud es verde si ningún status del C la bloquea
+y, en una solicitud numerada, si su ref existe y apunta a C (sin checks,
+nada más prueba que Git la aceptó). Un rearme tras vencer el plazo de suite
+vuelve a la suite. Los commit statuses
 identifican únicamente C. En solicitudes positivas se toma el último
 status de cada contexto. Cualquier estado distinto de `success` bloquea
 el verde hasta que ese contexto publique un `success` o venza el plazo.
-Sólo los checks de la ref pueden dar rojo o acreditar un verde. El buzón
+Sólo los checks de la ref pueden dar rojo o acreditar un verde, salvo con
+CI declarado vacío. El buzón
 mantiene el resultado de la suite hasta que el tick observe ese verde fresco.
 `abortar` conserva el comportamiento U15: cierra `ABORTADO`, libera
 la custodia sin rojo y permite readmisión desde el tick siguiente.
@@ -2102,12 +2107,17 @@ directorio que toca:
 La ventana no autoriza nada más. Un head de `heads_autorizados` salta también
 la retención por categorías sensibles y por `etiquetas_alto_riesgo`. Por eso
 sólo la recibe el head que ya tenía OK, o el que no es sensible ni de alto
-riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27 y 2026-11-28:
-el APTO de la entrega (ruta local o JSON en línea) debe traer `revisores` con
-APTO high de `gpt-6.2-sol` (o `sonnet-5.5`) y de `opus` sobre ese head. Hasta el
-2026-12-04T20:38:00Z vale también un segundo `opus` high en el asiento de Sol.
-Con migración recibe ventana; sin migración entra como `{"head": SHA}`. La
-vieja preautorización por número de PR venció el 2026-11-29 y ya no existe.
+riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27, 2026-11-28
+y 2026-12-11: el APTO de la entrega (ruta local o JSON en línea) trae en
+`revisores` dos APTO high sobre ese head, uno de `opus` y otro del asiento de
+Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.2-sol`, `sonnet-5.5` u
+`opus-5.5`: el campo entero es el nombre, quizá con una sola nota cerrada al
+final, como `sonnet-5.5 (sustituye gpt-6.2-sol)`; `opus-5.5` no admite `opus-5.50` ni
+`opus-5.5-20261211`). Si los dos son Opus, cada entrada nombra en `reporte`
+el informe de su revisión y los dos difieren. Sin eso cuentan como un solo
+veredicto. La regla no vence. Con migración recibe ventana; sin migración entra
+como `{"head": SHA}`. La vieja preautorización por número de PR venció el
+2026-11-29 y ya no existe.
 
 **Escritura.** Planea sin candado y escribe bajo el candado exclusivo del
 programa: lo reintenta cada 2 s hasta 25 min, y si no lo consigue sale con 75
@@ -2180,7 +2190,9 @@ guion viejos no se borran.
 `tests/test_ventanas.py` prueba todo con repos git temporales y sin GitHub.
 Su prueba de equivalencia corre el guion viejo (copia en
 `tests/ventanas_referencia.py`, que se borra con su plist) y el nuevo sobre los
-mismos datos y compara el plan y los motivos.
+mismos datos y compara el plan y los motivos. La referencia importa
+`apto_doble` de `ventanas`: la equivalencia cubre el journal, el permiso y el
+plan, y la regla del APTO doble tiene pruebas propias.
 
 ## Adaptador de caja
 
@@ -2201,6 +2213,11 @@ repositorio.
   "lanzador": "/path/to/caja/scripts/tren/lanzador"
 }
 ```
+
+mitote (SEN-9205) usa el mismo contrato y el mismo comando de reproducción con
+`"adaptador": "mitote"`. Su lanzador corre la suite en el desk y nombra la parte
+`mitote-desk`. El estado vive en `$XDG_STATE_HOME/pao-tren/mitote`. Como Jale,
+mitote nace con la pausa `etapa-1`, que levanta Felix.
 
 ## Adaptador de Jale (U9)
 

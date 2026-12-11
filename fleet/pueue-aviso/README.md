@@ -25,6 +25,13 @@ desde la última entrega. Una lectura válida en el umbral o por encima cierra
 el episodio. Si falta una lectura válida de disco, el episodio conserva su
 estado.
 
+El vigía avisa en la primera pasada en que una foto fresca del desk indica
+que el interop base de WSL ha caído. El aviso muestra la hora de la caída
+cuando está disponible e indica cómo recuperar el interop con la cola vacía.
+Mientras la lectura siga indicando una caída, el aviso se repite tras
+cumplirse `minutos` desde la última entrega. Una lectura sana cierra el episodio.
+Si falta una lectura válida, el episodio conserva su estado.
+
 La MacBook sólo puede detectar cambios entre observaciones válidas. Si un
 grupo se abre y se vuelve a cerrar entre ellas, el vigía conserva el episodio.
 
@@ -51,7 +58,7 @@ cp fleet/pueue-aviso/aviso.py "$HOME/.local/lib/pao-aviso-fila/"
 Guarda este JSON en `~/.config/pao/aviso-fila-cerrada.json`, con la dirección
 privada que ya usas para abrir el rack y la ruta `/api/rack.json`. Puedes omitir
 `minutos` para usar 30 o indicar un entero positivo para los grupos cerrados,
-los fallos de lectura y el intervalo entre avisos de disco. La clave opcional
+los fallos de lectura y el intervalo entre avisos de disco e interop. La clave opcional
 `disco_minimo_bytes` acepta un entero positivo en bytes y por omisión vale
 `26843545600`. El vigía lee la configuración en cada pasada.
 

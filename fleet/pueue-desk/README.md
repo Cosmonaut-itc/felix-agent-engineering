@@ -184,11 +184,15 @@ Los umbrales viven en `MINI_THRESHOLDS`; los de `rapidas`, en
 | --- | --- | --- |
 | Pausar admisión | > 2,0 **o** | ≥ 2 (aviso 2 o crítico 4) |
 | Reanudar grupos propios | < 1,2 **y** | = 1 (normal) |
+| Pausar `rapidas` | > 3,0 **o** | ≥ 2 |
+| Reanudar `rapidas` | < 2,5 **y** | = 1 (normal) |
 
 Así, con 10 núcleos se pausa por carga >20 y sólo se reanuda por carga <12
-con memoria normal. `rapidas` es lo último en pausarse: sólo con carga >3,0 por
-núcleo (>30 con 10 núcleos) o memoria ≥2. Se reanuda con el mismo criterio que
-los demás. Si un grupo no existe en Pueue, la guardia lo omite y deja de
+con memoria normal. `rapidas` es lo último en pausarse y lo primero en
+reabrir: se pausa con carga >30 y reabre con carga <25 y memoria normal. Una
+suite sostiene la carga entre 24 y 31 toda su corrida; con el umbral de los
+demás grupos, `rapidas` quedaba cerrado hasta 50 min (SEN-9320). Si un grupo
+no existe en Pueue, la guardia lo omite y deja de
 tenerlo como propio. Los bordes mantienen el estado. Una lectura ausente,
 no finita, negativa o un nivel de memoria desconocido causa error, se registra
 y no decide ni modifica grupos.

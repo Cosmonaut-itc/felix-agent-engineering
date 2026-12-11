@@ -19,9 +19,9 @@ sys.path.insert(0, str(RAIZ))
 from dominio import (Admitido, Armado, Aterrizado, Candidato, Completo, Congelado, Corriendo,
                      Decision, Diagnosticando, Entrada, Entrega, EscritorExterno, EsperandoCI, Estado,
                      Evidencia, Fallo, Intento, LIMITE_LOTE, Motivo, Observacion,
-                     Pausa, Rechazado, Repeticion, Reproduccion, Retenido, Terminal,
+                     Pausa, Rechazado, Repeticion, Reproduccion, Retenido, Terminal, Tren,
                      UnidadRepetida, VistaPR, clave, datos, desde_datos, inicial, paso,
-                     recibo_ci)
+                     rama_ci, recibo_ci)
 from ledger import Ledger, directorio_estado
 from observador import Falso, GitHubGit, categorias_sensibles, configuracion
 from sombra import paso_sombra
@@ -196,6 +196,9 @@ class DominioTests(Aislado):
 
     def test_pausa_y_jale(self):
         self.assertEqual(inicial("example/Jale").pausa, Pausa("etapa-1"))
+        self.assertEqual(inicial("Cosmonaut-itc/mitote").pausa, Pausa("etapa-1"))
+        self.assertIsNone(inicial("example/Hasito").pausa)
+        self.assertIsNone(inicial("example/mitote-web").pausa)
         nuevo, efectos = paso(replace(estado(3), pausa=Pausa("etapa-1")), observacion(3))
         self.assertFalse(nuevo.trenes)
         self.assertFalse(efectos)
@@ -258,6 +261,48 @@ class RearmeCITests(unittest.TestCase):
         rearmado, _ = self.ci(espera, obs)
         lote_nuevo, _ = paso(rearmado, obs)
         return lote_nuevo, obs
+
+    def test_ci_vacio_rearmado_tras_el_plazo_de_suite_vuelve_a_la_suite(self):
+        # mitote no tiene workflows: la ref numerada del rearme nunca trae checks.
+        b, c = 'a' * 40, 'b' * 40
+        candidato = Candidato(b, ((5, c, c),), c, 'd' * 40)
+        entrega = Entrega(REPO, 5, c, 'apto', 'dirigida')
+        fase = Corriendo(candidato, 'recibo')
+        estado = Estado(REPO, (Entrada(entrega, 0, Admitido(), 0, tren='precedente'),),
+                        (Tren('precedente', (entrega.recibo,), fase, fase_desde=1,
+                              infraestructura_en_fase=True),))
+        obs = Observacion(5000, b, (VistaPR(5, c, apto=True, hallazgos=0, dirigida=True,
+                                            ci='verde', conflicto=False),))
+        relegado, _ = paso(estado, obs)
+        self.assertTrue(relegado.entradas[0].ci_ref_nueva)
+        rearme, _ = paso(relegado, replace(obs, ahora=5001))
+        nuevo = rearme.trenes[-1]
+        armado = replace(rearme, trenes=(*rearme.trenes[:-1], replace(nuevo, fase=Armado(candidato))))
+        en_ci, efectos = paso(armado, replace(obs, ahora=5002))
+        nuevo = en_ci.trenes[-1]
+        self.assertEqual((nuevo.fase.solicitud, [e.tipo for e in efectos]), (1, ['solicitar-ci']))
+        rama = 'tren/' + rama_ci(nuevo)
+        lector = GitHubGit({'checks_esperados': []}, activo=True)
+        def api(refs):
+            return lambda endpoint, paginado=False: (
+                [{'check_runs': []}] if '/check-runs' in endpoint else
+                [{'check_suites': []}] if '/check-suites' in endpoint else
+                refs if endpoint.endswith('/git/matching-refs/heads/' + rama) else
+                [[{'context': 'Vercel – mitote-diseno', 'state': 'success'}]])
+        # Si Git rechazó la ref numerada, C sólo es visible por la anterior: se espera.
+        lector.api = api([])
+        ident, ci = lector.ci_candidato(en_ci)
+        self.assertEqual((ident, ci.estado), (nuevo, 'pendiente'))
+        _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,
+                                         ci_recibo=recibo_ci(nuevo), ci_candidato=ci.estado))
+        self.assertNotIn('iniciar-suite', [e.tipo for e in efectos])
+        lector.api = api([{'ref': 'refs/heads/' + rama, 'object': {'sha': c}}])
+        ident, ci = lector.ci_candidato(en_ci)
+        self.assertEqual((ident, ci.estado), (nuevo, 'verde'))
+        _, efectos = paso(en_ci, replace(obs, ahora=5003, tren_id=nuevo.id,
+                                         ci_recibo=recibo_ci(nuevo), ci_candidato=ci.estado))
+        self.assertIn('iniciar-suite', [e.tipo for e in efectos])
+        self.assertNotIn('lote-relegado', [e.tipo for e in efectos])
 
     def test_primer_rojo_rearma_y_conserva_fifo(self):
         lote, _ = paso(estado(3), observacion(3))
