@@ -16,10 +16,10 @@ desk y desborda a la Mini sólo con el desk atorado (no responde, su grupo está
 en pausa o su fila es vieja) y la Mini libre. Imprime el host que eligió y el
 motivo. Si el desk no responde y la Mini no admite, sale sin lanzar con «no
 hay host que tome la corrida» y el motivo de cada host; el lanzador de Hasito
-añade cómo fijar un host. Sin host declarado, `remote-run` y el `run.sh` de
-Hasito mandan a la Mini: declara siempre `auto` o un host. Los umbrales están
-en la sección «`REMOTE_RUN_HOST=auto`» de `scripts/mini/README.md` de Hasito,
-de donde se instala `remote-run`.
+añade cómo fijar un host. Sin host declarado, `remote-run start` y la prueba
+dirigida de Hasito van a la Mini: en ellas declara siempre `auto` o un host.
+Los umbrales están en la sección «`REMOTE_RUN_HOST=auto`» de
+`scripts/mini/README.md` de Hasito, de donde se instala `remote-run`.
 
 El comando depende de si el repositorio tiene grupo propio en el Pueue del
 desk:
@@ -52,8 +52,8 @@ desk:
   la Mini.
 
 Si un lanzador del repositorio falla en segundos con un código de política o de
-admisión (64, o 75 sin haber esperado turno) y su mensaje no es el de `auto`
-sin host, la rama puede ser anterior al último cambio de la infraestructura de
+admisión (64, o 75 sin haber esperado turno) y su mensaje no es un rechazo de
+`auto`, la rama puede ser anterior al último cambio de la infraestructura de
 pruebas. Actualízala con `origin/main` antes de reintentar o de cambiar de
 host.
 
