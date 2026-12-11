@@ -44,7 +44,8 @@ Las partes y las skills de cada fase están en el
 - **Implementación.** Partes 3 a 10. `felix-mode` elige el playbook de pstack
   y delega el código según el routing. La fase termina cuando el cambio pasa
   la prueba sobre el artefacto real, con `verify` o con los docs de
-  verificación del repositorio, y un revisor gpt-6.3-astra en `high` lo aprueba.
+  verificación del repositorio, y lo aprueba gpt-6.3-astra en `high`, o gpt-6.2-sol en `high`
+  cuando Astra no da veredicto.
   Los tickets que necesitan salir juntos usan el acumulador de `felix-mode`,
   adaptado de `implement-spec`, con una rama de integración y un PR
   acumulador. Cada ticket pasa prueba y review antes de entrar, y el
@@ -66,8 +67,8 @@ Las partes y las skills de cada fase están en el
 |---|---|---|
 | **Grilling.** El agente me entrevista en rondas hasta que entendemos lo mismo. Yo decido y él busca los hechos. | **Probar en lo real.** Nada está hecho hasta probarlo sobre el artefacto real, con la skill `verify` del proyecto o, si falta, con sus docs de verificación. Que compile no basta. | **[Contrato de delegación](docs/orchestration.md).** Despachar → Recoger → Vetar → Cerrar, igual en Claude Code y en Codex. |
 | **Tickets en rebanadas.** Salvo en un refactor amplio, cada ticket cruza todas las capas, se puede probar por sí solo y cabe en una sesión. | **Restar antes de sumar.** El cambio más pequeño que resuelve el problema. Primero quito lo que sobra y después construyo sobre la base más simple. | **[Modelo por rol y costo](docs/agent-routing.md).** Para ejecutar, parto del modelo más barato que puede hacerlo y escalo si no basta. La review y el diseño usan el modelo que el routing fija por rol. |
-| **Retro.** Al cerrar una sesión, la retro propone mejoras al entorno del agente, no sólo al código. | **Evidencia etiquetada.** Cada afirmación dice si está medida, inferida o supuesta. | **Review independiente.** gpt-6.2-sol en `high` revisa con contexto nuevo, sin el razonamiento del autor. En alto riesgo se suma Opus, y también en la entrega al tren, en Jale y en Hasito, de un PR que debe autorizarse por head. |
-| | **Lección en estructura.** Una instrucción que se repite se vuelve lint, script o check. | **[Pausas explícitas](docs/flujo-de-trabajo.md#pausas).** El merge APTO y verde y los efectos de su automatización están autorizados. Un push directo a `main`, un comando de deploy, un PR de gobernanza, CI o dependencias y las demás pausas siguen esperando mi OK. En Jale y en Hasito, un PR que el tren retiene hasta autorizar su head entra con el APTO de Sol y de Opus, sin mi OK ([Entrega al tren](skills/felix-mode/references/merge.md#entrega-al-tren)). |
+| **Retro.** Al cerrar una sesión, la retro propone mejoras al entorno del agente, no sólo al código. | **Evidencia etiquetada.** Cada afirmación dice si está medida, inferida o supuesta. | **Review independiente.** gpt-6.3-astra en `high` revisa con contexto nuevo, con gpt-6.2-sol de respaldo, sin el razonamiento del autor. En alto riesgo se suma Opus, y también en la entrega al tren, en Jale y en Hasito, de un PR que debe autorizarse por head. |
+| | **Lección en estructura.** Una instrucción que se repite se vuelve lint, script o check. | **[Pausas explícitas](docs/flujo-de-trabajo.md#pausas).** El merge APTO y verde y los efectos de su automatización están autorizados. Un push directo a `main`, un comando de deploy, un PR de gobernanza, CI o dependencias y las demás pausas siguen esperando mi OK. En Jale y en Hasito, un PR que el tren retiene hasta autorizar su head entra con el APTO del revisor GPT y de Opus, sin mi OK ([Entrega al tren](skills/felix-mode/references/merge.md#entrega-al-tren)). |
 
 ## Agentic engineering
 

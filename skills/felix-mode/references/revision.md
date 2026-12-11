@@ -34,11 +34,17 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
 - **Normal.** Toda review de cambios la hace un revisor independiente
   gpt-6.3-astra en `high`, con contexto nuevo y evidencia primaria. Si
   gpt-6.3-astra no está disponible, o su corrida termina o se corta sin
-  veredicto, relanza la misma ronda con gpt-6.2-sol en `high` y el mismo
-  brief. La línea de **Constancia** nombra al modelo que dio el veredicto.
-  Las demás reglas llaman a este asiento el revisor GPT. Donde pstack
-  pida `interrogate`, `thermos` o un veredicto independiente para un cambio
-  normal, ese revisor cumple el paso.
+  veredicto o con `SIN DICTAMEN`, relanza la misma ronda sobre el mismo
+  head con gpt-6.2-sol en `high` y el mismo brief. El relanzamiento no es
+  otra ronda. Guarda el intento de gpt-6.3-astra y su motivo con la
+  evidencia del encargo; ese intento no lleva línea propia. Mientras corre
+  gpt-6.2-sol, la línea de **Constancia** del asiento sigue `pendiente`, y
+  después nombra al modelo que dio el veredicto. Las demás reglas llaman a
+  este asiento el revisor GPT. Para **Ronda delta** y **APTO doble**, el
+  historial es del asiento y no del modelo: si gpt-6.2-sol revisó un head
+  anterior, gpt-6.3-astra recibe la ronda que ese historial fija, y al
+  revés. Donde pstack pida `interrogate`, `thermos` o un veredicto
+  independiente para un cambio normal, ese revisor cumple el paso.
 - **Alto riesgo.** Corre `interrogate` con dos revisores independientes:
   el revisor GPT de **Normal** por Transporte, siempre como Reviewer A, y opus-5.5
   en `high`, el asiento Claude que trae la hoja. Ese asiento corre sólo en
@@ -188,9 +194,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
 - **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
   [Entrega al tren](merge.md#entrega-al-tren) puede pedir, justo
   antes de entregar, el veredicto que falte del revisor GPT de **Normal** o de
-  opus-5.5 en `high` sobre el SHA que entregas. Un revisor que no revisó el
+  opus-5.5 en `high` sobre el SHA que entregas. Un asiento que no revisó el
   cambio hace una ronda completa sobre el diff completo, con el brief
-  original. Uno que revisó un head anterior hace la ronda que fija **Ronda
+  original. Uno que revisó un head anterior, con cualquiera de sus modelos, hace la ronda que fija **Ronda
   delta**: una delta desde ese head, o una completa cuando esa regla la
   exige. Es la única excepción al revisor único de **Normal** y de **Ronda
   delta**, y la única ronda que corre aunque `apto-vigente` imprima `APTO
