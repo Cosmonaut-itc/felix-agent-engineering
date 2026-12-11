@@ -8,7 +8,7 @@ Elige siempre dentro de esta tabla; es la única copia, y los entrypoints
 globales apuntan aquí. Las puntuaciones son preferencias
 operativas (10 = mejor; en costo, más económico) y se ajustan con resultados
 observados. Inteligencia y gusto de los modelos Go, de gpt-6.3-astra,
-gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5, son
+gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5 son
 hipótesis iniciales, pendientes de calibrar con encargos propios. Gusto valora criterio de
 producto, claridad y coherencia visual; admitir imágenes no demuestra buen
 gusto.
@@ -181,10 +181,11 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 | `no-comments reviewer` | sonnet-5.5 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
 | Revisor del rastro de `show-me-your-work` | fable-5.2 en `high`. |
 
-**Fallback del juez de `arena`.** Si el despacho a gpt-6.3-astra se rechaza
-por modelo no disponible, o termina sin dictamen por cuota o error, el mismo
-encargo pasa a fable-5.2 en `high` por `Agent`. Registra la sustitución y su
-motivo.
+**Fallback del juez de `arena`.** Si el catálogo de la ruta GPT no lista
+gpt-6.3-astra, si el despacho se rechaza por modelo no disponible, o si
+termina sin dictamen por cuota o error, el mismo encargo pasa a fable-5.2 en
+`high`: por `Agent` desde Claude Code y por la ruta Codex → Claude de
+Transporte desde Codex. Registra la sustitución y su motivo.
 
 **Fallback de fable-5.2.** Si el `Agent` rechaza el modelo `fable`, o el
 despacho termina sin dictamen por cuota o error, el mismo encargo pasa a
