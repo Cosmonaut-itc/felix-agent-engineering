@@ -19,6 +19,7 @@ Los runners de la Mini los corren sin costo.
 | `datos` | «Unitarias con datos o recursos excluidos de Boat» | `jale-datos` | `mini-jale-datos` |
 | `hasito-noche` | Gate completo nocturno de Hasito sobre `main` | `hasito-noche` | `mini-hasito-noche` |
 | `hasito-ci` | CI de los PR de Hasito; hoy ningún workflow lo pide | `hasito-ci` | `mini-hasito-ci` o `desk-hasito-ci` |
+| `migraciones` | «Pruebas de migraciones» de Jale, sólo en el desk; hoy ningún workflow lo pide | `jale-migraciones` | `desk-jale-migraciones` |
 
 Cada runner toma un trabajo a la vez y GitHub guarda su fila. Van separados
 porque los trabajos de Boat esperan al guard, que tarda segundos: con un solo
@@ -43,7 +44,7 @@ antes de reservarlo. La etiqueta `jale-tren` debe existir en algún runner
 conectado antes de que un workflow la pida; sin ninguno, el trabajo espera en
 GitHub y el tren no avanza.
 
-Para los papeles de Jale instala:
+Para los papeles de Jale de la Mini instala:
 
 - El runner oficial `actions/runner` 2.338.2 para macOS arm64, en
   `~/actions-runner-jale-<papel>`. `instalar.sh` fija su sha256 y no extrae un
@@ -281,6 +282,59 @@ gh api -X POST repos/SEN-HASO/Hasito/actions/runners/remove-token -q .token \
 El retiro detiene el servicio y da de baja el registro. En Linux también
 lo deshabilita. Conserva el directorio y el plist o unidad renombrados a
 `.retirado-<fecha>`. No borra nada.
+
+## Pruebas de migraciones de Jale en el desk
+
+El papel `migraciones` ejecuta «Pruebas de migraciones» de `SEN-HASO/Jale`
+(`bun test scripts/migraciones`) en el desk. Existe para sacar ese trabajo de
+la Mini: en 45 corridas de «Gates rápidos» del 2026-12-10 y 11 ocupó el 54 %
+del tiempo de los runners de la Mini (SEN-9463). El trabajo no usa
+credenciales ni datos excluidos de Boat.
+
+Sólo se instala en Linux x64: en la Mini, `instalar.sh migraciones` falla.
+Registra `desk-jale-migraciones` con la etiqueta `jale-migraciones` en
+`~/actions-runner-jale-migraciones`, sin hook de inicio de trabajo. Usa la
+unidad de usuario `local.pao.gha-runner-jale-migraciones.service` y el log
+`~/.local/state/pao-gha-runner/migraciones.log`. Las dependencias de Ubuntu,
+el PATH fijo, la reinstalación y el retiro son los del desk en «CI de los PR
+de Hasito».
+
+La unidad conserva la prioridad de CPU por defecto: el trabajo es un gate de
+los PR de Jale y compite con las tareas de Pueue del desk de igual a igual.
+El trabajo añade `~/.bun/bin` a su PATH, así que el desk necesita ahí el `bun`
+que pide Jale.
+
+Instalar el runner no mueve ningún trabajo hasta que un workflow de Jale pida
+`runs-on: [self-hosted, jale-migraciones]`. Un PR de Jale que pida esa
+etiqueta ejecuta código con el usuario del desk; el límite de confianza es el
+de `jale-guard`. Con el desk apagado, el trabajo espera en GitHub hasta 24 h:
+un trabajo que no pueda esperar al desk no debe pedir esta etiqueta.
+
+Copia el instalador desde el checkout de PAO de la MacBook, con `main` al
+día, e instala:
+
+```sh
+ssh desk 'mkdir -p ~/.local/lib/pao-gha-runner-instalador && cat > ~/.local/lib/pao-gha-runner-instalador/instalar.sh' \
+  < fleet/gha-runner/instalar.sh
+gh api -X POST repos/SEN-HASO/Jale/actions/runners/registration-token -q .token \
+  | ssh desk 'bash ~/.local/lib/pao-gha-runner-instalador/instalar.sh migraciones'
+```
+
+Comprueba que aparece `online` con su etiqueta, y un `Listening for Jobs`
+nuevo en su log:
+
+```sh
+gh api repos/SEN-HASO/Jale/actions/runners \
+  -q '.runners[] | [.name, .status, (.labels | map(.name) | join(","))] | @tsv'
+ssh desk 'systemctl --user status local.pao.gha-runner-jale-migraciones.service; tail -n 20 ~/.local/state/pao-gha-runner/migraciones.log'
+```
+
+Para retirarlo:
+
+```sh
+gh api -X POST repos/SEN-HASO/Jale/actions/runners/remove-token -q .token \
+  | ssh desk 'bash ~/.local/lib/pao-gha-runner-instalador/instalar.sh --retirar migraciones'
+```
 
 ## Cambiar de versión
 

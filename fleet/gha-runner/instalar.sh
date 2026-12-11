@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci. Token por stdin.
+# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones. Token por stdin.
 set +x
 set -euo pipefail
 modo=instalar
 case "${1:-}" in --seco|--retirar) modo=$1; shift ;; esac
 papel=${1:-}
 fallo() { echo "gha-runner: $1" >&2; exit "${2:-1}"; }
-uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci' 2; }
+uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones' 2; }
 [ "$#" -eq 1 ] || uso
 
 encontrado=0
@@ -21,12 +21,14 @@ tren|Darwin arm64|https://github.com/SEN-HASO/Jale|mini-jale-tren|jale-tren|acti
 datos|Darwin arm64|https://github.com/SEN-HASO/Jale|mini-jale-datos|jale-datos|actions-runner-jale-datos|local.pao.gha-runner-jale-datos|-
 hasito-noche|Darwin arm64|https://github.com/SEN-HASO/Hasito|mini-hasito-noche|hasito-noche|actions-runner-hasito-noche|local.pao.gha-runner-hasito-noche|.local/lib/pao-gha-runner/solo-main.sh
 hasito-ci|Darwin arm64,Linux x86_64|https://github.com/SEN-HASO/Hasito|@host@-hasito-ci|hasito-ci|actions-runner-hasito-ci|local.pao.gha-runner-hasito-ci|-
+migraciones|Linux x86_64|https://github.com/SEN-HASO/Jale|desk-jale-migraciones|jale-migraciones|actions-runner-jale-migraciones|local.pao.gha-runner-jale-migraciones|-
 PAPELES
 [ "$encontrado" -eq 1 ] || uso
 
 sistema=$(uname -sm)
 case "$sistemas" in
   'Darwin arm64') destino='la Mini (macOS arm64)' ;;
+  'Linux x86_64') destino='el desk (Linux x64)' ;;
   *) destino='la Mini (macOS arm64) o el desk (Linux x64)' ;;
 esac
 case ",$sistemas," in
@@ -119,7 +121,7 @@ soltar_servicio() {
 }
 
 cargar_servicio() {
-  local dir_xml log_xml unidad_dir unidad_log ejecutable
+  local dir_xml log_xml unidad_dir unidad_log ejecutable descripcion prioridad
   carga_iniciada=1
   case "$sistema" in
     'Darwin arm64')
@@ -155,9 +157,14 @@ PLIST
       ejecutable=${unidad_dir//\\/\\\\}
       ejecutable=${ejecutable//\"/\\\"}
       ejecutable=${ejecutable//\$/\$\$}
+      # El CI de Hasito cede la CPU a Pueue. Un gate de los PR de Jale no la cede.
+      case "$papel" in
+        hasito-ci) descripcion='Runner de CI de Hasito'; prioridad=$'Nice=10\nCPUWeight=10\n' ;;
+        *) descripcion="Runner $nombre"; prioridad= ;;
+      esac
       cat > "$servicio.tmp" <<UNIDAD
 [Unit]
-Description=Runner de CI de Hasito
+Description=$descripcion
 
 [Service]
 Type=simple
@@ -165,9 +172,7 @@ WorkingDirectory=$unidad_dir
 ExecStart="$ejecutable/runsvc.sh"
 Environment="ACTIONS_RUNNER_SVC=1"
 Environment="PATH=$ruta"
-Nice=10
-CPUWeight=10
-Restart=always
+${prioridad}Restart=always
 RestartSec=5
 KillMode=control-group
 TimeoutStopSec=30
