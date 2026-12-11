@@ -15,14 +15,11 @@ journal está sincronizado con main:
 - cada snapshot nuevo encadena su prevId al anterior;
 - el diff no toca migraciones que main ya tiene.
 
-Desde el 2026-11-27 (Felix, regla 4) un head sensible o de alto riesgo se
-autoriza sin su OK cuando el APTO de la entrega trae, sobre ese head,
-`revisores` con un APTO de gpt-6.2-sol high y otro de opus high (ver
-apto_doble). Con migración recibe su ventana; sin migración entra como
+Un head sensible o de alto riesgo se autoriza con el APTO doble sobre ese
+head. La regla se importa de `ventanas.apto_doble` (SEN-8217).
+Con migración recibe su ventana y sin migración entra como
 {"head": SHA}. El tren sólo acepta las claves head y ventana, así que la
 procedencia queda en el estado del guion (`apto_doble`) y en decisions.tsv.
-La regla del APTO doble ya no se copia: se importa de `ventanas.apto_doble`
-(SEN-8217).
 
 Un head que no cumple queda en el log y no recibe ventana. El tren lo retiene
 por conflicto o el gancho lo pausa. La config se escribe bajo el candado del

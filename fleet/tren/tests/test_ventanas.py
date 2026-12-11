@@ -26,6 +26,9 @@ from ledger import Ledger, candado_programa, conectar_ledger  # noqa: E402
 
 REPO = "example/project"
 AHORA = calendar.timegm((2026, 12, 1, 12, 0, 0))
+OPUS_A = ("opus-5.5", "/r/a.md")
+OPUS_B = ("opus-5.5", "/r/b.md")
+PREVIO = "b" * 40
 CERO = "00000000-0000-0000-0000-000000000000"
 GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null",
                GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
@@ -184,7 +187,8 @@ class Base(unittest.TestCase):
     def respaldos(self):
         return sorted(self.config.parent.glob("config.json.antes-ventanas-*"))
 
-    def apto(self, head, revisores):
+    @staticmethod
+    def apto(head, revisores):
         """Cada revisor es un `modelo`, un par (`modelo`, `reporte`) o la entrada completa."""
         return json.dumps({"head": head, "veredicto": "APTO", "hallazgos_abiertos": 0,
                            "verificado": "Verificado",
@@ -493,11 +497,6 @@ class VentanasTests(Base):
             ventanas.bloque({})
 
 
-A = ("opus-5.5", "/r/a.md")
-B = ("opus-5.5", "/r/b.md")
-PREVIO = "b" * 40
-
-
 class AsientoSolTests(Base):
     """SEN-8217: el asiento de Sol acepta `ventanas.ASIENTO_SOL` y un veredicto no ocupa dos asientos."""
 
@@ -521,7 +520,7 @@ class AsientoSolTests(Base):
             ("opus-sol", self.apto(h, ["opus-5.5", "gpt-6.2-sol"]), True),
             ("opus-a-secas", self.apto(h, ["gpt-6.2-sol", "opus"]), True),
             # Un par mixto no mira `reporte`: un informe consolidado vale para los dos.
-            ("mismo-reporte", self.apto(h, [A, ("gpt-6.2-sol", "/r/a.md")]), True),
+            ("mismo-reporte", self.apto(h, [OPUS_A, ("gpt-6.2-sol", "/r/a.md")]), True),
         ])
 
     def test_opus_y_sonnet_autorizan_con_el_formato_actual(self):
@@ -535,19 +534,19 @@ class AsientoSolTests(Base):
     def test_dos_opus_independientes_autorizan_y_no_vencen(self):
         h = self.head
         for reloj in (AHORA, calendar.timegm((2030, 1, 1, 0, 0, 0))):
-            self.comprobar([("a-b@" + ventanas.utc(reloj), self.apto(h, [A, B]), True)], reloj=reloj)
-        self.comprobar([("a-a-b", self.apto(h, [A, A, B]), True)])
+            self.comprobar([("a-b@" + ventanas.utc(reloj), self.apto(h, [OPUS_A, OPUS_B]), True)], reloj=reloj)
+        self.comprobar([("a-a-b", self.apto(h, [OPUS_A, OPUS_A, OPUS_B]), True)])
         # Alto riesgo por etiqueta, sin archivo sensible: sin APTO se niega, con dos Opus pasa.
         riesgo = self.pr_con_alta("riesgo")
         self.etiquetas_por_pr[102] = ["alto-riesgo"]
         self.assertEqual(self.correr([(102, riesgo, None)], seco=True)[1]["plan"], {})
-        self.comprobar([("alto-riesgo", self.apto(riesgo, [A, B]), True)], pr=102, head=riesgo)
+        self.comprobar([("alto-riesgo", self.apto(riesgo, [OPUS_A, OPUS_B]), True)], pr=102, head=riesgo)
 
     def test_un_solo_opus_no_autoriza(self):
         h = self.head
         self.comprobar([
             ("sin-reporte", self.apto(h, ["opus-5.5"]), False),
-            ("con-reporte", self.apto(h, [A]), False),
+            ("con-reporte", self.apto(h, [OPUS_A]), False),
         ])
 
     def test_el_mismo_veredicto_opus_repetido_no_autoriza(self):
@@ -556,23 +555,24 @@ class AsientoSolTests(Base):
                  "esfuerzo": "high", "modelo": "opus-5.5"}
         self.comprobar([(nombre, self.apto(h, revisores), False) for nombre, revisores in (
             ("sin-reporte", ["opus-5.5", "opus-5.5"]),
-            ("misma-fila", [A, A]),
-            ("uno-sin-reporte", [A, "opus-5.5"]),
-            ("mismo-reporte-con-espacios", [A, ("opus-5.5", " /r/a.md ")]),
+            ("misma-fila", [OPUS_A, OPUS_A]),
+            ("uno-sin-reporte", [OPUS_A, "opus-5.5"]),
+            ("mismo-reporte-con-espacios", [OPUS_A, ("opus-5.5", " /r/a.md ")]),
             ("asientos-sin-reporte", [revisor("opus-5.5", h, asiento="A"), revisor("opus-5.5", h, asiento="B")]),
-            ("copia-reordenada-con-nota", [A, copia]),
-            ("reporte-nulo", [A, ("opus-5.5", None)]),
-            ("reporte-en-blanco", [A, ("opus-5.5", "  ")]),
-            ("reporte-numero", [A, ("opus-5.5", 7)]),
-            ("reporte-lista", [A, ("opus-5.5", ["/r/b.md"])]),
+            ("copia-reordenada-con-nota", [OPUS_A, copia]),
+            ("reporte-nulo", [OPUS_A, ("opus-5.5", None)]),
+            ("reporte-en-blanco", [OPUS_A, ("opus-5.5", "  ")]),
+            ("reporte-numero", [OPUS_A, ("opus-5.5", 7)]),
+            ("reporte-lista", [OPUS_A, ("opus-5.5", ["/r/b.md"])]),
         )])
 
     def test_apto_sobre_otro_head_no_autoriza(self):
         h = self.head
         self.comprobar([
-            ("b-sobre-previo", self.apto(h, [A, revisor(B, PREVIO)]), False),
+            ("b-sobre-previo", self.apto(h, [OPUS_A, revisor(OPUS_B, PREVIO)]), False),
             ("opus-sobre-previo", self.apto(h, [revisor("opus-5.5", PREVIO), "gpt-6.2-sol"]), False),
-            ("apto-de-otro-head", self.apto(PREVIO, [A, B]), False),
+            ("apto-de-otro-head", self.apto(PREVIO, [OPUS_A, OPUS_B]), False),
+            ("exterior-de-otro-head", self.apto(PREVIO, [revisor(OPUS_A, h), revisor(OPUS_B, h)]), False),
         ])
 
     def test_esfuerzo_y_veredicto_valen_para_los_dos_opus(self):
@@ -580,28 +580,31 @@ class AsientoSolTests(Base):
         casos = []
         for clave, valor in (("esfuerzo", "medium"), ("veredicto", "NO APTO")):
             casos += [
-                (clave + "-en-el-segundo", self.apto(h, [A, revisor(B, h, **{clave: valor})]), False),
-                (clave + "-en-el-primero", self.apto(h, [revisor(A, h, **{clave: valor}), B]), False),
+                (clave + "-en-el-segundo", self.apto(h, [OPUS_A, revisor(OPUS_B, h, **{clave: valor})]), False),
+                (clave + "-en-el-primero", self.apto(h, [revisor(OPUS_A, h, **{clave: valor}), OPUS_B]), False),
             ]
         self.comprobar(casos)
 
+
+class PoliticaAptoDobleTests(unittest.TestCase):
     def test_modulo_y_referencia_obedecen_el_mismo_asiento_de_sol(self):
         head = "a" * 40
 
         def par(validar, modelo):
-            return validar(self.apto(head, [A, (modelo, "/r/b.md")]), head)
+            return validar(Base.apto(head, [OPUS_A, (modelo, "/r/b.md")]), head)
 
-        self.assertTrue(ventanas.ASIENTO_SOL)
+        reales = ventanas.ASIENTO_SOL
+        self.assertTrue(reales)
         for nombre, validar in (("ventanas", ventanas.apto_doble), ("referencia", referencia.apto_doble)):
             with self.subTest(validador=nombre):
-                for modelo in ventanas.ASIENTO_SOL:
+                for modelo in reales:
                     self.assertIs(par(validar, modelo), True, modelo)
                 for modelo in ("gpt-6-luna", "gpt-6.1-terra", "haiku-5.5", "comando"):
                     self.assertIs(par(validar, modelo), False, modelo)
                 # Un validador con lista propia, o que la capture al importar, no sigue el dato.
                 with patch.object(ventanas, "ASIENTO_SOL", ("modelo-sintetico",)):
                     self.assertIs(par(validar, "modelo-sintetico"), True)
-                    for modelo in ("sonnet-5.5", "gpt-6.2-sol", "opus-5.5"):
+                    for modelo in reales:
                         self.assertIs(par(validar, modelo), False, modelo)
 
 
@@ -807,14 +810,13 @@ class EquivalenciaTests(Base):
     def test_mismo_plan_que_el_guion_viejo(self):
         casos = self.mundo_de_casos()
         doble = self.apto(casos[105], ["gpt-6.2-sol", "opus-5.5"])
-        dos_opus = self.apto(casos[106], [("opus-5.5", "/r/a.md"), ("opus-5.5", "/r/b.md")])
+        dos_opus = self.apto(casos[106], [OPUS_A, OPUS_B])
         vivas = [(pr, head, {105: doble, 106: dos_opus}.get(pr)) for pr, head in sorted(casos.items())]
         config = json.loads(self.config.read_text())
         config["repos"][REPO]["heads_autorizados"] = [casos[108], {"head": casos[111], "ventana": {
             "inicio": ventanas.utc(AHORA), "fin": ventanas.utc(AHORA + 48 * 3600)}}]
         self.config.write_text(json.dumps(config))
         self.etiquetas_por_pr[104] = ["alto-riesgo"]
-        # El segundo reloj vence la ventana del PR 111 (fin en AHORA + 48 h).
         for reloj in (AHORA, calendar.timegm((2026, 12, 9, 0, 0, 0))):
             with self.subTest(reloj=ventanas.utc(reloj)):
                 viejo, motivos_viejos = self.plan_viejo(vivas, reloj)
@@ -836,6 +838,8 @@ class EquivalenciaTests(Base):
                     self.assertEqual(viejo["sin_ventana"], [casos[106]])
                     self.assertEqual(set(motivos_viejos), {102, 103, 104, 109, 110})
                     self.assertEqual(motivos_viejos[102], "journal-no-sincronizado-con-main")
+                else:
+                    self.assertEqual(nuevo["plan"][casos[111]], 111)
 
     def plan_viejo(self, vivas, reloj):
         referencia.REPO, referencia.GIT, referencia.CONFIG = REPO, str(self.mundo.trabajo), str(self.config)
