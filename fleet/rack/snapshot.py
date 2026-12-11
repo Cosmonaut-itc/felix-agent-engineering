@@ -5,6 +5,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime
+import fcntl
 import json
 import hashlib
 import math
@@ -1006,8 +1007,108 @@ def within_budget(fn, seconds):
     return value
 
 
+WSL_RUN = Path('/run/WSL')
+INTEROP_LOG_MAX_BYTES = 256 * 1024
+WSLHOST_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+$procesos = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='wslhost.exe'" |
+    Where-Object { $_.CommandLine -match '--vm-id' -and $_.CommandLine -notmatch '--distro-id' } |
+    ForEach-Object {
+        [pscustomobject]@{
+            pid = $_.ProcessId
+            inicio = $_.CreationDate.ToUniversalTime().ToString('o')
+            sesion = $_.SessionId
+        }
+    })
+ConvertTo-Json -InputObject $procesos -Compress
+"""
+
+
+def interop_command(argv, timeout, *, env=None):
+    try:
+        result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                                text=True, errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, 'timeout'
+    except OSError as error:
+        return None, (error.strerror or type(error).__name__)[:120]
+    if result.returncode:
+        lines = result.stderr.rstrip().splitlines()
+        return None, (lines[-1] if lines else f'rc={result.returncode}')[:120]
+    return result.stdout, None
+
+
+def interop_wslhosts():
+    output, error = interop_command(
+        ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+         '-NoProfile', '-NonInteractive', '-Command', WSLHOST_SCRIPT], timeout=15)
+    if error is not None:
+        return None, error
+    try:
+        rows = json.loads(output)
+    except ValueError:
+        return None, 'JSON inválido'
+    if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or row.keys() != {'pid', 'inicio', 'sesion'}
+            or type(row['pid']) is not int or type(row['sesion']) is not int
+            or not isinstance(row['inicio'], str) for row in rows):
+        return None, 'JSON inválido'
+    return rows, None
+
+
+def last_interop_transition(raw):
+    for line in reversed(raw.splitlines()):
+        try:
+            row = json.loads(line)
+            stamp = row.get('utc') if isinstance(row, dict) else None
+            if (isinstance(stamp, str) and type(row.get('ok')) is bool
+                    and datetime.datetime.fromisoformat(stamp.replace('Z', '+00:00')).tzinfo is not None):
+                return row
+        except (ValueError, RecursionError):
+            continue
+    return None
+
+
+def record_interop_transition(home, ok, detail):
+    directory = home / '.local/state/pao/wsl-interop'
+    log = directory / 'transiciones.jsonl'
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (directory / 'transiciones.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                raw = log.read_bytes()
+            except FileNotFoundError:
+                raw = b''
+            last = last_interop_transition(raw)
+            if last is not None and last['ok'] == ok:
+                return last['utc']
+            utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            hosts, error = (None, None) if ok else interop_wslhosts()
+            row = dict(utc=utc, ok=ok, detalle=detail, wslhost=hosts, wslhost_error=error)
+            if len(raw) > INTEROP_LOG_MAX_BYTES:
+                log.replace(log.with_suffix('.jsonl.1'))
+                raw = b''
+            with log.open('a', encoding='utf-8') as stream:
+                separator = '\n' if raw and not raw.endswith(b'\n') else ''
+                stream.write(separator + json.dumps(row, ensure_ascii=False) + '\n')
+            return utc
+    except OSError:
+        return None
+
+
+def probe_wsl_interop(home, wsl_run):
+    socket = os.environ.get('PAO_RACK_INTEROP_SOCKET', str(wsl_run / '1_interop'))
+    started = time.monotonic()
+    _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/c', 'exit', '0'],
+                               timeout=5, env=dict(os.environ, WSL_INTEROP=socket))
+    elapsed = int((time.monotonic() - started) * 1000)
+    ok = detail is None
+    return dict(ok=ok, ms=elapsed, detalle=detail, desde=record_interop_transition(home, ok, detail))
+
+
 def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
-            cgroup=Path('/sys/fs/cgroup'), pueue_unit='pueued.service'):
+            cgroup=Path('/sys/fs/cgroup'), pueue_unit='pueued.service', wsl_run=None):
     home, taken = home or Path.home(), time.time() if now is None else now
     output = dict(schema='rack-host@1', host=host, os=mode, taken=taken, cpu=None, mem=None, disk=None, guard=None, groups=[], tasks=[], errors=[])
 
@@ -1028,6 +1129,9 @@ def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
     if mode == 'linux' and output['cpu']:
         output['cpu']['psi_avg60'] = attempt('psi', lambda: float(re.search(r'^some .*avg60=([\d.]+)', (proc / 'pressure/cpu').read_text())[1]))
     output['disk'] = attempt('disk', lambda: disk('/System/Volumes/Data' if mode == 'macos' and Path('/System/Volumes/Data').exists() else '/'))
+    wsl_run = WSL_RUN if wsl_run is None else wsl_run
+    if mode == 'linux' and wsl_run.is_dir():
+        output['wsl_interop'] = attempt('wsl_interop', lambda: probe_wsl_interop(home, wsl_run))
     output['guard'] = attempt('guard', lambda: mini_guard() if mode == 'macos' else desk_guard(home, proc, taken, output['errors']))
     admission = read_admission(home, time.time() if now is None else now) if (host, mode) == ('mini', 'macos') else []
     generation = admission_generation(home) if admission else None

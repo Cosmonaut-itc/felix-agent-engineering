@@ -142,7 +142,7 @@ class AvisoTests(unittest.TestCase):
         desk = foto('desk', INICIO, capturas['desk'], [tarea('default')])
         mini = foto('mini', INICIO, capturas['mini'], [tarea('rapidas')] * 13)
         lecturas = aviso.observar(rack(desk, mini), INICIO)
-        self.assertEqual(lecturas, ({'desk': {'default': (('ambiguous', 'startup'), 1)}, 'mini': {}}, None))
+        self.assertEqual(lecturas, ({'desk': {'default': (('ambiguous', 'startup'), 1)}, 'mini': {}}, None, None))
         estado, avisos = aviso.decidir({}, lecturas, INICIO, UMBRAL)
         self.assertEqual(avisos, [])
         _, avisos = aviso.decidir(estado, lecturas, INICIO + UMBRAL + 1, UMBRAL)
@@ -162,7 +162,7 @@ class AvisoTests(unittest.TestCase):
         for desk in casos:
             with self.subTest(desk=desk):
                 lectura = aviso.observar(rack(desk, mini), INICIO)
-                self.assertEqual(lectura, ({'desk': None, 'mini': {'suites': (('manual',), 1)}}, None))
+                self.assertEqual(lectura, ({'desk': None, 'mini': {'suites': (('manual',), 1)}}, None, None))
 
     def test_entrega_fallida_reintenta_y_entrega_exitosa_persiste(self):
         with TemporaryDirectory() as tmp, patch.object(aviso, 'leer_rack') as leer, \
