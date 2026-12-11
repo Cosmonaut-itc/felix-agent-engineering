@@ -10,7 +10,7 @@ lee `~/.agents/docs/agent-routing.md`: su tabla de modelos y sus reglas son la
 fuente.
 
 Sólo los modelos Claude implementan, según la complejidad que fija el
-routing. Las reviews de cambios requieren gpt-6.2-sol en `high`.
+routing, salvo el candidato GPT de `arena` en diseño disputado. Las reviews de cambios requieren gpt-6.2-sol en `high`.
 
 Para delegar en Codex, lee `~/.claude/docs/codex-delegation.md`. Si corres en
 un hilo de T3 Code con su `delegate_task` disponible, despacha por ahí

@@ -286,7 +286,7 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
 
 <section id="modelos">
   <h2>Modelos</h2>
-  <p class="lead">10 es mejor. En costo, 10 es más barato. Sólo Claude implementa: haiku-5.5 en medium si el encargo es claro, sonnet-5.5 en high si es habitual, opus-5.5 en medium si es complejo. Se escala sin preguntar. El esfuerzo tiene tope <code>high</code>.</p>
+  <p class="lead">10 es mejor. En costo, 10 es más barato. Sólo Claude implementa, salvo el candidato GPT de <code>arena</code>: haiku-5.5 en medium si el encargo es claro, sonnet-5.5 en high si es habitual, opus-5.5 en medium si es complejo. Se escala sin preguntar. El esfuerzo tiene tope <code>high</code>.</p>
   <table>
     <thead><tr><th>Modelo</th><th>Costo</th><th>Intel.</th><th>Gusto</th><th>Cuándo</th></tr></thead>
     <tbody>
@@ -303,7 +303,8 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
   <table>
     <thead><tr><th>Rol</th><th>Modelo</th></tr></thead>
     <tbody>
-      <tr><td>Ejecución de Feature, Refactoring, Bug fix, Perf issue y Hillclimb</td><td>sonnet-5.5 en high. opus-5.5 en medium si es complejo; haiku-5.5 en medium si es claro.</td></tr>
+      <tr><td>Ejecución de Feature, Refactoring, Bug fix y Hillclimb</td><td>sonnet-5.5 en high. opus-5.5 en medium si es complejo; haiku-5.5 en medium si es claro.</td></tr>
+      <tr><td>Ejecución de Perf issue</td><td>opus-5.5 en medium.</td></tr>
       <tr><td><code>strongest judgment</code></td><td>opus-5.5 en medium.</td></tr>
       <tr><td><code>judgment and prose</code></td><td>El orquestador.</td></tr>
       <tr><td>Exploradores de <code>how</code> y <code>why</code>, <code>swarm</code>, herramientas de <code>reflect</code></td><td>haiku-5.5 en low.</td></tr>

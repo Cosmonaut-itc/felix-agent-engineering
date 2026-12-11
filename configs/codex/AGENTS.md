@@ -10,7 +10,9 @@ lee `~/.agents/docs/agent-routing.md`: su tabla de modelos y sus reglas son la
 fuente.
 
 Sólo los modelos Claude implementan, según la complejidad que fija el
-routing. Las reviews de cambios requieren gpt-6.2-sol en `high`.
+routing, salvo el candidato GPT de `arena` en diseño disputado. Como
+orquestador en Codex no escribes código, ni siquiera un cambio trivial: lo
+escribe un trabajador Claude por la ruta Codex → Claude del routing. Las reviews de cambios requieren gpt-6.2-sol en `high`.
 
 ## Flujo de ingeniería
 
@@ -19,7 +21,8 @@ cambie una firma que otros llaman, implique una decisión de diseño o sea un
 bug de causa desconocida o un problema de rendimiento, usa la skill
 `felix-mode` y sigue su playbook. Sólo una tarea que no cumple ninguno de
 esos criterios, como una pregunta trivial o un cambio contenido en un archivo
-con su test obvio, se hace directo y se verifica sobre el artefacto real.
+con su test obvio, se hace sin `felix-mode` y se verifica sobre el artefacto
+real.
 Un encargo que te delegó otro agente sigue el contrato como trabajador y no
 activa `felix-mode`, salvo que el encargo lo pida.
 

@@ -35,8 +35,11 @@ Sólo los modelos Claude implementan. Elige por la complejidad del encargo:
 | Habitual | sonnet-5.5 en `high` |
 | Complejo: alto riesgo según `felix-mode`, diseño que cruza módulos, bug de causa desconocida o problema de rendimiento | opus-5.5 en `medium` |
 
-Los modelos GPT no implementan: revisan cambios, compiten y juzgan en `arena`,
-y hacen Computer Use y QA con gpt-6.1-terra.
+Los modelos GPT no implementan, salvo el candidato gpt-6.3-astra de `arena` en
+diseño disputado (ver «Roles de pstack»). Revisan cambios, compiten y juzgan en
+`arena`, y hacen Computer Use y QA con gpt-6.1-terra. Un orquestador GPT
+tampoco escribe código: todo cambio de código, sea cual sea su tamaño, lo
+escribe un trabajador Claude por la ruta Codex → Claude de Transporte.
 
 Para ejecución, parte del modelo más barato que plausiblemente dé la talla y
 sube por escalado en vez de abrir con el más capaz; los pases obligatorios de
@@ -55,7 +58,7 @@ orquestador, aislar el contexto del orquestador y paralelizar. Cuesta además un
 trabajador que redescubre lo que el orquestador ya sabe, la lectura del diff
 completo en el veto y las rondas de corrección.
 
-El umbral es el punto de partida: el orquestador escribe él mismo hasta unas
+El umbral vale para un orquestador Claude, que escribe él mismo hasta unas
 150 líneas de código de producción en hasta 2 archivos, sin contar las
 pruebas. Por encima, un trabajador de la tabla de Modelos implementa, y el
 orquestador diseña, despacha y veta. El umbral cuenta el cambio completo de la
@@ -101,8 +104,8 @@ descendientes GPT/Claude.
 
 Configura el esfuerzo explícitamente en el runtime; un default de
 configuración no es un tope y pedirlo en el prompt no lo fija. Si se hereda,
-comprueba el valor efectivo. Si la ruta no permite fijarlo, usa otra ruta o
-resuelve directamente.
+comprueba el valor efectivo. Si la ruta no permite fijarlo, usa otra ruta o,
+si eres un orquestador Claude, resuelve directamente.
 
 ## Escalado
 
@@ -140,7 +143,8 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 
 | Rol de pstack | Punto de partida |
 |---------------|------------------|
-| `feature, refactoring`, `bug-fix`, `perf-issue`, `hillclimb` | sonnet-5.5 en `high`; opus-5.5 en `medium` si el encargo es complejo y haiku-5.5 en `medium` si es claro y fácil de verificar, según Modelos. |
+| `feature, refactoring`, `bug-fix`, `hillclimb` | sonnet-5.5 en `high`; opus-5.5 en `medium` si el encargo es complejo y haiku-5.5 en `medium` si es claro y fácil de verificar, según Modelos. |
+| `perf-issue` | opus-5.5 en `medium`: un problema de rendimiento es complejo según Modelos. |
 | `strongest judgment` | opus-5.5 en `medium`. |
 | `judgment and prose` | El orquestador (`inherit-parent`). |
 | `how explorer`, `why investigators`, `swarm workers`, `reflect tooling` | haiku-5.5 en `low`. |

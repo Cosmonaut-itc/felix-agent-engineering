@@ -22,7 +22,7 @@ repositorio declara. Ante un conflicto manda la capa de más arriba.
 | pstack | Playbooks de ejecución, principios y verificación sobre el artefacto real. | Plugin `pstack@pstack-claude`, del upstream [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude). |
 | Matt Pocock | Producto y planificación, más el grafo de tickets y acumulador de `implement-spec` adaptado por felix-mode. | [`vendor/mattpocock`](../vendor/mattpocock/), copia del último release de [mattpocock/skills](https://github.com/mattpocock/skills). |
 | Emil Kowalski | Referencia de UI y movimiento que felix-mode cita por ruta, más `learn-taste` instalada. | [`vendor/emilkowalski`](../vendor/emilkowalski/), copia de la rama por defecto de [emilkowalski/skills](https://github.com/emilkowalski/skills). |
-| Transporte | Cómo llega un encargo a otro runtime y cómo se recoge. | [`native-subagents.md`](native-subagents.md), [`t3-delegation.md`](t3-delegation.md), [`codex-delegation.md`](../configs/claude/docs/codex-delegation.md), [`claude-workers.md`](../configs/codex/docs/claude-workers.md) y [`opencode-workers.md`](opencode-workers.md). |
+| Transporte | Cómo llega un encargo a otro runtime y cómo se recoge. | [`native-subagents.md`](native-subagents.md), [`t3-delegation.md`](t3-delegation.md), [`codex-delegation.md`](../configs/claude/docs/codex-delegation.md) y [`claude-workers.md`](../configs/codex/docs/claude-workers.md). |
 
 La precedencia de `felix-mode` es la misma: usuario, `AGENTS.md` del
 repositorio, contrato y routing, `felix-mode` y pstack.

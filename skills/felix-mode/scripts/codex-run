@@ -43,8 +43,8 @@ El exit code puede mentir: comprueba tools, el mensaje y el entregable.
 
 Review:
   codex-run start --model gpt-6.2-sol --effort high --ephemeral review.md
-Implementación:
-  codex-run start --model gpt-6.2-sol --effort medium --write brief.md
+Candidato GPT de arena (la única implementación GPT del routing):
+  codex-run start --model gpt-6.3-astra --effort high --write brief.md
 
 Un despacho de escritura no commitea: el orquestador commitea y veta.
 HELP
