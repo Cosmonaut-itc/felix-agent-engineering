@@ -12,7 +12,7 @@ fuente.
 Sólo los modelos Claude implementan, según la complejidad que fija el
 routing, salvo el candidato GPT de `arena` en diseño disputado. Como
 orquestador en Codex no escribes código, ni siquiera un cambio trivial: lo
-escribe un trabajador Claude por la ruta Codex → Claude del routing. Las reviews de cambios requieren gpt-6.2-sol en `high`.
+escribe un trabajador Claude por la ruta Codex → Claude del routing. Las reviews de cambios requieren gpt-6.3-astra en `high`, con gpt-6.2-sol en `high` de respaldo.
 
 ## Flujo de ingeniería
 

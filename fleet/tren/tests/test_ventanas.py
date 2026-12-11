@@ -517,6 +517,7 @@ class AsientoSolTests(Base):
         h = self.head
         self.comprobar([
             ("sol-opus", self.apto(h, ["gpt-6.2-sol", "opus-5.5"]), True),
+            ("astra-opus", self.apto(h, ["gpt-6.3-astra", "opus-5.5"]), True),
             ("opus-sol", self.apto(h, ["opus-5.5", "gpt-6.2-sol"]), True),
             ("opus-a-secas", self.apto(h, ["gpt-6.2-sol", "opus"]), True),
             # Un par mixto no mira `reporte`: un informe consolidado vale para los dos.
@@ -592,6 +593,8 @@ class AsientoSolTests(Base):
         self.comprobar([
             ("opus-5.50", self.apto(h, [("opus-5.50", "/r/a.md"), ("opus-5.50", "/r/b.md")]), False),
             ("gpt-6.2-solar", self.apto(h, ["opus-5.5", "gpt-6.2-solar"]), False),
+            ("gpt-6.3-astral", self.apto(h, ["opus-5.5", "gpt-6.3-astral"]), False),
+            ("gpt-6.2-astra", self.apto(h, ["opus-5.5", "gpt-6.2-astra"]), False),
             ("sonnet-5.55", self.apto(h, ["opus-5.5", "sonnet-5.55"]), False),
             ("opus-5.5-fecha", self.apto(h, [("opus-5.5-20261211", "/r/a.md"), ("opus-5.5-20261211", "/r/b.md")]),
              False),

@@ -46,7 +46,7 @@ REINTENTO_S = 2
 # Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217): asientos del APTO doble.
 # El de Opus es un prefijo de `modelo`. El de Sol son nombres exactos (ver `del_asiento_sol`). La regla no vence.
 ASIENTO_OPUS = "opus"
-ASIENTO_SOL = ("gpt-6.2-sol", "sonnet-5.5", "opus-5.5")
+ASIENTO_SOL = ("gpt-6.3-astra", "gpt-6.2-sol", "sonnet-5.5", "opus-5.5")
 ERRORES = (subprocess.SubprocessError, OSError, ValueError, KeyError)
 # Motivos que corrige el dueño del PR: el resto (sensibles, alto riesgo, lecturas) no se le avisa.
 AVISABLES = {

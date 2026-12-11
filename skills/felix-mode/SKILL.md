@@ -200,8 +200,9 @@ que demuestra:
 ## Revisión
 
 Toda review de cambios la hace un revisor independiente. En nivel normal,
-gpt-6.2-sol en `high`. En alto riesgo, `interrogate` con dos revisores
-independientes: gpt-6.2-sol en `high` y opus-5.5 en `high`. La puerta no se
+gpt-6.3-astra en `high`, con el respaldo de gpt-6.2-sol que fija **Normal**.
+En alto riesgo, `interrogate` con dos revisores independientes: ese revisor
+GPT y opus-5.5 en `high`. La puerta no se
 abre sin revisor independiente: tu propia lectura no cuenta como review.
 
 Lee [Revisión](references/revision.md) antes de diseñar con `architect` o
