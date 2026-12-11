@@ -214,7 +214,7 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
     <div class="card"><span class="tag">Normal</span><h3>Un revisor sol en high</h3><p>gpt-6.2-sol en <code>high</code>, con contexto nuevo y evidencia primaria. Cumple los pasos donde pstack pide <code>interrogate</code> o <code>thermos</code>.</p></div>
     <div class="card"><span class="tag">Alto riesgo</span><h3>sol y Opus por separado</h3><p><code>interrogate</code> con gpt-6.2-sol en high como Reviewer A y opus-5.5 en high. Ejemplos: permisos, nómina o impuestos.</p></div>
     <div class="card"><span class="tag">Diseño</span><h3>Dos candidatos de Opus</h3><p><code>architect</code> corre <code>arena</code> con un solo runner opus-5.5 que entrega dos diseños distintos. El orquestador elige y no hay juez cruzado.</p></div>
-    <div class="card"><span class="tag">Diseño disputado</span><h3>Opus contra Sol, juez Astra</h3><p>Alto riesgo o empate entre los candidatos de Opus. Compiten opus-5.5 y gpt-6.2-sol, gpt-6.3-astra en high juzga (si no corre, fable-5.2), y salen dos implementaciones completas.</p></div>
+    <div class="card"><span class="tag">Diseño disputado</span><h3>Opus contra Astra, juez Astra</h3><p>Alto riesgo o empate entre los candidatos de Opus. Compiten opus-5.5 y gpt-6.3-astra, gpt-6.3-astra en high juzga (si no corre, fable-5.2), y salen dos implementaciones completas.</p></div>
   </div>
   <div class="callout"><b>Señales de alto riesgo.</b> Escrituras a producción o a un sistema de cliente (ICG, ERP, pagos, CFDI, nómina). Migraciones o borrado de datos. Autenticación y permisos. Dinero o impuestos. Contratos entre paquetes o servicios. Las rutas que el repo declara en <code>.agents/high-risk-paths</code>, que <code>risk-classify</code> detecta. Si no puede correr ningún revisor independiente, la puerta sigue cerrada.</div>
   <div class="callout"><b>Regla por hallazgo.</b> Un hallazgo mecánico aceptado, como una API prohibida o una forma de import, deja en el mismo PR lo que lo impide: arquitectura, tipos, lint o test, en ese orden de preferencia, con la prueba de que falla sobre el código anterior. Si la regla sale del objetivo o pide dependencias o CI, se abre un issue. Detalle en «Regla por hallazgo» de <code>felix-mode/references/revision.md</code>.</div>
@@ -286,34 +286,29 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
 
 <section id="modelos">
   <h2>Modelos</h2>
-  <p class="lead">10 es mejor. En costo, 10 es más barato. Para ejecución se parte del más barato que dé la talla y se escala sin preguntar. El esfuerzo tiene tope <code>high</code>.</p>
+  <p class="lead">10 es mejor. En costo, 10 es más barato. Sólo Claude implementa: haiku-5.5 en medium si el encargo es claro, sonnet-5.5 en high si es habitual, opus-5.5 en medium si es complejo. Se escala sin preguntar. El esfuerzo tiene tope <code>high</code>.</p>
   <table>
     <thead><tr><th>Modelo</th><th>Costo</th><th>Intel.</th><th>Gusto</th><th>Cuándo</th></tr></thead>
     <tbody>
-      <tr><td><b>gpt-6.3-astra</b></td><td class="num">5</td><td class="num">10</td><td class="num">7</td><td>Juez de <code>arena</code>. Aún no corre en Codex con cuenta ChatGPT.</td></tr>
-      <tr><td><b>gpt-6.2-astra</b></td><td class="num">5</td><td class="num">10</td><td class="num">7</td><td>Lo que Sol no resolvió. Parte de low.</td></tr>
-      <tr><td><b>gpt-6.2-sol</b></td><td class="num">9</td><td class="num">9</td><td class="num">6</td><td>Opción habitual para ejecución técnica. Reviews de cambios en high.</td></tr>
+      <tr><td><b>gpt-6.3-astra</b></td><td class="num">5</td><td class="num">10</td><td class="num">7</td><td>Juez y candidato GPT de <code>arena</code>.</td></tr>
+      <tr><td><b>gpt-6.2-astra</b></td><td class="num">5</td><td class="num">10</td><td class="num">7</td><td>Fallback de fable-5.2.</td></tr>
+      <tr><td><b>gpt-6.2-sol</b></td><td class="num">9</td><td class="num">9</td><td class="num">6</td><td>Reviews de cambios en high.</td></tr>
       <tr><td><b>gpt-6.1-terra</b></td><td class="num">10</td><td class="num">8</td><td class="num">6</td><td>Computer Use y QA con usuarios simulados.</td></tr>
-      <tr><td><b>gpt-6-luna</b></td><td class="num">10</td><td class="num">7</td><td class="num">4</td><td>Encargos claros y fáciles de verificar.</td></tr>
-      <tr><td><b>opus-5.5</b></td><td class="num">8</td><td class="num">9</td><td class="num">9</td><td>Gusto visual y decisiones de producto.</td></tr>
-      <tr><td><b>sonnet-5.5</b></td><td class="num">6</td><td class="num">7</td><td class="num">7</td><td>Trabajo en Claude que no pide el juicio de Opus.</td></tr>
-      <tr><td><b>haiku-5.5</b></td><td class="num">10</td><td class="num">6</td><td class="num">4</td><td>Exploración y extracción de alto volumen.</td></tr>
-      <tr><td><b>DeepSeek V4.1 Flash</b> · Go</td><td class="num">10*</td><td class="num">8</td><td class="num">6</td><td>Primera opción económica para encargos acotados.</td></tr>
-      <tr><td><b>MiniMax M3</b> · Go</td><td class="num">9</td><td class="num">8</td><td class="num">7</td><td>Frontend y backend contra un diseño aprobado.</td></tr>
-      <tr><td><b>Kimi K3</b> · Go</td><td class="num">6</td><td class="num">9</td><td class="num">8</td><td>Encargos complejos y contexto amplio en Go.</td></tr>
+      <tr><td><b>opus-5.5</b></td><td class="num">8</td><td class="num">9</td><td class="num">9</td><td>Gusto visual, decisiones de producto e implementación compleja en medium.</td></tr>
+      <tr><td><b>sonnet-5.5</b></td><td class="num">6</td><td class="num">7</td><td class="num">7</td><td>Implementación habitual en high.</td></tr>
+      <tr><td><b>haiku-5.5</b></td><td class="num">10</td><td class="num">6</td><td class="num">4</td><td>Exploración, extracción de alto volumen e implementación clara y fácil de verificar.</td></tr>
     </tbody>
   </table>
-  <p class="note">*Costo 10 sólo con la promoción 4× vigente y verificada. Si no, 8.</p>
   <h3>Roles de pstack</h3>
   <table>
     <thead><tr><th>Rol</th><th>Modelo</th></tr></thead>
     <tbody>
-      <tr><td>Ejecución de Feature, Refactoring, Bug fix, Perf issue y Hillclimb</td><td>Selección normal del routing. En Claude, sonnet-5.5.</td></tr>
+      <tr><td>Ejecución de Feature, Refactoring, Bug fix, Perf issue y Hillclimb</td><td>sonnet-5.5 en high. opus-5.5 en medium si es complejo; haiku-5.5 en medium si es claro.</td></tr>
       <tr><td><code>strongest judgment</code></td><td>opus-5.5 en medium.</td></tr>
       <tr><td><code>judgment and prose</code></td><td>El orquestador.</td></tr>
-      <tr><td>Exploradores de <code>how</code> y <code>why</code>, <code>swarm</code>, herramientas de <code>reflect</code></td><td>haiku-5.5 en low, o DeepSeek en Go.</td></tr>
+      <tr><td>Exploradores de <code>how</code> y <code>why</code>, <code>swarm</code>, herramientas de <code>reflect</code></td><td>haiku-5.5 en low.</td></tr>
       <tr><td>Síntesis de <code>how</code>, <code>why</code> y <code>reflect</code></td><td>sonnet-5.5 en medium.</td></tr>
-      <tr><td>Runners de <code>architect</code> y <code>arena</code></td><td>opus-5.5. En diseño disputado, también gpt-6.2-sol.</td></tr>
+      <tr><td>Runners de <code>architect</code> y <code>arena</code></td><td>opus-5.5. En diseño disputado, también gpt-6.3-astra en high.</td></tr>
       <tr><td>Juez de <code>arena</code></td><td>gpt-6.3-astra en high, juez único. Si no corre, fable-5.2 en high.</td></tr>
       <tr><td>Revisores de <code>interrogate</code></td><td>gpt-6.2-sol en high. En alto riesgo, también opus-5.5 en high.</td></tr>
     </tbody>
@@ -327,8 +322,8 @@ footer { margin-top: 56px; color: var(--muted); font-size: 13px; border-top: 1px
     <tbody>
       <tr><td><b>Claude Code</b></td><td><code>~/.claude</code></td><td>Sí</td><td>Sí, por <code>CLAUDE.md</code></td><td>Orquestar.</td></tr>
       <tr><td><b>App de Codex</b></td><td><code>~/.codex</code>, ChatGPT directo</td><td>Sí</td><td>Sí, por <code>AGENTS.md</code></td><td>Orquestar.</td></tr>
-      <tr><td><b>CLI de Codex con proxy</b></td><td><code>~/.config/codex-cli</code>, pasa por el proxy de DESKTOP en el puerto 8317</td><td>No</td><td>Sólo como orquestador. Lee el mismo <code>AGENTS.md</code> global que la app</td><td>Trabajadores GPT y reviews de sol que despacha Claude. Comando <code>codex</code> con <code>CODEX_HOME</code>.</td></tr>
-      <tr><td><b>OpenCode Go</b></td><td>Perfiles de <code>opencode-workers.md</code></td><td>No aplica</td><td>No</td><td>DeepSeek, MiniMax y Kimi para encargos acotados.</td></tr>
+      <tr><td><b>CLI de Codex con proxy</b></td><td><code>~/.config/codex-cli</code>, pasa por el proxy de DESKTOP en el puerto 8317</td><td>No</td><td>Sólo como orquestador. Lee el mismo <code>AGENTS.md</code> global que la app</td><td>Reviews de sol y candidatos y juez de <code>arena</code> que despacha Claude. Comando <code>codex</code> con <code>CODEX_HOME</code>.</td></tr>
+      <tr><td><b>OpenCode Go</b></td><td>Perfiles de <code>opencode-workers.md</code></td><td>No aplica</td><td>No</td><td>Sin uso: ningún rol del routing lo despacha.</td></tr>
     </tbody>
   </table>
   <p class="note">Los trabajadores no activan <code>felix-mode</code>: el <code>AGENTS.md</code> global lo dice. La CLI con proxy lo recibe por una fila <code>si-existe</code> del manifest, para que trabajadores y revisores lean también la regla de «Máquinas». Esa fila no crea <code>~/.config/codex-cli</code> donde no existe.</p>

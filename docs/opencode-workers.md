@@ -3,6 +3,9 @@
 Referencia técnica consultada: 2026-09-10. Instalación: `~/.agents/docs/opencode-workers.md`.
 Estado de las pruebas y alcance autorizado: véase «Estado de validación».
 
+Desde el 2026-12-11 ningún rol del routing despacha a Go: sólo los modelos
+Claude implementan. Esta guía queda como referencia por si vuelve.
+
 Lee esta guía antes de despachar desde Codex o Claude Code a un cheap coder
 de Go. La selección pertenece a `agent-routing.md`; esta guía define el
 transporte. El orquestador conserva la aceptación del resultado.

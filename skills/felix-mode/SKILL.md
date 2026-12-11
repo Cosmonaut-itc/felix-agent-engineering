@@ -180,7 +180,7 @@ que demuestra:
 - El modelo de cada rol de pstack sale de `~/.agents/docs/agent-routing.md`,
   sección «Roles de pstack». Si un default de pstack o la hoja
   `pstack-models.md` difieren de esa tabla, manda la tabla.
-- Un rol que cae en GPT o en Go se despacha por la guía de la sección
+- Un rol que cae en GPT se despacha por la guía de la sección
   Transporte del routing. El contrato Despachar → Recoger → Vetar → Cerrar
   rige cada despacho.
 - El esfuerzo tiene tope `high`. Donde pstack diga `xhigh` o `max`, usa

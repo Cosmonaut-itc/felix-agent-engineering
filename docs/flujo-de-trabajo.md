@@ -101,7 +101,7 @@ APTO de Sol y de Opus, como fija el paso 2 de la entrega al tren.
 | Normal | Toda review de cambios. | Un revisor gpt-6.2-sol en `high`, con contexto nuevo y evidencia primaria. |
 | Alto riesgo | Producción o sistemas de cliente, migraciones o borrado de datos, autenticación y permisos, dinero o impuestos, contratos entre servicios, o una ruta de `.agents/high-risk-paths`, que `risk-classify` detecta. | `interrogate` con sol en `high` como Reviewer A y opus-5.5 en `high`. Opus corre sólo en las rondas completas y en el APTO doble de la entrega al tren. |
 | Diseño | Decisiones de forma antes de implementar. | `architect` con un runner opus-5.5 y dos candidatos. Sin juez cruzado. |
-| Diseño disputado | Alto riesgo, o dos candidatos empatados. | `arena` con opus-5.5 y gpt-6.2-sol, juzgado por gpt-6.3-astra en `high` (fallback fable-5.2), y dos implementaciones completas. |
+| Diseño disputado | Alto riesgo, o dos candidatos empatados. | `arena` con opus-5.5 y gpt-6.3-astra, juzgado por gpt-6.3-astra en `high` (fallback fable-5.2), y dos implementaciones completas. |
 | Consejo | Sólo cuando pides «consejo», para un cambio o una decisión. | [Consejo](../skills/felix-mode/references/consejo.md): gpt-6.2-sol y opus-5.5 en `high`, y fable-5.2 en `high`, con nota por ronda en el PR. |
 
 Cada hallazgo trae su probabilidad, su gravedad y el disparador real que
