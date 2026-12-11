@@ -586,12 +586,17 @@ class AsientoSolTests(Base):
         self.comprobar(casos)
 
     def test_el_asiento_nombra_un_modelo_y_no_sus_variantes(self):
-        # `opus-5.5` no admite `opus-5.50`. Una nota detrás del nombre sí vale.
+        # El asiento de Sol nombra modelos exactos: `opus-5.5` no admite `opus-5.50` ni `opus-5.5-20261211`.
+        # Sólo vale una nota entre paréntesis, como `sonnet-5.5 (sustituye gpt-6.2-sol)`.
         h = self.head
         self.comprobar([
             ("opus-5.50", self.apto(h, [("opus-5.50", "/r/a.md"), ("opus-5.50", "/r/b.md")]), False),
             ("gpt-6.2-solar", self.apto(h, ["opus-5.5", "gpt-6.2-solar"]), False),
             ("sonnet-5.55", self.apto(h, ["opus-5.5", "sonnet-5.55"]), False),
+            ("opus-5.5-fecha", self.apto(h, [("opus-5.5-20261211", "/r/a.md"), ("opus-5.5-20261211", "/r/b.md")]),
+             False),
+            ("gpt-6.2-sol-preview", self.apto(h, ["opus-5.5", "gpt-6.2-sol-preview"]), False),
+            ("sonnet-5.5-nota-sin-parentesis", self.apto(h, ["opus-5.5", "sonnet-5.5 beta"]), False),
             ("opus-5.5-con-nota", self.apto(h, [OPUS_A, ("opus-5.5 (segundo)", "/r/b.md")]), True),
         ])
 
