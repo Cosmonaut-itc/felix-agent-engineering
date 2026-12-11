@@ -300,3 +300,96 @@ class DiscoTests(unittest.TestCase):
                         self.assertEqual(aviso.main(), 2)
             pasada.assert_not_called()
             stderr.write.assert_any_call('Revisa ~/.config/pao/aviso-fila-cerrada.json.')
+
+
+class InteropTests(unittest.TestCase):
+    DESDE = '2026-01-01T00:00:00+00:00'
+    CAIDO = dict(ok=False, ms=1, detalle='Invalid argument', desde=DESDE)
+    SANO = dict(ok=True, ms=1, detalle=None, desde=DESDE)
+    AUSENTE = object()
+
+    def setUp(self):
+        temporal = TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.directorio = Path(temporal.name)
+        self.ruta = self.directorio / 'estado.json'
+
+    def pasar(self, segundos, interop=CAIDO, *, host='desk', fresh=True, antiguedad=0,
+              fallo=False, coexistencia=False, errores=()):
+        ahora = INICIO + segundos
+        razones = {'ejemplo': ['manual']} if coexistencia else {}
+        tareas = [tarea('ejemplo')] if coexistencia else []
+        fotos = {'desk': foto('desk', ahora, control(razones), tareas),
+                 'mini': foto('mini', ahora, control({}), [])}
+        fotos[host]['fresh'] = fresh
+        fotos[host]['snapshot']['taken'] -= antiguedad
+        fotos[host]['snapshot']['errors'] = list(errores)
+        if interop is not self.AUSENTE:
+            fotos[host]['snapshot']['wsl_interop'] = interop
+        if coexistencia and segundos > UMBRAL:
+            fotos['mini']['snapshot']['disk'] = DISCO_BAJO
+        with patch.object(aviso, 'leer_rack', return_value=rack(*fotos.values())), \
+                patch.object(aviso.time, 'time', return_value=ahora), \
+                patch.object(aviso, 'notificar') as enviar, patch('sys.stderr'):
+            if fallo:
+                enviar.side_effect = subprocess.TimeoutExpired('osascript', 10)
+            self.assertEqual(aviso.pasada(self.directorio, URL, UMBRAL), int(fallo))
+        return [llamada.args[0].mensaje for llamada in enviar.call_args_list]
+
+    def episodio(self):
+        return aviso.cargar_estado(self.ruta)['desk'].get('interop_caido')
+
+    def test_interop_avisa_repite_cierra_y_reabre(self):
+        esperado = (f'Desk: el interop base de WSL no responde desde {self.DESDE}. '
+                    'Las tareas de Pueue no pueden lanzar programas de Windows. '
+                    'Remedio: reiniciar WSL con la cola vacía.')
+        self.assertEqual(self.pasar(0), [esperado])
+        self.assertEqual(self.episodio(), {'ultimo_aviso': INICIO})
+        self.assertEqual(self.pasar(UMBRAL - 1), [])
+        self.assertEqual(self.pasar(UMBRAL), [esperado])
+        self.assertEqual(self.pasar(UMBRAL + 1, self.SANO), [])
+        self.assertIsNone(self.episodio())
+        mensajes = self.pasar(UMBRAL + 2, dict(self.CAIDO, desde=None))
+        self.assertEqual(mensajes, [esperado.replace(self.DESDE, 'hora desconocida')])
+
+    def test_interop_ausente_invalido_viejo_o_de_la_mini_conserva_el_episodio(self):
+        irregulares = ((self.AUSENTE, {}), (None, {}), ({'ok': 0}, {}),
+                       (self.SANO, {'fresh': False}),
+                       (self.SANO, {'antiguedad': aviso.ANTIGUEDAD_MAXIMA + 1}),
+                       (self.SANO, {'host': 'mini'}))
+        for dato, opciones in irregulares:
+            with self.subTest(dato=dato, opciones=opciones):
+                self.assertEqual(self.pasar(0, dato, **opciones), [])
+                self.assertIsNone(self.episodio())
+        self.assertEqual(len(self.pasar(1, errores=[{'stage': 'pueue'}])), 1)
+        for dato, opciones in irregulares:
+            with self.subTest(dato=dato, opciones=opciones):
+                self.assertEqual(self.pasar(2, dato, **opciones), [])
+                self.assertEqual(self.episodio(), {'ultimo_aviso': INICIO + 1})
+
+    def test_interop_carga_estado_anterior_y_valida_ultimo_aviso(self):
+        anterior = {'mini': dict(sin_lectura=None, grupos={}),
+                    'desk': dict(sin_lectura=None, grupos={})}
+        aviso.guardar_estado(self.ruta, anterior)
+        self.assertEqual(aviso.cargar_estado(self.ruta), anterior)
+        for dato in ({}, [], {'ultimo_aviso': True}, {'ultimo_aviso': -1}, {'ultimo_aviso': '0'}):
+            with self.subTest(dato=dato):
+                aviso.guardar_estado(self.ruta, dict(anterior, desk=dict(anterior['desk'], interop_caido=dato)))
+                self.assertEqual(aviso.cargar_estado(self.ruta), {})
+        aviso.guardar_estado(self.ruta, anterior)
+        self.assertEqual(len(self.pasar(0)), 1)
+
+    def test_interop_reintenta_la_entrega_fallida_y_coexiste_con_disco_y_grupos(self):
+        self.assertEqual(self.pasar(0, self.SANO, coexistencia=True), [])
+        self.assertEqual(len(self.pasar(1, fallo=True, coexistencia=True)), 1)
+        self.assertEqual(self.episodio(), {'ultimo_aviso': None})
+        mensajes = self.pasar(UMBRAL + 1, coexistencia=True)
+        self.assertEqual(len(mensajes), 3)
+        self.assertTrue(any('interop base de WSL' in mensaje for mensaje in mensajes))
+        self.assertTrue(any('disco bajo' in mensaje for mensaje in mensajes))
+        self.assertTrue(any('desk/ejemplo' in mensaje for mensaje in mensajes))
+        estado = aviso.cargar_estado(self.ruta)
+        self.assertEqual(estado['desk']['interop_caido'], {'ultimo_aviso': INICIO + UMBRAL + 1})
+        self.assertEqual(estado['mini']['disco_bajo'], {'ultimo_aviso': INICIO + UMBRAL + 1})
+        self.assertTrue(estado['desk']['grupos']['ejemplo']['avisado'])
+        self.assertEqual(self.pasar(UMBRAL + 2, coexistencia=True), [])
