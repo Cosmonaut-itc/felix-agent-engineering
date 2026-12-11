@@ -18,6 +18,7 @@ class InteropSnapshotTests(unittest.TestCase):
         self.home = Path(temporal.name)
         self.wsl = self.home / 'run-wsl'
         self.wsl.mkdir()
+        (self.wsl / '1_interop').touch()
         self.log = self.home / '.local/state/pao/wsl-interop/transiciones.jsonl'
         self.entorno = {'WSL_INTEROP': '/run/WSL/42_interop', 'PATH': '/usr/bin', 'EJEMPLO': 'conservar'}
         for nombre, reemplazo in (
@@ -89,6 +90,19 @@ class InteropSnapshotTests(unittest.TestCase):
         self.assertEqual([llamada.args[0][0] for llamada in self.run.call_args_list],
                          [self.cmd, self.powershell, self.cmd, self.cmd])
 
+    def test_socket_ausente_es_caida_sin_lanzar_cmd(self):
+        for socket in ('ausente', 'enlace-roto'):
+            with self.subTest(socket=socket):
+                ruta = self.wsl / socket
+                if socket == 'enlace-roto':
+                    ruta.symlink_to(self.wsl / 'no-existe')
+                os.environ['PAO_RACK_INTEROP_SOCKET'] = str(ruta)
+                self.run.reset_mock()
+                self.run.side_effect = [self.forense]
+                dato = self.sonda()
+                self.assertEqual((dato['ok'], dato['detalle']), (False, 'socket ausente'))
+                self.assertNotIn(self.cmd, [llamada.args[0][0] for llamada in self.run.call_args_list])
+
     def test_timeout_de_cmd(self):
         self.run.side_effect = [subprocess.TimeoutExpired(self.cmd, 5), self.forense]
         dato = self.sonda()
@@ -149,6 +163,7 @@ class InteropSnapshotTests(unittest.TestCase):
 
     def test_variable_de_prueba_cambia_solo_el_socket_del_comando(self):
         socket = str(self.wsl / 'prueba')
+        Path(socket).touch()
         os.environ['PAO_RACK_INTEROP_SOCKET'] = socket
         self.run.side_effect = [self.caido, self.forense]
         self.sonda()

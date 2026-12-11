@@ -1100,8 +1100,12 @@ def record_interop_transition(home, ok, detail):
 def probe_wsl_interop(home, wsl_run):
     socket = os.environ.get('PAO_RACK_INTEROP_SOCKET', str(wsl_run / '1_interop'))
     started = time.monotonic()
-    _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/c', 'exit', '0'],
-                               timeout=5, env=dict(os.environ, WSL_INTEROP=socket))
+    if os.path.exists(socket):
+        _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/c', 'exit', '0'],
+                                   timeout=5, env=dict(os.environ, WSL_INTEROP=socket))
+    else:
+        # Sin el socket, WSL busca el de un proceso padre y la sonda daría un falso sano.
+        detail = 'socket ausente'
     elapsed = int((time.monotonic() - started) * 1000)
     ok = detail is None
     return dict(ok=ok, ms=elapsed, detalle=detail, desde=record_interop_transition(home, ok, detail))

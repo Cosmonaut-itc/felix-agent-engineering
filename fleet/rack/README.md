@@ -155,8 +155,9 @@ En Linux con `/run/WSL`, el campo opcional `snapshot.wsl_interop` publica
 y la hora UTC de la última transición en `desde`. La sonda ejecuta
 `cmd.exe /c exit 0` con un plazo de 5 segundos y el socket base
 `/run/WSL/1_interop`. Para verificar la sonda se puede indicar otro socket con
-`PAO_RACK_INTEROP_SOCKET`. Si la ruta indicada falta, WSL puede recurrir al
-socket de la sesión padre.
+`PAO_RACK_INTEROP_SOCKET`. Si la ruta falta o es un enlace roto, la sonda
+publica `ok: false` con `detalle: socket ausente` sin lanzar `cmd.exe`, porque
+WSL usaría el socket de un proceso padre y daría un falso sano.
 
 El desk guarda cada transición en
 `~/.local/state/pao/wsl-interop/transiciones.jsonl`. Al registrar un cambio,
