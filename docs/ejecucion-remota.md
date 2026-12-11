@@ -6,16 +6,34 @@ de lanzar una corrida: gates, pruebas, builds, contenedores, bases de datos o
 servidores. La regla de no borrar en la MacBook se queda en el entrypoint.
 
 La MacBook de Felix sólo edita código y sirve Metro. Gates, pruebas, builds,
-contenedores, bases de datos y servidores corren en la Mac Mini o en Felix
-DESKTOP, como diga el `AGENTS.md` del repositorio. Si no lo dice, depende de
-si el repositorio tiene grupo propio en el Pueue del desk. En ambos casos
-corre en la Mini lo que exige macOS o nunca ha pasado en Linux.
+contenedores, bases de datos y servidores corren en Felix DESKTOP o en la Mac
+Mini, como diga el `AGENTS.md` del repositorio. Si no lo dice, el destino es
+el desk. La Mini recibe lo que exige macOS o nunca ha pasado en Linux, que se
+fija a mano, y el desborde que decide `auto`.
 
-- **Con grupo propio (Hasito, Jale y caja).** En Hasito y Jale, una suite
-  completa o una corrida de 15 minutos o más va al desk por el lanzador con
-  admisión del repositorio (`scripts/mini/run.sh --entorno desk` en Hasito,
-  `run-remote.sh desktop` en Jale). Si la admisión sale con 75, va a la Mac
-  Mini. Lo demás corre en la Mini.
+`auto`, en `remote-run` y en los lanzadores de Hasito, manda la corrida al
+desk y desborda a la Mini sólo con el desk atorado (no responde, su grupo está
+en pausa o su fila es vieja) y la Mini libre. Imprime el host que eligió y el
+motivo. Si el desk no responde y la Mini no admite, sale sin lanzar con «no
+hay host que tome la corrida» y el motivo de cada host; el lanzador de Hasito
+añade cómo fijar un host. Sin host declarado, `remote-run start` y la prueba
+dirigida de Hasito van a la Mini: en ellas declara siempre `auto` o un host.
+Los umbrales están en la sección «`REMOTE_RUN_HOST=auto`» de
+`scripts/mini/README.md` de Hasito, de donde se instala `remote-run`.
+
+El comando depende de si el repositorio tiene grupo propio en el Pueue del
+desk:
+
+- **Con grupo propio (Hasito, Jale y caja).** Usa el lanzador del
+  repositorio, que conoce su grupo.
+
+  En Hasito, la prueba dirigida, corta o larga, va con `--entorno auto` en
+  `scripts/mini/verificar.py`, `rojo.py` o `run.sh`, y `--entorno mini` fija
+  la Mini. La suite completa va con `scripts/mini/run.sh --suite <SHA>`, que
+  reparte sola entre hosts.
+
+  En Jale, el host y el comando de cada modo los fija «Run a suite» de su
+  `docs/agents/test-hosts.md`. Su `run-remote.sh auto` tiene selector propio.
 
   Para caja, lanza la suite según su `AGENTS.md` con
   `REMOTE_RUN_PROYECTO=caja REMOTE_RUN_HOST=desk remote-run start ... --script scripts/suite.sh`.
@@ -27,15 +45,17 @@ corre en la Mini lo que exige macOS o nunca ha pasado en Linux.
   mismo lanzador la manda al desk. Un 75 de `boat` sin `RESULT` canónico se
   reintenta con la misma invocación, sin cambiar de host; con él, es una
   corrida roja.
-- **Sin grupo propio (los demás).** Todo va al desk con
-  `REMOTE_RUN_HOST=desk remote-run start`. La prueba dirigida de menos de
-  10 min lleva `--carril rapido`; el resto se encola en el grupo `otros`.
-  Mientras el desk no responda, va a la Mini.
+- **Sin grupo propio (los demás).** Todo va con
+  `REMOTE_RUN_HOST=auto remote-run start`, y `REMOTE_RUN_HOST=mini` fija la
+  Mini. La prueba dirigida de menos de 10 min lleva `--carril rapido`; el
+  resto se encola en el grupo `otros` del desk o, si desborda, en `suites` de
+  la Mini.
 
 Si un lanzador del repositorio falla en segundos con un código de política o de
-admisión (64, o 75 sin haber esperado turno), la rama puede ser anterior al
-último cambio de la infraestructura de pruebas. Actualízala con `origin/main`
-antes de reintentar o de cambiar de host.
+admisión (64, o 75 sin haber esperado turno) y su mensaje no es un rechazo de
+`auto`, la rama puede ser anterior al último cambio de la infraestructura de
+pruebas. Actualízala con `origin/main` antes de reintentar o de cambiar de
+host.
 
 Hacia la Mini, `remote-run start` y `scripts/mini/run.sh` encolan la corrida
 en Pueue (grupo `suites`) y `remote-run wait ID` espera su turno y devuelve su
