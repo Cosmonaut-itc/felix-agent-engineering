@@ -255,11 +255,12 @@ def del_asiento_opus(modelo):
 
 
 def del_asiento_sol(modelo):
-    """Un nombre de `ASIENTO_SOL`, solo o con una nota entre paréntesis: `sonnet-5.5 (sustituye gpt-6.2-sol)`.
+    """El campo entero es un nombre de `ASIENTO_SOL`, quizá con una sola nota cerrada al final.
 
-    `opus-5.5` no admite `opus-5.50` ni `opus-5.5-20261211`.
+    Vale `sonnet-5.5 (sustituye gpt-6.2-sol)`. `opus-5.5` no admite `opus-5.50`
+    ni `opus-5.5-20261211`.
     """
-    return any(modelo == n or modelo.startswith(n + " (") for n in ASIENTO_SOL)
+    return any(re.fullmatch(re.escape(n) + r"(?: \([^()]*\))?", modelo) for n in ASIENTO_SOL)
 
 
 def revisor_apto(r, head, del_asiento):
