@@ -22,7 +22,7 @@ repositorio declara. Ante un conflicto manda la capa de más arriba.
 | pstack | Playbooks de ejecución, principios y verificación sobre el artefacto real. | Plugin `pstack@pstack-claude`, del upstream [michael-denyer/pstack-claude](https://github.com/michael-denyer/pstack-claude). |
 | Matt Pocock | Producto y planificación, más el grafo de tickets y acumulador de `implement-spec` adaptado por felix-mode. | [`vendor/mattpocock`](../vendor/mattpocock/), copia del último release de [mattpocock/skills](https://github.com/mattpocock/skills). |
 | Emil Kowalski | Referencia de UI y movimiento que felix-mode cita por ruta, más `learn-taste` instalada. | [`vendor/emilkowalski`](../vendor/emilkowalski/), copia de la rama por defecto de [emilkowalski/skills](https://github.com/emilkowalski/skills). |
-| Transporte | Cómo llega un encargo a otro runtime y cómo se recoge. | [`native-subagents.md`](native-subagents.md), [`t3-delegation.md`](t3-delegation.md), [`codex-delegation.md`](../configs/claude/docs/codex-delegation.md), [`claude-workers.md`](../configs/codex/docs/claude-workers.md) y [`opencode-workers.md`](opencode-workers.md). |
+| Transporte | Cómo llega un encargo a otro runtime y cómo se recoge. | [`native-subagents.md`](native-subagents.md), [`t3-delegation.md`](t3-delegation.md), [`codex-delegation.md`](../configs/claude/docs/codex-delegation.md) y [`claude-workers.md`](../configs/codex/docs/claude-workers.md). |
 
 La precedencia de `felix-mode` es la misma: usuario, `AGENTS.md` del
 repositorio, contrato y routing, `felix-mode` y pstack.
@@ -101,7 +101,7 @@ APTO de Sol y de Opus, como fija el paso 2 de la entrega al tren.
 | Normal | Toda review de cambios. | Un revisor gpt-6.2-sol en `high`, con contexto nuevo y evidencia primaria. |
 | Alto riesgo | Producción o sistemas de cliente, migraciones o borrado de datos, autenticación y permisos, dinero o impuestos, contratos entre servicios, o una ruta de `.agents/high-risk-paths`, que `risk-classify` detecta. | `interrogate` con sol en `high` como Reviewer A y opus-5.5 en `high`. Opus corre sólo en las rondas completas y en el APTO doble de la entrega al tren. |
 | Diseño | Decisiones de forma antes de implementar. | `architect` con un runner opus-5.5 y dos candidatos. Sin juez cruzado. |
-| Diseño disputado | Alto riesgo, o dos candidatos empatados. | `arena` con opus-5.5 y gpt-6.2-sol, juzgado por gpt-6.3-astra en `high` (fallback fable-5.2), y dos implementaciones completas. |
+| Diseño disputado | Alto riesgo, o dos candidatos empatados. | `arena` con opus-5.5 y gpt-6.3-astra, juzgado por gpt-6.3-astra en `high` (fallback fable-5.2), y dos implementaciones completas. |
 | Consejo | Sólo cuando pides «consejo», para un cambio o una decisión. | [Consejo](../skills/felix-mode/references/consejo.md): gpt-6.2-sol y opus-5.5 en `high`, y fable-5.2 en `high`, con nota por ronda en el PR. |
 
 Cada hallazgo trae su probabilidad, su gravedad y el disparador real que

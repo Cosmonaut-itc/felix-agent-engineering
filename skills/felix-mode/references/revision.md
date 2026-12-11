@@ -196,11 +196,13 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   Pide cerrar el reporte con `Nits descartados: <n>`, la cuenta de los
   demás nits, sin describirlos. Descarta esos nits sin registrarlos. La clase sale de **Clase**, también en documentación. En la
   review de UI la fija [Menos es más](menos-es-mas.md). Corrige
-  cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Escribe tú la
-  corrección de la ronda si cabe en el umbral de «Delegación» del routing, o
-  si declaras la excepción que fija esa sección. Si lo supera sin excepción,
-  o si corrige un candidato del
-  [acumulador](acumulador.md), despáchala. Lo que pide trabajo
+  cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Como
+  orquestador Claude, escribe tú la corrección de la ronda si cabe en el
+  umbral de «Delegación» del routing, o si declaras la excepción que fija esa
+  sección. Si lo supera sin excepción, o si corrige un candidato del
+  [acumulador](acumulador.md), despáchala. Como orquestador Codex, despacha
+  toda corrección de código a un trabajador Claude por la ruta Codex → Claude;
+  el umbral y sus excepciones no te aplican. Lo que pide trabajo
   fuera del objetivo sigue **Unidades** y el
   [procedimiento de merge](merge.md).
 - **Registro.** Lleva cada critical, warning y riesgo asumido en
@@ -238,12 +240,12 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
 - **Diseño disputado.** Lo es un cambio de alto riesgo, con las señales de
   **Alto riesgo**, o un diseño cuyos dos candidatos de opus-5.5 empatan en la
   rúbrica sin un ganador claro. En alto riesgo, `arena` corre desde el inicio
-  con opus-5.5 y gpt-6.2-sol. En un empate, conserva los dos candidatos de
-  opus-5.5 y suma uno de gpt-6.2-sol. En ambos casos, gpt-6.3-astra en `high`
+  con opus-5.5 y gpt-6.3-astra. En un empate, conserva los dos candidatos de
+  opus-5.5 y suma uno de gpt-6.3-astra. En ambos casos, gpt-6.3-astra en `high`
   es el juez único de todos los candidatos, con fable-5.2 en `high` como
   fallback, según el routing. En
   todo diseño disputado corre además el `arena` de implementación del paso 4
-  del playbook Feature, con opus-5.5 y gpt-6.2-sol, y produce dos
+  del playbook Feature, con opus-5.5 y gpt-6.3-astra, y produce dos
   implementaciones completas aunque no veas varias formas válidas. Fuera de ese caso, un solo delegado implementa
   contra el sketch elegido.
 - **Sin revisor.** Si no puede correr ningún revisor independiente, la

@@ -180,14 +180,16 @@ que demuestra:
 - El modelo de cada rol de pstack sale de `~/.agents/docs/agent-routing.md`,
   sección «Roles de pstack». Si un default de pstack o la hoja
   `pstack-models.md` difieren de esa tabla, manda la tabla.
-- Un rol que cae en GPT o en Go se despacha por la guía de la sección
+- Un rol que cae en GPT se despacha por la guía de la sección
   Transporte del routing. El contrato Despachar → Recoger → Vetar → Cerrar
   rige cada despacho.
 - El esfuerzo tiene tope `high`. Donde pstack diga `xhigh` o `max`, usa
   `high`. Su ajuste por tarea sólo baja desde el punto de partida del routing.
 - Quién implementa lo fija la sección «Delegación» del routing. Por encima de
   su umbral, diseñas, despachas y vetas, y el código lo escribe un trabajador,
-  salvo que declares la excepción con la línea que fija esa sección.
+  salvo que declares la excepción con la línea que fija esa sección. En
+  Codex, todo el código lo escribe un trabajador Claude, sea cual sea su
+  tamaño.
 - En Claude Code, despacha a Codex con `delegate_task` de T3 Code cuando
   está disponible, como define `codex-delegation.md`. Si no, usa
   `scripts/codex-run` de esta skill

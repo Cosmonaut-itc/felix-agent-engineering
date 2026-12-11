@@ -158,6 +158,10 @@ timeout --signal=KILL "$max_secs" codex exec \
 
 ## Escritura
 
+Hoy la única implementación GPT es el candidato gpt-6.3-astra de `arena` en
+diseño disputado; el resto del código lo escriben trabajadores Claude, según
+el routing.
+
 Por defecto todo despacho es read-only (`task` sin `--write`, CLI con
 `-s read-only`). Habilita escritura sólo para el encargo autorizado, en un
 worktree; si debe compartir checkout, commitea un punto de recuperación

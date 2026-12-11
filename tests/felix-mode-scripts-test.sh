@@ -131,7 +131,7 @@ validation() {
     reject wait absent --timeout nope
     run --help > "$TEST_TMP/help"
     assert grep -q 'gpt-6.2-sol --effort high --ephemeral' "$TEST_TMP/help"
-    assert grep -q 'gpt-6.2-sol --effort medium --write' "$TEST_TMP/help"
+    assert grep -q 'gpt-6.3-astra --effort high --write' "$TEST_TMP/help"
     assert grep -q 'CODEX_RUN_INICIO' "$TEST_TMP/help"
     assert grep -q 'CODEX_RUN_LIMITE' "$TEST_TMP/help"
 }
