@@ -296,8 +296,23 @@ Registra `desk-jale-migraciones` con la etiqueta `jale-migraciones` en
 `~/actions-runner-jale-migraciones`, sin hook de inicio de trabajo. Usa la
 unidad de usuario `local.pao.gha-runner-jale-migraciones.service` y el log
 `~/.local/state/pao-gha-runner/migraciones.log`. Las dependencias de Ubuntu,
-el PATH fijo, la reinstalación y el retiro son los del desk en «CI de los PR
-de Hasito».
+la reinstalación y el retiro son los del desk en «CI de los PR de Hasito».
+
+El runner usa un Git propio. Con el Git 2.43 de Ubuntu 24.04 fallan 4 de las
+133 pruebas de `scripts/migraciones`, todas de detección de renombres; con
+Git 2.51 pasan las 133 (medido en el desk el 2026-12-11, SEN-9477). El
+instalador exige Git 2.51 o posterior en `~/.local/opt/git/bin` y pone esa
+carpeta primero en el PATH fijo del desk, así que `actions/checkout` y las
+pruebas usan ese Git. Sin él, `instalar.sh migraciones` falla antes de
+descargar o registrar, y al reinstalar suelta el servicio.
+
+`git-desk.sh` construye ese Git sin `sudo`. Compila Git 2.51.3 en un
+contenedor `ubuntu:24.04`, tras comprobar el sha256 de la fuente de
+kernel.org, y lo deja en `~/.local/opt/git-2.51.3` con el enlace
+`~/.local/opt/git`. Comprueba que el host tiene las bibliotecas que el
+binario enlaza, las mismas del Git de Ubuntu. Repetirlo no vuelve a compilar.
+Para cambiar de versión, edita `version` y `sha256` en el guion y repite los
+dos pasos de instalación.
 
 La unidad conserva la prioridad de CPU por defecto: el trabajo es un gate de
 los PR de Jale y compite con las tareas de Pueue del desk de igual a igual.
@@ -310,10 +325,11 @@ etiqueta ejecuta código con el usuario del desk; el límite de confianza es el
 de `jale-guard`. Con el desk apagado, el trabajo espera en GitHub hasta 24 h:
 un trabajo que no pueda esperar al desk no debe pedir esta etiqueta.
 
-Copia el instalador desde el checkout de PAO de la MacBook, con `main` al
-día, e instala:
+Desde el checkout de PAO de la MacBook, con `main` al día, construye el Git,
+copia el instalador e instala:
 
 ```sh
+ssh desk 'bash -s' < fleet/gha-runner/git-desk.sh
 ssh desk 'mkdir -p ~/.local/lib/pao-gha-runner-instalador && cat > ~/.local/lib/pao-gha-runner-instalador/instalar.sh' \
   < fleet/gha-runner/instalar.sh
 gh api -X POST repos/SEN-HASO/Jale/actions/runners/registration-token -q .token \
@@ -375,7 +391,8 @@ la versión en `github.com/actions/runner/releases`.
 ## Pruebas
 
 `python3 -I -m unittest discover -s fleet/gha-runner/tests -v`. Usan dobles de
-`curl`, `shasum`, `launchctl`, `systemctl`, `dpkg-query`, `ldconfig` y `uname`;
-no descargan ni registran runners, ni tocan servicios reales. Ejecútalas
+`curl`, `shasum`, `launchctl`, `systemctl`, `dpkg-query`, `ldconfig`, `uname`,
+`git`, `docker` y `ldd`; no descargan ni registran runners, no compilan, ni
+tocan servicios reales. Ejecútalas
 con `remote-run` en el desk, desde el checkout de trabajo: este repositorio
 no corre pruebas en la MacBook.

@@ -59,6 +59,12 @@ case "$sistema" in
     dominio='systemd de usuario'
     ;;
 esac
+# Con el Git 2.43 de Ubuntu 24.04 fallan las pruebas de migraciones de Jale; git-desk.sh deja aquí uno reciente.
+git_propio=
+if [ "$papel" = migraciones ]; then
+  git_propio="$HOME/.local/opt/git/bin"
+  ruta="$git_propio:$ruta"
+fi
 nombre=${nombre//@host@/$host}
 paquete="actions-runner-$arquitectura-$version.tar.gz"
 fecha=$(date +%Y%m%d-%H%M%S)-$$
@@ -71,6 +77,16 @@ leer_token() {
 
 # config.sh no incluye el token entre las variables que guarda en .env.
 configurar() { (cd "$dir" && PATH="$ruta" ACTIONS_RUNNER_INPUT_TOKEN="$token" ./config.sh "$@"); }
+
+comprobar_git() {
+  local version mayor menor
+  version=$("$git_propio/git" --version 2>/dev/null) || version=
+  version=${version#git version }
+  IFS=. read -r mayor menor _ <<< "$version" || true
+  case "$mayor${menor:=0}" in ''|*[!0-9]*) mayor=0 menor=0 ;; esac
+  [ "$mayor" -gt 2 ] || { [ "$mayor" -eq 2 ] && [ "$menor" -ge 51 ]; } \
+    || fallo "el papel $papel requiere Git 2.51 o posterior en $git_propio y hay ${version:-ninguno}; constrúyelo con git-desk.sh"
+}
 
 comprobar_dependencias() {
   local ldconfig cache lib sonames soname estado disponible faltantes=
@@ -98,6 +114,7 @@ libssl3t64|libssl.so.3 libcrypto.so.3
 zlib1g|libz.so.1
 BIBLIOTECAS
   [ -z "$faltantes" ] || fallo "faltan dependencias de Ubuntu 24.04:$faltantes"
+  [ -z "$git_propio" ] || comprobar_git
 }
 
 soltar_servicio() {
@@ -217,6 +234,7 @@ case "$modo" in
     if [ "$sistema" = 'Linux x86_64' ]; then
       printf 'Comprobar paquetes y bibliotecas de Ubuntu 24.04 con dpkg-query y ldconfig -p antes de registrar\n'
     fi
+    [ -z "$git_propio" ] || printf 'Exigir Git 2.51 o posterior en %s, el de git-desk.sh, y ponerlo primero en el PATH del servicio: %s\n' "$git_propio" "$ruta"
     printf 'Descargar %s, comprobar su sha256 y extraerlo en %s\n' "$paquete" "$dir"
     printf 'Registrar %s en %s con la etiqueta %s\n' "$nombre" "$repo" "$etiqueta"
     if [ -n "$hook" ]; then
