@@ -41,11 +41,12 @@ MINI_THRESHOLDS = {
     "pause": {"load": 2.0, "memory": 2},
     "resume": {"load": 1.2, "memory": 1},
 }
-# El carril rápido es lo último en pausarse: en la Mini aguanta carga hasta 3,0
-# por núcleo y en el desk sólo lo detiene la memoria. Reanuda con los demás.
+# El carril rápido es lo último en pausarse. En la Mini aguanta carga hasta 3,0
+# por núcleo y reabre antes que los demás, bajo 2,5: una suite sostiene la carga
+# sobre 1,2 toda su corrida. En el desk sólo lo detiene la memoria.
 RAPIDAS_THRESHOLDS = {
     "mini": {"pause": {**MINI_THRESHOLDS["pause"], "load": 3.0},
-             "resume": MINI_THRESHOLDS["resume"]},
+             "resume": {**MINI_THRESHOLDS["resume"], "load": 2.5}},
     "desk": {"pause": {"memory": PRESSURE_THRESHOLDS["pause"]["memory"]},
              "resume": {"memory": PRESSURE_THRESHOLDS["resume"]["memory"]}},
 }
