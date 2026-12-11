@@ -37,14 +37,16 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   veredicto o con `SIN DICTAMEN`, relanza la misma ronda sobre el mismo
   head con gpt-6.2-sol en `high` y el mismo brief. El relanzamiento no es
   otra ronda. Guarda el intento de gpt-6.3-astra y su motivo con la
-  evidencia del encargo; ese intento no lleva línea propia. Mientras corre
-  gpt-6.2-sol, la línea de **Constancia** del asiento sigue `pendiente`, y
-  después nombra al modelo que dio el veredicto. Las demás reglas llaman a
-  este asiento el revisor GPT. Para **Ronda delta** y **APTO doble**, el
-  historial es del asiento y no del modelo: si gpt-6.2-sol revisó un head
-  anterior, gpt-6.3-astra recibe la ronda que ese historial fija, y al
-  revés. Donde pstack pida `interrogate`, `thermos` o un veredicto
-  independiente para un cambio normal, ese revisor cumple el paso.
+  evidencia del encargo; ese intento no lleva línea propia. Al despachar
+  el respaldo, la línea de **Constancia** del asiento pasa a `gpt-6.2-sol
+  high` y sigue `pendiente`, con la misma ronda y el mismo head. Si
+  gpt-6.2-sol también termina sin veredicto, la línea copia `SIN DICTAMEN`
+  y rige **Sin revisor**. Las demás reglas llaman a este asiento el
+  revisor GPT. Para **Ronda delta** y **APTO doble**, el historial es del
+  asiento y no del modelo: si gpt-6.2-sol revisó un head anterior,
+  gpt-6.3-astra recibe la ronda que ese historial fija, y al revés. Donde
+  pstack pida `interrogate`, `thermos` o un veredicto independiente para
+  un cambio normal, ese revisor cumple el paso.
 - **Alto riesgo.** Corre `interrogate` con dos revisores independientes:
   el revisor GPT de **Normal** por Transporte, siempre como Reviewer A, y opus-5.5
   en `high`, el asiento Claude que trae la hoja. Ese asiento corre sólo en
