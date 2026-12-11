@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import threading
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -157,15 +159,36 @@ class InteropSnapshotTests(unittest.TestCase):
         self.assertTrue(dato['ok'])
         self.assertIsNone(dato['desde'])
 
-    def test_candado_ocupado_publica_la_medicion_sin_esperar_ni_escribir(self):
+    def candado(self):
         self.log.parent.mkdir(parents=True)
-        with (self.log.parent / 'transiciones.lock').open('a') as candado:
+        return (self.log.parent / 'transiciones.lock').open('a')
+
+    def test_candado_ocupado_hasta_el_plazo_publica_sin_escribir(self):
+        with self.candado() as candado, patch.object(snapshot, 'INTEROP_BUDGET', .3):
             fcntl.flock(candado, fcntl.LOCK_EX)
             self.run.side_effect = [self.caido]
+            inicio = time.monotonic()
             dato = self.sonda()
+        self.assertLess(time.monotonic() - inicio, 2)
         self.assertEqual((dato['ok'], dato['detalle'], dato['desde']), (False, 'Invalid argument', None))
         self.assertFalse(self.log.exists())
         self.assertEqual(self.run.call_count, 1)
+
+    def test_candado_liberado_antes_del_plazo_registra_la_transicion(self):
+        with self.candado() as candado:
+            fcntl.flock(candado, fcntl.LOCK_EX)
+            threading.Timer(.2, fcntl.flock, (candado, fcntl.LOCK_UN)).start()
+            dato = self.sonda()
+        self.assertTrue(dato['ok'])
+        self.assertEqual([fila['utc'] for fila in self.filas()], [dato['desde']])
+
+    def test_sin_tiempo_para_el_forense_registra_la_caida_sin_consultar(self):
+        with patch.object(snapshot, 'INTEROP_BUDGET', 0):
+            self.run.side_effect = [self.caido]
+            dato = self.sonda()
+        self.assertFalse(dato['ok'])
+        self.assertEqual(self.filas()[0]['wslhost_error'], 'sin tiempo')
+        self.assertEqual([llamada.args[0][0] for llamada in self.run.call_args_list], [self.cmd])
 
     def test_sin_directorio_wsl_o_con_macos_no_hay_campo_ni_sonda(self):
         self.assertNotIn('wsl_interop', self.foto(wsl=self.home / 'ausente'))
