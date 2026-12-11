@@ -23,6 +23,8 @@ def module(name):
     spec = importlib.util.spec_from_file_location(name, BASE / (name + '.py'))
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
+    if name == 'snapshot':
+        loaded.WSL_RUN = BASE / 'tests' / 'wsl-ausente'
     return loaded
 
 

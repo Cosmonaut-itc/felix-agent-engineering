@@ -12,7 +12,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import NamedTuple, Optional
+from typing import Literal, NamedTuple, Optional
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -25,13 +25,14 @@ ESQUEMA_ESTADO = 'pao-aviso-fila@1'
 UMBRAL_MINUTOS = 30
 GIB = 1024**3
 DISCO_MINIMO_BYTES = 25 * GIB
+EPISODIOS_REPETIBLES = {'disco': 'disco_bajo', 'interop': 'interop_caido'}
 
 
 class Aviso(NamedTuple):
     host: str
     grupo: Optional[str]
     mensaje: str
-    disco: bool = False
+    tipo: Literal['fila', 'disco', 'interop'] = 'fila'
 
 
 def grupos_con_fila(control, tareas, grupos):
@@ -65,13 +66,13 @@ def grupos_con_fila(control, tareas, grupos):
 
 
 def observar(documento, ahora):
-    """Devuelve los grupos de interés por host y los bytes libres de la Mini."""
-    lecturas, disco_mini = dict.fromkeys(HOSTS), None
+    """Devuelve los grupos, el espacio libre de la Mini y el interop del desk."""
+    lecturas, disco_mini, interop_desk = dict.fromkeys(HOSTS), None, None
     if not isinstance(documento, dict) or documento.get('schema') != 'rack@1':
-        return lecturas, disco_mini
+        return lecturas, disco_mini, interop_desk
     hosts = documento.get('hosts')
     if not isinstance(hosts, list):
-        return lecturas, disco_mini
+        return lecturas, disco_mini, interop_desk
     for host in HOSTS:
         filas = [fila for fila in hosts if isinstance(fila, dict) and fila.get('id') == host]
         if len(filas) != 1 or filas[0].get('fresh') is not True:
@@ -88,12 +89,17 @@ def observar(documento, ahora):
                 libre = disco.get('free') if isinstance(disco, dict) else None
                 if type(libre) is int and libre >= 0:
                     disco_mini = libre
+            if host == 'desk':
+                interop = foto.get('wsl_interop')
+                if isinstance(interop, dict) and type(interop.get('ok')) is bool:
+                    desde = interop.get('desde')
+                    interop_desk = interop['ok'], desde if isinstance(desde, str) else None
             if any(error['stage'] in ('control', 'pueue') for error in foto['errors']):
                 continue
             lecturas[host] = grupos_con_fila(foto['control'], foto['tasks'], foto['groups'])
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
-    return lecturas, disco_mini
+    return lecturas, disco_mini, interop_desk
 
 
 def episodio_nuevo(ahora):
@@ -104,9 +110,14 @@ def vence(episodio, ahora, umbral):
     return ahora - episodio['inicio'] > umbral and not episodio['avisado']
 
 
+def vence_repetible(episodio, ahora, umbral):
+    ultimo = episodio['ultimo_aviso']
+    return ultimo is None or ahora - ultimo >= umbral
+
+
 def decidir(estado, observacion, ahora, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES):
     """Devuelve los episodios vigentes y los avisos pendientes de entrega."""
-    lecturas, disco_mini = observacion
+    lecturas, disco_mini, interop_desk = observacion
     siguiente, avisos = {}, []
     for host in HOSTS:
         anterior = estado.get(host, {})
@@ -135,16 +146,31 @@ def decidir(estado, observacion, ahora, umbral, disco_minimo_bytes=DISCO_MINIMO_
     if disco_mini is not None:
         if disco_mini < disco_minimo_bytes:
             disco_bajo = disco_bajo or {'ultimo_aviso': None}
-            ultimo_aviso = disco_bajo['ultimo_aviso']
-            if ultimo_aviso is None or ahora - ultimo_aviso >= umbral:
+            if vence_repetible(disco_bajo, ahora, umbral):
                 libre_gib = Decimal(disco_mini) / GIB
                 minimo_gib = Decimal(disco_minimo_bytes) / GIB
                 mensaje = f'mini · disco bajo · {libre_gib:.2f} GiB libres · umbral {minimo_gib:.2f} GiB'
-                avisos.append(Aviso('mini', None, mensaje, disco=True))
+                avisos.append(Aviso('mini', None, mensaje, tipo='disco'))
         else:
             disco_bajo = None
     if disco_bajo is not None:
         siguiente['mini']['disco_bajo'] = disco_bajo
+
+    anterior_desk = estado.get('desk', {})
+    interop_caido = anterior_desk.get('interop_caido')
+    if interop_desk is not None:
+        ok, desde = interop_desk
+        if ok:
+            interop_caido = None
+        else:
+            interop_caido = interop_caido or {'ultimo_aviso': None}
+            if vence_repetible(interop_caido, ahora, umbral):
+                mensaje = (f'Desk: el interop base de WSL no responde desde {desde or "hora desconocida"}. '
+                           'Las tareas de Pueue no pueden lanzar programas de Windows. '
+                           'Remedio: reiniciar WSL con la cola vacía.')
+                avisos.append(Aviso('desk', None, mensaje, tipo='interop'))
+    if interop_desk is not None or 'interop_caido' in anterior_desk:
+        siguiente['desk']['interop_caido'] = interop_caido
     return siguiente, avisos
 
 
@@ -164,11 +190,12 @@ def cargar_estado(ruta):
             if (sin_lectura is not None and not episodio_valido(sin_lectura)
                     or not isinstance(grupos, dict) or any(not episodio_valido(e) for e in grupos.values())):
                 return {}
-        disco_bajo = estado['mini'].get('disco_bajo')
-        if disco_bajo is not None:
-            ultimo_aviso = disco_bajo['ultimo_aviso']
-            if ultimo_aviso is not None and (type(ultimo_aviso) is not int or ultimo_aviso < 0):
-                return {}
+        for host, clave in (('mini', 'disco_bajo'), ('desk', 'interop_caido')):
+            episodio = estado[host].get(clave)
+            if episodio is not None:
+                ultimo_aviso = episodio['ultimo_aviso']
+                if ultimo_aviso is not None and (type(ultimo_aviso) is not int or ultimo_aviso < 0):
+                    return {}
         return estado
     except (KeyError, TypeError, ValueError, FileNotFoundError):
         return {}
@@ -221,8 +248,8 @@ def pasada(directorio, url, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES):
                 resultado = 1
                 continue
             host = siguiente[aviso.host]
-            if aviso.disco:
-                host['disco_bajo']['ultimo_aviso'] = int(time.time())
+            if aviso.tipo in EPISODIOS_REPETIBLES:
+                host[EPISODIOS_REPETIBLES[aviso.tipo]]['ultimo_aviso'] = int(time.time())
             else:
                 episodio = host['sin_lectura'] if aviso.grupo is None else host['grupos'][aviso.grupo]
                 episodio['avisado'] = True

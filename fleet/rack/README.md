@@ -150,6 +150,28 @@ parciales se indican en `snapshot.errors`. No se exportan comandos, rutas ni
 entornos de Pueue. `body.sh` se recorre por líneas, extrayendo sólo MODE,
 BASE_REPO, REQUESTED_SHA, BRANCH y SLOT_KIND; nunca se ejecuta ni registra su contenido.
 
+En Linux con `/run/WSL`, el campo opcional `snapshot.wsl_interop` publica
+`ok`, la duración de la sonda en `ms`, un `detalle` de hasta 120 caracteres
+y la hora UTC de la última transición en `desde`. La sonda ejecuta
+`cmd.exe /d /c exit 0` con un plazo de 5 segundos y el socket base
+`/run/WSL/1_interop`. Para verificar la sonda se puede indicar otro socket con
+`PAO_RACK_INTEROP_SOCKET`. Si la ruta falta o es un enlace roto, la sonda
+publica `ok: false` con `detalle: socket ausente` sin lanzar `cmd.exe`, porque
+WSL usaría el socket de un proceso padre y daría un falso sano.
+
+El desk guarda cada transición en
+`~/.local/state/pao/wsl-interop/transiciones.jsonl`. Al registrar un cambio,
+el log rota a `.jsonl.1` si supera 256 KiB. En una caída, PowerShell usa el
+interop de la sesión de recolección para buscar procesos `wslhost.exe` de la VM
+con `--vm-id` y sin `--distro-id`. El log guarda su PID, hora de inicio y sesión
+de Windows, o la causa del fallo de la consulta. Una lista vacía indica que
+la consulta terminó sin encontrar procesos visibles que cumplieran el filtro.
+La sonda corre en paralelo con las demás etapas de la foto, así que sus plazos
+(5 s la sonda, 2 s de espera del candado y 5 s la consulta) no alargan el
+snapshot mientras las otras etapas tarden más. Si el candado sigue ocupado a
+los 2 s, la sonda publica su medición sin escribir.
+El forense queda en el log local del desk.
+
 El desk añade `orphans` y `orphans_total`: procesos que siguen en el cgroup v2
 del MainPID de `pueued.service` sin ser el daemon ni descendientes suyos. Se
 comprueba `pid` + `starttime` entre lecturas y se descartan procesos que

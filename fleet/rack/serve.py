@@ -239,6 +239,13 @@ def validate_snapshot(data, host):
             clean['cpu']['load'] = None
         elif isinstance(load, list) and all(type(n) in (int, float) for n in load):
             clean['cpu']['load'] = list(load)
+    interop = data.get('wsl_interop')
+    if isinstance(interop, dict) and {'ok', 'ms', 'detalle', 'desde'} <= interop.keys():
+        ok, ms, detail, since = (interop[k] for k in ('ok', 'ms', 'detalle', 'desde'))
+        if (type(ok) is bool and (ms is None or type(ms) is int and ms >= 0)
+                and (detail is None or isinstance(detail, str) and len(detail) <= 120)
+                and isinstance(since, (str, type(None)))):
+            clean['wsl_interop'] = dict(ok=ok, ms=ms, detalle=detail, desde=since)
     if 'guard' in data:
         clean['guard'] = _guard_snapshot.validate_guard(data['guard'], allow_extra=True)
     groups = []
