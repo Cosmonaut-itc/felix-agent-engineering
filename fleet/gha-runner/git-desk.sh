@@ -43,9 +43,10 @@ if [ ! -x "$prefijo/bin/git" ]; then
   # actions/checkout descarga por https con el Git del PATH del runner.
   for binario in bin/git libexec/git-core/git-remote-https; do
     [ -x "$temporal/$binario" ] || fallo "la construcción no dejó $binario"
-    if ldd "$temporal/$binario" | grep -q 'not found'; then
-      fallo "a $binario le faltan bibliotecas en este host: $(ldd "$temporal/$binario" | grep 'not found' | tr -s '[:space:]' ' ')"
-    fi
+    enlaces=$(ldd "$temporal/$binario") || fallo "ldd no pudo leer $binario"
+    case "$enlaces" in *'not found'*)
+      fallo "a $binario le faltan bibliotecas en este host: $(printf '%s\n' "$enlaces" | grep 'not found' | tr -s '[:space:]' ' ')" ;;
+    esac
   done
   mv "$temporal" "$prefijo"
   trap - EXIT
