@@ -44,7 +44,7 @@ DURACION_DEFECTO_H = 72
 CANDADO_PLAZO_S = 1500
 REINTENTO_S = 2
 # Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217): asientos del APTO doble.
-# Son prefijos de `modelo`. La regla no vence.
+# Cada uno nombra un `modelo`, quizá con una nota detrás (ver `del_asiento`). La regla no vence.
 ASIENTO_OPUS = "opus"
 ASIENTO_SOL = ("gpt-6.2-sol", "sonnet-5.5", "opus-5.5")
 ERRORES = (subprocess.SubprocessError, OSError, ValueError, KeyError)
@@ -250,15 +250,21 @@ def revisar(co, directorios, pr, head, main):
     return None if revisados else Negada("sin-migracion")
 
 
-def revisor_apto(r, head, prefijos):
-    """`r` es un APTO high sobre `head` de un `modelo` que empieza por `prefijos` (str o tupla)."""
-    return (isinstance(r, dict) and str(r.get("modelo", "")).startswith(prefijos) and
+def del_asiento(modelo, asiento):
+    """`modelo` es un nombre de `asiento` (str o tupla), solo o con una nota: `opus-5.5` no admite `opus-5.50`."""
+    nombres = (asiento,) if isinstance(asiento, str) else asiento
+    return any(re.match(re.escape(n) + r"(?![\w.])", modelo) for n in nombres)
+
+
+def revisor_apto(r, head, asiento):
+    """`r` es un APTO high sobre `head` de un `modelo` de `asiento`."""
+    return (isinstance(r, dict) and del_asiento(str(r.get("modelo", "")), asiento) and
             r.get("esfuerzo") == "high" and r.get("veredicto") == "APTO" and r.get("head") == head)
 
 
 def veredictos_distintos(opus, sol):
     """El par no es un veredicto contado dos veces: `sol` no es Opus, o los dos traen `reporte` propio y distinto."""
-    if not str(sol.get("modelo", "")).startswith(ASIENTO_OPUS):
+    if not del_asiento(str(sol.get("modelo", "")), ASIENTO_OPUS):
         return True
     a, b = (r["reporte"].strip() if isinstance(r.get("reporte"), str) else "" for r in (opus, sol))
     return bool(a and b) and a != b
@@ -288,7 +294,8 @@ def apto_doble(apto, head):
         return False
     revisores = d.get("revisores")
     if not (d.get("head") == head and d.get("veredicto") == "APTO" and
-            d.get("hallazgos_abiertos") == 0 and d.get("verificado") == "Verificado" and
+            type(d.get("hallazgos_abiertos")) is int and d["hallazgos_abiertos"] == 0 and
+            d.get("verificado") == "Verificado" and
             isinstance(revisores, list)):
         return False
     opus = [r for r in revisores if revisor_apto(r, head, ASIENTO_OPUS)]
