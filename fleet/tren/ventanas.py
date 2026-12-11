@@ -43,8 +43,10 @@ MARGEN_S = 6 * 3600
 DURACION_DEFECTO_H = 72
 CANDADO_PLAZO_S = 1500
 REINTENTO_S = 2
-# 2026-12-04 14:38 UTC-6: vuelve la cuota de Codex y termina la excepción de dos Opus.
-OPUS_POR_SOL_HASTA = calendar.timegm((2026, 12, 4, 20, 38, 0))
+# Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217): asientos del APTO doble.
+# Son prefijos de `modelo`. La regla no vence.
+ASIENTO_OPUS = "opus"
+ASIENTO_SOL = ("gpt-6.2-sol", "sonnet-5.5", "opus-5.5")
 ERRORES = (subprocess.SubprocessError, OSError, ValueError, KeyError)
 # Motivos que corrige el dueño del PR: el resto (sensibles, alto riesgo, lecturas) no se le avisa.
 AVISABLES = {
@@ -248,19 +250,27 @@ def revisar(co, directorios, pr, head, main):
     return None if revisados else Negada("sin-migracion")
 
 
-def revisor_apto(r, head, prefijo):
-    return (isinstance(r, dict) and str(r.get("modelo", "")).startswith(prefijo) and
+def revisor_apto(r, head, prefijos):
+    """`r` es un APTO high sobre `head` de un `modelo` que empieza por `prefijos` (str o tupla)."""
+    return (isinstance(r, dict) and str(r.get("modelo", "")).startswith(prefijos) and
             r.get("esfuerzo") == "high" and r.get("veredicto") == "APTO" and r.get("head") == head)
 
 
-def apto_doble(apto, head, ahora):
-    """Felix 2026-11-27: APTO de Sol high y de Opus high sobre el head autoriza alto riesgo y sensibles.
+def veredictos_distintos(opus, sol):
+    """El par no es un veredicto contado dos veces: `sol` no es Opus, o los dos traen `reporte` propio y distinto."""
+    if not str(sol.get("modelo", "")).startswith(ASIENTO_OPUS):
+        return True
+    a, b = (r["reporte"].strip() if isinstance(r.get("reporte"), str) else "" for r in (opus, sol))
+    return bool(a and b) and a != b
 
-    Felix 2026-11-28 (sin plazo): sonnet-5.5 high vale en el asiento de Sol,
-    porque Codex se quedó sin fondos.
 
-    El APTO de la entrega es una ruta local o un JSON en línea. Una URL o un
-    APTO sin `revisores` no autoriza nada.
+def apto_doble(apto, head):
+    """Un APTO high de Opus y otro del asiento de Sol sobre el head autorizan alto riesgo y sensibles.
+
+    Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217). Si los dos son
+    Opus, cada entrada nombra su `reporte` y los dos difieren: un veredicto no
+    ocupa dos asientos. El APTO de la entrega es una ruta local o un JSON en
+    línea. Una URL o un APTO sin `revisores` no autoriza nada.
     """
     if not isinstance(apto, str):
         return False
@@ -281,12 +291,9 @@ def apto_doble(apto, head, ahora):
             d.get("hallazgos_abiertos") == 0 and d.get("verificado") == "Verificado" and
             isinstance(revisores, list)):
         return False
-    opus = sum(1 for r in revisores if revisor_apto(r, head, "opus"))
-    asiento_sol = any(revisor_apto(r, head, "gpt-6.2-sol") or revisor_apto(r, head, "sonnet-5.5")
-                      for r in revisores)
-    # Felix 2026-11-28 22:44Z: hasta que vuelva Codex, un segundo Opus high
-    # independiente ocupa el asiento de Sol.
-    return opus >= 1 and (asiento_sol or (opus >= 2 and ahora < OPUS_POR_SOL_HASTA))
+    opus = [r for r in revisores if revisor_apto(r, head, ASIENTO_OPUS)]
+    sol = [r for r in revisores if revisor_apto(r, head, ASIENTO_SOL)]
+    return any(veredictos_distintos(o, s) for o in opus for s in sol)
 
 
 def etiquetas_gh(repo, pr):
@@ -357,7 +364,7 @@ def planear(repo, config_repo, co, directorios, vivas, ahora, etiquetas):
     previos = {cabeza(e) for e in config_repo.get("heads_autorizados", [])}
     resultado = Plan(main, {}, set(), {}, [])
     for pr, head, apto in vivas:
-        doble = head not in previos and apto_doble(apto, head, ahora)
+        doble = head not in previos and apto_doble(apto, head)
         # Un head de journal mal formado (when no numérico, entries nulo, tag que no es texto)
         # lanza TypeError, AttributeError o IndexError: se niega ese head, no la pasada de todos.
         try:

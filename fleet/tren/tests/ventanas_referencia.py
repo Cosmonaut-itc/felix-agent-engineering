@@ -21,6 +21,8 @@ autoriza sin su OK cuando el APTO de la entrega trae, sobre ese head,
 apto_doble). Con migración recibe su ventana; sin migración entra como
 {"head": SHA}. El tren sólo acepta las claves head y ventana, así que la
 procedencia queda en el estado del guion (`apto_doble`) y en decisions.tsv.
+La regla del APTO doble ya no se copia: se importa de `ventanas.apto_doble`
+(SEN-8217).
 
 Un head que no cumple queda en el log y no recibe ventana. El tren lo retiene
 por conflicto o el gancho lo pausa. La config se escribe bajo el candado del
@@ -39,6 +41,8 @@ import subprocess
 import sys
 import time
 from fnmatch import fnmatchcase
+
+from ventanas import apto_doble
 
 REPO = "SEN-HASO/Jale"
 GIT = "/sin-checkout"
@@ -153,51 +157,6 @@ def revisar(pr, head, main):
     if ajenos:
         return "toca-migraciones-de-main:" + ",".join(a.rsplit("/", 1)[-1] for a in ajenos[:3])
     return None
-
-
-# 2026-12-04 14:38 UTC-6: vuelve la cuota de Codex y termina la excepción de dos Opus.
-OPUS_POR_SOL_HASTA = calendar.timegm((2026, 12, 4, 20, 38, 0))
-
-
-def revisor_apto(r, head, prefijo):
-    return (isinstance(r, dict) and str(r.get("modelo", "")).startswith(prefijo) and
-            r.get("esfuerzo") == "high" and r.get("veredicto") == "APTO" and r.get("head") == head)
-
-
-def apto_doble(apto, head):
-    """Felix 2026-11-27: APTO de Sol high y de Opus high sobre el head autoriza alto riesgo y sensibles.
-
-    Felix 2026-11-28 (AskUserQuestion, sin plazo): sonnet-5.5 high vale en el
-    asiento de Sol, porque Codex se quedó sin fondos.
-
-    El APTO de la entrega es una ruta local o un JSON en línea. Una URL o un
-    APTO sin `revisores` no autoriza nada, como antes.
-    """
-    if not isinstance(apto, str):
-        return False
-    try:
-        if apto.lstrip().startswith("{"):
-            d = json.loads(apto)
-        elif apto.startswith("/"):
-            with open(apto) as f:
-                d = json.load(f)
-        else:
-            return False
-    except (OSError, ValueError):
-        return False
-    if not isinstance(d, dict):
-        return False
-    revisores = d.get("revisores")
-    if not (d.get("head") == head and d.get("veredicto") == "APTO" and
-            d.get("hallazgos_abiertos") == 0 and d.get("verificado") == "Verificado" and
-            isinstance(revisores, list)):
-        return False
-    opus = sum(1 for r in revisores if revisor_apto(r, head, "opus"))
-    asiento_sol = any(revisor_apto(r, head, "gpt-6.2-sol") or revisor_apto(r, head, "sonnet-5.5")
-                      for r in revisores)
-    # Felix 2026-11-28 22:44Z (AskUserQuestion, memoria codex-sin-cuota-opus-por-sol):
-    # hasta que vuelva Codex, un segundo Opus high independiente ocupa el asiento de Sol.
-    return opus >= 1 and (asiento_sol or (opus >= 2 and time.time() < OPUS_POR_SOL_HASTA))
 
 
 def con_ok(jale, estado):
