@@ -2110,8 +2110,8 @@ sólo la recibe el head que ya tenía OK, o el que no es sensible ni de alto
 riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27, 2026-11-28
 y 2026-12-11: el APTO de la entrega (ruta local o JSON en línea) trae en
 `revisores` dos APTO high sobre ese head, uno de `opus` y otro del asiento de
-Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.2-sol`, `sonnet-5.5` u
-`opus-5.5`: el campo entero es el nombre, quizá con una sola nota cerrada al
+Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.3-astra`, `gpt-6.2-sol`,
+`sonnet-5.5` u `opus-5.5`: el campo entero es el nombre, quizá con una sola nota cerrada al
 final, como `sonnet-5.5 (sustituye gpt-6.2-sol)`; `opus-5.5` no admite `opus-5.50` ni
 `opus-5.5-20261211`). Si los dos son Opus, cada entrada nombra en `reporte`
 el informe de su revisión y los dos difieren. Sin eso cuentan como un solo

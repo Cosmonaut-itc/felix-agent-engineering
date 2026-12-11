@@ -32,11 +32,15 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   de una pila: antes de sincronizarla o de pedirle una ronda, sigue
   [Pilas](merge.md#pilas-la-base-aterriza-primero).
 - **Normal.** Toda review de cambios la hace un revisor independiente
-  gpt-6.2-sol en `high`, con contexto nuevo y evidencia primaria. Donde pstack
+  gpt-6.3-astra en `high`, con contexto nuevo y evidencia primaria. Si
+  gpt-6.3-astra no está disponible, o su corrida termina o se corta sin
+  veredicto, relanza la misma ronda con gpt-6.2-sol en `high` y el mismo
+  brief. La línea de **Constancia** nombra al modelo que dio el veredicto.
+  Las demás reglas llaman a este asiento el revisor GPT. Donde pstack
   pida `interrogate`, `thermos` o un veredicto independiente para un cambio
   normal, ese revisor cumple el paso.
 - **Alto riesgo.** Corre `interrogate` con dos revisores independientes:
-  gpt-6.2-sol en `high` por Transporte, siempre como Reviewer A, y opus-5.5
+  el revisor GPT de **Normal** por Transporte, siempre como Reviewer A, y opus-5.5
   en `high`, el asiento Claude que trae la hoja. Ese asiento corre sólo en
   las rondas completas de alto riesgo y en el **APTO doble**. Vetas sus hallazgos con **Prueba**.
   Cuentan como señales: escrituras a producción o a un sistema de cliente
@@ -148,7 +152,7 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   pausas de esta regla, y un cambio de enfoque no se cierra por comando. En el registro, todas las
   rondas se numeran en orden, también las de sincronización y las del
   enfoque nuevo.
-- **Ronda delta.** La hace un solo revisor gpt-6.2-sol en `high` con
+- **Ronda delta.** La hace un solo revisor GPT, como en **Normal**, con
   contexto nuevo, también en alto riesgo. Su brief lleva el brief original,
   el registro, el head ya revisado y el diff desde ese head, con
   `git range-diff` si hubo rebase. El revisor marca cada id del registro
@@ -183,7 +187,7 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   y ese es el riesgo que acepta la regla.
 - **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
   [Entrega al tren](merge.md#entrega-al-tren) puede pedir, justo
-  antes de entregar, el veredicto que falte de gpt-6.2-sol en `high` o de
+  antes de entregar, el veredicto que falte del revisor GPT de **Normal** o de
   opus-5.5 en `high` sobre el SHA que entregas. Un revisor que no revisó el
   cambio hace una ronda completa sobre el diff completo, con el brief
   original. Uno que revisó un head anterior hace la ronda que fija **Ronda

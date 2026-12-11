@@ -40,11 +40,11 @@ En sombra no edites `heads_autorizados`.
    2026-11-30, con producción incluida desde el 2026-12-01. El APTO de
    la entrega debe ser un archivo local con ruta absoluta, no una URL de
    comentario, y traer `verificado` y una lista `revisores`. Esa lista lleva
-   el veredicto de Sol y el de Opus, los dos en `high` y sobre el mismo head:
+   el veredicto del revisor GPT y el de Opus, los dos en `high` y sobre el mismo head:
 
    ```json
    {"veredicto":"APTO","head":"<SHA40>","hallazgos_abiertos":0,"verificado":"Verificado",
-    "revisores":[{"modelo":"gpt-6.2-sol","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"},
+    "revisores":[{"modelo":"gpt-6.3-astra","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"},
                  {"modelo":"opus-5.5","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
    ```
 

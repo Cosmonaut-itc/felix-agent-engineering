@@ -25,7 +25,7 @@ config:
 ---
 flowchart LR
   P["<b>Planeación</b><br/>Matt Pocock<br/><br/>grilling<br/>to-spec y to-tickets<br/>triage hasta ready-for-agent"]
-  I["<b>Implementación</b><br/>pstack y mi contrato<br/><br/>felix-mode y su playbook<br/>delegación según el routing<br/>tdd y verify<br/>review de gpt-6.2-sol"]
+  I["<b>Implementación</b><br/>pstack y mi contrato<br/><br/>felix-mode y su playbook<br/>delegación según el routing<br/>tdd y verify<br/>review de gpt-6.3-astra"]
   D["<b>Despliegue</b><br/>el repositorio y yo<br/><br/>PR<br/>merge solo si APTO y verde<br/>gobernanza y otro deploy con mi OK<br/>verificación posterior<br/>retro si el repo la pide"]
   P --> I --> D
   D -.->|candidatas de la retro| P
@@ -44,7 +44,7 @@ Las partes y las skills de cada fase están en el
 - **Implementación.** Partes 3 a 10. `felix-mode` elige el playbook de pstack
   y delega el código según el routing. La fase termina cuando el cambio pasa
   la prueba sobre el artefacto real, con `verify` o con los docs de
-  verificación del repositorio, y un revisor gpt-6.2-sol en `high` lo aprueba.
+  verificación del repositorio, y un revisor gpt-6.3-astra en `high` lo aprueba.
   Los tickets que necesitan salir juntos usan el acumulador de `felix-mode`,
   adaptado de `implement-spec`, con una rama de integración y un PR
   acumulador. Cada ticket pasa prueba y review antes de entrar, y el

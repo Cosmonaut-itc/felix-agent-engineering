@@ -15,9 +15,9 @@ gusto.
 
 | Modelo        | costo | inteligencia | gusto | Cuándo |
 |---------------|-------|--------------|-------|--------|
-| gpt-6.3-astra | 5     | 10           | 7     | Juez y candidato GPT de `arena`; ver «Roles de pstack». |
+| gpt-6.3-astra | 5     | 10           | 7     | Reviews de cambios en high, y juez y candidato GPT de `arena`; ver «Roles de pstack». |
 | gpt-6.2-astra | 5     | 10           | 7     | Fallback de fable-5.2; ver «Roles de pstack». |
-| gpt-6.2-sol   | 9     | 9            | 6     | Reviews de cambios en high. |
+| gpt-6.2-sol   | 9     | 9            | 6     | Respaldo de gpt-6.3-astra en las reviews de cambios, en high. |
 | gpt-6.1-terra | 10    | 8            | 6     | Computer Use y QA con usuarios simulados (`launch-qa`); cuesta la mitad que gpt-6.2-sol. |
 | opus-5.5      | 8     | 9            | 9     | Gusto visual, decisiones de producto e implementación compleja. |
 | sonnet-5.5    | 6     | 7            | 7     | Implementación habitual y trabajo en el entorno Claude que no requiera el juicio de Opus. |
@@ -122,8 +122,9 @@ pendiente.
 
 ## Revisión y UI/UX
 
-Las reviews de cambios las hace un revisor independiente con gpt-6.2-sol en
-esfuerzo `high`. En un cambio de alto riesgo, según lo juzgue el orquestador,
+Las reviews de cambios las hace un revisor independiente con gpt-6.3-astra en
+esfuerzo `high`. Si gpt-6.3-astra no está disponible o su corrida termina sin
+veredicto, la misma ronda pasa a gpt-6.2-sol en `high`, como fija `felix-mode`. En un cambio de alto riesgo, según lo juzgue el orquestador,
 se suma opus-5.5 en `high` como segundo revisor independiente de las rondas
 completas. En las rutas sensibles de un repositorio inscrito en el tren, el
 APTO doble de `felix-mode` añade un segundo revisor sobre el SHA que se entrega. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
@@ -151,7 +152,7 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 | `how explainer`, `why synthesizer`, `reflect judgment, divergent, synthesizer` | sonnet-5.5 en `medium`. |
 | `architect runners`, `arena runners` | opus-5.5; en diseño disputado (alto riesgo o empate entre los candidatos de opus-5.5, según `felix-mode`), también gpt-6.3-astra en `high` por Transporte. |
 | `arena cross-judge pool` | gpt-6.3-astra en `high` por Transporte, juez único cuando `arena` lleva juez (diseño disputado, según `felix-mode`), sea cual sea la familia de los runners. Fallback: fable-5.2 en `high`. |
-| `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.2-sol en `high`; en alto riesgo, también opus-5.5 en `high`. |
+| `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.3-astra en `high`, con gpt-6.2-sol en `high` de respaldo; en alto riesgo, también opus-5.5 en `high`. |
 | `thermos reviewers` | opus-5.5 en `high`. `felix-mode` no usa `thermos` para revisar cambios; la fila sólo fija el asiento si alguien lo invoca. |
 | `no-comments reviewer` | sonnet-5.5 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
 | Revisor del rastro de `show-me-your-work` | fable-5.2 en `high`. |
