@@ -166,10 +166,10 @@ interop de la sesión de recolección para buscar procesos `wslhost.exe` de la V
 con `--vm-id` y sin `--distro-id`. El log guarda su PID, hora de inicio y sesión
 de Windows, o la causa del fallo de la consulta. Una lista vacía indica que
 la consulta terminó sin encontrar procesos visibles que cumplieran el filtro.
-Sonda, candado y consulta terminan a los 10 s del inicio de la foto, para que
-las demás etapas y SSH quepan en el plazo de 25 s del panel. Si el candado
-sigue ocupado al vencer ese plazo, la sonda publica su medición sin escribir.
-Si no queda medio segundo para la consulta, el log guarda `sin tiempo`.
+La sonda corre en paralelo con las demás etapas de la foto, así que sus plazos
+(5 s la sonda, 2 s de espera del candado y 5 s la consulta) no alargan el
+snapshot mientras las otras etapas tarden más. Si el candado sigue ocupado a
+los 2 s, la sonda publica su medición sin escribir.
 El forense queda en el log local del desk.
 
 El desk añade `orphans` y `orphans_total`: procesos que siguen en el cgroup v2

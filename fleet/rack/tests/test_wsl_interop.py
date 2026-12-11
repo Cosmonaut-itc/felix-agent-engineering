@@ -164,7 +164,7 @@ class InteropSnapshotTests(unittest.TestCase):
         return (self.log.parent / 'transiciones.lock').open('a')
 
     def test_candado_ocupado_hasta_el_plazo_publica_sin_escribir(self):
-        with self.candado() as candado, patch.object(snapshot, 'INTEROP_BUDGET', .3):
+        with self.candado() as candado, patch.object(snapshot, 'INTEROP_LOCK_WAIT', .3):
             fcntl.flock(candado, fcntl.LOCK_EX)
             self.run.side_effect = [self.caido]
             inicio = time.monotonic()
@@ -182,13 +182,17 @@ class InteropSnapshotTests(unittest.TestCase):
         self.assertTrue(dato['ok'])
         self.assertEqual([fila['utc'] for fila in self.filas()], [dato['desde']])
 
-    def test_sin_tiempo_para_el_forense_registra_la_caida_sin_consultar(self):
-        with patch.object(snapshot, 'INTEROP_BUDGET', 0):
-            self.run.side_effect = [self.caido]
-            dato = self.sonda()
-        self.assertFalse(dato['ok'])
-        self.assertEqual(self.filas()[0]['wslhost_error'], 'sin tiempo')
-        self.assertEqual([llamada.args[0][0] for llamada in self.run.call_args_list], [self.cmd])
+    def test_la_sonda_corre_en_paralelo_con_las_demas_etapas(self):
+        def lento(*args, **kwargs):
+            time.sleep(.5)
+            return self.sano
+        self.run.side_effect = lento
+        self.command.side_effect = lambda *args, **kwargs: time.sleep(.5) or '{}'
+        inicio = time.monotonic()
+        dato = self.sonda()
+        self.assertLess(time.monotonic() - inicio, .9)
+        self.assertTrue(dato['ok'])
+        self.assertGreaterEqual(dato['ms'], 500)
 
     def test_sin_directorio_wsl_o_con_macos_no_hay_campo_ni_sonda(self):
         self.assertNotIn('wsl_interop', self.foto(wsl=self.home / 'ausente'))

@@ -1009,9 +1009,7 @@ def within_budget(fn, seconds):
 
 WSL_RUN = Path('/run/WSL')
 INTEROP_LOG_MAX_BYTES = 256 * 1024
-# Sonda, candado y forense terminan a estos segundos del inicio de la foto, para que
-# las etapas siguientes y SSH quepan en el plazo de 25 s del panel.
-INTEROP_BUDGET = 10
+INTEROP_LOCK_WAIT = 2
 WSLHOST_SCRIPT = """
 $ErrorActionPreference = 'Stop'
 $procesos = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='wslhost.exe'" |
@@ -1041,10 +1039,10 @@ def interop_command(argv, timeout, *, env=None):
     return result.stdout, None
 
 
-def interop_wslhosts(timeout):
+def interop_wslhosts():
     output, error = interop_command(
         ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
-         '-NoProfile', '-NonInteractive', '-Command', WSLHOST_SCRIPT], timeout=timeout)
+         '-NoProfile', '-NonInteractive', '-Command', WSLHOST_SCRIPT], timeout=5)
     if error is not None:
         return None, error
     try:
@@ -1072,12 +1070,13 @@ def last_interop_transition(raw):
     return None
 
 
-def record_interop_transition(home, ok, detail, deadline):
+def record_interop_transition(home, ok, detail):
     directory = home / '.local/state/pao/wsl-interop'
     log = directory / 'transiciones.jsonl'
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (directory / 'transiciones.lock').open('a') as lock:
+            deadline = time.monotonic() + INTEROP_LOCK_WAIT
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1094,9 +1093,7 @@ def record_interop_transition(home, ok, detail, deadline):
             if last is not None and last['ok'] == ok:
                 return last['utc']
             utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            left = min(5, deadline - time.monotonic())
-            hosts, error = ((None, None) if ok else interop_wslhosts(left) if left >= .5
-                            else (None, 'sin tiempo'))
+            hosts, error = (None, None) if ok else interop_wslhosts()
             row = dict(utc=utc, ok=ok, detalle=detail, wslhost=hosts, wslhost_error=error)
             if len(raw) > INTEROP_LOG_MAX_BYTES:
                 log.replace(log.with_suffix('.jsonl.1'))
@@ -1109,25 +1106,23 @@ def record_interop_transition(home, ok, detail, deadline):
         return None
 
 
-def probe_wsl_interop(home, wsl_run, deadline):
+def probe_wsl_interop(home, wsl_run):
     socket = os.environ.get('PAO_RACK_INTEROP_SOCKET', str(wsl_run / '1_interop'))
     started = time.monotonic()
     if os.path.exists(socket):
         _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/d', '/c', 'exit', '0'],
-                                   timeout=max(.5, min(5, deadline - started)),
-                                   env=dict(os.environ, WSL_INTEROP=socket))
+                                   timeout=5, env=dict(os.environ, WSL_INTEROP=socket))
     else:
         # Sin el socket, WSL busca el de un proceso padre y la sonda daría un falso sano.
         detail = 'socket ausente'
     elapsed = int((time.monotonic() - started) * 1000)
     ok = detail is None
-    return dict(ok=ok, ms=elapsed, detalle=detail, desde=record_interop_transition(home, ok, detail, deadline))
+    return dict(ok=ok, ms=elapsed, detalle=detail, desde=record_interop_transition(home, ok, detail))
 
 
 def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
             cgroup=Path('/sys/fs/cgroup'), pueue_unit='pueued.service', wsl_run=None):
     home, taken = home or Path.home(), time.time() if now is None else now
-    interop_deadline = time.monotonic() + INTEROP_BUDGET
     output = dict(schema='rack-host@1', host=host, os=mode, taken=taken, cpu=None, mem=None, disk=None, guard=None, groups=[], tasks=[], errors=[])
 
     def attempt(stage, fn):
@@ -1148,8 +1143,12 @@ def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
         output['cpu']['psi_avg60'] = attempt('psi', lambda: float(re.search(r'^some .*avg60=([\d.]+)', (proc / 'pressure/cpu').read_text())[1]))
     output['disk'] = attempt('disk', lambda: disk('/System/Volumes/Data' if mode == 'macos' and Path('/System/Volumes/Data').exists() else '/'))
     wsl_run = WSL_RUN if wsl_run is None else wsl_run
+    interop = None
     if mode == 'linux' and wsl_run.is_dir():
-        output['wsl_interop'] = attempt('wsl_interop', lambda: probe_wsl_interop(home, wsl_run, interop_deadline))
+        # En paralelo con las demás etapas: sus plazos fijos no alargan la foto.
+        pool = ThreadPoolExecutor(1)
+        interop = pool.submit(probe_wsl_interop, home, wsl_run)
+        pool.shutdown(wait=False)
     output['guard'] = attempt('guard', lambda: mini_guard() if mode == 'macos' else desk_guard(home, proc, taken, output['errors']))
     admission = read_admission(home, time.time() if now is None else now) if (host, mode) == ('mini', 'macos') else []
     generation = admission_generation(home) if admission else None
@@ -1200,6 +1199,8 @@ def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
         attempt('pueue', tasks)
     if references and output['cpu'] and output['mem']:
         output['usage'] = attempt('usage', lambda: collect_usage(output, references, mode, proc))
+    if interop is not None:
+        output['wsl_interop'] = attempt('wsl_interop', interop.result)
     return output
 
 
