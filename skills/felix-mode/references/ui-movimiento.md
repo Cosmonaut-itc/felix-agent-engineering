@@ -87,7 +87,7 @@ confirmar, y la altura medida de un acordeón:
 - **`will-change: transform` al final.** Agrégalo al elemento que anima sólo
   cuando viste el salto de un píxel o mediste frames perdidos.
 - **`motion` antes de 14.2.** Ahí `x`, `y` y `scale` corren en el hilo
-  principal; Jale web usa `motion` ^12.24. Si la animación coincide con una
+  principal; consulta la versión de `motion` en el `package.json` de Jale web. Si la animación coincide con una
   navegación o una carga, anima el string completo
   (`transform: "translateX(100px)"`). `layout` y `layoutId` corren en el
   hilo principal en todas las versiones, así que un indicador de pestaña que

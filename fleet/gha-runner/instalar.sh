@@ -283,7 +283,7 @@ touch "$log"
 visto=$(wc -c < "$log")
 cargar_servicio
 for _ in $(seq 1 "${PAO_GHA_RUNNER_ESPERA:-60}"); do
-  if tail -c "+$((visto + 1))" "$log" | grep -q 'Listening for Jobs'; then
+  if grep -q 'Listening for Jobs' < <(tail -c "+$((visto + 1))" "$log"); then
     if [ "$registrado" -eq 1 ]; then
       printf 'Runner %s escuchando; etiqueta %s\n' "$nombre" "$etiqueta"
     else

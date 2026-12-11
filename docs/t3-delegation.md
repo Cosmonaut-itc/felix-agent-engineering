@@ -73,12 +73,12 @@ en vez de sondear. Usa `task_status` sólo si necesitas el resultado a mitad de
 turno; `workState: result_available` y `summary` traen el resultado. El hijo
 puede quedar esperando de dos formas:
 
-- `hasPendingQuestion`: lista la pregunta con `t3_pending_request_list` y
-  `threadId: childThreadId`, léela con `t3_pending_request_read` y su
-  `requestId`, y contéstala con `t3_pending_request_respond` o pregunta al
-  usuario.
-- `pendingApproval`: esas herramientas no aprueban. Pide al usuario que
-  decida en el hilo del hijo.
+- `hasPendingQuestion`: con `t3_pending_request`, `action: list` y
+  `threadId: childThreadId` lista la pregunta, `action: read` con su
+  `requestId` la lee y `action: respond` con `answers` la contesta. También
+  puedes preguntar al usuario.
+- `pendingApproval`: `list` no lista aprobaciones y `respond` no aprueba una
+  petición de permiso. Pide al usuario que decida en el hilo del hijo.
 
 ## Corregir y revisar
 
@@ -88,8 +88,10 @@ original, los hallazgos previos, las respuestas y las objeciones abiertas.
 ## Detener
 
 `task_cancel` con el `taskId` detiene al hijo y a sus descendientes. T3 no
-impone tope de tiempo, y un hijo colgado no despierta al hilo. Los minutos del
-brief orientan al trabajador, pero no lo detienen.
+impone tope de tiempo, y un hijo colgado no despierta al hilo. Un hijo sin
+tope lo dice su brief así, sin minutos orientativos. Para que calcule cuánto
+lleva, el brief trae la hora de inicio (salida de `date -u +%FT%TZ` al
+despachar) y el comando `date -u +%FT%TZ` para consultar la hora.
 
 ## Cerrar
 

@@ -196,8 +196,11 @@ Observados en Codex CLI 0.145 a 0.153.
   está, procede sin pedir confirmación. Si ya pasó, `resume` con «aprobado,
   procede» conserva el contexto.
 - **Delegación interna.** Sol abre subagentes `collab` por su cuenta y agota
-  el timeout. El brief dice «trabaja tú solo, sin subagentes ni collab, tienes
-  N minutos»; parte lotes grandes.
+  el timeout. El brief dice «trabaja tú solo, sin subagentes ni collab»; parte
+  lotes grandes. El brief declara el tope duro de `codex-run` y su corte sin
+  aviso, y nombra las variables `CODEX_RUN_INICIO` y `CODEX_RUN_LIMITE`
+  (`codex-run --help`), con las que Sol calcula cuánto lleva y cuánto le
+  queda. No escribe «tienes N minutos».
 - **Filtro de contenido.** Vocabulario de seguridad («adversarial», «bypass»,
   «atacante», «fail-open», «modelo de amenaza») mata el run con exit 0 o 1 y
   un mensaje de «cybersecurity risk». Redacta en registro de QA e integridad
@@ -208,8 +211,9 @@ Observados en Codex CLI 0.145 a 0.153.
   routing en vez de reintentar.
 - **Timeouts.** Con `codex-run`, usa `--timeout`. A mano, envuelve siempre en
   `timeout --signal=KILL`. El `timeout` del
-  Bash de Claude Code se limita a 600 s, y `run_in_background` muere a los
-  ~20 min con su hijo. Para runs largos, daemoniza con `python3` +
+  Bash de Claude Code llega a 600 s en primer plano. Con `run_in_background`
+  el plazo por defecto es de 30 min y el máximo de 2 h. Para runs que deban
+  durar más o sobrevivir a la sesión, daemoniza con `python3` +
   `subprocess.Popen(..., start_new_session=True)` (macOS no tiene `setsid`),
   deja un done-file y sondea con Monitor. El tell del cuelgue real es 0 % CPU,
   no el tiempo transcurrido; un timeout que mata un run productivo cuesta más

@@ -4,8 +4,8 @@ Política común para seleccionar trabajadores y revisores.
 
 ## Modelos
 
-Elige siempre dentro de esta tabla; los entrypoints globales llevan una
-copia, así que al cambiarla replícala en ambos. Las puntuaciones son preferencias
+Elige siempre dentro de esta tabla; es la única copia, y los entrypoints
+globales apuntan aquí. Las puntuaciones son preferencias
 operativas (10 = mejor; en costo, más económico) y se ajustan con resultados
 observados. Inteligencia y gusto de los modelos Go, de gpt-6.2-astra,
 gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5, son
@@ -18,7 +18,7 @@ gusto.
 | gpt-6.2-astra | 5     | 10           | 7     | Problemas más complejos que Sol no resolvió o que claramente lo superan. |
 | gpt-6.2-sol   | 9     | 9            | 6     | Opción habitual para ejecución técnica; reviews de cambios en high. |
 | gpt-6.1-terra | 10    | 8            | 6     | Computer Use y QA con usuarios simulados (`launch-qa`); cuesta la mitad que gpt-6.2-sol. |
-| gpt-6-luna    | 10    | 7            | 4     | Primera opción Codex para encargos claros y fáciles de verificar; cuesta la mitad que gpt-5.6-luna. |
+| gpt-6-luna    | 10    | 7            | 4     | Primera opción Codex para encargos claros y fáciles de verificar. |
 | opus-5.5      | 8     | 9            | 9     | Gusto visual y decisiones de producto. |
 | sonnet-5.5    | 6     | 7            | 7     | Trabajo en el entorno Claude que no requiera el juicio de Opus. |
 | haiku-5.5     | 10    | 6            | 4     | Exploración, lectura y extracción de alto volumen, y encargos mecánicos fáciles de verificar en el entorno Claude. |
@@ -36,8 +36,7 @@ Claude y Go**. Los modelos de una misma suscripción Go comparten cuota:
 cambiar de perfil no recupera presupuesto agotado. Considera cuota disponible,
 tarifa, caché y reintentos al estimar el coste del encargo completo.
 
-gpt-6-luna cuesta la mitad que gpt-5.6-luna, al que sustituye. Dentro del
-presupuesto Codex, gpt-6-luna y gpt-6.2-sol son el punto de partida para
+Dentro del presupuesto Codex, gpt-6-luna y gpt-6.2-sol son el punto de partida para
 ejecución: luna si el encargo es claro y verificable, sol si pide más criterio.
 
 Para ejecución, parte del modelo más barato que plausiblemente dé la talla y
@@ -55,12 +54,39 @@ gusto > costo**. La elección explícita del usuario prevalece.
 
 ## Delegación
 
-El orquestador escribe él mismo sólo cambios pequeños: hasta unas 150 líneas
-de código de producción en hasta 2 archivos, sin contar las pruebas. Por
-encima de ese umbral, un trabajador de la tabla de Modelos implementa, y el
+Delegar sirve para tres cosas: repartir el gasto entre Codex, Claude y Go,
+aislar el contexto del orquestador y paralelizar. Cuesta además un brief, un
+trabajador que redescubre lo que el orquestador ya sabe, la lectura del diff
+completo en el veto y las rondas de corrección.
+
+El umbral es el punto de partida: el orquestador escribe él mismo hasta unas
+150 líneas de código de producción en hasta 2 archivos, sin contar las
+pruebas. Por encima, un trabajador de la tabla de Modelos implementa, y el
 orquestador diseña, despacha y veta. El umbral cuenta el cambio completo de la
 tarea, no cada edición. Las correcciones de una ronda de review se miden
 aparte, por ronda.
+
+El orquestador se aparta del umbral en dos casos:
+
+- **Escribe por encima.** Ya tiene el contexto completo del cambio, por
+  ejemplo porque acaba de diagnosticar el bug, y un trabajador tendría que
+  redescubrirlo. Si el cambio pide diseño que el orquestador aún no tiene,
+  delega.
+- **Delega por debajo.** El trabajo se puede paralelizar, o llenaría el
+  contexto del orquestador.
+
+Cada excepción abre con una línea de la respuesta, antes de escribir o
+despachar, con esta forma literal:
+
+`Excepción de delegación: <escribo|delego> <N> líneas en <M> archivos, porque <motivo>.`
+
+El motivo nombra el contexto que ya se tiene, el trabajo que se paraleliza o
+el límite de contexto que se evita. «Es más rápido» no es motivo. La línea permite contar las excepciones
+después con `grep "Excepción de delegación:"` sobre las respuestas, y vigilar
+que el orquestador, más caro por token, no absorba implementación grande.
+
+La excepción no alcanza a la review. Un cambio que escribe el orquestador pasa
+por el mismo revisor independiente que uno de un trabajador.
 
 ## Esfuerzo
 
@@ -90,10 +116,9 @@ comprueba el valor efectivo. Si la ruta no permite fijarlo, usa otra ruta o
 resuelve directamente, salvo la excepción Go siguiente.
 
 **Go:** DeepSeek y Kimi K3 parten de low y escalan a high; ambos conservan el
-tope high. K3 está habilitado con variantes explícitas low/high. Se verificó
-el envío y la aceptación de ambos valores por Go; el nivel interno aplicado
-no tiene confirmación observable. El dueño autorizó su uso con esta limitación
-y evaluación mediante encargos reales. K3 sustituye al perfil K2.7 de modo fijo.
+tope high. K3 está habilitado con variantes explícitas low/high. Su validación
+y la limitación del esfuerzo interno están en
+[Estado de validación](opencode-workers.md#estado-de-validación).
 
 **Excepción Go para MiniMax M3:** usa none/thinking. Configura y registra el
 modo nativo soportado y el presupuesto de pasos/duración indicado en su guía.
@@ -120,10 +145,11 @@ pendiente.
 Las reviews de cambios las hace un revisor independiente con gpt-6.2-sol en
 esfuerzo `high`. En un cambio de alto riesgo, según lo juzgue el orquestador,
 se suma opus-5.5 en `high` como segundo revisor independiente de las rondas
-completas. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
+completas. En las rutas sensibles de un repositorio inscrito en el tren, el
+APTO doble de `felix-mode` añade un segundo revisor sobre el SHA que se entrega. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
 `high`, opus-5.5 en `high` y fable-5.2 en `high`, con el fallback de «Roles de
 pstack», como define `felix-mode`.
-Ningún otro modelo revisa cambios. El orquestador veta el cambio y los hallazgos.
+Fuera de esos casos, ningún otro modelo revisa cambios. El orquestador veta el cambio y los hallazgos.
 
 UI/UX: primero un prototipo de fidelidad baja o media aprobado por el dueño.
 Si faltan prototipo y guía, diseña opus-5.5. Implementa con los criterios
@@ -144,7 +170,7 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 | `how explainer`, `why synthesizer`, `reflect judgment, divergent, synthesizer` | sonnet-5.5 en `medium`. |
 | `architect runners`, `arena runners` | opus-5.5; en diseño disputado (alto riesgo o empate entre los candidatos de opus-5.5, según `felix-mode`), también gpt-6.2-sol. |
 | `arena cross-judge pool` | fable-5.2 en `high`, juez único cuando `arena` lleva juez (diseño disputado, según `felix-mode`), sea cual sea la familia de los runners. |
-| `interrogate reviewers` | Según Revisión: gpt-6.2-sol en `high`; en alto riesgo, también opus-5.5 en `high`. |
+| `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.2-sol en `high`; en alto riesgo, también opus-5.5 en `high`. |
 | `thermos reviewers` | opus-5.5 en `high`. `felix-mode` no usa `thermos` para revisar cambios; la fila sólo fija el asiento si alguien lo invoca. |
 | `no-comments reviewer` | sonnet-5.5 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
 | Revisor del rastro de `show-me-your-work` | fable-5.2 en `high`. |

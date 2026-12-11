@@ -27,7 +27,8 @@ autorizaciones habituales; la suite completa sigue a cargo del ticket.
 Anota `Retenido` o `Rechazado` y su motivo en tu registro sin frenar el merge.
 En sombra no edites `heads_autorizados`.
 
-1. Consigue APTO literal sobre el head actual, cero hallazgos abiertos,
+1. Consigue APTO literal sobre el head actual, o un `Cierre por comando`
+   de **Ronda delta** que lo nombre, cero hallazgos abiertos,
    recibo limpio de la dirigida y CI verde. La base del PR es `main`.
    En alto riesgo exige también **Verificado**. La suite completa la corre
    el tren sobre C, el commit candidato del lote, sólo en modo activo.
@@ -48,9 +49,11 @@ En sombra no edites `heads_autorizados`.
    ```
 
    Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que
-   tienes. Si
+   tienes. Un cierre por comando no es el veredicto de ninguno de los dos
+   revisores, así que cada uno que no dio veredicto sobre el head cerrado lo
+   da ahora. Si
    no trae los dos veredictos sobre el SHA que vas a entregar, pide el que
-   falte sobre ese SHA, como fija el **APTO doble** de `SKILL.md`. Pasa así
+   falte sobre ese SHA, como fija el **APTO doble** de [Revisión](revision.md). Pasa así
    si la última ronda tuvo un solo revisor, o si el head cambió después,
    también por una sincronización con `APTO vigente`. Decide si el PR es
    uno de esos por su diff, contra esos patrones y la clasificación de
@@ -89,7 +92,10 @@ En sombra no edites `heads_autorizados`.
    ```
 
    En alto riesgo el veredicto añade `"verificado":"Verificado"`. Un formato
-   distinto deja la entrega retenida.
+   distinto deja la entrega retenida. Tras un cierre por comando entregas
+   ese mismo veredicto, con el head que nombra su línea. Lo declaras tú, y
+   la línea `Cierre por comando:` de la **Constancia** del PR lo distingue
+   del veredicto de un revisor.
    Guarda el recibo `estado=custodia`. Después ejecuta:
 
    ```sh
@@ -142,7 +148,7 @@ sobre commits que sólo mezclaban `main` (medido el 2026-11-16).
   - la rama necesita un cambio que ya está en el destino: un arreglo del
     que depende tu prueba, o la infraestructura de pruebas que un lanzador
     exige al fallar con un código de admisión;
-  - `scripts/risk-classify` lo pide, como dice **Riesgo**.
+  - `scripts/risk-classify` lo pide, como dice **Riesgo** de [Revisión](revision.md).
 
   Esa sincronización viaja en el mismo push que las correcciones
   pendientes.
@@ -236,10 +242,12 @@ Estas condiciones deben cumplirse juntas:
 
 - La unidad cumple su condición de terminado. En un acumulador, todos los
   tickets están integrados y existe la review final del conjunto.
-- **APTO.** La última ronda de **Revisión** dio APTO para el head actual y
+- **APTO.** La última ronda de [Revisión](revision.md) dio APTO para el head actual y
   la base evaluada, o ese APTO sigue vigente por el paso 3. En una ronda
   completa lo dan todos los revisores del nivel, que en alto riesgo son A y
-  B. En una ronda delta lo da su revisor. El veto del orquestador deja cero
+  B. En una ronda delta lo da su revisor. Si esa ronda delta dio NO APTO y
+  la cerró un `Cierre por comando` de **Ronda delta**, vale ese cierre
+  cuando nombra el head actual o sigue vigente por el paso 3. El veto del orquestador deja cero
   critical y cero warning abiertos. Un APTO condicionado a cambios no basta.
 - **Verde.** La **Verificación** y los gates del repositorio pasaron sobre
   ese head. Todos los checks exigidos terminaron con éxito, sin pendientes
@@ -257,7 +265,8 @@ el defecto respecto de la rama destino: di si ya está en ella o si este
 merge lo introduce. Llama «preexistente» sólo a un defecto que la rama
 destino ya tiene.
 
-Sin deploy ni alto riesgo, ese APTO y su evidencia cumplen el veredicto
+Sin deploy ni alto riesgo, ese APTO, o ese cierre por comando, y su
+evidencia cumplen el veredicto
 independiente de Shipping 1. En los demás casos lo cumple **Verificado**.
 La autoridad sustituye la espera del operador en Babysit 9, Shipping,
 Autopilot-full 5 y Autopilot-stack, incluido su permiso para corregir un
@@ -279,7 +288,9 @@ restantes y la separación entre propietario, verificador y stacker.
 3. **Renovar APTO.** Un head nuevo o una rama destino que avanzó exigen
    checks nuevos. Para saber si el APTO sigue vigente, corre desde el
    checkout `scripts/apto-vigente <rama destino> <head revisado> <head nuevo>`
-   de esta skill y sigue su primera línea:
+   de esta skill y sigue su primera línea. Si el último acreditado es un
+   cierre por comando, el head revisado es el que nombra su línea
+   `Cierre por comando`:
    - `APTO vigente`: el head nuevo es sólo la mezcla sin conflictos del head
      revisado con la rama destino, y esa rama no cambió archivos del parche.
      También lo conserva si los únicos archivos compartidos son catálogos
@@ -294,7 +305,7 @@ restantes y la separación entre propietario, verificador y stacker.
      es el diff de su resolución y la lista incluye los archivos en
      conflicto. Corre una ronda delta sobre esos archivos y ese diff. Es una
      ronda de sincronización.
-   - `Ronda`, o un error del script: corre la ronda que fija **Rondas**.
+   - `Ronda`, o un error del script: corre la ronda que fija **Rondas** de [Revisión](revision.md).
 
    Una ronda de sincronización no cuenta para el límite de **Rondas**. Las
    demás rondas sí cuentan. Un veredicto de
