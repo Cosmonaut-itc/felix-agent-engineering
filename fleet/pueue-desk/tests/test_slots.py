@@ -516,6 +516,18 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
         self.engine.guard(dict(load=3.1,memory=1))
         self.assertEqual(self.engine.view()['pause_reasons']['rapidas'], ['pressure'])
 
+    def test_rapidas_reopens_below_its_own_load_while_the_rest_stay_closed(self):
+        self.engine.guard(dict(load=3.1,memory=1))
+        self.assertEqual(self.engine.view()['pause_reasons']['rapidas'], ['pressure'])
+        for load, status in ((2.5, 'Paused'), (2.4, 'Running')):
+            with patch.object(control, 'pressure_mini', return_value=dict(load=load,memory=1)):
+                self.engine.guard(dict(load=load,memory=1))
+            self.assertEqual(self.p.groups['rapidas']['status'], status)
+        reasons = self.engine.view()['pause_reasons']
+        self.assertEqual(reasons['rapidas'], [])
+        self.assertEqual(reasons['suites'], ['pressure'])
+        self.assertEqual(self.p.groups['suites']['status'], 'Paused')
+
     def test_pause_intent_precedes_rpc_and_failed_start_keeps_ownership(self):
         self.p.fail_at = self.p.rpc + 4  # guard reconcile+verification+observation, then pause
         try: self.engine.guard(dict(load=4,memory=1))

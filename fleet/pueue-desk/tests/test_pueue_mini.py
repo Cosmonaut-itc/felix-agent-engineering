@@ -88,11 +88,13 @@ class MiniTests(Fixture):
     def records(self):
         return [json.loads(r) for r in (self.directory / "guardia.log").read_text().splitlines()]
 
-    def test_rapidas_pauses_last_and_resumes_with_the_rest(self):
-        for load, normal, rapid, owned in ((21, "pausar", "mantener", {"suites", "default"}),
+    def test_rapidas_pauses_last_and_resumes_first(self):
+        for load, normal, rapid, owned in ((21, "pausar", "reanudar", {"suites", "default"}),
                                            (30, "pausar", "mantener", {"suites", "default"}),
                                            (31, "pausar", "pausar", {"suites", "default", "rapidas"}),
                                            (25, "pausar", "mantener", {"suites", "default", "rapidas"}),
+                                           (24.9, "pausar", "reanudar", {"suites", "default"}),
+                                           (12, "mantener", "reanudar", {"suites", "default"}),
                                            (11.9, "reanudar", "reanudar", set())):
             self.load = load
             self.guard()
