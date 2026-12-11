@@ -44,7 +44,7 @@ DURACION_DEFECTO_H = 72
 CANDADO_PLAZO_S = 1500
 REINTENTO_S = 2
 # Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217): asientos del APTO doble.
-# Cada uno nombra un `modelo`, quizá con una nota detrás (ver `del_asiento`). La regla no vence.
+# El de Opus es un prefijo de `modelo`. El de Sol son nombres exactos (ver `del_asiento_sol`). La regla no vence.
 ASIENTO_OPUS = "opus"
 ASIENTO_SOL = ("gpt-6.2-sol", "sonnet-5.5", "opus-5.5")
 ERRORES = (subprocess.SubprocessError, OSError, ValueError, KeyError)
@@ -250,21 +250,27 @@ def revisar(co, directorios, pr, head, main):
     return None if revisados else Negada("sin-migracion")
 
 
-def del_asiento(modelo, asiento):
-    """`modelo` es un nombre de `asiento` (str o tupla), solo o con una nota: `opus-5.5` no admite `opus-5.50`."""
-    nombres = (asiento,) if isinstance(asiento, str) else asiento
-    return any(re.match(re.escape(n) + r"(?![\w.])", modelo) for n in nombres)
+def del_asiento_opus(modelo):
+    return modelo.startswith(ASIENTO_OPUS)
 
 
-def revisor_apto(r, head, asiento):
-    """`r` es un APTO high sobre `head` de un `modelo` de `asiento`."""
-    return (isinstance(r, dict) and del_asiento(str(r.get("modelo", "")), asiento) and
+def del_asiento_sol(modelo):
+    """Un nombre de `ASIENTO_SOL`, solo o con una nota entre paréntesis: `sonnet-5.5 (sustituye gpt-6.2-sol)`.
+
+    `opus-5.5` no admite `opus-5.50` ni `opus-5.5-20261211`.
+    """
+    return any(modelo == n or modelo.startswith(n + " (") for n in ASIENTO_SOL)
+
+
+def revisor_apto(r, head, del_asiento):
+    """`r` es un APTO high sobre `head` de un `modelo` que cumple `del_asiento`."""
+    return (isinstance(r, dict) and del_asiento(str(r.get("modelo", ""))) and
             r.get("esfuerzo") == "high" and r.get("veredicto") == "APTO" and r.get("head") == head)
 
 
 def veredictos_distintos(opus, sol):
     """El par no es un veredicto contado dos veces: `sol` no es Opus, o los dos traen `reporte` propio y distinto."""
-    if not del_asiento(str(sol.get("modelo", "")), ASIENTO_OPUS):
+    if not del_asiento_opus(str(sol.get("modelo", ""))):
         return True
     a, b = (r["reporte"].strip() if isinstance(r.get("reporte"), str) else "" for r in (opus, sol))
     return bool(a and b) and a != b
@@ -298,8 +304,8 @@ def apto_doble(apto, head):
             d.get("verificado") == "Verificado" and
             isinstance(revisores, list)):
         return False
-    opus = [r for r in revisores if revisor_apto(r, head, ASIENTO_OPUS)]
-    sol = [r for r in revisores if revisor_apto(r, head, ASIENTO_SOL)]
+    opus = [r for r in revisores if revisor_apto(r, head, del_asiento_opus)]
+    sol = [r for r in revisores if revisor_apto(r, head, del_asiento_sol)]
     return any(veredictos_distintos(o, s) for o in opus for s in sol)
 
 
