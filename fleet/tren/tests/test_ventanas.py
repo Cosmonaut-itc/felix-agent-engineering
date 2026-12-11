@@ -585,6 +585,26 @@ class AsientoSolTests(Base):
             ]
         self.comprobar(casos)
 
+    def test_el_asiento_nombra_un_modelo_y_no_sus_variantes(self):
+        # `opus-5.5` no admite `opus-5.50`. Una nota detrás del nombre sí vale.
+        h = self.head
+        self.comprobar([
+            ("opus-5.50", self.apto(h, [("opus-5.50", "/r/a.md"), ("opus-5.50", "/r/b.md")]), False),
+            ("gpt-6.2-solar", self.apto(h, ["opus-5.5", "gpt-6.2-solar"]), False),
+            ("sonnet-5.55", self.apto(h, ["opus-5.5", "sonnet-5.55"]), False),
+            ("opus-5.5-con-nota", self.apto(h, [OPUS_A, ("opus-5.5 (segundo)", "/r/b.md")]), True),
+        ])
+
+    def test_hallazgos_abiertos_es_el_entero_cero(self):
+        # Como el observador del tren: `false` o `0.0` no son cero hallazgos.
+        h = self.head
+        casos = []
+        for valor in (False, 0.0):
+            d = json.loads(self.apto(h, [OPUS_A, OPUS_B]))
+            d["hallazgos_abiertos"] = valor
+            casos.append((repr(valor), json.dumps(d), False))
+        self.comprobar(casos)
+
 
 class PoliticaAptoDobleTests(unittest.TestCase):
     def test_modulo_y_referencia_obedecen_el_mismo_asiento_de_sol(self):
