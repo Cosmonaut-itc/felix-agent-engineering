@@ -15,11 +15,11 @@ fija a mano, y el desborde que decide `auto`.
 desk y desborda a la Mini sólo con el desk atorado (no responde, su grupo está
 en pausa o su fila es vieja) y la Mini libre. Imprime el host que eligió y el
 motivo. Si el desk no responde y la Mini no admite, sale sin lanzar con «no
-hay host que tome la corrida» y el motivo de cada host: reintenta con `auto`
-cuando el desk vuelva o la Mini se libere. Sin host declarado, `remote-run` y
-el `run.sh` de Hasito mandan a la Mini: declara siempre `auto` o un host. Los
-umbrales están en la sección «`REMOTE_RUN_HOST=auto`» de
-`scripts/mini/README.md` de Hasito, de donde se instala `remote-run`.
+hay host que tome la corrida» y el motivo de cada host; el lanzador de Hasito
+añade cómo fijar un host. Sin host declarado, `remote-run` y el `run.sh` de
+Hasito mandan a la Mini: declara siempre `auto` o un host. Los umbrales están
+en la sección «`REMOTE_RUN_HOST=auto`» de `scripts/mini/README.md` de Hasito,
+de donde se instala `remote-run`.
 
 El comando depende de si el repositorio tiene grupo propio en el Pueue del
 desk:
