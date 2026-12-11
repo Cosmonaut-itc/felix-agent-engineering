@@ -111,7 +111,7 @@ El primer tick con el tren libre forma un lote de hasta cinco PRs de la cola
 FIFO por admisión, con desempate por hora de entrega y recibo. Mientras un
 tren está activo, los admitidos esperan el siguiente lote. Si un PR requiere
 tren propio, el lote se corta antes de él. Cuando llega al frente, sale solo.
-Jale nace en pausa `etapa-1`.
+Jale y mitote nacen en pausa `etapa-1`.
 
 El tick activo ejecuta efectos; `--seco` conserva la simulación sin IO de escritura.
 
@@ -1189,7 +1189,7 @@ contiene IDs de lote/entrega, SHAs y números de PR, motivos de un enum y texto
 fijo; no se transportan otros campos del diagnóstico ni del config privado.
 En Hasito se publica la plantilla `bash scripts/mini/run.sh --repetir <resultado.json>
 --sha <SHA-causal> --worktree <worktree-en-SHA> --veces 2 --unidad check=unidad`.
-En caja se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
+En caja y en mitote se publica la misma plantilla sobre `bash scripts/tren/lanzador`, con
 `--evidencia <evidencia> --nombre <nombre>` al final, porque su lanzador los exige.
 En Jale se publica `bash scripts/test-hosts/run-remote.sh <host> <log>
 <modo> <SHA-causal> <unidad>`. Con host `boat` el comando empieza con
@@ -1730,11 +1730,16 @@ default `latest` filtra por `completed_at`), se cruzan por ese id y se exigen C 
 publicada exactos **antes** de elegir el mayor id por nombre. Un check de la
 ref anterior, aunque termine después de reanudar, no sirve. Sin checks de
 la solicitud vigente ni evidencia negativa, la lectura es pendiente y
-corre el plazo nuevo, incluso con `checks_esperados: []`. Los commit statuses
+corre el plazo nuevo. Con CI declarado vacío (`checks_esperados: []`) no hay
+check que esperar: la solicitud es verde si ningún status del C la bloquea
+y, en una solicitud numerada, si su ref existe y apunta a C (sin checks,
+nada más prueba que Git la aceptó). Un rearme tras vencer el plazo de suite
+vuelve a la suite. Los commit statuses
 identifican únicamente C. En solicitudes positivas se toma el último
 status de cada contexto. Cualquier estado distinto de `success` bloquea
 el verde hasta que ese contexto publique un `success` o venza el plazo.
-Sólo los checks de la ref pueden dar rojo o acreditar un verde. El buzón
+Sólo los checks de la ref pueden dar rojo o acreditar un verde, salvo con
+CI declarado vacío. El buzón
 mantiene el resultado de la suite hasta que el tick observe ese verde fresco.
 `abortar` conserva el comportamiento U15: cierra `ABORTADO`, libera
 la custodia sin rojo y permite readmisión desde el tick siguiente.
@@ -2201,6 +2206,11 @@ repositorio.
   "lanzador": "/path/to/caja/scripts/tren/lanzador"
 }
 ```
+
+mitote (SEN-9205) usa el mismo contrato y el mismo comando de reproducción con
+`"adaptador": "mitote"`. Su lanzador corre la suite en el desk y nombra la parte
+`mitote-desk`. El estado vive en `$XDG_STATE_HOME/pao-tren/mitote`. Como Jale,
+mitote nace con la pausa `etapa-1`, que levanta Felix.
 
 ## Adaptador de Jale (U9)
 

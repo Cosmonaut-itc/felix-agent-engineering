@@ -456,15 +456,27 @@ class LecturaActionsTests(unittest.TestCase):
         lector.api = api
         self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, 'verde')
 
-    def test_status_solo_no_autoriza_solicitud_ni_con_ci_configurado_vacio(self):
-        for estado in ('success', 'pending'):
-            with self.subTest(estado=estado):
-                lector = GitHubGit({'checks_esperados': []}, activo=True)
-                lector.api = lambda endpoint, paginado=False: (
+    def test_status_solo_no_autoriza_solicitud_salvo_con_ci_configurado_vacio(self):
+        # Sin checks, sólo la ref numerada en C prueba que Git aceptó la solicitud.
+        publicada = [{'ref': 'refs/heads/tren/actual-ci-1', 'object': {'sha': 'a' * 40}}]
+        for esperados, estado, refs, lectura in (
+                (None, 'success', publicada, 'pendiente'), (['gate'], 'success', publicada, 'pendiente'),
+                ([], 'success', publicada, 'verde'), ([], 'pending', publicada, 'pendiente'),
+                ([], None, publicada, 'verde'), ([], 'success', [], 'pendiente'),
+                ([], None, [], 'pendiente'),
+                ([], 'success', [{'ref': 'refs/heads/tren/actual-ci-1', 'object': {'sha': 'b' * 40}}],
+                 'pendiente'),
+                ([], 'success', [{'ref': 'refs/heads/tren/actual-ci-10', 'object': {'sha': 'a' * 40}}],
+                 'pendiente')):
+            with self.subTest(esperados=esperados, estado=estado, refs=refs):
+                lector = GitHubGit({'checks_esperados': esperados} if esperados is not None else {},
+                                   activo=True)
+                lector.api = lambda endpoint, paginado=False, refs=refs, estado=estado: (
                     [{'check_runs': []}] if '/check-runs?' in endpoint else
                     [{'check_suites': []}] if '/check-suites?' in endpoint else
-                    [[status(estado, 101)]])
-                self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, 'pendiente')
+                    refs if '/git/matching-refs/heads/tren/actual-ci-1' in endpoint else
+                    [[status(estado, 101)] if estado else []])
+                self.assertEqual(lector.ci(REPO, 'a' * 40, 'tren/actual-ci-1').estado, lectura)
 
     def test_ultimo_status_de_cada_contexto_puede_bloquear_la_ref_sin_dar_rojo(self):
         rama = 'tren/actual-ci-1'

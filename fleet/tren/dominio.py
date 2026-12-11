@@ -220,8 +220,8 @@ class Fallo:
 
 
 LANZADOR_JALE = "scripts/test-hosts/run-remote.sh"
-LANZADOR_CAJA = "scripts/tren/lanzador"
-PARTE_CAJA = "caja-desk"
+# Partes cuyo lanzador propio habla el contrato de Hasito y exige evidencia y nombre.
+LANZADOR_DE_PARTE = {"caja-desk": "scripts/tren/lanzador", "mitote-desk": "scripts/tren/lanzador"}
 
 
 def argv_reproduccion(fallo, commit, origen="<resultado.json>", worktree="<worktree>"):
@@ -231,17 +231,17 @@ def argv_reproduccion(fallo, commit, origen="<resultado.json>", worktree="<workt
 
 
 def argv_repetir_publico(parte, check, unidad, commit, origen, worktree):
-    """Plantilla de repetición con el contrato de Hasito; caja exige evidencia y nombre."""
+    """Plantilla de repetición con el contrato de Hasito; caja y mitote exigen evidencia y nombre."""
     args = ["--repetir", origen, "--sha", commit, "--worktree", worktree, "--veces", "2",
             "--unidad", check + "=" + unidad]
-    if parte == PARTE_CAJA:
-        return ["bash", LANZADOR_CAJA, *args, "--evidencia", "<evidencia>", "--nombre", "<nombre>"]
+    if parte in LANZADOR_DE_PARTE:
+        return ["bash", LANZADOR_DE_PARTE[parte], *args, "--evidencia", "<evidencia>", "--nombre", "<nombre>"]
     return ["bash", "scripts/mini/run.sh", *args]
 
 
 def parte_publica(fallo):
-    """Sólo caja viaja con su parte: los payloads guardados de Hasito y Jale no cambian."""
-    return {"parte": fallo.parte} if fallo.parte == PARTE_CAJA else {}
+    """Sólo caja y mitote viajan con su parte: los payloads guardados de Hasito y Jale no cambian."""
+    return {"parte": fallo.parte} if fallo.parte in LANZADOR_DE_PARTE else {}
 
 
 @dataclass(frozen=True)
@@ -456,9 +456,12 @@ class Estado:
         return self.hueco is not None and ahora < self.hueco.hasta
 
 
+NACEN_EN_PAUSA = frozenset({"jale", "mitote"})
+
+
 def inicial(repo):
     return Estado(repo, pausa=Pausa("etapa-1")
-                  if repo.rsplit("/", 1)[-1].lower() == "jale" else None)
+                  if repo.rsplit("/", 1)[-1].lower() in NACEN_EN_PAUSA else None)
 
 
 @dataclass(frozen=True)

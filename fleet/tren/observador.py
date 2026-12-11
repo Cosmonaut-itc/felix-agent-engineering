@@ -378,10 +378,23 @@ class GitHubGit:
         if "infraestructura" in valores.values() or any(
                 c.get("conclusion") == "startup_failure" for c in checks.values()):
             return ResultadoCI("pendiente", infraestructura=True)
-        if faltan or (not checks and not estados and (esperados != [] or rama is not None)):
+        # Con CI declarado vacío ningún check prueba la solicitud numerada, y C
+        # sigue visible por la ref anterior: su verde exige la ref publicada en C.
+        if rama is not None and esperados == [] and not checks and not self.ref_en(repo, rama, head):
+            return ResultadoCI("pendiente")
+        # Sin observaciones se espera. Con CI declarado vacío no hay check que
+        # esperar, tampoco en una solicitud numerada: un status no success
+        # sigue bloqueando, y un check presente decide como siempre.
+        if faltan or (not checks and not estados and esperados != []):
             return ResultadoCI("pendiente")
         return ResultadoCI("verde" if all(v == "verde" for v in valores.values())
                            and all(v == "verde" for v in estados.values()) else "pendiente")
+
+    def ref_en(self, repo, rama, head):
+        # matching-refs da [] si la ref no existe; un 404 se leería ilegible.
+        refs = self.api("repos/{}/git/matching-refs/heads/{}".format(repo, rama))
+        return any(r.get("ref") == "refs/heads/" + rama and (r.get("object") or {}).get("sha") == head
+                   for r in refs)
 
     def vista(self, entrega):
         vista, cerrar = self._leer_vista(entrega)
