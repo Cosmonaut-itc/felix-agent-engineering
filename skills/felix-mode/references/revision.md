@@ -196,11 +196,13 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   Pide cerrar el reporte con `Nits descartados: <n>`, la cuenta de los
   demás nits, sin describirlos. Descarta esos nits sin registrarlos. La clase sale de **Clase**, también en documentación. En la
   review de UI la fija [Menos es más](menos-es-mas.md). Corrige
-  cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Escribe tú la
-  corrección de la ronda si cabe en el umbral de «Delegación» del routing, o
-  si declaras la excepción que fija esa sección. Si lo supera sin excepción,
-  o si corrige un candidato del
-  [acumulador](acumulador.md), despáchala. Lo que pide trabajo
+  cada critical y warning aceptado con el cambio mínimo, difiere el que cumple **Diferible** y rebate con evidencia el que esté mal. Como
+  orquestador Claude, escribe tú la corrección de la ronda si cabe en el
+  umbral de «Delegación» del routing, o si declaras la excepción que fija esa
+  sección. Si lo supera sin excepción, o si corrige un candidato del
+  [acumulador](acumulador.md), despáchala. Como orquestador Codex, despacha
+  toda corrección de código a un trabajador Claude por la ruta Codex → Claude;
+  el umbral y sus excepciones no te aplican. Lo que pide trabajo
   fuera del objetivo sigue **Unidades** y el
   [procedimiento de merge](merge.md).
 - **Registro.** Lleva cada critical, warning y riesgo asumido en

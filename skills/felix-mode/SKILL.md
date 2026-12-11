@@ -187,7 +187,9 @@ que demuestra:
   `high`. Su ajuste por tarea sólo baja desde el punto de partida del routing.
 - Quién implementa lo fija la sección «Delegación» del routing. Por encima de
   su umbral, diseñas, despachas y vetas, y el código lo escribe un trabajador,
-  salvo que declares la excepción con la línea que fija esa sección.
+  salvo que declares la excepción con la línea que fija esa sección. En
+  Codex, todo el código lo escribe un trabajador Claude, sea cual sea su
+  tamaño.
 - En Claude Code, despacha a Codex con `delegate_task` de T3 Code cuando
   está disponible, como define `codex-delegation.md`. Si no, usa
   `scripts/codex-run` de esta skill
