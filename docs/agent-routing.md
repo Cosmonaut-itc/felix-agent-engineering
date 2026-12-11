@@ -7,14 +7,15 @@ Política común para seleccionar trabajadores y revisores.
 Elige siempre dentro de esta tabla; es la única copia, y los entrypoints
 globales apuntan aquí. Las puntuaciones son preferencias
 operativas (10 = mejor; en costo, más económico) y se ajustan con resultados
-observados. Inteligencia y gusto de los modelos Go, de gpt-6.2-astra,
-gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5, son
+observados. Inteligencia y gusto de los modelos Go, de gpt-6.3-astra,
+gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6-luna, sonnet-5.5 y haiku-5.5 son
 hipótesis iniciales, pendientes de calibrar con encargos propios. Gusto valora criterio de
 producto, claridad y coherencia visual; admitir imágenes no demuestra buen
 gusto.
 
 | Modelo        | costo | inteligencia | gusto | Cuándo |
 |---------------|-------|--------------|-------|--------|
+| gpt-6.3-astra | 5     | 10           | 7     | Juez de `arena`; ver «Roles de pstack». |
 | gpt-6.2-astra | 5     | 10           | 7     | Problemas más complejos que Sol no resolvió o que claramente lo superan. |
 | gpt-6.2-sol   | 9     | 9            | 6     | Opción habitual para ejecución técnica; reviews de cambios en high. |
 | gpt-6.1-terra | 10    | 8            | 6     | Computer Use y QA con usuarios simulados (`launch-qa`); cuesta la mitad que gpt-6.2-sol. |
@@ -30,6 +31,11 @@ gusto.
 ella, costo 8 sujeto a tarifas y cuota actuales. Verifica la promoción antes
 de usar esa ventaja para elegirlo; si no puedes confirmarla, usa costo 8.
 Consulta [tarifas y cuota Go](opencode-workers.md#tarifas-y-cuota).
+
+gpt-6.3-astra aún no corre en Codex con cuenta ChatGPT: el 2026-12-11 el
+backend respondió 400 `model_not_found`. Hasta que el catálogo de Codex lo
+liste, el juez de `arena` cae en su fallback y los demás usos de Astra
+(escalado, esfuerzo y fallback de fable-5.2) siguen en gpt-6.2-astra.
 
 Ninguna ruta es gratis. Administra **tres presupuestos limitados: Codex,
 Claude y Go**. Los modelos de una misma suscripción Go comparten cuota:
@@ -169,17 +175,22 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 | `how explorer`, `why investigators`, `swarm workers`, `reflect tooling` | haiku-5.5 en `low`, o DeepSeek en Go. |
 | `how explainer`, `why synthesizer`, `reflect judgment, divergent, synthesizer` | sonnet-5.5 en `medium`. |
 | `architect runners`, `arena runners` | opus-5.5; en diseño disputado (alto riesgo o empate entre los candidatos de opus-5.5, según `felix-mode`), también gpt-6.2-sol. |
-| `arena cross-judge pool` | fable-5.2 en `high`, juez único cuando `arena` lleva juez (diseño disputado, según `felix-mode`), sea cual sea la familia de los runners. |
+| `arena cross-judge pool` | gpt-6.3-astra en `high` por Transporte, juez único cuando `arena` lleva juez (diseño disputado, según `felix-mode`), sea cual sea la familia de los runners. Fallback: fable-5.2 en `high`. |
 | `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.2-sol en `high`; en alto riesgo, también opus-5.5 en `high`. |
 | `thermos reviewers` | opus-5.5 en `high`. `felix-mode` no usa `thermos` para revisar cambios; la fila sólo fija el asiento si alguien lo invoca. |
 | `no-comments reviewer` | sonnet-5.5 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
 | Revisor del rastro de `show-me-your-work` | fable-5.2 en `high`. |
 
+**Fallback del juez de `arena`.** Si el catálogo de la ruta GPT no lista
+gpt-6.3-astra, si el despacho se rechaza por modelo no disponible, o si
+termina sin dictamen por cuota o error, el mismo encargo pasa a fable-5.2 en
+`high`: por `Agent` desde Claude Code y por la ruta Codex → Claude de
+Transporte desde Codex. Registra la sustitución y su motivo.
+
 **Fallback de fable-5.2.** Si el `Agent` rechaza el modelo `fable`, o el
 despacho termina sin dictamen por cuota o error, el mismo encargo pasa a
-gpt-6.2-astra en `high` por Transporte. Vale para el juez de `arena`, el
-revisor del rastro y el miembro fable-5.2 del Consejo. Registra la
-sustitución y su motivo.
+gpt-6.2-astra en `high` por Transporte. Vale para el revisor del rastro y
+el miembro fable-5.2 del Consejo. Registra la sustitución y su motivo.
 
 El `Agent` de pstack en Claude Code sólo acepta modelos Claude, así que la
 hoja `~/.claude/pstack-models.md` lleva el asiento Claude de cada rol. Un rol

@@ -2,8 +2,8 @@
 
 Cada fila es el asiento Claude de un rol de la sección «Roles de pstack» de
 `~/.agents/docs/agent-routing.md`. Esa tabla manda, y esta hoja se actualiza
-con ella. Donde la tabla pone GPT o Go primero (`interrogate reviewers` y los
-delegados de código),
+con ella. Donde la tabla pone GPT o Go primero (`interrogate reviewers`,
+`arena cross-judge pool` y los delegados de código),
 `felix-mode` despacha ese modelo por Transporte y la fila sólo corre cuando la
 tabla pide Claude. Ninguna fila se omite: sin ella, pstack vuelve a su panel
 por defecto, que incluye modelos fuera del routing. `session hook: off` apaga
