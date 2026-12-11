@@ -182,17 +182,28 @@ class InteropSnapshotTests(unittest.TestCase):
         self.assertTrue(dato['ok'])
         self.assertEqual([fila['utc'] for fila in self.filas()], [dato['desde']])
 
-    def test_la_sonda_corre_en_paralelo_con_las_demas_etapas(self):
+    def test_la_sonda_corre_en_paralelo_desde_el_inicio_de_la_foto(self):
         def lento(*args, **kwargs):
             time.sleep(.5)
             return self.sano
+        controlador = self.home / '.local/lib/pao-pueue-desk/control.py'
+        controlador.parent.mkdir(parents=True)
+        controlador.touch()
         self.run.side_effect = lento
-        self.command.side_effect = lambda *args, **kwargs: time.sleep(.5) or '{}'
-        inicio = time.monotonic()
-        dato = self.sonda()
-        self.assertLess(time.monotonic() - inicio, .9)
+        self.command.side_effect = lambda *args, **kwargs: time.sleep(.1) or '{}'
+        with patch.object(snapshot, 'read_control', side_effect=lambda *args: time.sleep(.4)):
+            inicio = time.monotonic()
+            dato = self.sonda()
+        self.assertLess(time.monotonic() - inicio, .75)
         self.assertTrue(dato['ok'])
         self.assertGreaterEqual(dato['ms'], 500)
+
+    def test_rotacion_interrumpida_conserva_la_ultima_transicion(self):
+        self.log.parent.mkdir(parents=True)
+        anterior = dict(utc='2026-01-01T00:00:00+00:00', ok=True)
+        self.log.with_suffix('.jsonl.1').write_text(json.dumps(anterior) + '\n')
+        self.assertEqual(self.sonda()['desde'], anterior['utc'])
+        self.assertFalse(self.log.exists())
 
     def test_sin_directorio_wsl_o_con_macos_no_hay_campo_ni_sonda(self):
         self.assertNotIn('wsl_interop', self.foto(wsl=self.home / 'ausente'))

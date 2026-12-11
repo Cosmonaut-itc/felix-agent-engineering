@@ -1090,6 +1090,12 @@ def record_interop_transition(home, ok, detail):
             except FileNotFoundError:
                 raw = b''
             last = last_interop_transition(raw)
+            if last is None:
+                # Una rotación interrumpida deja la última transición sólo en el respaldo.
+                try:
+                    last = last_interop_transition(log.with_suffix('.jsonl.1').read_bytes())
+                except FileNotFoundError:
+                    pass
             if last is not None and last['ok'] == ok:
                 return last['utc']
             utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -1124,6 +1130,13 @@ def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
             cgroup=Path('/sys/fs/cgroup'), pueue_unit='pueued.service', wsl_run=None):
     home, taken = home or Path.home(), time.time() if now is None else now
     output = dict(schema='rack-host@1', host=host, os=mode, taken=taken, cpu=None, mem=None, disk=None, guard=None, groups=[], tasks=[], errors=[])
+    wsl_run = WSL_RUN if wsl_run is None else wsl_run
+    interop = None
+    if mode == 'linux' and wsl_run.is_dir():
+        # Arranca antes que cualquier etapa y corre en paralelo: sus plazos fijos no alargan la foto.
+        pool = ThreadPoolExecutor(1)
+        interop = pool.submit(probe_wsl_interop, home, wsl_run)
+        pool.shutdown(wait=False)
 
     def attempt(stage, fn):
         try:
@@ -1142,13 +1155,6 @@ def collect(mode, host, pueue=None, home=None, proc=Path('/proc'), now=None,
     if mode == 'linux' and output['cpu']:
         output['cpu']['psi_avg60'] = attempt('psi', lambda: float(re.search(r'^some .*avg60=([\d.]+)', (proc / 'pressure/cpu').read_text())[1]))
     output['disk'] = attempt('disk', lambda: disk('/System/Volumes/Data' if mode == 'macos' and Path('/System/Volumes/Data').exists() else '/'))
-    wsl_run = WSL_RUN if wsl_run is None else wsl_run
-    interop = None
-    if mode == 'linux' and wsl_run.is_dir():
-        # En paralelo con las demás etapas: sus plazos fijos no alargan la foto.
-        pool = ThreadPoolExecutor(1)
-        interop = pool.submit(probe_wsl_interop, home, wsl_run)
-        pool.shutdown(wait=False)
     output['guard'] = attempt('guard', lambda: mini_guard() if mode == 'macos' else desk_guard(home, proc, taken, output['errors']))
     admission = read_admission(home, time.time() if now is None else now) if (host, mode) == ('mini', 'macos') else []
     generation = admission_generation(home) if admission else None
