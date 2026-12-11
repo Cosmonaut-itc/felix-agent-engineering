@@ -2107,12 +2107,17 @@ directorio que toca:
 La ventana no autoriza nada más. Un head de `heads_autorizados` salta también
 la retención por categorías sensibles y por `etiquetas_alto_riesgo`. Por eso
 sólo la recibe el head que ya tenía OK, o el que no es sensible ni de alto
-riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27 y 2026-11-28:
-el APTO de la entrega (ruta local o JSON en línea) debe traer `revisores` con
-APTO high de `gpt-6.2-sol` (o `sonnet-5.5`) y de `opus` sobre ese head. Hasta el
-2026-12-04T20:38:00Z vale también un segundo `opus` high en el asiento de Sol.
-Con migración recibe ventana; sin migración entra como `{"head": SHA}`. La
-vieja preautorización por número de PR venció el 2026-11-29 y ya no existe.
+riesgo, o el que trae el APTO doble. Regla de Felix del 2026-11-27, 2026-11-28
+y 2026-12-11: el APTO de la entrega (ruta local o JSON en línea) trae en
+`revisores` dos APTO high sobre ese head, uno de `opus` y otro del asiento de
+Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.2-sol`, `sonnet-5.5` u
+`opus-5.5`: el campo entero es el nombre, quizá con una sola nota cerrada al
+final, como `sonnet-5.5 (sustituye gpt-6.2-sol)`; `opus-5.5` no admite `opus-5.50` ni
+`opus-5.5-20261211`). Si los dos son Opus, cada entrada nombra en `reporte`
+el informe de su revisión y los dos difieren. Sin eso cuentan como un solo
+veredicto. La regla no vence. Con migración recibe ventana; sin migración entra
+como `{"head": SHA}`. La vieja preautorización por número de PR venció el
+2026-11-29 y ya no existe.
 
 **Escritura.** Planea sin candado y escribe bajo el candado exclusivo del
 programa: lo reintenta cada 2 s hasta 25 min, y si no lo consigue sale con 75
@@ -2185,7 +2190,9 @@ guion viejos no se borran.
 `tests/test_ventanas.py` prueba todo con repos git temporales y sin GitHub.
 Su prueba de equivalencia corre el guion viejo (copia en
 `tests/ventanas_referencia.py`, que se borra con su plist) y el nuevo sobre los
-mismos datos y compara el plan y los motivos.
+mismos datos y compara el plan y los motivos. La referencia importa
+`apto_doble` de `ventanas`: la equivalencia cubre el journal, el permiso y el
+plan, y la regla del APTO doble tiene pruebas propias.
 
 ## Adaptador de caja
 
