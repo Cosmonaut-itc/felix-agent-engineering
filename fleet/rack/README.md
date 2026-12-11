@@ -153,7 +153,7 @@ BASE_REPO, REQUESTED_SHA, BRANCH y SLOT_KIND; nunca se ejecuta ni registra su co
 En Linux con `/run/WSL`, el campo opcional `snapshot.wsl_interop` publica
 `ok`, la duración de la sonda en `ms`, un `detalle` de hasta 120 caracteres
 y la hora UTC de la última transición en `desde`. La sonda ejecuta
-`cmd.exe /c exit 0` con un plazo de 5 segundos y el socket base
+`cmd.exe /d /c exit 0` con un plazo de 5 segundos y el socket base
 `/run/WSL/1_interop`. Para verificar la sonda se puede indicar otro socket con
 `PAO_RACK_INTEROP_SOCKET`. Si la ruta falta o es un enlace roto, la sonda
 publica `ok: false` con `detalle: socket ausente` sin lanzar `cmd.exe`, porque
@@ -166,6 +166,8 @@ interop de la sesión de recolección para buscar procesos `wslhost.exe` de la V
 con `--vm-id` y sin `--distro-id`. El log guarda su PID, hora de inicio y sesión
 de Windows, o la causa del fallo de la consulta. Una lista vacía indica que
 la consulta terminó sin encontrar procesos visibles que cumplieran el filtro.
+La consulta tiene un plazo de 5 s. Si otra foto tiene el candado del log, la
+sonda publica su medición sin esperar ni escribir.
 El forense queda en el log local del desk.
 
 El desk añade `orphans` y `orphans_total`: procesos que siguen en el cgroup v2

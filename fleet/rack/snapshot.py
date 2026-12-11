@@ -1041,7 +1041,7 @@ def interop_command(argv, timeout, *, env=None):
 def interop_wslhosts():
     output, error = interop_command(
         ['/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
-         '-NoProfile', '-NonInteractive', '-Command', WSLHOST_SCRIPT], timeout=15)
+         '-NoProfile', '-NonInteractive', '-Command', WSLHOST_SCRIPT], timeout=5)
     if error is not None:
         return None, error
     try:
@@ -1075,7 +1075,8 @@ def record_interop_transition(home, ok, detail):
     try:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (directory / 'transiciones.lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            # Sin espera: si otra foto registra la transición, esta sólo publica la medición.
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 raw = log.read_bytes()
             except FileNotFoundError:
@@ -1101,7 +1102,7 @@ def probe_wsl_interop(home, wsl_run):
     socket = os.environ.get('PAO_RACK_INTEROP_SOCKET', str(wsl_run / '1_interop'))
     started = time.monotonic()
     if os.path.exists(socket):
-        _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/c', 'exit', '0'],
+        _, detail = interop_command(['/mnt/c/Windows/System32/cmd.exe', '/d', '/c', 'exit', '0'],
                                    timeout=5, env=dict(os.environ, WSL_INTEROP=socket))
     else:
         # Sin el socket, WSL busca el de un proceso padre y la sonda daría un falso sano.

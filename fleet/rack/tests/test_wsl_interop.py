@@ -1,5 +1,6 @@
 import datetime
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,7 @@ class InteropSnapshotTests(unittest.TestCase):
         self.assertEqual(self.log.parent.stat().st_mode & 0o777, 0o700)
         self.run.assert_called_once()
         args, kwargs = self.run.call_args
-        self.assertEqual(args[0], [self.cmd, '/c', 'exit', '0'])
+        self.assertEqual(args[0], [self.cmd, '/d', '/c', 'exit', '0'])
         self.assertEqual(kwargs['timeout'], 5)
         self.assertEqual(kwargs['stdin'], subprocess.DEVNULL)
         self.assertTrue(kwargs['capture_output'])
@@ -79,7 +80,7 @@ class InteropSnapshotTests(unittest.TestCase):
         for termino in ('Win32_Process', 'wslhost.exe', '--vm-id', '--distro-id',
                         'CreationDate', 'SessionId', 'ConvertTo-Json'):
             self.assertIn(termino, args[0][4])
-        self.assertEqual(kwargs['timeout'], 15)
+        self.assertEqual(kwargs['timeout'], 5)
         self.assertEqual(os.environ if kwargs.get('env') is None else kwargs['env'], self.entorno)
         self.assertEqual(self.sonda()['desde'], caida['desde'])
         self.assertEqual(len(self.filas()), 1)
@@ -120,7 +121,7 @@ class InteropSnapshotTests(unittest.TestCase):
                 self.assertEqual(self.sonda()['detalle'], esperado)
 
     def test_fallo_forense_conserva_la_caida(self):
-        self.run.side_effect = [self.caido, subprocess.TimeoutExpired(self.powershell, 15)]
+        self.run.side_effect = [self.caido, subprocess.TimeoutExpired(self.powershell, 5)]
         dato = self.sonda()
         self.assertFalse(dato['ok'])
         self.assertEqual(self.filas()[0], dict(utc=dato['desde'], ok=False, detalle='Invalid argument',
@@ -155,6 +156,16 @@ class InteropSnapshotTests(unittest.TestCase):
         dato = self.sonda()
         self.assertTrue(dato['ok'])
         self.assertIsNone(dato['desde'])
+
+    def test_candado_ocupado_publica_la_medicion_sin_esperar_ni_escribir(self):
+        self.log.parent.mkdir(parents=True)
+        with (self.log.parent / 'transiciones.lock').open('a') as candado:
+            fcntl.flock(candado, fcntl.LOCK_EX)
+            self.run.side_effect = [self.caido]
+            dato = self.sonda()
+        self.assertEqual((dato['ok'], dato['detalle'], dato['desde']), (False, 'Invalid argument', None))
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.run.call_count, 1)
 
     def test_sin_directorio_wsl_o_con_macos_no_hay_campo_ni_sonda(self):
         self.assertNotIn('wsl_interop', self.foto(wsl=self.home / 'ausente'))
