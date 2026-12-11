@@ -79,7 +79,7 @@ class InteropSnapshotTests(unittest.TestCase):
                         'CreationDate', 'SessionId', 'ConvertTo-Json'):
             self.assertIn(termino, args[0][4])
         self.assertEqual(kwargs['timeout'], 15)
-        self.assertEqual(kwargs.get('env', os.environ), self.entorno)
+        self.assertEqual(os.environ if kwargs.get('env') is None else kwargs['env'], self.entorno)
         self.assertEqual(self.sonda()['desde'], caida['desde'])
         self.assertEqual(len(self.filas()), 1)
         recuperado = self.sonda()
@@ -154,7 +154,8 @@ class InteropSnapshotTests(unittest.TestCase):
         self.sonda()
         sonda, forense = self.run.call_args_list
         self.assertEqual(sonda.kwargs['env']['WSL_INTEROP'], socket)
-        self.assertEqual(forense.kwargs.get('env', os.environ)['WSL_INTEROP'], self.entorno['WSL_INTEROP'])
+        env = os.environ if forense.kwargs.get('env') is None else forense.kwargs['env']
+        self.assertEqual(env['WSL_INTEROP'], self.entorno['WSL_INTEROP'])
 
 
 class InteropPublicationTests(unittest.TestCase):
