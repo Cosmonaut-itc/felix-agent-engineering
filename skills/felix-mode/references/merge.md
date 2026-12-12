@@ -221,7 +221,7 @@ corrección entra por el candidato del paso 6 de [Acumulador](acumulador.md),
 con su único integrador. Después del candidato final sigue el flujo normal.
 
 En T3 Code, comprueba los gates antes de ceder la espera y en cada despertar.
-En GitHub, usa el ejecutable de Babysit 6,
+En GitHub, usa el observador de estado que nombra Babysit,
 `<plugin pstack>/skills/poteto-mode/scripts/watch-pr/watch-pr`, con
 `--owner <owner> --repo <repo> --pr <n> --interval 20 --timeout 150`, sin
 `--status-only`. El plazo permite la confirmación de 60 segundos sin checks.
@@ -268,7 +268,7 @@ destino ya tiene.
 Sin deploy ni alto riesgo, ese APTO, o ese cierre por comando, y su
 evidencia cumplen el veredicto
 independiente de Shipping 1. En los demás casos lo cumple **Verificado**.
-La autoridad sustituye la espera del operador en Babysit 9, Shipping,
+La autoridad sustituye la espera de aprobación del dueño en Babysit, Shipping,
 Autopilot-full 5 y Autopilot-stack, incluido su permiso para corregir un
 problema durante el aterrizaje. Conserva los límites de alcance, las pausas
 restantes y la separación entre propietario, verificador y stacker.
