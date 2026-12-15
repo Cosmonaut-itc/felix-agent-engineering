@@ -549,15 +549,18 @@ class TickTests(ProductorParalelo, unittest.TestCase):
         with patch.dict(os.environ, GIT_AUTHOR_DATE=fecha, GIT_COMMITTER_DATE=fecha):
             return activo.ActivoTests.commit(self, *args, **kwargs)
 
-    def cuarto_miembro(self):
-        self.B = self.commit({'comun': 'base\n', jale.UNIDAD: 'prueba\n'}, padres=(self.B,))
+    def cuatro_miembros_con_unidad(self):
+        base = {'comun': 'base\n', jale.UNIDAD: 'prueba\n'}
+        self.B = self.commit(base, padres=(self.B,))
         self.push(self.B, 'refs/heads/main')
-        head = self.commit({'comun': 'base\n', 'pr-4': 'ticket\n'}, padres=(self.B,))
-        self.push(head, 'refs/pull/4/head')
-        self.miembros.append((4, head))
+        self.miembros = []
+        for pr in (1, 2, 3, 4):
+            head = self.commit({**base, f'pr-{pr}': 'ticket\n'}, padres=(self.B,))
+            self.comando(self.fuente, 'push', str(self.origen), f'+{head}:refs/pull/{pr}/head')
+            self.miembros.append((pr, head))
 
     def diagnosticar(self, paralelas):
-        activo.ActivoTests.setUp(self, self.cuarto_miembro)
+        activo.ActivoTests.setUp(self, self.cuatro_miembros_con_unidad)
         self.preparar_productor()
         self.reloj = count(1000, 120)
         self.privada = self.raiz / 'config.json'
