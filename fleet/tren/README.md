@@ -1011,6 +1011,12 @@ en C y pases positivos en B para atribuir; la misma firma estable en B es
 preexistente. Una firma vacía del origen requiere firmas nuevas estables y
 no vacías. La tabla de pausas detalla cuándo una repetición permite absolver
 un intermitente.
+Una unidad que el lote añade no existe en B (SEN-9602). Jale lo consulta con
+`GitTren.existe_archivo` y, sin lanzar, responde la repetición con la unidad
+`existe=False` y sin intentos. Con C fallando estable, esa B no puede fallar la
+unidad y la causa queda en el lote; un subconjunto sin la unidad no la
+reproduce. Si C no falla estable, la pausa sigue en `confirmacion-candidato`
+y no se absuelve. Un error de git no cuenta como ausencia.
 Luego prueba todos los tickets solos y, si ninguno reproduce, las combinaciones
 de 2 hasta N-1, con N hasta `LIMITE_LOTE`, el mismo tope que forma los lotes;
 C ya confirmado acredita el conjunto completo. El presupuesto acota los ensayos. Los archivos sólo

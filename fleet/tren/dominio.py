@@ -283,6 +283,7 @@ class UnidadRepetida:
     parte: str
     definicion: str
     intentos: Tuple[Intento, ...]
+    existe: bool = True
 
 
 @dataclass(frozen=True)
@@ -1790,6 +1791,8 @@ def datos(valor):
                        and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)
                        and not (isinstance(valor, Promoviendo) and f.name == "reintento_autorizado"
                                 and not valor.reintento_autorizado)
+                       and not (isinstance(valor, UnidadRepetida) and f.name == "existe"
+                                and valor.existe)
                        and not (f.name in ("hasta", "hueco", "minutos")
                                 and getattr(valor, f.name) is None)})
     if isinstance(valor, tuple):

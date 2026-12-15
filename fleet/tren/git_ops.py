@@ -126,6 +126,16 @@ class GitTren:
             raise FalloGit("operacion-git-fallida")
         return tuple(os.fsdecode(ruta) for ruta in resultado.stdout.split(b"\0")[:-1])
 
+    def existe_archivo(self, commit, ruta):
+        """Un error de git nunca se lee como ausencia: lanza FalloGit."""
+        if not sha(commit) or not isinstance(ruta, str) or not ruta:
+            raise FalloGit("entradas-invalidas")
+        resultado = self.git("ls-tree", "-z", commit, "--", ruta, aislado=True, text=False)
+        if resultado.returncode:
+            raise FalloGit("operacion-git-fallida")
+        entradas = (os.fsdecode(e).split("\t", 1) for e in resultado.stdout.split(b"\0")[:-1])
+        return any(meta.split()[1] == "blob" and nombre == ruta for meta, nombre in entradas)
+
     def archivos_lote(self, candidato):
         """Diffs propios de los PR y rutas modificadas entre B y C."""
         heads = tuple(head for _, head, _ in candidato.eslabones)

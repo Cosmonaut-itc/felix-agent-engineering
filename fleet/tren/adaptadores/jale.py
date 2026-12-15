@@ -358,6 +358,14 @@ def registro_listo(raiz, intento, ronda=0):
         raise ValueError('salida-ilegible') from None
 
 
+def repeticion(candidato, suite, fallo, commit, intentos, comando=(), *, existe=True):
+    return Repeticion(commit, candidato.C, candidato.B,
+        hashlib.sha256(Path(suite).read_bytes()).hexdigest(),
+        (UnidadRepetida(fallo.check, fallo.unidad, fallo.parte,
+                        fallo.check + ':' + fallo.unidad, intentos, existe),),
+        comando)
+
+
 class Jale:
     firma_distingue_fallo = False
 
@@ -933,6 +941,9 @@ class Jale:
             exigir(isinstance(publicado, Publicado), 'subconjunto-no-publicado')
         return raiz, base, casos_fallidos
 
+    def tiene_unidad(self, commit, fallo):
+        return self.git is None or self.git.existe_archivo(commit, fallo.unidad)
+
     def cache_de_base(self, candidato, commit, fallo):
         return (self.estado / clave('base', commit, fallo.check, fallo.unidad)
                 if commit == candidato.B else None)
@@ -952,6 +963,7 @@ class Jale:
         if self.repeticiones_paralelas == 1:
             return
         lanzadas = []
+        pedidos = ((s, commit) for s, commit in pedidos if self.tiene_unidad(commit, s.fallo))
         try:
             for solicitud, commit in islice(pedidos, self.repeticiones_paralelas - 1):
                 raiz, base, _ = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id)
@@ -999,6 +1011,8 @@ class Jale:
 
     def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar='',
                 permitir_lanzar=True, *, reenganche=None, registro_absuelto='', solo_recibos=False):
+        if not self.tiene_unidad(commit, solicitud.fallo):
+            return repeticion(candidato, suite, solicitud.fallo, commit, (), existe=False)
         permitir_lanzar = permitir_lanzar and not solo_recibos
         ronda = reenganche[0] if reenganche else 0
         raiz, base, casos_fallidos = self.preparar_repeticion(candidato, suite, solicitud, commit, tren_id,
@@ -1117,8 +1131,5 @@ class Jale:
             return Incompleto(75, str(raiz))
         if fallo_al_lanzar is not None:
             raise fallo_al_lanzar
-        return Repeticion(commit, candidato.C, candidato.B,
-            hashlib.sha256(Path(suite).read_bytes()).hexdigest(),
-            (UnidadRepetida(fallo.check, fallo.unidad, fallo.parte,
-                            fallo.check + ':' + fallo.unidad, tuple(intentos)),),
-            tuple(leer_json(ultimo / 'solicitud.json')))
+        return repeticion(candidato, suite, fallo, commit, tuple(intentos),
+                          tuple(leer_json(ultimo / 'solicitud.json')))

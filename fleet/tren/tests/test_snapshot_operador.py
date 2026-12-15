@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import test_activo as activo
-from test_jale import FALLO, PRODUCTOR, esperar_resultado
+from test_jale import FALLO, PRODUCTOR, UNIDAD, esperar_resultado
 import test_juicio as juicio_fixtures
 from adaptadores import seleccionar
 from adaptadores.jale import EN_CURSO, guardar
@@ -268,7 +268,7 @@ print(json.dumps(dict(version=1, id=s['id'], resultado=
         archivos = {'comun': 'base\n', 'jale.sh': guion, 'modulo': nombre,
                     'gancho.py': gancho}
         if enlace is None:
-            return self.commit(archivos, (padre,), nombre)
+            return self.commit({**archivos, UNIDAD: 'prueba\n'}, (padre,), nombre)
         ruta, destino = enlace
         for n, contenido in archivos.items():
             blob = self.comando(self.fuente, 'hash-object', '-w', '--stdin',

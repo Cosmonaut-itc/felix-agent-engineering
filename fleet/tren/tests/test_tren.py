@@ -504,6 +504,28 @@ class RearmeCITests(unittest.TestCase):
         self.assertEqual([e.tipo for e in efectos], ["devolver"])
         self.assertTrue(all(not e.partida for e in final.entradas[1:]))
 
+    def test_sen9602_unidad_nueva_en_c_devuelve_sin_pausar_por_infraestructura(self):
+        lote, obs = self.rearme()
+        espera, _ = self.armar(lote, obs)
+        partido, _ = self.ci(espera, obs)
+        solo, _ = paso(partido, obs)
+        espera, _ = self.armar(solo, obs)
+        tren = espera.trenes[-1]
+        c = tren.fase.candidato
+        fallo = Fallo("nueva.contract.test.ts", "firma", "solo-candidato", duracion_s=1)
+        en_c = UnidadRepetida("", fallo.unidad, "", "definición", tuple(
+            Intento(i, "falla", fallo.firma, 1) for i in (1, 2)))
+        sin_base = UnidadRepetida("", fallo.unidad, "", "definición", (), existe=False)
+        evidencias = tuple(Evidencia(Reproduccion(objetivo, fallo, objetivo),
+                                     Repeticion(sha, c.C, c.B, "evidencia", (unidad,)))
+                           for objetivo, sha, unidad in (("C", c.C, en_c), ("B", c.B, sin_base)))
+        fase = Diagnosticando(c, (fallo,), "suite", presupuesto_s=10, evidencias=evidencias)
+        diagnosticando = replace(espera, trenes=espera.trenes[:-1] + (replace(tren, fase=fase),))
+        final, efectos = paso(diagnosticando, replace(obs, tren_id=tren.id))
+        self.assertIsNone(final.pausa)
+        self.assertEqual(final.trenes[-1].fase, Terminal("DEVUELTO"))
+        self.assertEqual([e.tipo for e in efectos], ["devolver"])
+
     def test_snapshot_partido_sin_id_conserva_el_aislamiento(self):
         viejo = estado(3)
         viejo = replace(viejo, entradas=tuple(replace(e, partida=True, solo=True) for e in viejo.entradas))
