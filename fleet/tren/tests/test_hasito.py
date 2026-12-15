@@ -675,18 +675,23 @@ class HasitoTests(Aislado):
             protocolo="bun-casos", contexto="aislada")
 
     def test_bun_junit_sin_protocolo_conserva_la_pausa(self):
-        for contexto in (None, "completa"):
-            with self.subTest(contexto=contexto):
-                self.verificar_pausa_sin_pases_acreditados(
-                    "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False),
-                    contexto=contexto)
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False))
 
-    def test_bun_casos_sin_testigo_bun_junit_conserva_la_pausa(self):
-        for testigo in ("junit", "codigo"):
-            with self.subTest(testigo=testigo):
-                self.verificar_pausa_sin_pases_acreditados(
-                    testigo, BUN, ("pasa", "pasa"), (False, False, False, False),
-                    protocolo="bun-casos")
+    def test_bun_junit_con_contexto_pero_sin_protocolo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            contexto="completa")
+
+    def test_bun_casos_con_testigo_junit_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos")
+
+    def test_bun_casos_con_testigo_codigo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "codigo", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos")
 
     def test_bun_casos_de_un_caso_pytest_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
@@ -706,12 +711,12 @@ class HasitoTests(Aislado):
     def test_intento_omitido_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
             "junit", F, ("pasa", "omitida"), (True, False, True, True),
-            protocolo="pytest-fases")
+            protocolo="pytest-fases", motivo="confirmacion-candidato")
 
     def test_intento_ausente_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
             "junit", F, ("pasa", "ausente"), (True, False, True, True),
-            protocolo="pytest-fases")
+            protocolo="pytest-fases", motivo="confirmacion-candidato")
 
     def test_interaccion_ab_devuelve_a_ambos_y_c_sobrevive(self):
         estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:
