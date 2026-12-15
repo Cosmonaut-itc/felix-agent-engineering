@@ -642,7 +642,8 @@ class JaleTests(Aislado):
         for pr, fecha in ((4, '2001-01-01T00:00:00+0000'),
                           (5, '2001-01-02T00:00:00+0000')):
             with patch.dict(os.environ, {'GIT_AUTHOR_DATE': fecha, 'GIT_COMMITTER_DATE': fecha}):
-                head = f.commit({'comun': 'base\n', 'pr-' + str(pr): 'ticket\n'}, (f.B,))
+                head = f.commit({'comun': 'base\n', UNIDAD: 'prueba\n', 'pr-' + str(pr): 'ticket\n'},
+                                (f.B,))
             f.push(head, 'refs/pull/' + str(pr) + '/head')
             miembros.append((pr, head))
         c = f.git.armar(f.B, miembros)
@@ -682,10 +683,47 @@ class JaleTests(Aislado):
                                                     sub.C, 'lote-r1', permitir_lanzar=False))
             self.assertEqual(publicar.call_count, antes)
 
+    def test_sen9602_unidad_nueva_en_c_no_se_repite_en_b(self):
+        from test_aterrizaje import AterrizajeTests
+        from dominio import Candidato
+        from git_ops import FalloGit
+        f = AterrizajeTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        head = f.commit({'comun': 'base\n', UNIDAD: 'prueba nueva\n'}, (f.B,))
+        f.push(head, 'refs/pull/7/head')
+        c = f.git.armar(f.B, ((7, head),))
+        self.assertIsInstance(c, Candidato)
+        self.assertTrue(f.git.existe_archivo(c.C, UNIDAD))
+        self.assertFalse(f.git.existe_archivo(f.B, UNIDAD))
+        self.assertFalse(f.git.existe_archivo(c.C, 'apps'))
+        with self.assertRaises(FalloGit):
+            f.git.existe_archivo('e' * 40, UNIDAD)
+        self.adaptador = self.Jale(self.lanzador, f.git, repeticiones_paralelas=2)
+        self.plan({'contract': [{'estados': ['falla']}]})
+        origen, _ = esperar_resultado(self.adaptador.suite, c, 'lote')
+        antes = len(self.lanzamientos())
+        en_b = Reproduccion('b', FALLO, 'B')
+        self.adaptador.adelantar_repeticiones(c, origen, ((en_b, f.B),), 'lote')
+        r = esperar_resultado(self.adaptador.repetir, c, origen, en_b, f.B, 'lote')
+        self.assertEqual(len(self.lanzamientos()), antes)
+        self.assertIsInstance(r, Repeticion)
+        self.assertEqual((r.sha, r.origen_sha, r.base), (f.B, c.C, f.B))
+        u, = r.unidades
+        self.assertEqual((u.check, u.unidad, u.parte, u.definicion, u.existe, u.intentos),
+                         ('contract', UNIDAD, 'jale', 'contract:' + UNIDAD, False, ()))
+        self.assertEqual(r, desde_datos(datos(r)))
+        # C sí tiene la unidad: se repite como siempre.
+        r = esperar_resultado(self.adaptador.repetir, c, origen, Reproduccion('c', FALLO, 'C'),
+                              c.C, 'lote')
+        self.assertTrue(r.unidades[0].existe)
+        self.assertEqual([i.veredicto for i in r.unidades[0].intentos], ['falla', 'falla'])
+        self.assertEqual(len(self.lanzamientos()), antes + 2)
+
     def test_r1_publicacion_fallida_no_lanza(self):
         origen = self.origen()
         antes = len(self.lanzamientos())
-        git = self.adaptador.git = type('Git', (), {})()
+        git = self.adaptador.git = type('Git', (), {'existe_archivo': lambda self, commit, ruta: True})()
         solicitud = Reproduccion('sub', FALLO, 'subconjunto', (2,))
         for resultado in (ErrorGit('publicacion-rechazada'),
                           RamaOcupada('ref', 'd' * 40, C), None):
