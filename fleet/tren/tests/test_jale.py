@@ -713,7 +713,6 @@ class JaleTests(Aislado):
         self.assertEqual((u.check, u.unidad, u.parte, u.definicion, u.existe, u.intentos),
                          ('contract', UNIDAD, 'jale', 'contract:' + UNIDAD, False, ()))
         self.assertEqual(r, desde_datos(datos(r)))
-        # C sí tiene la unidad: se repite como siempre.
         r = esperar_resultado(self.adaptador.repetir, c, origen, Reproduccion('c', FALLO, 'C'),
                               c.C, 'lote')
         self.assertTrue(r.unidades[0].existe)

@@ -283,7 +283,6 @@ class UnidadRepetida:
     parte: str
     definicion: str
     intentos: Tuple[Intento, ...]
-    # False: el commit repetido no tiene la unidad (la añade el lote); sin intentos.
     existe: bool = True
 
 

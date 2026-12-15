@@ -1,4 +1,3 @@
-"""SEN-9602: una unidad que el lote añade no existe en B; decide sólo la evidencia de C."""
 import unittest
 
 from test_jale import FALLO, FIRMA, UNIDAD

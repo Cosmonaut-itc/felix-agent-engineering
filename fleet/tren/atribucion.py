@@ -121,7 +121,6 @@ def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=
         firma = uc.intentos[0].firma
         if ub is None or ub.definicion != uc.definicion:
             return Plan(incierto="definicion-distinta:" + fallo.unidad)
-        # Unidad nueva en C: B no la tiene, así que no puede fallarla. Decide C.
         if ub.existe and estable(ub, firma) == "falla":
             return Plan()
         if ub.existe and estable(ub) != "pasa":
@@ -150,7 +149,7 @@ def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=
                 if u is None or u.definicion != uc.definicion:
                     return Plan(incierto="definicion-distinta:" + fallo.unidad)
                 if not u.existe:
-                    continue  # Sin la unidad, el grupo no la reproduce.
+                    continue
                 valor = estable(u, firma)
                 if valor == "incierto":
                     return Plan(incierto="reproduccion-incierta:" + fallo.unidad)

@@ -942,7 +942,6 @@ class Jale:
         return raiz, base, casos_fallidos
 
     def tiene_unidad(self, commit, fallo):
-        """Una prueba que añade el lote no existe en B: repetirla allí no selecciona nada."""
         return self.git is None or self.git.existe_archivo(commit, fallo.unidad)
 
     def cache_de_base(self, candidato, commit, fallo):
