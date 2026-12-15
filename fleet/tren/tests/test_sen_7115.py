@@ -505,13 +505,47 @@ class PlanificarTests(unittest.TestCase):
                                       (c1, replace(c2, caso_ejecutado=False))), 1):
             with self.subTest(sin_evidencia=n):
                 plan = planificar((F,), (1,), (evidencia("C", *intentos), base), 600, absolver=True)
-                self.assertEqual(plan, Plan(incierto="confirmacion-candidato:" + F.unidad))
+                self.assertEqual(plan, Plan(incierto="caso-no-ejecutado:" + F.unidad))
         for n, intentos in enumerate(((replace(b1, caso_ejecutado=False), b2),
                                       (b1, replace(b2, caso_ejecutado=False))), 1):
             with self.subTest(base_sin_evidencia=n):
                 plan = planificar((F,), (1,), (evidencia("C", c1, c2), evidencia("B", *intentos)),
                                   600, absolver=True)
-                self.assertEqual(plan, Plan(incierto="confirmacion-candidato:" + F.unidad))
+                self.assertEqual(plan, Plan(incierto="caso-no-ejecutado:" + F.unidad))
+
+    def test_caso_no_ejecutado_se_distingue_del_candidato_no_confirmado(self):
+        b, c = "b" * 40, "c" * 40
+        sin_caso = Intento(1, "pasa", "", 3), Intento(2, "pasa", "", 3)
+        con_caso = tuple(replace(i, caso_ejecutado=True) for i in sin_caso)
+
+        def evidencias(intentos_c, intentos_b, fallo=F):
+            def una(objetivo, intentos):
+                unidad = UnidadRepetida(fallo.check, fallo.unidad, fallo.parte, "definicion", intentos)
+                return Evidencia(Reproduccion(objetivo, fallo, objetivo, costo_s=20),
+                                 Repeticion(c if objetivo == "C" else b, c, b, "huella", (unidad,)))
+            return una("C", intentos_c), una("B", intentos_b)
+
+        for absolver in (False, True):
+            with self.subTest(absolver=absolver):
+                plan = planificar((F,), (1,), evidencias(sin_caso, con_caso), 600, absolver=absolver)
+                self.assertEqual(plan, Plan(incierto="caso-no-ejecutado:" + F.unidad))
+        intermitente = (Intento(1, "falla", F.firma, 3), Intento(2, "pasa", "", 3, caso_ejecutado=True))
+        con_otra_definicion = evidencias(con_caso, con_caso)
+        con_otra_definicion = (con_otra_definicion[0], replace(
+            con_otra_definicion[1], resultado=replace(con_otra_definicion[1].resultado, unidades=(
+                replace(con_otra_definicion[1].resultado.unidades[0], definicion="otra"),))))
+        solo_check = replace(F, unidad=F.check)
+        escenarios = (
+            ("candidato intermitente", evidencias(intermitente, con_caso)),
+            ("base mixta", evidencias(sin_caso, (Intento(1, "pasa", "", 3), Intento(2, "falla", F.firma, 3)))),
+            ("definición distinta", con_otra_definicion),
+            ("unidad que sólo identifica el check", evidencias(sin_caso, con_caso, solo_check)),
+        )
+        for nombre, par in escenarios:
+            with self.subTest(escenario=nombre):
+                fallo = solo_check if "check" in nombre else F
+                plan = planificar((fallo,), (1,), par, 600, absolver=True)
+                self.assertEqual(plan, Plan(incierto="confirmacion-candidato:" + fallo.unidad))
 
 
 class IntermitentesJaleTests(TrenIntermitentes, unittest.TestCase):

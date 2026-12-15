@@ -106,15 +106,17 @@ def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=
         candidato = estable(uc, fallo.firma or None)
         ruta = fallo.unidad.split("::", 1)[0]
         firma_suite = fallo.firma.strip()
-        puede_absolver = (absolver and ruta and fallo.unidad != fallo.check and firma_suite
-                          and not re.fullmatch(r"codigo=-?[0-9]+", firma_suite))
+        con_caso = bool(ruta and fallo.unidad != fallo.check and firma_suite
+                        and not re.fullmatch(r"codigo=-?[0-9]+", firma_suite))
+        puede_absolver = absolver and con_caso
         if candidato != "falla":
-            if (puede_absolver and candidato == "pasa"
-                    and all(i.caso_ejecutado is True for i in uc.intentos)
-                    and estable(ub) == "pasa"
-                    and all(i.caso_ejecutado is True for i in ub.intentos)
+            if (con_caso and candidato == "pasa" and estable(ub) == "pasa"
                     and ub.definicion == uc.definicion):
-                return Plan(absoluciones=(absolucion(fallo, 1, uc, ub),))
+                # C y B pasan estable: lo único que falta es que cada intento haya ejecutado el caso.
+                if not all(i.caso_ejecutado is True for i in (*uc.intentos, *ub.intentos)):
+                    return Plan(incierto="caso-no-ejecutado:" + fallo.unidad)
+                if puede_absolver:
+                    return Plan(absoluciones=(absolucion(fallo, 1, uc, ub),))
             return Plan(incierto="confirmacion-candidato:" + fallo.unidad)
         # La firma puede estar vacía en el origen anterior a U3: las dos
         # observaciones nuevas deben tener una firma estable y no vacía.

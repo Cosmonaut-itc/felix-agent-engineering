@@ -57,7 +57,7 @@ for _detalle in (
         "tamano-de-lote-no-soportado", "sin-costo-de-suite-sana",
         "sin-duracion:", "presupuesto-agotado:", "confirmacion-candidato:",
         "definicion-distinta:", "confirmacion-base:", "reproduccion-incierta:",
-        "intermitente-reincidente:"):
+        "caso-no-ejecutado:", "intermitente-reincidente:"):
     POLITICA[("necesita-juicio", _detalle)] = ROJO
 
 

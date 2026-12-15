@@ -81,7 +81,8 @@ ledger tiene un juicio registrado con esa decisión para esa causa.
 - `necesita-juicio` con `verde-incoherente`, `suite-incompleta`, `incompleto-invalido`,
   `subconjunto-no-corresponde`, `conflicto-en-subconjunto`, `repeticion-no-corresponde`,
   `origen-distinto`, `presupuesto-agotado-en-reanudacion`, `sin-costo-de-suite-sana`,
-  `sin-duracion:*`, `definicion-distinta:*`, `reproduccion-incierta:*` e
+  `sin-duracion:*`, `definicion-distinta:*`, `reproduccion-incierta:*`,
+  `caso-no-ejecutado:*` (sin precedentes, es nuevo) e
   `intermitente-reincidente:*`. Ninguna aparece resuelta en el ledger de los últimos
   siete días, salvo `sin-costo-de-suite-sana` (2026-11-18), que exigió cambiar la
   configuración del repo.
