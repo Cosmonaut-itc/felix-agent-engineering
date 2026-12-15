@@ -753,6 +753,8 @@ class ObservadorTests(Aislado):
         self.llamadas.append(args)
         if args[0] == "git":
             salida = "c" * 40 if args[3] == "merge-base" else ""
+            if not kwargs.get("text", True):
+                salida = salida.encode()
         else:
             self.assertEqual(args[:4], ["gh", "api", "--method", "GET"])
             ruta = args[4]

@@ -149,8 +149,8 @@ class GitHubGit:
         self.transporte_s = 0.0
         self.caido = False
 
-    def comando(self, args):
-        return self.ejecutar(args, check=True, capture_output=True, text=True,
+    def comando(self, args, text=True):
+        return self.ejecutar(args, check=True, capture_output=True, text=text,
                             timeout=60).stdout
 
     def api(self, endpoint, paginado=False):
@@ -221,8 +221,9 @@ class GitHubGit:
             raise error
         raise subprocess.CalledProcessError(1, args, output=salida)
 
-    def git(self, *args):
-        return self.comando(["git", "-C", self.config["git"], *args]).strip()
+    def git(self, *args, text=True):
+        """Lectura de git. `text=False` devuelve bytes, sin decodificar."""
+        return self.comando(["git", "-C", self.config["git"], *args], text=text).strip()
 
     def lector(self, pr, base, head):
         """Dónde leer merge-base/merge-tree de la admisión.
@@ -451,8 +452,10 @@ class GitHubGit:
             if not sha(ancestro):
                 raise ValueError("ancestro inválido")
             # Legacy merge-tree is read-only (no --write-tree / object creation).
-            fusion = leer("merge-tree", ancestro, base, head)
-            conflicto = bool(re.search(r"^\+?<<<<<<< ", fusion, re.MULTILINE))
+            # Imprime el contenido de lo que sólo cambia el PR (un PNG no es texto):
+            # se leen bytes y sólo se busca el marcador ASCII de conflicto.
+            fusion = leer("merge-tree", ancestro, base, head, text=False)
+            conflicto = re.search(rb"^\+?<<<<<<< ", fusion, re.MULTILINE) is not None
             # Both sources must be certain. A stale/unavailable local object retains.
             if payload.get("mergeable") is not True:
                 conflicto = True if payload.get("mergeable") is False else None
