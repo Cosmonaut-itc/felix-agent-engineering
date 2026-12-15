@@ -550,6 +550,8 @@ class TickTests(ProductorParalelo, unittest.TestCase):
             return activo.ActivoTests.commit(self, *args, **kwargs)
 
     def cuarto_miembro(self):
+        self.B = self.commit({'comun': 'base\n', jale.UNIDAD: 'prueba\n'}, padres=(self.B,))
+        self.push(self.B, 'refs/heads/main')
         head = self.commit({'comun': 'base\n', 'pr-4': 'ticket\n'}, padres=(self.B,))
         self.push(head, 'refs/pull/4/head')
         self.miembros.append((4, head))
