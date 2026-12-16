@@ -1233,7 +1233,15 @@ def fechas_v1(repo, antiguos, ultima_pasada, ahora):
             if type(inicio) not in (int, float) or instante < inicio:
                 continue
             if instante > episodio["visto"] and (ultima_pasada is None or instante > ultima_pasada):
-                continue
+                # v1 guardaba la confirmación antes de leer el ledger y completar la pasada.
+                # Ambos canales conservan los minutos de verificar_pendientes, cero sin «en».
+                minutos = registro.get("minutos")
+                if (type(minutos) is not int or minutos != (instante - juicio.get("en", instante)) // 60
+                        or registro.get("modelo", "") is not None or registro.get("duracion_s") != 0):
+                    continue
+                if (registro["resultado"] != "juicio-rechazado-por-tick"
+                        and instante - max(inicio, juicio.get("plazo", 0)) <= VERIFICAR_JUICIO_S):
+                    continue
         elif instante <= episodio["visto"]:
             detecciones[identidad] = min(instante, detecciones.get(identidad, instante))
         else:

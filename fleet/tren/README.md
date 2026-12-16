@@ -786,10 +786,16 @@ El tick guarda su hora de inicio. Leer una foto demorada no mueve ese límite.
 Al migrar busca la primera actuación
 acreditada y la entrega confirmada por repo, clave y causa en las últimas
 4096 secuencias desde el último evento del repo y el último MiB de su JSONL.
-La verificación de un juicio podía entregar el aviso después de la última
-consulta del caso. Se admite esa entrega hasta la última pasada guardada,
-sin usarla como detección. Una fecha desconocida o ambigua queda sin
-determinar. La última consulta no inicia otro plazo.
+La verificación de un juicio podía confirmar el aviso antes de leer los casos.
+Si esa lectura fallaba, la última pasada completa y la última consulta quedaban
+atrás. Para aceptar una entrega posterior a ambas, el registro debe coincidir
+con el resultado y los minutos desde la ejecución del juicio (cero si sólo
+consta el lanzamiento), sin modelo ni tiempo de agente. Los vencimientos
+exigen además que haya transcurrido el plazo, incluido cualquier reinicio
+por reposo. La entrega debe estar entre el inicio del juicio y el reloj actual.
+Basta una fuente confirmada, incluso el JSONL si falló la escritura al ledger.
+Dos fechas plausibles distintas dejan el historial incierto. La verificación
+no acredita la detección y la última consulta no inicia otro plazo.
 
 La guardia lee el reloj al reservar el aviso (`reservado_en`) y de nuevo al
 confirmar la entrega (`avisado_en`). Al liberar el carril descarta los avisos

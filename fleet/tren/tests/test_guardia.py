@@ -1970,41 +1970,68 @@ class SeguimientoTests(GuardiaBase):
                 self.assertEqual(len(self.avisos), 1)
 
     def test_v1_verificacion_posterior_a_visto(self):
-        for resultado, demora in (("juicio-rechazado-por-tick", 300), ("juicio-sin-aplicar", 1200)):
-            for modo in ("normal", "solo-entrega", "ambiguo", "truncado", "ajenos"):
+        for resultado, demora in (("juicio-rechazado-por-tick", 300), ("juicio-sin-aplicar", 1200),
+                                  ("juicio-sin-registro", 1200)):
+            for modo in ("normal", "solo-entrega", "ambiguo", "truncado", "ajenos",
+                         "ambos", "ledger", "local", "discordantes", "ausente"):
                 with self.subTest(resultado=resultado, modo=modo):
                     self.setUp()
                     inicio = self.iniciar()
                     entrega = inicio + demora
                     estado = self.estado_guardia()
-                    estado["ultima_pasada"] = entrega
+                    incompleta = modo in ("ambos", "ledger", "local", "discordantes", "ausente")
+                    estado["ultima_pasada"] = inicio if incompleta else entrega
+                    juicio = {"lanzado": inicio}
+                    if resultado != "juicio-sin-registro" or modo not in ("local", "ledger"):
+                        juicio["en"] = inicio
                     estado["episodios"][self.identidad] = dict(
                         tipo="pausa", causa=CAUSA, visto=inicio, resultado=resultado,
-                        juicio={"en": inicio}, avisado=True, cerrado=True)
+                        juicio=juicio, avisado=True, cerrado=True)
                     ruta = guardia.ruta_estado(REPO)
                     ruta.write_text(json.dumps(estado))
                     with closing(Ledger()) as ledger, ledger.transaccion():
                         ledger.db.execute("UPDATE event_rows SET repo=? WHERE tipo='guardia-escalo'", (REPO2,))
                     accion = dict(clave=self.identidad, causa=CAUSA, tipo="guardia-actuo",
                                   resultado="juicio-ejecutado", instante=inicio)
-                    aviso = dict(accion, tipo="guardia-escalo", resultado=resultado, avisado=True, instante=entrega)
-                    filas = [] if modo == "solo-entrega" else [accion]
-                    if modo != "ajenos":
+                    minutos = demora // 60 if "en" in juicio else 0
+                    aviso = dict(accion, tipo="guardia-escalo", resultado=resultado, avisado=True,
+                                 instante=entrega, minutos=minutos, modelo=None, duracion_s=0.0,
+                                 en_ledger=modo != "local")
+                    filas = [] if modo == "solo-entrega" or "en" not in juicio else [accion]
+                    if modo in ("ambos", "ledger", "discordantes"):
+                        payload = {k: v for k, v in aviso.items() if k not in ("tipo", "instante", "en_ledger")}
+                        self.assertTrue(guardia.anotar(REPO, "guardia-escalo", payload, entrega))
+                    if modo not in ("ajenos", "ledger", "ausente"):
                         filas.append(aviso)
                     if modo == "ambiguo":
-                        filas.append(dict(aviso, instante=entrega - 1))
+                        filas.append(dict(aviso, instante=entrega - 1, minutos=max(0, minutos - 1)))
+                    if modo == "discordantes":
+                        filas.append(dict(aviso, instante=entrega + 1))
+                    if incompleta and demora == 1200:
+                        filas.append(dict(aviso, instante=inicio + 900, minutos=15 if minutos else 0))
+                    filas.append(dict(accion, tipo="guardia-escalo", resultado=resultado,
+                                      avisado=True, instante=entrega + 1))
                     filas.extend([dict(aviso, repo=REPO2), dict(aviso, clave="otra"),
                                   dict(aviso, causa="otra"), dict(aviso, resultado="otro"),
-                                  dict(aviso, instante=T0 - 1), dict(aviso, instante=entrega + 1)])
+                                  dict(aviso, instante=T0 - 1), dict(aviso, instante=inicio - 1, minutos=0),
+                                  dict(aviso, instante=entrega + 1, minutos=minutos + 1),
+                                  dict(aviso, instante=entrega + 361, minutos=minutos + 6 if minutos else 0),
+                                  dict(aviso, instante=entrega + 2, avisado=False)])
                     ruta.with_suffix(".jsonl").write_text(
-                        '{"truncado":' if modo == "truncado" else "".join(json.dumps(f) + "\n" for f in filas))
+                        '{"truncado":' if modo in ("truncado", "ledger") else
+                        "".join(json.dumps(f) + "\n" for f in filas))
                     self.sembrar(entrega, CONFIRMACION)
+                    historial = []
                     for ahora in (entrega + 300, entrega + 360):
                         self.pasar(ahora)
                         e = self.episodio()
-                        self.assertEqual(e.get("avisado_en"), entrega if modo in ("normal", "solo-entrega") else None)
-                        self.assertEqual(e["detectado"], inicio if modo in ("normal", "ajenos") else None)
+                        confirmada = modo in ("normal", "solo-entrega", "ambos", "ledger", "local")
+                        detectada = "en" in juicio and modo in ("normal", "ajenos", "ambos", "local", "ausente")
+                        self.assertEqual(e.get("avisado_en"), entrega if confirmada else None)
+                        self.assertEqual(e["detectado"], inicio if detectada else None)
                         self.assertEqual((e["aviso"], len(self.avisos)), ("entregado", 1))
+                        historial.append((e["detectado"], e["avance"], e["proxima"], e.get("avisado_en")))
+                    self.assertEqual(historial[0], historial[1])
 
     def test_v1_recupera_fechas_sin_usar_la_ultima_consulta(self):
         for modo in ("ambos", "ledger", "local", "ausente", "ambiguo"):
