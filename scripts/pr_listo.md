@@ -19,6 +19,7 @@ from pathlib import Path
 import sys, os, subprocess, tempfile, json, time, uuid
 sys.path.insert(0, str(Path.cwd() / "tests"))
 from test_pr_listo import G, P, D, R, PR, LIST, A, E
+from dominio import clave
 
 for caso in ("normal", "perdida", "bloqueo"):
     with tempfile.TemporaryDirectory() as tmp:
@@ -84,10 +85,19 @@ for caso in ("normal", "perdida", "bloqueo"):
                        **revision, **controles)
         datos = dict(E, intento_entrega=entrega["intento_entrega"])
         paso("custodia", estado="custodia", **datos)
-        paso("admision", estado="admision", lote="l1", **datos)
+        miembros = [E["recibo"]]
+        lote = clave("tren", G["repo"], foto["destino"], miembros)
+        paso("admision", estado="admision", lote=lote, **datos)
+        if caso == "perdida":
+            foto = dict(G, destino="d"*40)
+            anterior = lote
+            lote = clave("tren", G["repo"], foto["destino"], miembros)
+            paso("admision", estado="admision", lote=lote, relevo=anterior,
+                 retirado=True, recibos=miembros, generacion_lote=0, **datos)
         foto = dict(G, destino="e"*40, ancestro=G["head"])
-        paso("merge", estado="merge", lote="l1", promovido=foto["destino"], **datos)
-        assert paso("estado")["historial"][-1]["hitos"]["merge"]
+        paso("merge", estado="merge", lote=lote, promovido=foto["destino"], **datos)
+        final = paso("estado")
+        assert final["estado"] == "merged" and final["historial"][-1]["hitos"]["merge"]
 PY
 ```
 
@@ -124,7 +134,13 @@ PY
    antes de la ronda y al renovar o entregar. Si cambia alguna decisión,
    riesgo o foto, usa `renovar`, repite preparación, dirigida y evaluaciones
    independientes sobre la generación nueva y concilia el PR. Una escritura
-   con deriva invalida la anterior. Nunca vuelvas a etiquetar objetos viejos
+   con deriva invalida la anterior. Una decisión válida distinta para la
+   evaluación actual también invalida la generación y avanza la versión
+   aunque el comando salga con código 2. Consulta `estado` antes de renovar.
+   Un permiso puntual ausente o datos inválidos o ajenos no reclasifican.
+   Si ya salió una entrega, registra las observaciones del recibo antes de
+   renovar. Para una creación incierta, renueva y concilia antes de actuar.
+   Nunca vuelvas a etiquetar objetos viejos
    sin reevaluar su vigencia. Cada decisión y recibo lleva `evaluacion`
    con foto y generación. `datos` debe coincidir con el JSON del archivo
    absoluto, regular e inmutable en `ruta` para cada recibo. Se comprueban
@@ -157,6 +173,9 @@ PY
   y PR cerrados. Declara `completa:true` sólo con todas las páginas, sin
   truncamiento pendiente, `truncated:false` y `nextCursor:null` al acabar.
   Incluye una lectura individual en el mismo orden en `lecturas`.
+  Si la búsqueda inicial quedó incompleta sin candidatos ni intento,
+  repite `conciliar` con el listado completo. Sólo si devuelve `libre`
+  puedes solicitar `crear` con controles y búsqueda actualizados.
 - Traduce `pull_request_read` tomando `repository → repo`, `number → numero`,
   `headBranch → rama`, `headSha → head`, `baseBranch → base`,
   `state → estado` e `isDraft → borrador`. Añade destino y ancestro
@@ -170,7 +189,12 @@ PY
   creación nueva como un PR existente requieren lectura posterior. T3
   puede empujar la rama y carece de condición de SHA. La transacción local
   no elimina la carrera externa. Relee Git y PR antes de `confirmar`.
-  Sólo `estado:"listo"` acredita disponibilidad actual. La apertura de un
+  `estado:"listo"` refleja la última lectura disponible para esa foto.
+  Tras la intención de entrega figura `entregada` aunque falte custodia.
+  Un cambio de destino durante la promoción conserva el seguimiento.
+  Otro head o rama base indica `invalidada` y el merge confirmado da
+  `merged`. Consultar `estado` no cambia la versión ni autoriza efectos.
+  La apertura de un
   borrador y la primera vez listo se conservan por separado.
 - Tras pérdida, corte, renovación o incertidumbre, usa `conciliar` con
   listado exhaustivo. Un número conocido no basta. Ante timeout, ni siquiera
@@ -187,7 +211,15 @@ PY
   Contrasta con la entrada activa de `pao-tren estado` por repo, PR y head,
   verifica admisión y pertenencia al lote, y conserva su identificador en
   `lote`. Si aún no hay lote, espera para anotar esa observación. Excluye
-  sombra, simulaciones y ticks secos. Para `merge` comprueba promoción de
+  sombra, simulaciones y ticks secos. Si se rearma, verifica la retirada
+  del lote anterior y la entrada activa del mismo recibo en el nuevo.
+  Repite `admision` sin reentregar, con `relevo` igual al lote anterior,
+  `retirado:true`, el nuevo `lote`, su base congelada en `foto.destino`,
+  sus `recibos` ordenados y `generacion_lote` entera desde cero. Contrasta
+  la generación con el historial del tren. La clave omite el cero y añade
+  la generación al reutilizar base y miembros. Se conservan `lotes` en orden
+  y la primera admisión. Sólo el último lote puede acreditar el merge.
+  Para `merge` comprueba promoción de
   ese lote, PR fusionado y destino actualizado al candidato `promovido` con
   el head como ancestro común. El mero avance de main no acredita merge.
   Si main ya avanzó de nuevo, verifica por el procedimiento habitual. La
@@ -200,8 +232,19 @@ hitos UTC en ns y duraciones monotónicas en ns. Usa `sesion` única por
 sesión del observador y cámbiala al reiniciar. Aporta los pares inicio y fin
 externos de preparación, espera y llamada T3 en un mismo reloj monotónico
 por par. Los demás intervalos corresponden a observaciones del diario en el
-mismo host, generación y sesión. Creación mide cierre a intención, respuesta
-mide intención a registro de respuesta y entrega mide listo a intención de
+mismo host, intérprete, reloj y sesión. En macOS con Python anterior a 3.10
+se usa CLOCK_MONOTONIC del sistema. Las filas antiguas sin origen comprobable
+conservan UTC y pares externos, con duración interna desconocida.
+`trabajo_ns` y el resumen de trabajo y hasta_listo cuentan una observación
+desde inicio hasta el primer commit y el primer listo de todo el trabajo,
+aunque cambie el head. Registra `inicio` con el head previo, luego `renovar`
+con la foto nueva y `commit` con su SHA. Los intervalos de cada generación
+se mantienen separados en el historial sin heredar controles.
+El resumen de custodia cuenta cada intento de entrega. En `entregas`,
+`custodia_ns` queda censurada si no llegó respuesta y `reiteracion_ns`
+mide desde el intento anterior de la generación. Los otros resúmenes
+cuentan generaciones. Creación mide cierre a intención, respuesta
+mide intención a registro de respuesta y entrega mide listo a primera intención de
 entregar. La custodia parte del último intento. La latencia interna de GitHub
 queda sin dato. `null` indica dato ausente o relojes incompatibles y `-1`
 seguimiento censurado con inicio observado y sin final. El resumen usa rango

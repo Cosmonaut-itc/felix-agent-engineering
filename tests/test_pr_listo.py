@@ -9,7 +9,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "fleet/tren")]
-from dominio import Entrega
+from unittest.mock import patch
+import time
+import sqlite3
+from dominio import Entrega, clave
 import pr_listo
 
 G = dict(repo="example/project", origen="example/project", rama="fix/a",
@@ -267,9 +270,12 @@ class Flujo(unittest.TestCase):
     def test_tren(self):
         self.confirmed()
         for bad in (dict(ci=None), dict(autorizacion=False), dict(watch=False),
-                    dict(decision=dict(D, doble=True)), dict(pr=dict(PR, borrador=True)),
+                    dict(pr=dict(PR, borrador=True)),
                     dict(apto=dict(A, hallazgos_abiertos=1))):
             self.blocked("entregar", **dict(T, **bad))
+        self.blocked("entregar", **dict(T, decision=dict(D, doble=True)))
+        self.setUp()
+        self.confirmed()
         primera = self.run_step("entregar", **T)
         self.assertNotIn(str(self.path), json.dumps(primera))
         self.run_step("entregar", **T)
@@ -303,6 +309,9 @@ class Flujo(unittest.TestCase):
 
     def test_competencia(self):
         self.ready()
+        self.competir()
+
+    def competir(self):
         request = self.request("crear", listado=LIST, autorizado=True)
         processes = [subprocess.Popen(
             [sys.executable, "-IB", str(ROOT/"scripts/pr_listo.py")],
@@ -420,6 +429,11 @@ class Flujo(unittest.TestCase):
         self.blocked("revision", apto=a)
         self.blocked("crear", listado=LIST, autorizado=True, limpio=False)
         self.blocked("crear", listado=LIST, autorizado=True, decision=dict(D, sensible=True))
+        self.run_step("estado")
+        self.run_step("renovar")
+        self.run_step("dirigida")
+        self.run_step("preparar", publico=dict(P, cambios="Final"), nivel="normal")
+        self.run_step("cerrar", dirigida=R, decision=D, enlaces=P["enlaces"])
         q = self.request("crear", listado=LIST, autorizado=True)
         args = self.create()["argumentos"]
         self.assertEqual({"title", "body", "head", "base", "draft"}, set(args))
@@ -496,8 +510,14 @@ class Flujo(unittest.TestCase):
         self.run_step("revision", apto=pair)
         t = dict(T, decision=d, apto=pair, autorizado_head=None)
         for bad in (dict(limpio=False), dict(independiente=False), dict(ci="desconocida"),
-                    dict(pr=dict(PR, estado="closed")), dict(decision=dict(d, sensible=False))):
+                    dict(pr=dict(PR, estado="closed"))):
             self.blocked("entregar", **dict(t, **bad))
+        self.blocked("entregar", **dict(t, decision=dict(d, sensible=False)))
+        self.run_step("estado")
+        self.run_step("renovar")
+        self.ready(d)
+        self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
+        self.run_step("revision", apto=pair)
         self.run_step("entregar", **t)
 
     def test_reclasificacion(self):
@@ -591,6 +611,259 @@ class Flujo(unittest.TestCase):
         self.assertNotIn("secret", p.stdout)
         self.assertFalse(p.stderr)
 
+
+    def test_paginas(self):
+        for op in ("crear", "conciliar"):
+            for renovar in (False, True):
+                with self.subTest(op=op, renovar=renovar):
+                    self.setUp()
+                    self.ready()
+                    parcial = dict(LIST, completa=False, truncated=True, nextCursor="dos")
+                    self.assertNotIn("argumentos", self.run_step(op, listado=parcial, autorizado=True))
+                    self.blocked("crear", listado=LIST, autorizado=True)
+                    if renovar:
+                        self.run_step("renovar")
+                        self.ready()
+                    self.assertEqual("libre", self.run_step("conciliar", listado=LIST)["estado"])
+                    self.competir()
+
+    def test_incertidumbre(self):
+        for rows in ([], [PR], [PR, PR], [dict(PR, origen=None)], [dict(PR, estado="closed")]):
+            self.setUp()
+            self.ready()
+            if not rows:
+                self.create()
+            self.run_step("conciliar", listado=dict(LIST, lecturas=rows))
+            self.run_step("conciliar", listado=dict(LIST, completa=False))
+            self.g = dict(G, destino="f"*40)
+            self.run_step("renovar")
+            self.ready()
+            self.run_step("conciliar", listado=LIST)
+            self.blocked("crear", listado=LIST, autorizado=True)
+
+    def admitido(self):
+        self.confirmed()
+        self.run_step("entregar", **T)
+        self.run_step("custodia", **E)
+        lote = clave("tren", G["repo"], G["destino"], [REC])
+        self.run_step("admision", **E, lote=lote)
+        return lote
+
+    def test_rearme(self):
+        for base, gen in ((G["destino"], 1), ("d"*40, 0)):
+            with self.subTest(base=base):
+                self.setUp()
+                anterior = self.admitido()
+                self.g = dict(G, destino=base)
+                nuevo = clave("tren", G["repo"], base, [REC], *([gen] if gen else []))
+                datos = dict(E, lote=nuevo, relevo=anterior, retirado=True,
+                             recibos=[REC], generacion_lote=gen)
+                self.blocked("admision", **E, lote=nuevo)
+                for bad in (dict(relevo="otro"), dict(retirado=False), dict(recibos=["f"*64]),
+                            dict(lote="ajeno"), dict(modo="sombra"), dict(numero=8),
+                            dict(generacion_lote=2), dict(recibo="d"*64)):
+                    self.blocked("admision", **dict(datos, **bad))
+                self.run_step("admision", **datos)
+                self.g = dict(G, destino="e"*40, ancestro=G["head"])
+                for lote in (anterior, "otro"):
+                    self.blocked("merge", **E, lote=lote, promovido=self.g["destino"])
+                self.blocked("merge", **E, lote=nuevo, promovido=base)
+                self.run_step("merge", **E, lote=nuevo, promovido=self.g["destino"])
+                g = self.run_step("estado")["historial"][-1]
+                self.assertEqual([anterior, nuevo], g["lotes"])
+                self.assertEqual(1, len(g["entregas"]))
+
+    def test_disponibilidad(self):
+        lote = self.admitido()
+        version = self.version
+        for cambio in (dict(head="d"*40), dict(base="otra")):
+            self.g = dict(G, **cambio)
+            out = self.run_step("estado")
+            self.assertEqual(version, out["version"])
+            self.assertTrue(out.get("invalidada"))
+            self.assertNotEqual("listo", out["estado"])
+            self.assertNotEqual("listo", out["historial"][-1]["estado"])
+        self.g = dict(G, destino="e"*40, ancestro=G["head"])
+        out = self.run_step("estado")
+        self.assertFalse(out.get("invalidada"))
+        self.assertIsNone(out["hitos"]["merge"])
+        self.assertNotEqual("listo", out["estado"])
+        self.assertEqual("merged", self.run_step("merge", **E, lote=lote, promovido=self.g["destino"])["estado"])
+        out = self.run_step("estado")
+        self.assertEqual("merged", out["estado"])
+        self.assertEqual("merged", out["historial"][-1]["estado"])
+        self.assertTrue(out["hitos"]["listo"])
+
+    def test_fusion(self):
+        lote = self.admitido()
+        self.g = dict(G, destino="e"*40, ancestro=G["head"])
+        self.run_step("merge", **E, lote=lote, promovido=self.g["destino"])
+        self.assertEqual("merged", self.run_step("estado")["estado"])
+
+    def test_trabajo(self):
+        for sesion in ("uno", "dos"):
+            self.setUp()
+            self.g = dict(G, head=G["ancestro"])
+            self.version = 0
+            self.path = self.path / "otro"
+            self.path.mkdir()
+            self.run_step("inicio", sesion=sesion)
+            self.g = G
+            self.run_step("renovar")
+            self.confirmed()
+            self.run_step("renovar")
+            self.ready()
+            self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
+            out = self.run_step("estado")
+            for k in ("trabajo", "hasta_listo"):
+                r = out["resumen_ns"][k]
+                self.assertEqual((int(sesion == "uno"), int(sesion != "uno"), 0),
+                                 (r["n"], r["faltantes"], r["censura"]))
+            self.assertEqual(out, self.run_step("estado"))
+
+    def test_intentos(self):
+        for sesion in ("uno", "dos"):
+            self.setUp()
+            self.confirmed()
+            self.run_step("renovar")
+            self.ready()
+            self.run_step("revision", apto=A)
+            fuente = "clock_gettime_ns" if sys.platform == "darwin" and sys.version_info < (3, 10) else "monotonic_ns"
+            with patch.object(time, fuente, side_effect=[10000, 13000, 135000, 136000]):
+                self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
+                self.run_step("entregar", **T)
+                self.run_step("entregar", **T, sesion=sesion)
+                self.run_step("custodia", **E, sesion=sesion)
+            out = self.run_step("estado")
+            g = out["historial"][-1]
+            self.assertEqual(3000, g["duracion_ns"]["entrega"])
+            self.assertEqual(1000, g["duracion_ns"]["custodia"])
+            self.assertEqual([-1, 1000], [e["custodia_ns"] for e in g["entregas"]])
+            self.assertEqual(122000 if sesion == "uno" else None, g["entregas"][1]["reiteracion_ns"])
+            self.assertEqual(pr_listo.resumir([-1, 1000]), out["resumen_ns"]["custodia"])
+
+    def test_vigencia(self):
+        for op, cambio, datos in (
+            ("crear", dict(D, nivel="alto", doble=True, verificado=True, pendiente=False),
+             dict(listado=LIST, autorizado=True)),
+            ("entregar", dict(D, sensible=True), T)):
+            for releer in (True, False):
+                with self.subTest(op=op, releer=releer):
+                    self.setUp()
+                    self.ready() if op == "crear" else self.confirmed()
+                    for mala in (dict(D, sensible=1), dict(D, nivel="alto"),
+                                 dict(datos=cambio, evaluacion={})):
+                        self.blocked(op, **dict(datos, decision=mala))
+                    self.assertFalse(self.run_step("estado").get("invalidada"))
+                    self.blocked(op, **dict(datos, decision=cambio))
+                    if releer:
+                        self.run_step("estado")
+                    self.blocked(op, **datos)
+                    self.assertTrue(self.run_step("estado")["invalidada"])
+                    self.run_step("renovar")
+                    self.ready(cambio)
+                    if op == "crear":
+                        self.blocked("crear", **datos, decision=cambio)
+                        self.run_step("revision", apto=dict(A, revisores=[V, dict(V, modelo="opus-5.5")],
+                                                           verificado="Verificado"))
+                        self.assertIn("argumentos", self.create())
+                    else:
+                        self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
+                        self.run_step("revision", apto=A)
+                        self.run_step(op, **dict(datos, decision=cambio))
+
+    def test_intencion_pendiente(self):
+        self.ready()
+        self.create()
+        self.blocked("conciliar", listado=LIST, decision=dict(D, sensible=True))
+        self.run_step("estado")
+        self.run_step("renovar")
+        self.ready(dict(D, sensible=True))
+        self.run_step("conciliar", listado=LIST)
+        self.blocked("crear", listado=LIST, autorizado=True)
+        self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
+        self.run_step("revision", apto=A)
+        self.run_step("entregar", **dict(T, decision=dict(D, sensible=True)))
+        self.blocked("entregar", **T)
+        self.run_step("estado")
+        self.run_step("custodia", **E)
+
+    def test_historico(self):
+        self.ready()
+        self.create()
+        self.run_step("respuesta", tiempos=dict(cliente=[100, 140]))
+        self.run_step("confirmar", pr=PR)
+        db = sqlite3.connect(next(self.path.rglob("*.sqlite")))
+        try:
+            for version, estado in db.execute("SELECT version, estado FROM diario").fetchall():
+                s = json.loads(estado)
+                s.pop("reloj", None)
+                db.execute("UPDATE diario SET estado=?, mono=? WHERE version=?",
+                           (json.dumps(s), version*10, version))
+            db.commit()
+        finally:
+            db.close()
+        out = self.run_step("estado")
+        self.assertIsNone(out["historial"][0]["duracion_ns"]["hasta_listo"])
+        self.assertEqual(40, out["historial"][0]["duracion_ns"]["cliente"])
+        self.assertEqual(1, out["resumen_ns"]["trabajo"]["faltantes"])
+
+    def test_cotas_cli(self):
+        self.path = self.path / "cli"
+        self.path.mkdir()
+        self.version = 0
+        ventanas = {}
+
+        def paso(op, **datos):
+            q = self.request(op, **datos)
+            a = time.monotonic_ns()
+            p = subprocess.run([sys.executable, "-IB", str(ROOT/"scripts/pr_listo.py")],
+                               input=json.dumps(q)+"\n", text=True, capture_output=True,
+                               env=dict(os.environ, XDG_STATE_HOME=str(self.path)))
+            b = time.monotonic_ns()
+            self.assertEqual(0, p.returncode, p.stdout)
+            self.ultimo = json.loads(p.stdout)
+            self.version = self.ultimo["version"]
+            self.intento = self.ultimo.get("intento")
+            self.evidencia.update({k:q[k] for k in ("dirigida", "decision", "apto") if k in q})
+            for k, utc in self.ultimo["hitos"].items():
+                if utc is not None:
+                    ventanas.setdefault(k, (a, b))
+            return a, b
+
+        paso("inicio")
+        paso("commit", sha=G["head"])
+        paso("dirigida")
+        paso("preparar", publico=P, nivel="normal")
+        paso("cerrar", dirigida=R, decision=D, enlaces=[])
+        paso("crear", listado=LIST, autorizado=True)
+        paso("respuesta", tiempos=dict(cliente=[100, 120]))
+        paso("confirmar", pr=dict(PR, borrador=True))
+        paso("confirmar", pr=PR)
+        paso("revisar")
+        paso("revision", apto=A)
+        primera = paso("entregar", **T)
+        segunda = paso("entregar", **T)
+        paso("custodia", **E)
+        paso("admision", **E)
+        self.g = dict(G, destino="e"*40, ancestro=G["head"])
+        paso("merge", **E, promovido=self.g["destino"])
+        paso("estado")
+        g = self.ultimo["historial"][0]
+        self.assertEqual(20, g["duracion_ns"]["cliente"])
+        for k, (a, b) in pr_listo.TRAMOS.items():
+            with self.subTest(tramo=k):
+                inicio = segunda if k == "custodia" else ventanas[a]
+                fin = ventanas[b]
+                valor = g["duracion_ns"][k]
+                self.assertIsNotNone(valor)
+                self.assertLessEqual(max(0, fin[0]-inicio[1]), valor)
+                self.assertLessEqual(valor, fin[1]-inicio[0])
+                self.assertEqual(pr_listo.resumir([valor, -1] if k == "custodia" else [valor]),
+                                 self.ultimo["resumen_ns"][k])
+        demora = g["entregas"][1].get("reiteracion_ns")
+        self.assertIsNotNone(demora)
+        self.assertTrue(segunda[0]-primera[1] <= demora <= segunda[1]-primera[0])
 
 if __name__ == "__main__":
     unittest.main()

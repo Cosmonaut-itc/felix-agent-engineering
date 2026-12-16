@@ -12,7 +12,7 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from fleet.tren.dominio import Entrega
+from fleet.tren.dominio import Entrega, clave
 
 FOTO = {"repo", "origen", "rama", "head", "base", "destino", "ancestro"}
 HITOS = ("inicio commit dirigida preparar cerrar revisar revision apto crear respuesta abierto "
@@ -135,6 +135,7 @@ def coincidencia(s, pr):
 def confirmar(s, listado, ahora):
     filas, ids = listado.get("lecturas"), listado.get("candidatos")
     if filas or ids:
+        s["inicial"] = False
         s.pop("sin_efecto", None)
     if (listado.get("completa") is not True or listado.get("estados") != "all"
             or listado.get("truncated") is not False or listado.get("nextCursor", True) is not None
@@ -143,7 +144,7 @@ def confirmar(s, listado, ahora):
             or ids != [pr.get("numero") for pr in filas]):
         return "incompleto"
     if not filas:
-        return "libre" if s.get("sin_efecto") or s["estado"] == "libre" else "incierto"
+        return "libre" if s.get("sin_efecto") or s.get("inicial", s["estado"] == "libre") else "incierto"
     if len(filas) != 1:
         return "ambiguo"
     return registrar_pr(s, filas[0], ahora)
@@ -202,20 +203,40 @@ def entrega(s, q):
 TREN = ("custodia", "admision", "merge")
 
 
+def admitir(s, q):
+    lote = q["lote"]
+    lotes = s.setdefault("lotes", [])
+    if s["hitos"]["admision"]:
+        if not lotes:
+            lotes.append(s["lote"])
+        exigir(q.get("relevo") == s["lote"] and q.get("retirado") is True and lote not in lotes)
+        recibos, gen = q["recibos"], q["generacion_lote"]
+        exigir(type(gen) is int and gen >= 0 and type(recibos) is list
+               and all(re.fullmatch("[a-f0-9]{64}", r) for r in recibos)
+               and len(set(recibos)) == len(recibos) and s["recibo"] in recibos)
+        exigir(lote == clave("tren", s["foto"]["repo"], q["foto"]["destino"],
+                             recibos, *([gen] if gen else [])))
+    lotes.append(lote)
+    s["lote"] = lote
+    s["base_lote"] = q["foto"]["destino"]
+
+
 def observar(s, q):
     op, f, h = q["accion"], q["foto"], s["hitos"]
     exigir(h["entregar"] and q["recibo"] == s["recibo"] and entero(q["numero"])
            and q["numero"] == s["numero"] and q["estado"] == op
            and q["intento_entrega"] == s["intento_entrega"])
     exigir(all(f[k] == s["foto"][k] for k in FOTO - {"destino", "ancestro"}))
-    exigir(q["modo"] == "activo" and not h[op])
+    exigir(q["modo"] == "activo" and (op == "admision" or not h[op]))
     if op != "custodia":
         exigir(h["custodia"] and re.fullmatch(r"[a-zA-Z0-9_-]+", q["lote"]))
         if op == "admision":
-            s["lote"] = q["lote"]
+            admitir(s, q)
         else:
             exigir(h["admision"] and q["lote"] == s["lote"] and q["promovido"] == f["destino"]
-                   and f["destino"] != s["foto"]["destino"] and f["ancestro"] == f["head"])
+                   and f["destino"] != s.get("base_lote", s["foto"]["destino"])
+                   and f["ancestro"] == f["head"])
+            s["estado"] = "merged"
 
 
 def aplicar(s, q, ahora):
@@ -241,9 +262,11 @@ def aplicar(s, q, ahora):
         s["hitos"].update(inicio=h["inicio"], commit=h["commit"])
         reintento = (anterior["estado"] == "sin_efecto_confirmado"
                      and f == anterior["foto"] and not anterior.get("invalidada"))
+        s["inicial"] = reintento or anterior.get("inicial", anterior["estado"] == "libre")
         if reintento or anterior.get("reintento"):
             s["reintento"] = True
             if f != anterior["foto"] or anterior.get("invalidada"):
+                s["inicial"] = False
                 s["estado"] = "incierto"
         if anterior["estado"] != "libre" and not reintento:
             s["estado"] = "incierto"
@@ -288,7 +311,7 @@ def aplicar(s, q, ahora):
         if s["estado"] == "libre":
             args = argumentos(s)
             s.pop("sin_efecto", None)
-            s.update(estado="intencion", intento=uuid.uuid4().hex, sello=huella([f, args]))
+            s.update(inicial=False, estado="intencion", intento=uuid.uuid4().hex, sello=huella([f, args]))
             h["crear"], h["respuesta"] = ahora, None
             out.update(argumentos=args, sello=s["sello"])
     elif op in ("timeout", "sin_efecto", "respuesta"):
@@ -324,7 +347,7 @@ def aplicar(s, q, ahora):
 
 
 def nuevo(f, trabajo, entregas):
-    return dict(trabajo=trabajo, generacion=uuid.uuid4().hex, foto=f, estado="libre",
+    return dict(trabajo=trabajo, generacion=uuid.uuid4().hex, foto=f, estado="libre", inicial=True,
                 hitos=dict.fromkeys(HITOS), entregas=entregas)
 
 
@@ -355,77 +378,127 @@ def resumir(valores):
                 p90=muestra[math.ceil(.9*n)-1] if n else None)
 
 
-def historial(db):
-    grupos = {}
+def reloj():
+    if sys.platform == "darwin" and sys.version_info < (3, 10):
+        return time.clock_gettime_ns(time.CLOCK_MONOTONIC), "clock_gettime"
+    return time.monotonic_ns(), time.get_clock_info("monotonic").implementation
+
+
+def disponibilidad(s, foto):
+    if any(foto[k] != s["foto"][k] for k in FOTO - {"destino", "ancestro"}):
+        return "invalidada"
+    if s["hitos"]["merge"]:
+        return "merged"
+    if s.get("invalidada"):
+        return "invalidada"
+    if s["hitos"]["entregar"] and s["estado"] == "listo":
+        return "entregada"
+    return s["estado"] if foto == s["foto"] else "invalidada"
+
+
+def historial(db, foto):
+    grupos, primeras = {}, {}
     for utc, mono, host, entrada, estado in db.execute(
             "SELECT utc,mono,host,entrada,estado FROM diario ORDER BY version"):
         s, q = json.loads(estado), json.loads(entrada)
         g = grupos.setdefault(s["generacion"], dict(marcas={}, entregas=[]))
-        for k in ("generacion", "intento", "created", "numero", "estado", "hitos"):
+        marca = ((host, s.get("reloj")), q.get("sesion") if s.get("reloj") else None, mono)
+        for k in ("generacion", "intento", "created", "numero", "estado", "hitos", "lotes"):
             if k in s:
                 g[k] = s[k]
+        g["estado"] = disponibilidad(s, foto)
         for k, t in s["hitos"].items():
             if t == utc:
-                g["marcas"].setdefault(k, (host, q.get("sesion"), mono))
+                g["marcas"].setdefault(k, marca)
+                primeras.setdefault(k, marca)
         if s.get("invalidada") and q["accion"] not in TREN:
             continue
         if q["accion"] == "entregar":
-            g["entregas"].append(dict(intento=s["intento_entrega"], utc=utc))
-            g["marcas"]["entregar"] = (host, q.get("sesion"), mono)
+            marcas = g["marcas"]
+            marcas["actual"] = marca
+            g["entregas"].append(dict(intento=s["intento_entrega"], utc=utc,
+                                      reiteracion_ns=intervalo(marcas, "ultimo", "actual"),
+                                      custodia_ns=-1))
+            marcas["ultimo"] = marca
+        elif q["accion"] == "custodia":
+            g["entregas"][-1]["custodia_ns"] = intervalo(g["marcas"], "ultimo", "custodia")
         for k, par in q.get("tiempos", {}).items():
             g[k] = par[1] - par[0]
     for g in grupos.values():
+        if g["generacion"] != s["generacion"] and g["estado"] == "listo":
+            g["estado"] = "anterior"
         marcas = g.pop("marcas")
         ns = {k: intervalo(marcas, *par) for k, par in TRAMOS.items()}
+        if g["entregas"]:
+            ns["custodia"] = g["entregas"][-1]["custodia_ns"]
         ns.update(cliente=g.get("cliente"), espera=g.get("espera"),
                   preparacion=g.get("preparacion"), github=None)
         g["duracion_ns"] = ns
-    return dict(historial=list(grupos.values()), resumen_ns={
-        k: resumir([g["duracion_ns"][k] for g in grupos.values()]) for k in next(iter(grupos.values()))["duracion_ns"]})
+    resumen = {k: resumir([g["duracion_ns"][k] for g in grupos.values()]) for k in ns}
+    trabajo = {k: intervalo(primeras, *TRAMOS[k]) for k in ("trabajo", "hasta_listo")}
+    for k, valor in trabajo.items():
+        resumen[k] = resumir([valor])
+    resumen["custodia"] = resumir([e["custodia_ns"] for g in grupos.values() for e in g["entregas"]])
+    return dict(historial=list(grupos.values()), resumen_ns=resumen, trabajo_ns=trabajo)
 
 
 def registrar(q, raiz):
     f = q["foto"]
     validar_foto(f)
     carpeta = raiz / "pao-pr-listo"
-    carpeta.mkdir(mode=0o700, parents=True, exist_ok=True)
+    consulta = q["accion"] == "estado"
+    if not consulta:
+        carpeta.mkdir(mode=0o700, parents=True, exist_ok=True)
+    exigir(carpeta.is_dir())
     exigir(not carpeta.is_symlink() and not carpeta.stat().st_mode & 0o077)
     diario = carpeta / (huella([f["repo"].lower(), f["rama"]]) + ".sqlite")
     exigir(not diario.is_symlink())
-    db = sqlite3.connect(diario)
+    exigir(not consulta or diario.is_file())
+    db = sqlite3.connect(diario.absolute().as_uri() + "?mode=ro", uri=True) if consulta else sqlite3.connect(diario)
     try:
-        db.execute("PRAGMA synchronous=FULL")
-        db.execute("BEGIN IMMEDIATE")
-        db.execute("CREATE TABLE IF NOT EXISTS diario(version INTEGER PRIMARY KEY, "
-                   "utc INTEGER, mono INTEGER, host TEXT, entrada TEXT, estado TEXT)")
+        if consulta:
+            db.execute("BEGIN")
+        else:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS diario(version INTEGER PRIMARY KEY, "
+                       "utc INTEGER, mono INTEGER, host TEXT, entrada TEXT, estado TEXT)")
         row = db.execute("SELECT version,estado FROM diario ORDER BY version DESC LIMIT 1").fetchone()
         version, s = (row[0], json.loads(row[1])) if row else (0, nuevo(f, uuid.uuid4().hex, {}))
         out = {}
         exigir(f["repo"] == s["foto"]["repo"])
-        if q["accion"] != "estado":
+        if not consulta:
             exigir(type(q["version"]) is int and version == q["version"])
             exigir((version == 0) == (q["accion"] == "inicio"))
             ahora = time.time_ns()
             deriva = f != s["foto"] and q["accion"] not in (*TREN, "renovar")
+            if not deriva and "decision" in s and q["accion"] in ("crear", "entregar", "confirmar", "conciliar"):
+                decision = evaluar(s, q, "decision")
+                modelos(decision)
+                deriva = canon(decision) != canon(s["decision"])
             if deriva:
                 s["invalidada"] = True
             else:
                 exigir(not s.get("invalidada") or q["accion"] in (*TREN, "renovar"))
                 s, out = aplicar(s, q, ahora)
             version += 1
+            mono, fuente = reloj()
+            s["reloj"] = [sys.executable, sys.version, fuente]
             db.execute("INSERT INTO diario VALUES(?,?,?,?,?,?)",
-                       (version, ahora, time.monotonic_ns(), socket.gethostname(), canon(q), canon(s)))
+                       (version, ahora, mono, socket.gethostname(), canon(q), canon(s)))
             db.commit()
             exigir(not deriva)
         else:
             exigir(version)
-            out.update(historial(db))
-            if f != s["foto"] and not s["hitos"]["entregar"]:
-                out["invalidada"] = True
+            out.update(historial(db, f))
+
         for k in ("trabajo", "generacion", "estado", "hitos", "intento", "numero",
                   "intento_entrega", "invalidada", "created"):
             if k in s:
                 out[k] = s[k]
+        out["estado"] = disponibilidad(s, f)
+        if out["estado"] == "invalidada":
+            out["invalidada"] = True
         return dict(out, version=version)
     finally:
         db.close()
