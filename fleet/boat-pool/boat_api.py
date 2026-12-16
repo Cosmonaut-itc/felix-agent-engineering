@@ -30,14 +30,14 @@ def keychain(service):
     raise BoatError('llavero no disponible')
 
 
-def http(method, path, headers, body, timeout):
+def http(method, path, headers, body, timeout, *, parse_float=float):
     data = None if body is None else json.dumps(body).encode()
     request = Request('https://boat.dev/api/v1' + path, data=data, headers=headers, method=method)
     with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout) as response:
         raw = response.read(8 * 1024 * 1024 + 1)
         if len(raw) > 8 * 1024 * 1024:
             raise BoatError('respuesta de Boat demasiado grande')
-        return json.loads(raw)
+        return json.loads(raw, parse_float=parse_float)
 
 
 class Boat:
@@ -114,14 +114,16 @@ class Boat:
             raise BoatError('vencimiento de llave sin comprobar')
         return matches[0]['expiresAt']
 
-    def org_inventory(self):
-        for _ in range(2):
-            inventory = self._org_inventory()
+    def org_inventory(self, *, max_pages=None):
+        for _ in range(1 if max_pages else 2):
+            inventory = self._org_inventory(max_pages=max_pages)
             if inventory is not None:
                 return inventory
+        if max_pages:
+            raise BoatError('deletedCost cambió entre páginas')
         raise BoatError('deletedCost cambió entre páginas en dos lecturas')
 
-    def _org_inventory(self):
+    def _org_inventory(self, *, max_pages=None):
         query = {'limit': 200, 'include': 'cost,deletedCost'}
         sandboxes = {}
         cursors = set()
@@ -131,13 +133,16 @@ class Boat:
             batch, page = response.get('sandboxes'), response.get('pageInfo')
             if not isinstance(batch, list) or not isinstance(page, dict) or type(page.get('hasMore')) is not bool:
                 raise BoatError('inventario de la organización incompleto')
+            if max_pages and (len(batch) > query['limit'] or
+                              (page['hasMore'] and (not batch or len(cursors) + 1 >= max_pages))):
+                raise BoatError('inventario fuera del límite de lectura')
             if not cursors:
                 deleted = response.get('deletedCost')
             elif response.get('deletedCost') != deleted:
                 return None
             for sandbox in batch:
                 identifier = sandbox.get('id') if isinstance(sandbox, dict) else None
-                if not isinstance(identifier, str):
+                if not isinstance(identifier, str) or (max_pages and identifier in sandboxes):
                     raise BoatError('inventario de la organización inválido')
                 sandboxes[identifier] = sandbox
             if not page['hasMore']:

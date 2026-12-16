@@ -1,0 +1,223 @@
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pool
+from boat_api import Boat
+
+MONTH = '2026-12-01T00:00:00Z'
+NOW = '2026-12-16T00:00:00Z'
+END = '2026-12-17T00:00:00Z'
+VM = 'bx_abcdefgh'
+
+
+def cost(seconds):
+    return dict(since=MONTH, seconds=seconds, dollars=seconds / 100000)
+
+
+def movement(key, kind, amount, status='pagado'):
+    return dict(id=key, tipo=kind, usd=amount, estado=status, fecha=MONTH, monedero='0')
+
+
+def allocation(key, source, kind, seconds):
+    return dict(id=key, origen=source, tipo=kind, proyecto='demo', segundos=seconds,
+                desde=MONTH, hasta=NOW)
+
+
+class Presupuesto(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        folder = self.root / 'boat-pool'
+        folder.mkdir()
+        (folder / 'pool.json').write_text(json.dumps(dict(org='demo', llavero='test')))
+        self.file = self.root / 'privado.json'
+        env = patch.dict(os.environ, XDG_CONFIG_HOME=tmp.name, XDG_STATE_HOME=str(self.root / 'state'))
+        env.start()
+        self.addCleanup(env.stop)
+        self.limits = dict(sandboxPlanDollars=100, subscriptionQuotaSeconds=10500000,
+                           subscriptionRemainingSeconds=10462183, creditSecondsPerDollar=100000,
+                           packBalanceDollars=14.50, subscriptionCurrentPeriodEnd=END,
+                           last24hUsageSeconds=236320, wallet=dict(balanceDollars=15))
+        self.page = dict(sandboxes=[dict(id=VM, cost=cost(200000))],
+                         deletedCost=cost(50000), pageInfo=dict(hasMore=False))
+        self.data = dict(org='demo', moneda='USD', desde=MONTH, hasta=NOW, completa=True,
+                         inicio_ciclo='2026-11-17T00:00:00Z', saldo_inicial='15',
+                         movimientos=[movement('a', 'plan', '100'), movement('b', 'paquete', '10.01'),
+                                      movement('c', 'otro', '0.02'), movement('d', 'otro', '3', 'pendiente')],
+                         usos=[allocation('1', VM, 'pool', 200000),
+                               allocation('2', 'eliminadas', 'ci', 30000)])
+        self.calls = []
+
+    def transport(self, method, path, headers, body, timeout):
+        self.calls.append((method, path, body))
+        self.assertEqual((method, body, headers['X-Boat-Org']), ('GET', None, 'demo'))
+        self.assertLessEqual(timeout, 10)
+        if path == '/limits':
+            return self.limits
+        self.assertTrue(path.startswith('/sandboxes?limit=200&include=cost%2CdeletedCost'))
+        return self.page
+
+    def run_cli(self, private=True, human=False, clock=None):
+        args = ['presupuesto']
+        if private:
+            self.file.write_text(json.dumps(self.data))
+            args.extend(['--datos', str(self.file)])
+        if not human:
+            args.append('--json')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(pool, 'Pool', side_effect=AssertionError):
+            code = pool.main(args, now=clock or (lambda: pool.epoch(NOW)),
+                             boat_factory=lambda org, service: Boat(
+                                 org, service, transport=self.transport, key_reader=lambda _: 'test'))
+        self.assertEqual(code, 0)
+        self.assertFalse((self.root / 'state').exists())
+        self.assertTrue(all(method == 'GET' and body is None for method, _, body in self.calls))
+        return out.getvalue() if human else json.loads(out.getvalue())
+
+    def test_cli_solo_lectura_y_valor_incluido(self):
+        r = self.run_cli()
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(r['ciclo']['valor_incluido_usd'], '105')
+        self.assertEqual(r['ciclo']['usados_s'], 37817)
+        self.assertEqual(r['ciclo']['plan_usd'], '100')
+        self.assertEqual(r['cargos']['pagado_usd'], '110.03')
+        self.assertEqual(r['margen_usd'], '136.97')
+        self.assertEqual(r['inventario']['total_s'], 250000)
+        self.assertEqual(r['inventario']['desconocido_s'], 20000)
+        self.assertEqual(r['inventario']['proyectos']['demo'], {'ci': 30000, 'pool': 200000})
+        self.assertEqual(r['escenarios']['normal']['demanda_futura_s'], 236320)
+        self.assertEqual(r['escenarios']['alta']['demanda_futura_s'], 472640)
+        self.assertIn('desconocido', self.run_cli(private=False, human=True))
+
+    def test_sin_comprobantes_no_hay_margen(self):
+        r = self.run_cli(private=False)
+        self.assertIsNone(r['margen_usd'])
+        self.assertIsNone(r['cargos'])
+        self.assertEqual(r['inventario']['desconocido_s'], 250000)
+
+    def test_paquetes_y_compromiso_liquidado(self):
+        self.data['movimientos'].extend([movement('b', 'paquete', '10.01', 'pendiente'),
+                                        movement('b', 'paquete', '10.01'),
+                                        movement('e', 'paquete', '10.01')])
+        self.assertEqual(self.run_cli()['margen_usd'], '126.96')
+        self.data['movimientos'][4]['usd'] = '9'
+        self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_renovacion_no_repone_monedero(self):
+        self.limits.update(subscriptionCurrentPeriodEnd='2027-01-16T00:00:00Z',
+                           subscriptionRemainingSeconds=10500000)
+        self.data['inicio_ciclo'] = NOW
+        r = self.run_cli()
+        self.assertEqual(r['ciclo']['usados_s'], 0)
+        self.assertEqual(r['ciclo']['monedero_usd'], '15')
+        self.assertEqual(r['margen_usd'], '136.97')
+
+    def test_agotado_y_sobregiro(self):
+        self.limits.update(subscriptionRemainingSeconds=0, packBalanceDollars=0,
+                           wallet=dict(balanceDollars=0))
+        self.data['movimientos'][2]['monedero'] = '-15'
+        self.data['movimientos'].append(movement('e', 'otro', '150'))
+        r = self.run_cli()
+        self.assertEqual(r['margen_usd'], '-13.03')
+        self.assertEqual(r['escenarios']['normal']['exceso_incluido_s'], 236320)
+        self.assertIsNone(r['admision'])
+
+    def test_fuentes_incompatibles(self):
+        for change in [dict(org='otro'), dict(moneda='EUR'), dict(completa=False), dict(usos=None),
+                       dict(hasta='2026-12-15T00:00:00Z'), dict(desde='2026-11-01T00:00:00Z'),
+                       dict(saldo_inicial='16'), dict(movimientos=[])]:
+            with self.subTest(change=change), patch.dict(self.data, change):
+                self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_ci_solapado_o_excesivo(self):
+        for source in (VM, 'eliminadas', 'inexistente'):
+            with self.subTest(source=source), patch.dict(self.data, usos=self.data['usos'] + [
+                    allocation('3', source, 'ci', 1)]):
+                self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.data['usos'][1], segundos=50001):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.data['usos'][1], id='1'):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_limite_de_paginas_con_cursores_distintos(self):
+        pages = [dict(self.page, pageInfo=dict(hasMore=True, nextCursor=str(i)),
+                      sandboxes=[dict(id=f'bx_{i:08d}', cost=cost(0))]) for i in range(10)]
+        with patch.object(self, 'transport', side_effect=[self.limits] + pages) as transport:
+            result = self.run_cli()
+            self.assertIsNone(result['inventario'])
+            self.assertEqual(transport.call_count, 11)
+
+    def test_paginacion_y_mes(self):
+        self.page['pageInfo'] = dict(hasMore=True, nextCursor='a')
+        self.assertIsNone(self.run_cli()['margen_usd'])
+        self.assertLessEqual(len(self.calls), 3)
+        self.page['pageInfo'] = dict(hasMore=False)
+        self.page['deletedCost']['since'] = '2026-11-01T00:00:00Z'
+        self.assertIsNone(self.run_cli()['margen_usd'])
+        self.page['deletedCost'] = cost(50000)
+        times = iter([pool.epoch(NOW), pool.epoch('2027-01-01T00:00:00Z')])
+        self.assertIsNone(self.run_cli(clock=lambda: next(times))['margen_usd'])
+
+    def test_transporte_y_limites_invalidos(self):
+        for change in [dict(subscriptionRemainingSeconds=10500001), dict(creditSecondsPerDollar=False),
+                       dict(subscriptionCurrentPeriodEnd=MONTH), dict(last24hUsageSeconds=0.5)]:
+            with self.subTest(change=change), patch.dict(self.limits, change):
+                self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.object(self, 'transport', side_effect=TimeoutError('detalle-privado-del-transporte')):
+            result = self.run_cli()
+            self.assertIsNone(result['margen_usd'])
+            self.assertNotIn('detalle-privado-del-transporte', str(result))
+
+    def test_inventario_paginado_y_eliminadas_una_vez(self):
+        first = dict(self.page, pageInfo=dict(hasMore=True, nextCursor='b'))
+        second = dict(self.page, sandboxes=[dict(id='bx_ijklmnop', cost=cost(120))])
+        for last, valid in [(second, True), (self.page, False), (dict(second, deletedCost=cost(0)), False)]:
+            with patch.object(self, 'transport', side_effect=[self.limits, first, last]):
+                r = self.run_cli()
+                if valid:
+                    self.assertEqual(r['inventario']['desconocido_s'], 20120)
+                    self.assertEqual(r['margen_usd'], '136.97')
+                else:
+                    self.assertIsNone(r['margen_usd'])
+
+    def test_lecturas_concurrentes_sin_estado_compartido(self):
+        from budget import snapshot
+        self.file.write_text(json.dumps(self.data))
+
+        def read(path):
+            boat = Boat('demo', 'test', transport=self.transport, key_reader=lambda _: 'test')
+            return snapshot('demo', boat, path, lambda: pool.epoch(NOW))
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            complete, missing = executor.map(read, [self.file, None])
+        self.assertEqual(str(complete['margen_usd']), '136.97')
+        self.assertIsNone(missing['margen_usd'])
+
+    def test_distribucion_sin_instalar(self):
+        root = Path(pool.__file__).parent
+        copy = next(line for line in (root / 'install.sh').read_text().splitlines()
+                    if line.startswith('cp ') and '"$lib/"' in line)
+        lib = self.root / 'lib'
+        lib.mkdir()
+        for path in shlex.split(copy)[1:-1]:
+            shutil.copy(root / Path(path).name, lib)
+        command = [sys.executable, '-IB', '-c',
+                   'import runpy, sys; sys.argv.pop(0); '
+                   'runpy.run_path(sys.argv[0], run_name="__main__")',
+                   str(lib / 'boat-pool'), 'presupuesto', '--help']
+        self.assertIn('--datos', subprocess.check_output(command, text=True))
+        subprocess.check_call([sys.executable, '-IB', '-c',
+                               'import sys; sys.path.insert(0, sys.argv[1]); import budget', str(lib)])

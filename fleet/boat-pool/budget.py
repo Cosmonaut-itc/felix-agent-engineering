@@ -1,0 +1,243 @@
+"""Lectura independiente del estado y de las puertas de admisión del pool."""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, Inexact, localcontext
+from functools import partial
+import json
+import re
+
+from boat_api import Boat, BoatError, http
+
+
+CAP = Decimal(250)
+FRESHNESS = timedelta(minutes=15)
+INVALID = (BoatError, OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError)
+
+
+def require(condition):
+    if not condition:
+        raise ValueError
+
+
+def identifier(value):
+    require(isinstance(value, str) and value.strip() and value.isprintable())
+    return value
+
+
+def instant(value):
+    require(isinstance(value, str) and re.fullmatch(
+        r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)', value))
+    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+
+
+def seconds(value):
+    require(type(value) is int and 0 <= value < 10**18)
+    return value
+
+
+def money(value, signed=False):
+    require(re.fullmatch(r'-?\d{1,15}(?:\.\d{1,12})?', str(value)))
+    result = Decimal(str(value))
+    require(signed or result >= 0)
+    return result
+
+
+def limits(data, now):
+    end = instant(data['subscriptionCurrentPeriodEnd'])
+    quota = seconds(data['subscriptionQuotaSeconds'])
+    remaining = seconds(data['subscriptionRemainingSeconds'])
+    rate = seconds(data['creditSecondsPerDollar'])
+    require(now < end <= now + timedelta(days=31) and remaining <= quota and rate > 0)
+    day = seconds(data['last24hUsageSeconds'])
+    cycle = dict(desde=None, hasta=end, plan_usd=money(data['sandboxPlanDollars']),
+                 incluidos_s=quota, restantes_s=remaining, usados_s=quota - remaining,
+                 segundos_por_usd=rate, valor_incluido_usd=Decimal(quota) / rate,
+                 paquetes_disponibles_usd=money(data['packBalanceDollars']),
+                 monedero_usd=money(data['wallet']['balanceDollars']))
+    window = dict(desde=now - timedelta(days=1), hasta=now, uso_s=day)
+    scenarios = {}
+    duration = (end - now) // timedelta(microseconds=1)
+    for name, factor in [('normal', 1), ('alta', 2)]:
+        demand = day * factor * duration // 86_400_000_000
+        scenarios[name] = dict(desde=now, hasta=end, factor_24h=factor, demanda_futura_s=demand,
+                               exceso_incluido_s=max(0, demand - remaining))
+    return cycle, window, scenarios
+
+
+def inventory(boat, month):
+    machines, deleted = boat.org_inventory(max_pages=10)
+    sources = {'eliminadas': deleted}
+    for vm in machines:
+        key = identifier(vm['id'])
+        require(key not in sources)
+        sources[key] = vm['cost']
+    buckets = {}
+    for key, cost in sources.items():
+        require(instant(cost['since']) == month)
+        buckets[key] = seconds(cost['seconds'])
+    total = sum(buckets.values())
+    return dict(total_s=total, por_origen_s=buckets, desconocido_s=total, proyectos=None)
+
+
+def attribute(rows, buckets, month, cutoff):
+    require(isinstance(rows, list))
+    seen = set()
+    ranges = {}
+    projects = {}
+    allocation = {}
+    residual = buckets.copy()
+    for row in rows:
+        key = identifier(row['id'])
+        source, kind = row['origen'], row['tipo']
+        start, end = instant(row['desde']), instant(row['hasta'])
+        require(key not in seen and kind in ('ci', 'pool', 'otro') and month <= start < end <= cutoff)
+        seen.add(key)
+        ranges.setdefault(source, []).append((start, end))
+        amount = seconds(row['segundos'])
+        residual[source] -= amount
+        require(residual[source] >= 0)
+        name = identifier(row['proyecto'])
+        allocation[key] = dict(origen=source, proyecto=name, tipo=kind, desde=start, hasta=end, segundos=amount)
+        project = projects.setdefault(name, {})
+        project[kind] = project.get(kind, 0) + amount
+    for intervals in ranges.values():
+        previous = month
+        for start, end in sorted(intervals):
+            require(start >= previous)
+            previous = end
+    return dict(proyectos=projects, usos=allocation, desconocido_s=sum(residual.values()), residual_s=residual)
+
+
+def charges(data, month, cutoff, cycle):
+    require(isinstance(data['movimientos'], list))
+    entries = {}
+    for row in data['movimientos']:
+        key = identifier(row['id'])
+        kind, status = row['tipo'], row['estado']
+        require(kind in ('plan', 'paquete', 'otro', 'monedero') and status in ('pagado', 'pendiente'))
+        date = instant(row['fecha'])
+        amount, delta = money(row['usd']), money(row['monedero'], signed=True)
+        require(month <= date <= cutoff and (status == 'pagado' or delta == 0))
+        require(kind != 'monedero' or amount == 0)
+        states = entries.setdefault(key, {})
+        entry = (kind, amount, date, delta)
+        require(status not in states or states[status] == entry)
+        states[status] = entry
+
+    paid = dict(plan=Decimal(0), paquete=Decimal(0), otro=Decimal(0), monedero=Decimal(0))
+    pending = delta = Decimal(0)
+    plans = []
+    for states in entries.values():
+        if 'pagado' not in states:
+            pending += states['pendiente'][1]
+            continue
+        kind, amount, date, change = states['pagado']
+        if 'pendiente' in states:
+            before = states['pendiente']
+            require(before[:2] == (kind, amount) and before[2] <= date)
+        paid[kind] += amount
+        delta += change
+        if kind == 'plan':
+            plans.append(amount)
+    opening = money(data['saldo_inicial'])
+    require(plans == [cycle['plan_usd']] and opening + delta == cycle['monedero_usd'])
+    return dict(plan_usd=paid['plan'], paquetes_usd=paid['paquete'], otros_usd=paid['otro'],
+                pagado_usd=sum(paid.values()), compromisos_usd=pending,
+                saldo_inicial_usd=opening, variacion_monedero_usd=delta)
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def read_private(path, org, month, now):
+    with path.open('rb') as stream:
+        raw = stream.read(2**20 + 1)
+    require(len(raw) <= 2**20)
+    data = json.loads(raw, parse_float=Decimal, object_pairs_hook=unique_fields)
+    require(data['org'] == org and data['moneda'] == 'USD' and instant(data['desde']) == month)
+    cutoff = instant(data['hasta'])
+    require(data['completa'] is True and now - FRESHNESS <= cutoff <= now)
+    return data, cutoff
+
+
+def snapshot(org, boat, path, clock):
+    now = datetime.fromtimestamp(clock(), timezone.utc)
+    month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    issues = []
+    result = dict(org=org, moneda='USD', lectura=now, mes_desde=month, tope_usd=CAP,
+                  fuentes=dict(ciclo='Boat /limits', inventario='Boat /sandboxes',
+                               cargos_y_proyectos='comprobantes privados'),
+                  ciclo=None, ventana_24h=None, escenarios=None, inventario=None,
+                  comprobantes_hasta=None, cargos=None, margen_usd=None, admision=None,
+                  incertidumbre=issues)
+    try:
+        result['ciclo'], result['ventana_24h'], result['escenarios'] = limits(boat.limits(), now)
+    except INVALID:
+        issues.append('límites sin confirmar')
+    try:
+        result['inventario'] = inventory(boat, month)
+    except INVALID:
+        issues.append('inventario mensual sin confirmar')
+    cycle, usage = result['ciclo'], result['inventario']
+    try:
+        require(path is not None)
+        data, cutoff = read_private(path, org, month, now)
+        result['comprobantes_hasta'] = cutoff
+    except INVALID:
+        issues.append('comprobantes privados ausentes, incompletos, vencidos o inválidos')
+    else:
+        if cycle:
+            try:
+                start = instant(data['inicio_ciclo'])
+                require(start <= cutoff and cycle['hasta'] - start <= timedelta(days=31))
+                cycle['desde'] = start
+                result['cargos'] = charges(data, month, cutoff, cycle)
+            except INVALID:
+                issues.append('ciclo, cargos o monedero sin conciliar')
+        if usage:
+            try:
+                usage.update(attribute(data['usos'], usage['por_origen_s'], month, cutoff))
+            except INVALID:
+                issues.append('atribución privada incompleta o contradictoria')
+    finish = datetime.fromtimestamp(clock(), timezone.utc)
+    if (finish.month != now.month or not now <= finish <= (result['comprobantes_hasta'] or now) + FRESHNESS
+            or (cycle and finish >= cycle['hasta'])):
+        issues.append('cambio de periodo o lectura vencida')
+    if not issues:
+        bill = result['cargos']
+        result['margen_usd'] = CAP - bill['pagado_usd'] - bill['compromisos_usd']
+    return result
+
+
+def display(value):
+    return value.isoformat().replace('+00:00', 'Z') if isinstance(value, datetime) else format(value, 'f')
+
+
+def human(data, indent=''):
+    for key, value in data.items():
+        name = indent + key
+        if isinstance(value, dict):
+            print(name)
+            human(value, indent + '  ')
+        elif isinstance(value, list):
+            print(name, ', '.join(value) or 'ninguna')
+        else:
+            print(name, value if value is not None else 'desconocido', sep='  ')
+
+
+def report(args, org, service, factory, clock):
+    boat = factory(org, service) if factory else Boat(org, service, transport=partial(http, parse_float=Decimal))
+    with localcontext() as context:
+        context.prec = 40
+        context.traps[Inexact] = True
+        data = snapshot(org, boat, args.datos, clock)
+    if args.json:
+        print(json.dumps(data, default=display, ensure_ascii=False))
+    else:
+        print('Boat · USD · segundos · UTC · solo informativo')
+        print('Demanda hasta renovar al ritmo de las últimas 24 h y al doble, sin compras.')
+        human(json.loads(json.dumps(data, default=display)))
+    return 0
