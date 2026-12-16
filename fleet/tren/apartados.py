@@ -28,6 +28,11 @@ def politica(config):
                  config.get("costo_suite_sana_s", 0), config.get("repeticiones_paralelas", 1))
 
 
+def ejecucion_diagnostico(config, adaptador):
+    return clave("ejecucion", config.get("adaptador", "hasito"),
+                 getattr(adaptador, "repeticiones_paralelas", 1))
+
+
 def integro(ruta, esperado):
     try:
         return bool(esperado) and huella(ruta) == esperado
@@ -35,11 +40,12 @@ def integro(ruta, esperado):
         return False
 
 
-def deteccion(resultado, instante, config):
+def deteccion(resultado, instante, config, costo_foto=0):
     rojo = resultado.resultado_suite
     if isinstance(rojo, Completo) and rojo.veredicto == "rojo" and rojo.fallos:
         try:
             return {"politica": POLITICA, "identidad": politica(config),
+                    "presupuesto_s": min(3600, 0.5 * (config.get("costo_suite_sana_s") or costo_foto)),
                     "detectado": instante, "sha256": huella(resultado.suite)}
         except (OSError, TypeError, ValueError):
             return None
@@ -83,6 +89,7 @@ def comprobar_diario(db, repo, tren, consumido):
     origen = None
     ack = armado = ci = False
     repeticiones = {}
+    ejecuciones = set()
     intentos = {}
     for llave, payload, estado, resultado in filas:
         efecto = desde_datos(json.loads(payload))
@@ -116,6 +123,7 @@ def comprobar_diario(db, repo, tren, consumido):
                 if not obs["candidato"] or obs["conflicto_cadena"]:
                     return None
                 continue
+            ejecuciones.add(registro["ejecucion_diagnostico"])
             seleccion = intento_efectivo(efecto, obs)
             repeticion = desde_datos(obs["repeticion"])
             if isinstance(repeticion, Repeticion):
@@ -138,6 +146,8 @@ def comprobar_diario(db, repo, tren, consumido):
             intentos["suite"] = seleccion
     if not (armado and ci and ack and origen) or origen["politica"] != POLITICA:
         return None
+    if ejecuciones - {origen["ejecucion"]} or fase.presupuesto_s != origen["presupuesto_s"]:
+        return None
     if fase.origen_sha256 != origen["sha256"] or not integro(fase.suite, fase.origen_sha256):
         return None
     for evidencia in fase.evidencias:
@@ -155,7 +165,7 @@ def comprobar_diario(db, repo, tren, consumido):
     return dict(origen, intentos=intentos)
 
 
-def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git):
+def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git, reloj=None):
     pausa = nuevo.pausa
     if (anterior.pausa or anterior.hueco or not pausa or pausa.motivo != "necesita-juicio"
             or obs.lectura_incierta or obs.recibo_invalido or obs.decision or not consumido
@@ -185,10 +195,12 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git):
         origen = diario(ledger.db, nuevo.repo, tren, consumido)
         consulta = getattr(adaptador, "sin_adelantos_pendientes", None)
         if (not origen or origen["identidad"] != politica(config) or consulta is None
+                or origen["ejecucion"] != ejecucion_diagnostico(config, adaptador)
+                or config.get("repeticiones_paralelas", 1) != getattr(adaptador, "repeticiones_paralelas", 1)
                 or consulta(tren, origen["intentos"]) is not True):
             return nuevo, None
         exp = Expediente(tren, tuple(entradas[r] for r in tren.recibos), pausa,
-                         origen["sha256"], origen["detectado"], obs.ahora, POLITICA,
+                         origen["sha256"], origen["detectado"], reloj() if reloj else obs.ahora, POLITICA,
                          origen["identidad"], conjunto=clave("conjunto", sorted(identidad)))
     except (OSError, ValueError, KeyError, TypeError, IndexError, ResultadoInvalido, FalloGit):
         return nuevo, None
@@ -198,11 +210,13 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git):
         provisional = replace(tren, fase=Terminal("APARTADO", exp))
         lectura = acreditar(actualizar_tren(anterior, provisional), obs, git)
         for entrada in otros:
-            if (isinstance(entrada.admision, Admitido)
-                    and isinstance(admision_entrada(entrada, vistas, lectura), Admitido)):
-                oferta = "elegible"
-                break
-            if lectura.acreditaciones.get(entrada.entrega.recibo) is None:
+            recibo = entrada.entrega.recibo
+            decision = admision_entrada(entrada, vistas, lectura)
+            if isinstance(entrada.admision, Admitido):
+                entradas[recibo] = replace(entrada, admision=decision)
+                if isinstance(decision, Admitido):
+                    oferta = "elegible"
+            if oferta != "elegible" and lectura.acreditaciones.get(recibo) is None:
                 oferta = "cobertura-insuficiente"
     exp = replace(exp, oferta=oferta)
     cierre = replace(tren, fase=Terminal("APARTADO", exp))

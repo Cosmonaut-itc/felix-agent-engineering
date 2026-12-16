@@ -552,6 +552,7 @@ class Observacion:
     independencia: Tuple[Tuple[str, Optional[bool]], ...] = ()
     base_independencia: str = ""
     origen_sha256: str = ""
+    presupuesto_rojo: Optional[float] = None
 
     @cached_property
     def acreditaciones(self):
@@ -699,10 +700,14 @@ def rearmar(estado, tren, temprano=False, rojo_ci=False):
 
     Las fechas FIFO no cambian; el reductor congela el lote siguiente sobre main.
     """
+    nueva_ref = bool(apartados(estado)) and isinstance(
+        tren.fase, (EsperandoCI, Corriendo, Diagnosticando, Certificado, Promoviendo))
     return replace(estado,
         trenes=tuple(replace(t, fase=Terminal("REARMAR")) if t.id == tren.id else t
                      for t in estado.trenes),
         entradas=tuple(replace(e, tren=None, rearmada=temprano or e.rearmada,
+                               ci_ref_nueva=(e.ci_ref_nueva or nueva_ref)
+                               and not isinstance(e.admision, Rechazado),
                                rearme_ci=tren.id if rojo_ci else e.rearme_ci)
                        if e.entrega.recibo in tren.recibos
                        else e for e in estado.entradas))
@@ -833,6 +838,15 @@ def relegar(estado, tren, motivo, archivos=()):
         efectos.append(Efecto(clave("atasco-sin-aterrizaje", tren.id), "atasco-sin-aterrizaje",
                               (tren.id, json.dumps(detalle, sort_keys=True))))
     return estado, tuple(efectos)
+
+
+def sin_acreditacion(tren, observacion):
+    """Una declaración renovada para main no cubre el trabajo de la B anterior."""
+    if not observacion.custodia:
+        return False
+    candidato = getattr(tren.fase, "candidato", None)
+    return ((candidato is not None and candidato.B != observacion.base)
+            or any(not observacion.independiente(r) for r in tren.recibos))
 
 
 def base_vieja(fase, observacion):
@@ -1279,8 +1293,11 @@ def avanzar_suite(estado, tren, observacion, despachar=True, *, al_vencer=False)
             if resultado.veredicto != "rojo" or not resultado.fallos:
                 return replace(estado, pausa=Pausa("necesita-juicio", detalle="resultado-desconocido")), ()
             costo_sano = observacion.costo_suite_sana_s or estado.costo_suite_sana_s
+            presupuesto = observacion.presupuesto_rojo
+            if presupuesto is None:
+                presupuesto = min(3600, 0.5 * costo_sano)
             fase = Diagnosticando(fase.candidato, resultado.fallos, fase.suite, fase.ci,
-                                   min(3600, 0.5 * costo_sano), restantes=resultado.restantes,
+                                   presupuesto, restantes=resultado.restantes,
                                    origen_sha256=observacion.origen_sha256)
             estado = cambiar_fase(estado, tren, fase)
         elif fase.esperar_hasta is not None:
@@ -1646,21 +1663,22 @@ def reducir(estado, observacion):
         fase = tren.fase
         if observacion.tren_id and observacion.tren_id != tren.id:
             return estado, tuple(efectos)
-        # Tras reconciliar un posible push, descartar la generación sin
-        # incorporar resultados de una entrega que perdió independencia.
-        if observacion.custodia and any(not observacion.independiente(r) for r in tren.recibos):
-            if observacion.lectura_incierta:
-                return estado, tuple(efectos)
-            return rearmar(estado, tren, temprano=True), tuple(efectos)
-        # Un merge por fuera deja a C sin poder aterrizar: no gastar CI ni suite.
-        if tren.id == cert_vencido or base_vieja(fase, observacion):
-            return rearmar(estado, tren, temprano=True), tuple(efectos)
         ocupada = observacion.rama_ocupada
         if (isinstance(fase, (Armado, EsperandoCI)) and ocupada and
                 observacion.tren_id == tren.id and
                 ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
                 ocupada.esperado == fase.candidato.C):
             return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
+        # Una promoción ya pasó por reconciliación antes de esta puerta.
+        if sin_acreditacion(tren, observacion):
+            if observacion.lectura_incierta:
+                if plazo_progreso_vencido(estado, tren, observacion):
+                    nuevo, avisos = esperar_lectura(estado, tren, observacion)
+                    return conservar_fifo_relegado(anterior, nuevo), tuple(efectos) + avisos
+                return estado, tuple(efectos)
+            return rearmar(estado, tren, temprano=True), tuple(efectos)
+        if tren.id == cert_vencido or base_vieja(fase, observacion):
+            return rearmar(estado, tren, temprano=True), tuple(efectos)
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
         # Ante un rojo de CI gana el rearme aunque el plazo de progreso haya vencido.

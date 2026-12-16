@@ -62,9 +62,15 @@ def miembro(entrada):
         return dict(pr=pr, head=head[:7])
 
 
-def espera(entradas, ahora):
-    filas = []
+def espera(entradas, ahora, apartados=()):
+    custodia, filas = [], []
     for entrada in entradas:
+        if entrada.get("tren") in apartados:
+            persona = miembro(entrada)
+            if persona:
+                custodia.append(dict(persona, etapa="retenido", motivo="custodia",
+                                     desde=fecha(entrada["recibida"], ahora, ahora)))
+            continue
         if entrada.get("tren") or entrada.get("terminal"):
             continue
         persona = miembro(entrada)
@@ -77,7 +83,7 @@ def espera(entradas, ahora):
             etapa, motivo = "entregado", None
         filas.append(dict(persona, etapa=etapa, motivo=motivo if motivo in MOTIVOS else None,
                           desde=fecha(entrada["recibida"], ahora, ahora)))
-    return filas[:50]
+    return (custodia + filas)[:50]
 
 
 def devolucion(repo, pr, registro):
@@ -229,7 +235,8 @@ def proyectar(filas, tomado, ahora, errors=()):
                             miembros=miembros[:5], suite=suite_publica(lotes, hitos, tomado),
                             ensayo=ensayo_publico(fase, miembros, ensayos, tomado))
         repos.append(dict(repo=repo, modo=modo_repo, pausa=pausa, lote=lote,
-                          espera=espera(entradas.values(), tomado),
+                          espera=espera(entradas.values(), tomado, {
+                              t["id"] for t in estado["trenes"] if t["fase"].get("resultado") == "APARTADO"}),
                           recientes=recientes(repo, estado, entradas, historia, devoluciones,
                                              tomado, ahora)))
         if hueco is not None:

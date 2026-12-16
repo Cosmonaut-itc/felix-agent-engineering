@@ -21,6 +21,11 @@ class Apartados(unittest.TestCase):
     ledger, estado = activo.ActivoTests.ledger, activo.ActivoTests.estado
 
     def setUp(self):
+        if self._testMethodName.startswith("test_jale_"):
+            archivos = {f"src/u{n}.contract.test.ts": "fixture" for n in range(10)}
+            commit = self.commit
+            self.commit = lambda otros, **kw: commit({**archivos, **otros}, **kw)
+
         def numerar():
             self.miembros = [(1382 + n, head) for n, head in self.miembros]
             for pr, head in self.miembros:
@@ -406,7 +411,12 @@ Ledger.evento = interceptar
                          firma=test_jale.FIRMA, fallidas=1) for n in range(10)]
         (self.raiz / "plan.json").write_text(json.dumps([
             dict(estados=["falla"], cambiar=dict(unidades=unidades)), {}]))
-        self.ctx.hasito = Jale(lanzador, modos=("contract",), host="desktop",
+        self.ctx.config.update(adaptador="jale", repeticiones_paralelas=paralelas,
+                               pre_aterrizaje={"comando": [sys.executable], "plazo_s": 10})
+        gancho = patch("preaterrizaje.invocar", return_value="seguir")
+        invocar = gancho.start()
+        self.addCleanup(gancho.stop)
+        self.ctx.hasito = Jale(lanzador, git=self.ctx.git, modos=("contract",), host="desktop",
                                repeticiones_paralelas=paralelas)
         iniciar = subprocess.Popen
         def conservar(*args, **kwargs):
@@ -436,6 +446,15 @@ Ledger.evento = interceptar
         self.assertEqual(cierre.resultado, "APARTADO")
         fase = cierre.expediente.tren.fase
         self.assertEqual([f.unidad for f in fase.fallos], [u["unidad"] for u in unidades])
+        for commit in (fase.candidato.C, fase.candidato.B):
+            for fallo in fase.fallos:
+                self.assertTrue(self.ctx.git.existe_archivo(commit, fallo.unidad))
+        self.assertEqual(len(self.eventos("diagnostico-apartado")), 1)
+        self.assertEqual(len(self.eventos("liberacion-confirmada")), 1)
+        ack = self.eventos("operativo")[-1]["consumido"]
+        with self.ledger() as ledger:
+            self.assertEqual(ledger.db.execute(
+                "SELECT estado FROM outbox WHERE clave=?", (ack,)).fetchone()[0], "completo")
         self.assertEqual({e.solicitud.objetivo for e in fase.evidencias}, {"C", "B"})
         repetidas = {e.solicitud.fallo for e in fase.evidencias}
         self.assertEqual(len(set(fase.fallos) - repetidas), 9)
@@ -464,6 +483,7 @@ Ledger.evento = interceptar
         self.assertEqual([e["tipo"] for e in efectos if e["datos"][0] == estado.trenes[-1].id
                           and not e["tipo"].startswith("avisar")],
                          ["armar-candidato", "solicitar-ci", "iniciar-suite", "promover"])
+        self.assertEqual([c.args[-1] for c in invocar.call_args_list], ["verificar"])
         self.comprobar_cache_jale(cierre.expediente.tren)
 
     def comprobar_cache_jale(self, tren):
@@ -925,6 +945,12 @@ Ledger.evento = interceptar
         puntero.parent.mkdir(parents=True)
         puntero.write_text(json.dumps(str(destino.relative_to(raiz / "jale"))))
         pasada(ahora=180000, inspeccionar=lambda ruta: False)
+        import panel
+        from test_panel import contrato
+        doc = panel.publicar(REPO, 180000)
+        contrato.valid_tren(doc, (REPO,), 180000)
+        self.assertEqual([(e["pr"], e["motivo"]) for e in doc["repos"][0]["espera"]],
+                         [(pr, "custodia") for pr, _ in self.miembros])
         self.assertFalse(retirada.exists())
         self.assertTrue((adelanto / "solicitud.json").exists())
         self.assertTrue(evidencia.exists())
@@ -1110,3 +1136,513 @@ Ledger.evento = interceptar
             self.assertEqual(self.estado().trenes[-1].fase, tren.fase)
             self.ctx.tick(900)
         self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+
+    def juicio_r1(self, decision, ahora):
+        from test_juicio import JuicioTests
+        codigo, salida = JuicioTests.cli(self, "juicio", "--decision", decision,
+                                         "--motivo", "prueba", "--tren",
+                                         self.estado().trenes[-1].id, ahora=ahora)
+        self.assertEqual(codigo, 0, salida)
+
+    def test_r1_ref_propia(self):
+        from test_u16_r1 import ContextoR1, check
+        from dominio import rama_ci, recibo_ci
+        self.preparar()
+        self.agregar(4)
+        for t in (300, 420, 540, 660):
+            self.ctx.tick(t)
+        viejo = self.estado().trenes[-1]
+        c = viejo.fase.candidato.C
+        apto = self.raiz / "apto-4.json"
+        copia = apto.rename(self.raiz / "retirado")
+        self.ctx.tick(780)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        entrada = self.estado().entradas[-1]
+        self.assertIsNone(entrada.rearme_ci)
+        copia.rename(apto)
+        for t in (900, 1020, 1140):
+            self.ctx.tick(t)
+        nuevo = self.estado().trenes[-1]
+        self.assertNotEqual(nuevo.id, viejo.id)
+        self.assertEqual(nuevo.fase.candidato.C, c)
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        ctx = ContextoR1(self.ruta_contexto)
+
+        def observar(tren, resultado):
+            ref = "tren/" + rama_ci(tren)
+            self.assertEqual(ctx.git.leer_ref("refs/heads/" + ref), c)
+            propia = dict(check(resultado, 2, 2), head_sha=c)
+            if not resultado:
+                propia["status"] = "in_progress"
+            doc = dict(head=c, checks=[dict(check("success", 1, 90), head_sha=c), propia],
+                       suites=[dict(id=1, head_sha=c, head_branch="tren/" + viejo.id),
+                               dict(id=2, head_sha=c, head_branch=ref)])
+            (self.raiz / "ci-r1.json").write_text(json.dumps(doc))
+            esperado = ctx.observador.ci(REPO, c, ref)
+            self.assertEqual(ctx.observador.ci_candidato(self.estado())[1], esperado)
+            self.assertTrue(entrada.ci_ref_nueva)
+            self.assertEqual(tren.fase.solicitud, 1)
+            self.assertEqual(recibo_ci(tren), "github:" + c + ":" + ref)
+            return esperado.estado
+
+        trabajos = self.raiz / "trabajos.log"
+        antes = trabajos.read_bytes()
+        with self.subTest(estado="rojo"):
+            self.assertEqual(observar(nuevo, "failure"), "rojo")
+        self.assertEqual(observar(nuevo, None), "pendiente")
+        ctx.tick(1260)
+        self.assertEqual(self.remoto(), self.B)
+        self.assertEqual(observar(nuevo, "failure"), "rojo")
+        ctx.tick(1380)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.estado().entradas[-1].rearme_ci, nuevo.id)
+        self.assertEqual(trabajos.read_bytes(), antes)
+        self.assertEqual(self.remoto(), self.B)
+        for t in (1500, 1620, 1740):
+            ctx.tick(t)
+        ultimo = self.estado().trenes[-1]
+        self.assertEqual(observar(ultimo, "success"), "verde")
+        for t in (1860, 1980, 2100, 2220):
+            ctx.tick(t)
+        self.assertEqual(self.remoto(), c)
+        self.assertEqual(sum(t.fase == Terminal("ATERRIZADO") for t in self.estado().trenes), 1)
+        self.assertEqual(len(trabajos.read_bytes().splitlines()), len(antes.splitlines()) + 1)
+
+    def renovar_base(self, caso):
+        self.preparar()
+        head = self.agregar(4)
+        if caso in ("rojo", "diagnostico"):
+            self.ctx.config["miembros"].append(["2", head])
+        for t in (300, 420, 540, 660):
+            self.ctx.tick(t)
+
+        def cortar(nombre, efecto):
+            if nombre == "efecto-ejecutado" and efecto.tipo == "iniciar-suite":
+                raise RuntimeError("corte")
+
+        if caso in ("sin-ack", "coordinador"):
+            with self.assertRaisesRegex(RuntimeError, "corte"):
+                self.ctx.tick(780, frontera=cortar)
+        else:
+            self.ctx.tick(780)
+        if caso == "diagnostico":
+            self.ctx.tick(900)
+            self.ctx.tick(1020)
+            fase = self.estado().trenes[-1].fase
+            self.assertEqual((len(fase.fallos), len(fase.evidencias)), (10, 1))
+        viejo = self.estado().trenes[-1]
+        base = self.commit({"comun": "base\n", "main": "nuevo\n"}, padres=(self.B,))
+        self.push(base, "refs/heads/main")
+        self.agregar(5)
+        for pr in (4, 5):
+            ruta = self.raiz / f"apto-{pr}.json"
+            doc = json.loads(ruta.read_text())
+            doc["dependencias"]["base"] = base
+            ruta.write_text(json.dumps(doc))
+        if caso == "coordinador":
+            self.coordinador_obsoleto(viejo)
+        else:
+            self.ctx.tick(1140)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.remoto(), base)
+        (self.raiz / "producto-rojo").rename(self.raiz / "verde")
+        self.ctx.config["base"] = base
+        for t in range(1260, 2460, 120):
+            self.ctx.tick(t)
+            tren = self.estado().trenes[-1]
+            if isinstance(tren.fase, Certificado):
+                self.assertEqual(tren.fase.B, base)
+                self.assertNotEqual(tren.fase.C, viejo.fase.candidato.C)
+                certificado = tren.fase
+            if tren.fase == Terminal("ATERRIZADO"):
+                break
+        self.assertEqual(tren.fase, Terminal("ATERRIZADO"))
+        self.assertIn(self.estado().entradas[-1].entrega.recibo, tren.recibos)
+        self.assertEqual(self.remoto(), certificado.C)
+
+    def test_r1_base_verde(self):
+        self.renovar_base("verde")
+
+    def test_r1_base_rojo(self):
+        self.renovar_base("rojo")
+
+    def test_r1_base_diagnostico(self):
+        self.renovar_base("diagnostico")
+
+    def test_r1_base_sin_ack(self):
+        self.renovar_base("sin-ack")
+
+    def pendiente_final(self, persistente):
+        from dominio import ResultadoCI
+        cert = self.certificar()
+        original = self.ctx.observador.ci
+        lecturas = []
+
+        def consultar(repo, head, ref=None):
+            if head != cert.C:
+                return original(repo, head, ref)
+            lecturas.append("verde" if len(lecturas) < 2 else "pendiente")
+            return ResultadoCI(lecturas[-1])
+
+        with patch.object(self.ctx.observador, "ci", side_effect=consultar):
+            for t in (2000, 2120, 5599, 5600):
+                if not persistente:
+                    lecturas.clear()
+                self.ctx.tick(t)
+                estado = self.estado()
+                self.assertEqual(self.remoto(), cert.B)
+                self.assertEqual(estado.trenes[-1].fase.certificado.ci_pendiente_desde, 2000)
+                if t < 5600:
+                    self.assertIsNone(estado.pausa)
+            self.assertEqual(estado.pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
+        self.juicio_r1("reanudar", 5610)
+        for t in (5620, 5740, 5860):
+            self.ctx.tick(t)
+        self.assertEqual(self.remoto(), cert.C)
+
+    def test_r1_pendiente_final(self):
+        self.pendiente_final(False)
+
+    def test_r1_pendiente_persistente(self):
+        self.pendiente_final(True)
+
+    def ocupacion(self, corte):
+        self.preparar()
+        self.agregar(4)
+        for t in (300, 420, 540):
+            self.ctx.tick(t)
+        ref = "refs/heads/tren/" + self.estado().trenes[-1].id
+        self.push(self.B, ref)
+
+        def cortar(nombre, efecto):
+            if nombre == "efecto-ejecutado" and efecto.tipo == "solicitar-ci":
+                raise RuntimeError("corte")
+
+        if corte:
+            with self.assertRaisesRegex(RuntimeError, "corte"):
+                self.ctx.tick(660, frontera=cortar)
+        else:
+            self.ctx.tick(660)
+        (self.raiz / "apto-4.json").rename(self.raiz / "retirado")
+        self.agregar(5)
+        with patch.object(self.ctx.git, "publicar", side_effect=AssertionError):
+            self.ctx.tick(780)
+            self.assertEqual(getattr(self.estado().pausa, "motivo", None), "rama-tren-ocupada")
+            self.juicio_r1("abortar", 790)
+            self.ctx.tick(800)
+        for t in range(900, 2100, 120):
+            self.ctx.tick(t)
+            if self.estado().trenes[-1].fase == Terminal("ATERRIZADO"):
+                break
+        self.assertEqual(self.ctx.git.leer_ref(ref), self.B)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("ATERRIZADO"))
+        self.assertEqual(self.estado().entradas[-1].tren, self.estado().trenes[-1].id)
+
+    def test_r1_ocupada_sin_ack(self):
+        self.ocupacion(True)
+
+    def test_r1_ocupada_durable(self):
+        self.ocupacion(False)
+
+    def costo_intermedio(self, costo):
+        for t in (100, 110, 120, 130):
+            self.ctx.tick(t)
+        self.ctx.config["costo_suite_sana_s"] = costo
+        self.ctx.tick(140)
+        self.ctx.config["costo_suite_sana_s"] = 1200
+        for t in (150, 160):
+            self.ctx.tick(t)
+        exp = self.estado().trenes[0].fase.expediente
+        self.assertEqual(exp.tren.fase.presupuesto_s, 600)
+
+    def test_r1_costo_50(self):
+        self.costo_intermedio(50)
+
+    def test_r1_costo_600(self):
+        self.costo_intermedio(600)
+
+    def test_r1_inconclusion_recuperada(self):
+        import operativo
+        self.ctx.config["costo_suite_sana_s"] = 2
+
+        def cortar(nombre, efecto):
+            if nombre == "efecto-ejecutado" and efecto.tipo == "iniciar-suite":
+                raise RuntimeError("corte")
+
+        for t in (100, 110, 120):
+            self.ctx.tick(t)
+        with self.assertRaisesRegex(RuntimeError, "corte"):
+            self.ctx.tick(130, frontera=cortar)
+        tick = operativo.tick
+        reloj = iter(range(153, 200)).__next__
+        with patch.object(operativo, "tick", lambda *a, **kw: tick(*a, **dict(kw, reloj=reloj))):
+            self.ctx.tick(140)
+        cierre, = self.eventos("diagnostico-apartado")
+        confirmacion, = self.eventos("liberacion-confirmada")
+        self.assertLessEqual(cierre["detectado"], cierre["inconcluso"])
+        self.assertLessEqual(cierre["inconcluso"], cierre["detectado"] + confirmacion["segundos"])
+
+    def test_r1_armado_recuperado(self):
+        import operativo
+        self.preparar()
+        self.agregar(4)
+        self.ctx.tick(300)
+
+        def cortar(nombre, efecto):
+            if nombre == "antes-ejecutar" and efecto.tipo == "armar-candidato":
+                raise RuntimeError("corte")
+
+        with self.assertRaisesRegex(RuntimeError, "corte"):
+            self.ctx.tick(420, frontera=cortar)
+        tick = operativo.tick
+        hora = [540]
+
+        def registrar(nombre, efecto):
+            if nombre == "efecto-ejecutado" and efecto.tipo == "armar-candidato":
+                hora[0] = 553
+
+        with patch.object(operativo, "tick", lambda *a, **kw: tick(*a, **dict(kw, reloj=lambda: hora[0]))):
+            self.ctx.tick(540, frontera=registrar)
+        evento, = self.eventos("avance-independiente")
+        self.assertEqual(evento["segundos"], 553 - self.deteccion)
+
+    def test_r1_armado_juicio(self):
+        from dominio import Armado, Congelado
+        self.preparar()
+        self.agregar(9)
+        self.ctx.tick(430)
+        original = self.ctx.git.armar
+        with patch.object(self.ctx.git, "armar", lambda b, m: replace(original(b, m), B="a"*40)):
+            self.ctx.tick(490)
+        self.ctx.tick(550)
+        tren = self.estado().trenes[-1]
+        self.assertIsInstance(tren.fase, Congelado)
+        self.assertEqual(self.estado().pausa.motivo, "candidato-no-corresponde")
+        self.assertFalse(self.eventos("avance-independiente"))
+        self.juicio_r1("reanudar", 560)
+        self.ctx.tick(610)
+        self.ctx.tick(670)
+        self.assertIsInstance(self.estado().trenes[-1].fase, Armado)
+        consumido = self.eventos("operativo")[-1]["consumido"]
+        with self.ledger() as ledger:
+            fila = ledger.db.execute("SELECT payload FROM effects WHERE clave=?", (consumido,)).fetchone()
+        efecto = desde_datos(json.loads(fila[0]))
+        self.assertEqual((efecto.tipo, efecto.datos), ("armar-candidato", (tren.id,)))
+        self.assertNotEqual(consumido, clave("armar", tren.id))
+        self.assertEqual([(e["tren"], e["segundos"]) for e in self.eventos("avance-independiente")],
+                         [(tren.id, 540)])
+
+    def test_r1_panel(self):
+        import panel
+        from test_panel import contrato
+        self.preparar()
+        self.agregar(4, (self.miembros[0],))
+        self.agregar(5)
+        for t in (300, 420):
+            self.ctx.tick(t)
+            doc = panel.publicar(REPO, t)
+            self.assertEqual(contrato.valid_tren(doc, (REPO,), t), doc)
+            filas = {e["pr"]: (e["etapa"], e["motivo"]) for e in doc["repos"][0]["espera"]}
+            with self.subTest(dependiente=t):
+                self.assertEqual(filas[4], ("retenido", "observacion-incompleta"))
+            for pr, _ in self.miembros:
+                self.assertEqual(filas.get(pr), ("retenido", "custodia"))
+            self.assertIsInstance(self.estado().entradas[3].admision, Retenido)
+            if t == 300:
+                self.assertEqual(filas[5], ("admitido", None))
+            self.assertNotIn("expediente", json.dumps(doc))
+
+    def cadencia(self, cadena, elegible):
+        numero = 0
+
+        def siguiente():
+            nonlocal numero
+            if numero == 4 and elegible:
+                self.agregar(4)
+            numero += 1
+            return self.ctx.tick(100 + 120 * ciclo)
+
+        for ciclo in range(10):
+            list(activo.cli.encadenar(siguiente, lambda: activo.cli.huella(REPO), lambda: cadena))
+            if self.eventos("avance-independiente"):
+                break
+        cierre, = self.eventos("liberacion-confirmada")
+        avances = [e["segundos"] for e in self.eventos("avance-independiente")]
+        print("cadencia 120", cadena, elegible, cierre, avances)
+        self.assertEqual(cierre["oferta"], "elegible" if elegible else "sin-elegibles")
+        self.assertEqual(cierre["segundos"], 0 if cadena else 360)
+        self.assertEqual(avances, [120 if cadena else 600] if elegible else [])
+
+    def test_cadencia_cadena(self):
+        self.cadencia(True, True)
+
+    def test_cadencia_cadena_sin_oferta(self):
+        self.cadencia(True, False)
+
+    def test_cadencia_simple(self):
+        self.cadencia(False, True)
+
+    def test_cadencia_simple_sin_oferta(self):
+        self.cadencia(False, False)
+
+    def test_oferta_posterior_a_la_observacion(self):
+        self.preparar()
+        observar = self.ctx.observador.observar
+
+        def entregar(*a, **kw):
+            obs = observar(*a, **kw)
+            self.agregar(4)
+            return obs
+
+        with patch.object(self.ctx.observador, "observar", side_effect=entregar):
+            self.ctx.tick(300)
+        self.assertEqual(self.eventos("liberacion-confirmada")[0]["oferta"], "sin-elegibles")
+        self.ctx.tick(420)
+        self.assertEqual(self.estado().entradas[-1].tren, self.estado().trenes[-1].id)
+
+    def test_costo_inferido_y_opcion_intermedia(self):
+        self.ctx.config.pop("costo_suite_sana_s")
+        with self.ledger() as ledger:
+            ledger.guardar_paso(replace(ledger.estado(REPO), costo_suite_sana_s=1200), (), 99)
+        for t in (100, 110, 120, 130):
+            self.ctx.tick(t)
+        self.ctx.config.update(apartar_diagnosticos=False, costo_suite_sana_s=50)
+        self.ctx.tick(140)
+        self.ctx.config.pop("costo_suite_sana_s")
+        self.ctx.config["apartar_diagnosticos"] = True
+        for t in (150, 160):
+            self.ctx.tick(t)
+        exp = self.estado().trenes[0].fase.expediente
+        self.assertEqual(exp.tren.fase.presupuesto_s, 600)
+
+    def test_ci_final_ilegible_suspende(self):
+        self.certificar()
+        original = self.ctx.observador.refrescar
+
+        def refrescar(estado, ahora):
+            return replace(original(estado, ahora),
+                           ci_candidato="ilegible" if ahora == 2100 else "pendiente")
+
+        with patch.object(self.ctx.observador, "refrescar", side_effect=refrescar):
+            for t in (2000, 2100, 5800, 9299):
+                self.ctx.tick(t)
+                self.assertIsNone(self.estado().pausa)
+            self.ctx.tick(9300)
+        self.assertEqual(self.estado().pausa.detalle, "pre-aterrizaje:ci-sin-resultado")
+        self.assertEqual(self.remoto(), self.B)
+
+    def test_ci_final_rojo(self):
+        self.certificar()
+        original = self.ctx.observador.refrescar
+
+        def refrescar(*a, **kw):
+            return replace(original(*a, **kw), ci_candidato="rojo", ci_rojos=("gate",))
+
+        with patch.object(self.ctx.observador, "refrescar", side_effect=refrescar):
+            self.ctx.tick(400)
+        self.assertEqual(self.remoto(), self.B)
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+
+    def test_cuota_final_cancela(self):
+        from observador import LimiteGitHub
+        cert = self.certificar()
+        self.ctx.config["pre_aterrizaje"] = {"comando": [sys.executable], "plazo_s": 10}
+        with patch("preaterrizaje.invocar", side_effect=["seguir", "cancelado"]) as gancho, patch.object(
+                self.ctx.observador, "refrescar", side_effect=LimiteGitHub("core", 7200)):
+            with self.assertRaises(LimiteGitHub):
+                self.ctx.tick(400)
+        self.assertEqual([c.args[-1] for c in gancho.call_args_list], ["verificar", "cancelar"])
+        self.assertEqual(self.remoto(), cert.B)
+        with self.ledger() as ledger:
+            self.assertFalse(ledger.db.execute("SELECT 1 FROM pre_aterrizajes WHERE pendiente").fetchone())
+
+    def test_panel_limite(self):
+        import panel
+        from test_panel import contrato
+        self.preparar()
+        self.ctx.tick(300)
+        doc = panel.publicar(REPO, 300)
+        miembros = list(datos(self.estado().entradas))
+        libres = [dict(miembros[0], tren=None, entrega=dict(miembros[0]["entrega"], pr=n))
+                  for n in range(1, 60)]
+        filas = panel.espera(libres + miembros, 300, {self.estado().trenes[0].id})
+        self.assertEqual(len(filas), 50)
+        self.assertEqual([f["pr"] for f in filas[:3]], [pr for pr, _ in self.miembros])
+        doc["repos"][0]["espera"] = filas
+        contrato.valid_tren(doc, (REPO,), 300)
+
+    def coordinador_obsoleto(self, tren):
+        import fcntl
+        from adaptadores.jale import Jale, CANCELAR
+        from coordinadores import coordinadores_pendientes
+        adaptador = Jale(self.raiz / "local", git=self.ctx.git, host="desktop")
+        registro = adaptador.estado / clave("suite", tren.id) / "contract/0"
+        registro.mkdir(parents=True)
+        with patch.object(self.ctx, "hasito", adaptador), (registro / "candado").open("w") as archivo:
+            fcntl.flock(archivo, fcntl.LOCK_EX)
+            with patch.object(adaptador, "corridas_sin_leer", side_effect=OSError("incierto")):
+                with self.assertRaises(OSError):
+                    self.ctx.tick(1130)
+            self.assertEqual(self.estado().trenes[-1], tren)
+            with coordinadores_pendientes(), patch("adaptadores.jale.PLAZO_CANCELACION_S", 0):
+                self.ctx.tick(1140)
+            self.assertTrue((registro / CANCELAR).exists())
+            pendientes = adaptador.estado / (clave("cancelaciones", REPO) + ".json")
+            self.assertIn(str(registro.relative_to(adaptador.estado)), json.loads(pendientes.read_text()))
+            aviso, = self.eventos("suite-sin-leer")
+            self.assertTrue(aviso["cancelacion_pedida"])
+            self.assertFalse(aviso["cancelacion_confirmada"])
+
+    def test_base_coordinador(self):
+        self.renovar_base("coordinador")
+
+    def publicacion_interrumpida(self, vencer):
+        from git_ops import FalloGit
+        self.preparar()
+        self.agregar(4)
+        for t in (300, 420, 540):
+            self.ctx.tick(t)
+
+        def cortar(nombre, efecto):
+            if nombre == "antes-ejecutar" and efecto.tipo == "solicitar-ci":
+                raise RuntimeError("corte")
+
+        with self.assertRaisesRegex(RuntimeError, "corte"):
+            self.ctx.tick(660, frontera=cortar)
+        (self.raiz / "apto-4.json").rename(self.raiz / "retirado")
+        with patch.object(self.ctx.git, "publicar", side_effect=AssertionError), patch.object(
+                self.ctx.git, "leer_ref", side_effect=FalloGit("incierto")):
+            self.ctx.tick(780)
+            self.assertIsInstance(self.estado().trenes[-1].fase, activo.EsperandoCI)
+            if vencer:
+                self.ctx.tick(90000)
+                self.assertEqual(self.estado().trenes[-1].fase, Terminal("RELEGADO"))
+        if not vencer:
+            tren = self.estado().trenes[-1]
+            self.assertEqual(self.ctx.git.leer_ref("refs/heads/tren/" + tren.id), "")
+            with patch.object(self.ctx.git, "publicar", side_effect=AssertionError):
+                self.ctx.tick(900)
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal("REARMAR"))
+        self.assertEqual(self.remoto(), self.B)
+
+    def test_publicacion_incierta_vence(self):
+        self.publicacion_interrumpida(True)
+
+    def test_publicacion_ausente(self):
+        self.publicacion_interrumpida(False)
+
+    def test_historico_sin_presupuesto(self):
+        self.preparar()
+        with self.ledger() as ledger:
+            llave = clave("suite", self.antes.trenes[0].id)
+            ledger.db.execute("UPDATE effect_results SET payload=json_remove(payload, "
+                              "'$.deteccion.presupuesto_s') WHERE clave=?", (llave,))
+        self.comprobar_pausa()
+
+    def test_paralelismo_intermedio(self):
+        for t in (100, 110, 120, 130):
+            self.ctx.tick(t)
+        with patch.object(self.ctx.hasito, "repeticiones_paralelas", 2, create=True):
+            self.ctx.tick(140)
+        self.ctx.tick(150)
+        self.comprobar_pausa()

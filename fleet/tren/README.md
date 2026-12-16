@@ -93,8 +93,16 @@ directorio y reemplaza el original mediante rename atómico. El observador
 relee esa ruta. Cambiar la referencia del recibo está prohibido. Un APTO
 en línea permanece fijo y no se puede convertir en referencia para ese
 mismo recibo. Si falta cobertura, el afectado espera y su próxima generación
-debe volver a pasar las barreras. Una promoción iniciada se reconcilia antes
-de resolverla.
+debe volver a pasar las barreras. Cuando la generación anterior ya pudo
+pedir CI, la siguiente usa una rama numerada propia aunque C se repita.
+Perder la cobertura no cuenta como rojo. Renovar la declaración sobre otra
+base deja obsoletos también la suite y el diagnóstico de la anterior.
+Una promoción iniciada se reconcilia antes de resolverla.
+
+El panel muestra primero a los miembros apartados en la espera, como
+`retenido` por `custodia`. La espera admite hasta 50 filas en total.
+El expediente completo permanece en el ledger. En la misma foto de cierre
+se vuelve a evaluar la independencia de la cola.
 
 La acreditación limita cada observación a 32 apartados, 256 vistas, 512
 consultas locales distintas, 16384 rutas protegidas y 4096 rutas propias por
@@ -103,14 +111,20 @@ la independencia que falte por demostrar queda desconocida. Las rutas
 mutables se verifican de nuevo y el control final comparte el presupuesto
 de transporte de la observación.
 
-El resultado rojo conserva `detectado`. El único evento
-`diagnostico-apartado` guarda el instante del diagnóstico inconcluso, junto
-con el ACK y el expediente en la transacción que libera el carril. Sólo
+El resultado rojo conserva `detectado` y fija el presupuesto de diagnóstico
+con el coste sano configurado o el de la foto. El cierre contrasta ese
+presupuesto y la política con el diario, incluido el paralelismo de las
+repeticiones. Un diario anterior sin esa evidencia impide apartar.
+
+El único evento `diagnostico-apartado` guarda el instante del diagnóstico
+inconcluso, junto con el ACK y el expediente en la transacción que libera
+el carril. Sólo
 después del commit se toma la cota superior de liberación y se registra
 `liberacion-confirmada` por tren. Si el ejecutor muere entre ambos commits,
 el plazo queda desconocido. No se repite el cierre. La oferta distingue
-`elegible`, `sin-elegibles` y `cobertura-insuficiente`. La meta de 300 s
-aplica con trabajo elegible. El primer armado independiente aceptado genera
+`elegible`, `sin-elegibles` y `cobertura-insuficiente`. La muestra se toma
+al observar la cola. Las entregas posteriores se evalúan en el siguiente. La meta de
+300 s aplica con trabajo elegible. El primer armado independiente aceptado genera
 `avance-independiente` desde el mismo origen. Sin encadenar, tres intervalos
 de 120 s desde el rojo hasta consumir las repeticiones ya suman 360 s.
 

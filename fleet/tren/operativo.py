@@ -15,8 +15,8 @@ import time
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     exigir_custodia, rama_ci, recibo_ci, reiniciar_plazo_tras_pausa)
-from apartados import apartar, deteccion, integro
+                     exigir_custodia, rama_ci, RamaOcupada, recibo_ci, sin_acreditacion, reiniciar_plazo_tras_pausa)
+from apartados import apartar, deteccion, ejecucion_diagnostico, integro
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -230,21 +230,27 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     observacion = exigir_custodia(estado, observador.observar(estado, ahora))
     refrescar = getattr(observador, "refrescar", observador.observar)
     sin_cobertura = (activo is not None and not isinstance(activo.fase, Promoviendo)
-                     and any(not observacion.independiente(r) for r in activo.recibos))
+                     and sin_acreditacion(activo, observacion))
     if sin_cobertura and isinstance(activo.fase, EsperandoCI):
         # Un proceso pudo publicar la rama antes de perder el ACK. Sólo
         # consultar la referencia, nunca repetir la escritura sin admisión.
         for fila in ledger.outbox(repo):
             efecto = desde_datos(json.loads(fila["payload"]))
-            if (efecto.tipo == "solicitar-ci" and efecto.datos == (activo.id,)
-                    and fila["estado"] in ("ejecutando", "fallido")):
+            if efecto.tipo != "solicitar-ci" or efecto.datos != (activo.id,):
+                continue
+            if fila["estado"] in ("ejecutando", "fallido"):
+                ref = "refs/heads/tren/" + rama_ci(activo)
                 try:
-                    actual = git.leer_ref("refs/heads/tren/" + rama_ci(activo))
-                    incierta = actual not in ("", activo.fase.candidato.C)
+                    actual = git.leer_ref(ref)
                 except (FalloGit, OSError, subprocess.SubprocessError):
-                    incierta = True
-                if incierta:
                     observacion = replace(observacion, lectura_incierta=True)
+                    continue
+                esperado = activo.fase.candidato.C
+                if actual and actual != esperado:
+                    ocupada = replace(observacion, tren_id=activo.id,
+                                      rama_ocupada=RamaOcupada(ref, esperado, actual))
+                    ledger.registrar_efecto(repo, efecto, ahora, {
+                        "observacion": resultado_observacion(efecto, ocupada)}, True)
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(
@@ -281,7 +287,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         if expediente:
             instante = expediente.inconcluso
         ledger.guardar_paso(nuevo, efectos, instante, consumido, fallo_operador=fallo,
-                            expediente=expediente, cierres_sin_relevo=liberar,
+                            expediente=expediente, cierres_sin_relevo=liberar, reloj=reloj,
                             prelanzadas=prelanzadas,
                             suites_sin_leer=(aviso for _, aviso in confirmadas))
 
@@ -411,10 +417,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                         efecto, ejecucion.observacion, conserva_ci=not ci_numerado)}
                     completo = ejecucion.completo
                     if politica and completo and efecto.tipo in ("iniciar-suite", "reanudar-suite"):
-                        marca = deteccion(ejecucion.observacion, reloj() if reloj else ahora, config)
+                        marca = deteccion(ejecucion.observacion, reloj() if reloj else ahora, config,
+                                          estado.costo_suite_sana_s)
                         if marca:
+                            marca["ejecucion"] = ejecucion_diagnostico(config, adaptador)
                             resultado["deteccion"] = marca
+                            resultado["observacion"]["presupuesto_rojo"] = marca["presupuesto_s"]
                             resultado["observacion"]["origen_sha256"] = marca["sha256"]
+                    if (completo and efecto.tipo == "repetir" and isinstance(tren.fase, Diagnosticando)
+                            and tren.fase.origen_sha256):
+                        resultado["ejecucion_diagnostico"] = ejecucion_diagnostico(config, adaptador)
                     if not completo:
                         resultado["error"] = "ejecucion-incompleta"
                 frontera("efecto-ejecutado", efecto)
@@ -441,6 +453,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if feedback and completo:
                 completados.add(efecto.clave)
             frontera("resultado-guardado", efecto)
+            # El CAS no se intentó. Resolver el rojo final antes de que un
+            # verde del siguiente tick lo oculte. En recuperación decide paso.
+            if (not recuperacion and efecto.tipo == "promover" and observacion.custodia
+                    and ci_antes_del_cas and lectura_ci(tren, ci_antes_del_cas) == "rojo"):
+                estado, avisos, _ = avanzar_ci_promocion(estado, tren, ci_antes_del_cas)
+                guardar_paso(estado, avisos)
         return estado, fallo_operador
 
     def recoger_al_vencer(estado, tren, obs):
@@ -494,7 +512,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     def reintentar_prelanzamiento(nuevo):
         aplazado = getattr(adaptador, "prelanzamiento_aplazado", None)
-        if nuevo.pausa or aplazado is None:
+        if nuevo.pausa or sin_cobertura or aplazado is None:
             return
         for tren in nuevo.trenes:
             if (not isinstance(tren.fase, EsperandoCI)
@@ -624,11 +642,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         # Tras reintentar la fila fallida, un recibo aún ilegible deja correr el plazo.
         observacion = replace(observacion, suite_de_ci_vigente=False)
     consumido = None
-    if not estado.pausa and not sin_cobertura:
+    if not estado.pausa:
         for fila in filas:
             if fila["estado"] == "resultado":
                 recibida = json.loads(fila["resultado"])["observacion"]
                 efecto = desde_datos(json.loads(fila["payload"]))
+                if sin_cobertura and not (efecto.tipo == "solicitar-ci"
+                        and efecto.datos == (activo.id,) and recibida.get("rama_ocupada")):
+                    continue
                 if efecto.tipo == "iniciar-suite":
                     tren = next((t for t in estado.trenes if t.id == efecto.datos[0]), None)
                     if tren is None:
@@ -701,7 +722,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             and all(e.tipo == "avisar-caducidad" and e.datos[0] not in activo.recibos for e in efectos)
             and not previo.fallo_snapshot and not previo.cancelaciones and not previo.pendientes(repo)):
         nuevo, expediente = apartar(ledger, estado, nuevo, observacion, adaptador,
-                                     consumido, config, git)
+                                     consumido, config, git, reloj)
     guardar_paso(nuevo, efectos, consumido, fallo, expediente=expediente)
     frontera("paso-guardado", None)
     if expediente:

@@ -270,7 +270,9 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                             or not lote_admitido(estado, tren, fresca)):
                         if requiere_previa:
                             previo.resolver(estado, tren, None)
-                        return EsperaPrevia(cert.B, cert.C)
+                        ci = (ResultadoCI(lectura_ci(tren, fresca), fresca.ci_rojos)
+                              if fresca and fresca.base == cert.B else None)
+                        return EsperaPrevia(cert.B, cert.C, ci)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)

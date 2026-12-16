@@ -253,6 +253,20 @@ class Ledger:
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
         return replace(estado, entradas=estado.entradas + nuevas)
 
+    def armado_consumido(self, estado, consumido):
+        # Reanudar emite otra clave. Contrastar el ACK con el efecto y su resultado.
+        tren = estado.trenes[-1]
+        fila = self.db.execute(
+            "SELECT e.payload, r.payload FROM effects e JOIN effect_results r USING(clave) "
+            "WHERE e.repo=? AND e.clave=?", (estado.repo, consumido)).fetchone()
+        if not fila:
+            return False
+        efecto = desde_datos(json.loads(fila[0]))
+        obs = json.loads(fila[1]).get("observacion", {})
+        return (efecto.clave == consumido and efecto.tipo == "armar-candidato"
+                and efecto.datos == (tren.id,) and obs.get("tren_id") == tren.id
+                and desde_datos(obs.get("candidato")) == tren.fase.candidato)
+
     def primer_avance(self, estado, ahora):
         from dominio import apartados
         for lote in apartados(estado):
@@ -276,7 +290,8 @@ class Ledger:
                     "en_plazo": 0 <= demora <= 300, "oferta": expediente.oferta})
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
+                     expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
+                     cierres_sin_relevo=(), reloj=None):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
             for lote, hasta in cierres_sin_relevo:
@@ -357,9 +372,10 @@ class Ledger:
             # anterior. El feedback conserva el orden y se drena igualmente.
             from dominio import Armado, Terminal
             from feedback import FEEDBACK
-            if (consumido and estado.trenes and isinstance(estado.trenes[-1].fase, Armado)
-                    and consumido == clave("armar", estado.trenes[-1].id)):
-                self.primer_avance(estado, ahora)
+            if (consumido and ack.rowcount == 1 and estado.trenes
+                    and isinstance(estado.trenes[-1].fase, Armado)
+                    and self.armado_consumido(estado, consumido)):
+                self.primer_avance(estado, reloj() if reloj else ahora)
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
                           and t.fase.resultado != "APARTADO"}
             cancelados = []
