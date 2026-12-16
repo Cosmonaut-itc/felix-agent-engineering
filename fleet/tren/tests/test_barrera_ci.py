@@ -694,13 +694,181 @@ with patch.object(ContextoR1, "__init__", iniciar):
         self.caduca("final", "head", Motivo.HEAD)
 
     def test_r3_incompleta(self):
-        self.certificar()
+        cert = self.certificar()
         tren = self.estado().trenes[-1]
-        cambiar_destino(self.ctx, "release", 1)
+        cambiar_destino(self.ctx, "", 1)
         self.ctx.tick(520)
         self.assertEqual(self.estado().entradas[-1].admision, Retenido(Motivo.INCIERTO))
         self.assertFalse(self.avisos("avisar-caducidad"))
         self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.sin_envio(cert.B)
+        self.reiniciar()
+        for t in range(640, 2100, 120):
+            self.ctx.tick(t)
+        nuevo = self.estado().trenes[-1]
+        self.assertEqual(nuevo.recibos, tren.recibos)
+        self.assertEqual(nuevo.fase, Terminal("ATERRIZADO"))
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.comprobar_envios(1)
+
+    def relectura(self, caso, motivo=Motivo.BASE, paralelas=1):
+        cert = self.certificar()
+        tren = self.estado().trenes[-1]
+        entrada = self.estado().entradas[-1]
+        recibo, = tren.recibos
+        punta = cert.B
+        if paralelas == 8:
+            punta = self.commit({"otra": "rama\n"}, (cert.B,))
+        self.push(punta, "refs/heads/release")
+        if caso == "rojo":
+            self.ultimo_rojo(400)
+        elif caso == "llegada":
+            self.cortar(400, "durante-promover")
+            self.reiniciar()
+            self.assertEqual(self.remoto(), cert.C)
+        self.ctx.observador.paralelas = paralelas
+        api = self.ctx.observador.api
+        lecturas = []
+        ultima = 4 if caso == "final" else 2
+
+        def cambiar(endpoint, *args, **kwargs):
+            doc = api(endpoint, *args, **kwargs)
+            if endpoint.endswith("/pulls/9"):
+                doc["number"] = 9
+                if caso == "llegada" and not lecturas:
+                    # Git recibió C pero la API aún muestra abierto el PR.
+                    doc.update(state="open", merged=False)
+                if len(lecturas) + 1 == ultima:
+                    if motivo == Motivo.BASE:
+                        doc["base"].update(ref="release", sha=punta)
+                    elif motivo == Motivo.HEAD:
+                        doc["head"]["sha"] = "f" * 40
+                    else:
+                        doc["state"] = "closed"
+                lecturas.append(doc)
+            return doc
+
+        with patch.object(self.ctx.observador, "api", side_effect=cambiar):
+            if caso == "llegada":
+                with patch.object(self.ctx.git, "reconciliar",
+                                  return_value=Incierto(cert.B, cert.C, "lectura")):
+                    self.ctx.tick(520)
+                self.assertFalse(self.avisos("avisar-caducidad"))
+                fase = self.original(tren.id).fase
+                self.assertIsInstance(fase, Promoviendo)
+                self.assertEqual(fase.caducidades, ((recibo, Rechazado(motivo)),))
+            else:
+                self.ctx.tick(520)
+        self.assertEqual(len(lecturas), ultima)
+        self.assertEqual(lecturas[-2]["base"]["ref"], "main")
+        self.assertEqual(lecturas[-2]["state"], "open")
+        self.assertEqual(lecturas[-2]["head"]["sha"], entrada.entrega.head)
+        print(caso, paralelas, tren.id, recibo, lecturas[-2:])
+        self.reiniciar()
+        if caso == "llegada":
+            self.ctx.tick(640)
+            self.assertEqual(self.original(tren.id).fase, Terminal("ATERRIZADO"))
+            self.assertFalse(self.avisos("avisar-caducidad"))
+            self.comprobar_envios(1)
+            return
+        self.sin_envio(cert.B)
+        self.assertEqual(self.estado().entradas[-1].admision, Rechazado(motivo))
+        if caso == "rojo":
+            self.assertEqual(self.estado().entradas[-1].rearme_ci, tren.id)
+        apto = self.raiz / "apto-9.json"
+        anterior = apto.rename(self.raiz / "anterior-9")
+        self.ctx.tick(640)
+        apto.write_text(anterior.read_text())
+        self.reiniciar()
+        for t in range(760, 2100, 120):
+            self.ctx.tick(t)
+        self.sin_envio(cert.B)
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.assertEqual(self.estado().entradas[-1].admision, Rechazado(motivo))
+        self.assertEqual(self.avisos("avisar-caducidad"), [clave("caduca", recibo)])
+        if caso == "certificado":
+            head = self.agregar(9, archivo="nuevo", padre=entrada.entrega.head)
+            for t in range(2200, 3400, 120):
+                self.ctx.tick(t)
+            nuevo = self.estado().trenes[-1]
+            self.assertEqual(nuevo.fase, Terminal("ATERRIZADO"))
+            self.assertNotIn(recibo, nuevo.recibos)
+            self.assertEqual(self.comando(self.origen, "merge-base", head, self.remoto()), head)
+            self.comprobar_envios(1)
+
+    def test_relectura_certificado(self):
+        self.relectura("certificado")
+
+    def test_relectura_final(self):
+        self.relectura("final", paralelas=8)
+
+    def test_relectura_final_head(self):
+        self.relectura("final", Motivo.HEAD)
+
+    def test_relectura_final_cierre(self):
+        self.relectura("final", Motivo.CERRADO)
+
+    def test_relectura_rojo(self):
+        self.relectura("rojo", paralelas=8)
+
+    def test_relectura_llegada(self):
+        self.relectura("llegada", Motivo.CERRADO, paralelas=8)
+
+    def test_relectura_sin_custodia(self):
+        self.ctx.config.pop("apartar_diagnosticos")
+        self.ctx.observador.paralelas = 8
+        self.push(self.B, "refs/heads/release")
+        for pr, _ in self.miembros:
+            (self.raiz / f"apto-{pr}.json").rename(self.raiz / f"sin-{pr}")
+        self.agregar(9)
+        for t in (100, 110, 120):
+            self.ctx.tick(t)
+        entrada = self.estado().entradas[-1]
+        self.assertIsInstance(self.original(entrada.tren).fase, EsperandoCI)
+        cambiar_destino(self.ctx, "release", 1)
+        self.ctx.tick(130)
+        self.reiniciar()
+        self.ctx.tick(220)
+        self.assertEqual(self.estado().entradas[-1].admision, Rechazado(Motivo.BASE))
+        self.assertEqual(self.avisos("avisar-caducidad"), [clave("caduca", entrada.entrega.recibo)])
+        self.sin_envio(self.B)
+
+    def test_relectura_incierta(self):
+        self.certificar()
+        estado = self.estado()
+        entrada = estado.entradas[-1]
+        observador = self.ctx.observador
+        api = observador.api
+
+        def cambiar(endpoint, *args, **kwargs):
+            doc = api(endpoint, *args, **kwargs)
+            if endpoint.endswith("/pulls/9"):
+                lecturas.append(doc)
+                if len(lecturas) == 2:
+                    if caso == "timeout":
+                        raise TimeoutError()
+                    doc.update(cambio)
+            return doc
+
+        release = dict(ref="release", sha=self.B)
+        for caso, cambio in (
+                ("timeout", {}), ("head", dict(head={"sha": None})),
+                ("base", dict(base=dict(release, sha="mal"))),
+                ("estado", dict(base=release, state="unknown")),
+                ("pr", dict(base=release, number=8)),
+                ("id", dict(base=release, id=123)),
+                ("repo", dict(base=dict(release, repo={"full_name": "otro/proyecto"}))),
+                ("vacio", dict(base=dict(release, ref=""))),
+                ("rama", dict(base=dict(release, ref="rele..ase"))),
+                ("punta", dict(base=dict(ref="main", sha="f" * 40)))):
+            with self.subTest(caso=caso), patch.object(observador, "api", side_effect=cambiar):
+                lecturas = []
+                obs = observador.observar(estado, 520)
+                self.assertEqual(len(lecturas), 2)
+                vista, = [v for v in obs.prs if v.pr == 9]
+                self.assertFalse(vista.completa)
+                self.assertEqual(admision_entrada(entrada, {vista.recibo: vista}, obs),
+                                 Retenido(Motivo.INCIERTO))
 
     def test_r3_vacia(self):
         self.certificar()

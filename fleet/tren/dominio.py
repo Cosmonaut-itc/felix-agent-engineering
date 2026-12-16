@@ -644,9 +644,11 @@ def caducidades_promocion(estado, tren, observacion):
         entrega = entrada.entrega
         vista = vistas.get(entrega.recibo)
         if (entrega.recibo not in tren.recibos or entrada.tren != tren.id or
-                not vista or not vista.completa or vista.pr != entrega.pr or
+                not vista or vista.pr != entrega.pr or
                 isinstance(entrada.admision, Rechazado)):
             continue
+        # La relectura puede acreditar head, cierre o destino sin validar
+        # los demás controles. La mera falta de controles sólo retiene.
         decision = admision_entrada(entrada, vistas, observacion)
         if isinstance(decision, Rechazado):
             rechazos.append((entrega.recibo, decision))

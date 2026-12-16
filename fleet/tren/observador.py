@@ -129,6 +129,15 @@ def sha(valor):
     return isinstance(valor, str) and re.fullmatch(r"[0-9a-f]{40}", valor) is not None
 
 
+def rama_valida(rama):
+    # Reglas de refs/heads sin consultar Git durante la relectura.
+    return (isinstance(rama, str) and not rama.endswith(".")
+            and ".." not in rama and "@{" not in rama
+            and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", rama)
+            and all(p and not p.startswith(".") and not p.endswith(".lock")
+                    for p in rama.split("/")))
+
+
 class GitHubGit:
     def __init__(self, config, ejecutar=None, sombra=False, activo=False, almacen=None,
                  paralelas=1, cache=None):
@@ -491,18 +500,29 @@ class GitHubGit:
                 verificado=apto.get("verificado") == "Verificado" and apto.get("head") == head,
                 autorizado=head in autorizados,
                 ventana=autorizados.get(head) if self.activo else None)
-            return vista, partial(self._releer_vista, vista, repo, base, payload["state"])
+            return vista, partial(self._releer_vista, vista, repo, base, payload.get("id"))
         except (FalloGit, *ERRORES_LECTURA):
             return replace(vista, completa=False), None
 
-    def _releer_vista(self, vista, repo, base, estado):
-        # Después de las demás lecturas y de merge-tree, comprueba si hubo un push.
+    def _releer_vista(self, vista, repo, base, id_pr):
+        # Sólo se releen PR abiertos en main, después de CI y merge-tree.
         try:
             final = self.api("repos/{}/pulls/{}".format(repo, vista.pr))
-            if final["head"]["sha"] != vista.head:
-                return replace(vista, head=final["head"]["sha"], completa=False)
-            if (final["base"]["sha"] != base or final["base"]["ref"] != vista.base
-                    or final["state"] != estado):
+            head, destino, estado = final["head"]["sha"], final["base"], final["state"]
+            rama, punta = destino["ref"], destino["sha"]
+            numero = final.get("number", vista.pr)
+            propietario = destino["repo"]["full_name"] if "repo" in destino else repo
+            if (type(numero) is not int or numero != vista.pr or final.get("id") != id_pr
+                    or not isinstance(propietario, str) or propietario.lower() != repo.lower()
+                    or not sha(head) or not sha(punta) or estado not in ("open", "closed")
+                    or not rama_valida(rama)):
+                return replace(vista, completa=False)
+            if head != vista.head or rama != vista.base or estado == "closed":
+                # La nueva identidad puede caducar el recibo. Ningún control
+                # positivo de la lectura anterior acredita esta versión del PR.
+                return VistaPR(vista.pr, head, base=rama, abierto=estado == "open",
+                               recibo=vista.recibo, completa=False, mergeado=final.get("merged") is True)
+            if punta != base:
                 return replace(vista, completa=False)
             return vista
         except (FalloGit, *ERRORES_LECTURA):
