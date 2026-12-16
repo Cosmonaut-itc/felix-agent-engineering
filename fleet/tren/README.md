@@ -22,8 +22,8 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 durable de decisiones con su resultado; véase U15 al final.
 
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
-ledger nuevo nace en el formato 4. Tras instalar este paquete, la primera
-apertura mediante `Ledger` (por ejemplo, en un tick) eleva el formato 3 a 4
+ledger nuevo nace en el formato físico 4 con versión de escritor 24. La primera
+apertura mediante `Ledger` o compactación eleva el formato 3 a 4
 sin reescribir eventos. Los formatos 1 y 2 siguen guardando fotos enteras
 hasta que se convierten con `ledger compactar`.
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
@@ -623,7 +623,8 @@ Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
 `payload` y devuelve cada payload con su tipo original de SQLite
 (`TEXT` o `BLOB`). La CLI de macOS, `/usr/bin/sqlite3`, puede leer la
 vista. Otra `sqlite3` del PATH puede no traer `sqlar_uncompress`.
-Las conexiones con las funciones de SQLar admiten los INSERT habituales.
+SQLar permite insertar eventos administrativos. Para confirmar una foto
+operativa la conexión también debe acreditar la versión del escritor.
 Los informes históricos conservan todos los ticks y sus secuencias.
 
 Después de actualizar el programa, usa estas órdenes para convertir un
@@ -631,12 +632,15 @@ ledger del formato 1 o 2 al formato 4. Los formatos 3 y 4 ya tienen los
 eventos comprimidos y admiten la actualización sin recodificar la historia.
 
 La versión de escritor y la representación física se distinguen en
-`user_version`. El primer escritor actualiza 1 a 11, 2 a 12 y 3 o 4 a 14.
+`user_version`. El primer escritor actualiza 1 y 11 a 21, 2 y 12 a 22,
+y 3, 4 y 14 a 24.
 La unidad identifica el formato físico. Los lectores actuales siguen leyendo
-los formatos anteriores. Sólo la conversión explícita de 11 o 12 a 14
+los formatos anteriores. Sólo la conversión explícita de fotos de tipo 1 o 2 a 24
 sustituye las fotos enteras. La actualización crea en una transacción de
 escritura el índice de eventos por repo, tipo y secuencia, y la tabla de
-obligaciones por repo, tipo e identidad. Crear el índice requiere recorrer
+obligaciones por repo, tipo e identidad. Ambas vías instalan los disparadores
+y marcan las promociones pendientes de importación antes de publicar la
+versión, incluso si se compacta antes de abrir el primer tick. Crear el índice requiere recorrer
 los eventos una vez y aumenta el espacio de la base.
 
 Cada promoción histórica se interpreta una sola vez bajo el candado del
@@ -686,9 +690,13 @@ No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
 La actualización del escritor es irreversible. Los binarios anteriores
-rechazan 11, 12 y 14 con `versión de ledger no soportada`. Los disparadores
-de SQLite también exigen la función del escritor compatible al iniciar o
-confirmar efectos, incluso en conexiones abiertas antes del cambio.
+rechazan 21, 22 y 24 con `versión de ledger no soportada`. Los disparadores
+de SQLite exigen la función que registra la conexión de `Ledger` al iniciar o
+confirmar efectos y al guardar una foto operativa, incluso sin tren ni efectos.
+Así se protege también frente a conexiones abiertas antes del cambio. La
+lectura y los eventos administrativos siguen disponibles. La comprobación
+de compatibilidad presupone escritores de confianza con SQLite que expone
+`pragma_function_list`.
 
 ### Instalar un paquete
 
@@ -1088,7 +1096,7 @@ ref y C esperado; el reductor pausa `rama-tren-ocupada`. Esto solicita CI sin
 declararlo verde. No abre PR ni corre suite. Devuelve
 `Ejecucion(observacion, completo)`: sólo `completo=True` permite confirmar el
 outbox al guardar la observación. Una promoción `Incierto` queda pendiente
-para repetir el mismo intento. Los demás errores de armado o publicación
+de conciliación. Los demás errores de armado o publicación
 quedan tipados en `EfectoFallido.resultado`, sin confirmar outbox.
 El tick activo serializa el ejecutor con el candado del carril.
 El reductor incorpora el candidato o la pausa por conflicto/rama ocupada aun
@@ -1108,8 +1116,15 @@ certificado y cada head ancestro de C. `Observacion.main` lleva ese resultado
 ligado a B, C, tren e intento; `Observacion.base` sigue siendo la base para
 congelar lotes, no evidencia de promoción.
 
-El escritor registra la posibilidad de transporte antes de invocar Git y
-vuelve a comprobar el vencimiento del gancho y la ventana tras ese compromiso.
+El escritor registra la posibilidad de transporte antes de invocar Git.
+Cada operación tiene un identificador propio bajo la clave estable del intento.
+Después de confirmar vuelve a comprobar la operación, el intento en ejecución,
+la preparación, el vencimiento del gancho, la ventana y la configuración de
+gancho y permisos que el tick tiene en memoria. Los cambios en disco se
+observan al cargar configuración. En las lecturas del PR y su refresco se
+contrasta el nombre del repositorio de destino y, cuando se aportan, sus
+identificadores `id` y `node_id` entre respuestas y recibos. La ausencia de un
+identificador opcional no contradice otro presente. El origen puede ser un fork.
 Git hereda el descriptor del candado del repo. El cierre del último descriptor
 libera el carril, incluso si el proceso del tick muere primero. Para un origen
 local por ruta absoluta se limita Git al protocolo de archivos. Tras una caída
@@ -1124,6 +1139,13 @@ responsable autorizado del repositorio concilie con el proveedor. El tick
 carece de una orden para dar por terminado un transporte remoto incierto.
 Ni un juicio ni el paso del tiempo otorgan esa facultad. Este límite también
 afecta a los intentos históricos en ejecución sin exclusión heredada.
+Para escalar el caso, conservar la clave del efecto, la operación si existe,
+el repositorio, la ref, B y C. Pedir al proveedor el resultado definitivo
+de esa actualización y la evidencia de recepción y término. Si C llegó,
+el tick verifica el árbol y la ascendencia antes de reconocerla una vez.
+Si el proveedor acredita un rechazo sin que lo haya registrado el tren,
+conservar la evidencia y solicitar una intervención autorizada específica.
+No editar la base ni forzar otra publicación para desbloquear el carril.
 
 Con main en B y transporte terminado hay hasta tres intentos totales,
 con claves estables por intento. Antes de cada reintento se readmiten los

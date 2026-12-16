@@ -111,9 +111,26 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
         yield handle.fileno()
 
 
+def actualizar_escritor(db, version):
+    """Bajo la misma transacción que crea o convierte el almacenamiento."""
+    fisico = formato(version)
+    tabla = "events" if fisico == 1 else "event_rows"
+    db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
+    obligaciones.instalar(db)
+    # SQLite resuelve las funciones al preparar la sentencia, incluso si el
+    # WHEN es falso. Consultar el registro permite las órdenes administrativas
+    # de una conexión anterior sin darle autoridad para confirmar una foto.
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS compatible_operativo BEFORE INSERT ON {tabla}
+        WHEN NEW.tipo='operativo' AND NOT EXISTS (
+            SELECT 1 FROM pragma_function_list WHERE name='escritor_tren_v2')
+        BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
+    nueva = VERSION_ESCRITOR + fisico if fisico in (1, 2) else VERSION_ACTUAL
+    db.execute(f"PRAGMA user_version={nueva}")
+
+
 class Ledger:
     VERSION = VERSION_ACTUAL
-    VERSIONES = (1, 2, 3, 4, 11, 12, VERSION)
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -122,6 +139,7 @@ class Ledger:
         self.db = conectar_ledger(str(self.directorio / "ledger.sqlite3"),
                                  isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
@@ -143,15 +161,7 @@ class Ledger:
                         self.db.execute(sql)
                     crear_eventos(self.db)
                 if version < VERSION_ESCRITOR:
-                    nueva = VERSION_ESCRITOR + version if version in (1, 2) else self.VERSION
-                    self.db.execute(f"PRAGMA user_version={nueva}")
-                    # La consulta de foto, las admisiones y la importación sólo
-                    # necesitan eventos de su tipo, aunque haya mucha historia.
-                    tabla = "events" if version == 1 else "event_rows"
-                    self.db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
-                if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                       "AND name='obligaciones'").fetchone():
-                    obligaciones.instalar(self.db)
+                    actualizar_escritor(self.db, version)
                 # Extensiones aditivas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
@@ -397,7 +407,7 @@ class Ledger:
                     pendientes.append(efecto)
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
-            obligaciones.consumir(self, estado, ahora)
+            obligaciones.consumir(self, estado, ahora, efectos)
             guardar_foto(self.db, self.evento, estado, "operativo", ahora,
                          {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 

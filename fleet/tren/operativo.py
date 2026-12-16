@@ -18,7 +18,7 @@ from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, A
                      datos, desde_datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      exigir_custodia, rama_ci, RamaOcupada, recibo_ci, sin_acreditacion, reiniciar_plazo_tras_pausa)
 from apartados import apartar, deteccion, ejecucion_diagnostico, integro
-from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
+from efectos import EfectoFallido, ejecutar, lote_admitido, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
 from obligaciones import Hechos, promocion_abierta
@@ -294,13 +294,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if isinstance(exc, LimiteGitHub) and exc.solicitud and tren:
                 parcial = replace(parcial, tren_id=tren.id, ci_recibo=exc.solicitud,
                                   ci_candidato="rojo", ci_rojos=exc.rojos)
-            if vistas or parcial.tren_id:
-                hechos.registrar(foto, tren, parcial, orden=decision, final=final)
+            if vistas or parcial.tren_id or promocion_abierta(tren):
+                hechos.registrar(foto, tren, parcial, orden=decision, final=final, cancelar=True)
             raise
 
     refrescar = getattr(observador, "refrescar", observador.observar)
     observacion = exigir_custodia(estado, observar(estado, activo, observador.observar))
-    hechos.registrar(estado, activo, observacion, orden=decision)
+    sin_permiso = promocion_abierta(activo) and not lote_admitido(estado, activo, observacion)
+    hechos.registrar(estado, activo, observacion, orden=decision, cancelar=sin_permiso)
     observacion = hechos.aplicar(estado, activo, observacion)
     if activo and ("reloj", activo.id) in hechos.filas:
         reloj_ci = hechos.filas["reloj", activo.id]
@@ -487,8 +488,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     resultado = escritor.ejecutar_feedback(efecto, estado, frontera)
                     completo = True
                 else:
-                    def registrar(fresca):
-                        hechos.registrar(estado, tren, fresca, final=True)
+                    def registrar(fresca, cancelar=True):
+                        hechos.registrar(estado, tren, fresca, final=True, cancelar=cancelar)
 
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
                                          registrar=registrar,
@@ -677,10 +678,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                               pausa_id=ledger.pausa_id(repo, estado))
         frontera("decision-observada", None)
         recuperados = ()
-        from juicios import error_decision
+        from juicios import error_decision, politica as politica_juicio
         tren = next((t for t in estado.trenes if t.id == decision.tren), None)
-        if (decision.decision in ("abortar", "reanudar") and tren is not None and
-                isinstance(tren.fase, Promoviendo) and
+        operacion = politica_juicio(estado.pausa).get(decision.decision)
+        if (operacion in ("abortar", "promover") and promocion_abierta(tren) and
                 not error_decision(estado, decision, observacion.pausa_id)):
             cert = tren.fase.certificado
             heads = tuple(e.entrega.head for e in estado.entradas

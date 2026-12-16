@@ -258,11 +258,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     fresca = refrescar() if refrescar else None
                     if fresca:
                         fresca = exigir_custodia(estado, fresca)
-                    if fresca and registrar:
-                        registrar(fresca)
-                    if (not fresca or fresca.base != cert.B or lectura_ci(tren, fresca) != "verde"
+                    impedir = (not fresca or fresca.base != cert.B or lectura_ci(tren, fresca) != "verde"
                             or not lote_admitido(estado, tren, fresca)
-                            or any(v not in observacion.prs for v in fresca.prs if v.recibo in tren.recibos)):
+                            or any(v not in observacion.prs for v in fresca.prs if v.recibo in tren.recibos))
+                    if fresca and registrar:
+                        registrar(fresca, cancelar=impedir)
+                    if impedir:
                         cancelar()
                         ci = (ResultadoCI(lectura_ci(tren, fresca), fresca.ci_rojos)
                               if fresca and fresca.tren_id == tren.id
@@ -286,7 +287,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
 
         pendiente = previo and previo.incierto(cert.B, cert.C)
         marca = previo.envios.get(tren.id) if previo else None
-        terminado = (marca and marca["intento"] == fase.intentos and
+        terminado = (marca and marca["clave"] == efecto.clave and marca["intento"] == fase.intentos and
                      marca["estado"] in ("rechazado", "aceptado"))
         if (not pendiente and not terminado and not fase.caducidades and lote_admitido(estado, tren, observacion)
                 and isinstance(lectura, (EnBase, Incierto))):

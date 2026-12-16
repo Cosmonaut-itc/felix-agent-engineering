@@ -4,20 +4,27 @@ import json
 
 from dominio import (Certificado, Efecto, EsperandoCI, Motivo, Promoviendo, Rechazado, Terminal,
                      admision_entrada, avanzar_ci_promocion, certificado_de, clave, efecto_promover,
-                     lectura_ci, liberar_particiones, recibo_ci)
+                     datos, lectura_ci, liberar_particiones, recibo_ci)
 
 
 def instalar(db):
-    db.execute("CREATE TABLE obligaciones (repo TEXT, tipo TEXT, identidad TEXT, "
-               "payload TEXT NOT NULL, PRIMARY KEY(repo,tipo,identidad)) WITHOUT ROWID")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='obligaciones'").fetchone():
+        db.execute("CREATE TABLE obligaciones (repo TEXT, tipo TEXT, identidad TEXT, "
+                   "payload TEXT NOT NULL, PRIMARY KEY(repo,tipo,identidad)) WITHOUT ROWID")
+        db.execute("INSERT INTO obligaciones SELECT repo,'importar',id,'{}' FROM trains "
+                   "WHERE json_extract(payload,'$.fase._tipo')='Promoviendo'")
+    db.execute("CREATE TABLE IF NOT EXISTS pre_aterrizajes (id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
+               "payload TEXT NOT NULL, pendiente INTEGER NOT NULL)")
     # Una conexión anterior pudo haber leído user_version antes del cambio.
     # Impedir que confirme un efecto o un paso incluso sin volver a abrir.
     for tabla, accion in (("outbox", "UPDATE"), ("outbox", "INSERT"), ("trains", "INSERT"),
-                          ("requests", "INSERT")):
-        db.execute(f"CREATE TRIGGER compatible_{tabla}_{accion} BEFORE {accion} ON {tabla} "
-                   "BEGIN SELECT escritor_tren(); END")
-    db.execute("INSERT INTO obligaciones SELECT repo,'importar',id,'{}' FROM trains "
-               "WHERE json_extract(payload,'$.fase._tipo')='Promoviendo'")
+                          ("requests", "INSERT"), ("pre_aterrizajes", "INSERT"),
+                          ("pre_aterrizajes", "UPDATE"), ("obligaciones", "INSERT"),
+                          ("obligaciones", "UPDATE"), ("obligaciones", "DELETE")):
+        nombre = f"compatible_{tabla}_{accion}"
+        db.execute(f"DROP TRIGGER IF EXISTS {nombre}")
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS v2_{nombre} BEFORE {accion} ON {tabla} "
+                   "BEGIN SELECT escritor_tren_v2(); END")
 
 
 def pendientes(db, repo):
@@ -37,7 +44,29 @@ def retirar(ledger, repo, tipo, identidad):
                       (repo, tipo, identidad))
 
 
-def consumir(ledger, estado, ahora):
+def aviso_caducidad(recibo):
+    return Efecto(clave("caduca", recibo), "avisar-caducidad", (recibo,))
+
+
+def efecto_vigente(db, repo, efecto):
+    return db.execute("SELECT 1 FROM effects JOIN outbox USING(clave) WHERE repo=? AND clave=? "
+                      "AND payload=? AND estado!='cancelado'",
+                      (repo, efecto.clave, json.dumps(datos(efecto), sort_keys=True))).fetchone()
+
+
+def llegada_vinculada(db, repo, tren, recibo, valor):
+    if not tren or tren.fase != Terminal("ATERRIZADO") or recibo not in tren.recibos:
+        return False
+    if not valor.get("efecto"):
+        # El escritor anterior sólo vinculaba el rechazo a la generación.
+        return True
+    return db.execute("SELECT 1 FROM effects WHERE repo=? AND clave=? "
+                      "AND json_extract(payload,'$.tipo')='promover' "
+                      "AND json_extract(payload,'$.datos[0]')=?",
+                      (repo, valor["efecto"], tren.id)).fetchone()
+
+
+def consumir(ledger, estado, ahora, efectos):
     """Dentro del COMMIT de la foto y del ACK. Un éxito sólo explica sus miembros."""
     hechos = pendientes(ledger.db, estado.repo)
     if not hechos:
@@ -48,8 +77,17 @@ def consumir(ledger, estado, ahora):
         if tipo == "rechazo":
             e = entradas.get(identidad)
             t = trenes.get(valor["promocion"])
-            resuelto = (e and isinstance(e.admision, Rechazado) or
-                        t and t.fase == Terminal("ATERRIZADO") and identidad in t.recibos)
+            resuelto = llegada_vinculada(ledger.db, estado.repo, t, identidad, valor)
+            motivo = Motivo(valor["motivo"])
+            if not resuelto and e and e.admision == Rechazado(motivo):
+                aviso = aviso_caducidad(identidad)
+                if motivo == Motivo.HEAD and valor.get("tren"):
+                    # Antes de Promoviendo el aviso de head en vuelo sustituye
+                    # al de caducidad y lleva el lote en su identidad.
+                    aviso = next((a for a in efectos if a.tipo == "avisar-head-cambiado"
+                                  and a.datos[:2] == (valor["tren"], identidad)
+                                  and a.clave == clave(a.tipo, *a.datos[:2])), aviso)
+                resuelto = efecto_vigente(ledger.db, estado.repo, aviso)
         else:
             t = trenes.get(identidad)
             resuelto = t and isinstance(t.fase, Terminal)
@@ -67,13 +105,30 @@ def consumir(ledger, estado, ahora):
             ledger.evento(estado.repo, "obligacion-resuelta", ahora, dict(tipo=tipo, identidad=identidad))
 
 
+def vigente(db, registro):
+    fila = db.execute("SELECT payload FROM pre_aterrizajes WHERE id=? AND pendiente=1",
+                      (registro["solicitud"]["id"],)).fetchone()
+    return fila is not None and json.loads(fila[0]) == registro
+
+
 def exigir_cancelacion(db, registro, error="cancelacion-sin-confirmar"):
     """En la transacción que invalida la preparación, antes de llamar al gancho."""
+    if not vigente(db, registro):
+        return False
     if registro.get("cancelacion_requerida") and registro.get("ultimo_error") == error:
-        return
+        return True
     registro.update(cancelacion_requerida=True, ultimo_error=error)
     db.execute("UPDATE pre_aterrizajes SET payload=? WHERE id=? AND pendiente=1",
                (json.dumps(registro, sort_keys=True), registro["solicitud"]["id"]))
+    return True
+
+
+def invalidar(db, repo, tren):
+    for fila, in db.execute("SELECT payload FROM pre_aterrizajes WHERE repo=? AND pendiente=1",
+                            (repo,)).fetchall():
+        registro = json.loads(fila)
+        if registro["solicitud"]["tren"] == tren and not registro.get("cancelacion_requerida"):
+            exigir_cancelacion(db, registro)
 
 
 def promocion_abierta(tren):
@@ -92,7 +147,7 @@ class Hechos:
         self.ledger, self.repo, self.frontera = ledger, repo, frontera
         self.filas = pendientes(ledger.db, repo)
 
-    def registrar(self, estado, tren, obs, *, orden=None, final=False, historico=None):
+    def registrar(self, estado, tren, obs, *, orden=None, final=False, historico=None, cancelar=False):
         nuevos = {}
         vistas = {v.recibo: v for v in obs.prs}
         vinculada = promocion_abierta(tren)
@@ -107,7 +162,8 @@ class Hechos:
                     rechazos.setdefault(recibo, decision)
             if recibo in rechazos and ("rechazo", recibo) not in self.filas:
                 promocion = tren.id if vinculada and e.tren == tren.id and recibo in tren.recibos else None
-                nuevos["rechazo", recibo] = dict(motivo=rechazos[recibo].motivo.value,
+                nuevos["rechazo", recibo] = dict(motivo=rechazos[recibo].motivo.value, tren=e.tren,
+                    efecto=efecto_promover(tren.id, tren.fase.intentos).clave if promocion else None,
                     promocion=promocion, origen="diario" if historico is not None else
                     "refresco" if final else "observacion")
         if vinculada:
@@ -138,18 +194,15 @@ class Hechos:
             if fila and fila["estado"] == "ejecutando":
                 nuevos["envio", tren.id] = dict(clave=efecto.clave, intento=tren.fase.intentos,
                     estado="incierto", B=cert.B, C=cert.C, local=False)
-        if not nuevos and not importar:
+        if not nuevos and not importar and not (cancelar and vinculada and self.ledger.db.execute(
+                "SELECT 1 FROM pre_aterrizajes WHERE repo=? AND pendiente=1", (self.repo,)).fetchone()):
             return
         efecto = efecto_promover(tren.id, tren.fase.intentos) if vinculada else None
         self.frontera("antes-evidencia", efecto)
         with self.ledger.transaccion():
-            if vinculada and (("rojo", tren.id) in nuevos or ("reloj", tren.id) in nuevos or
+            if vinculada and (cancelar or ("rojo", tren.id) in nuevos or ("reloj", tren.id) in nuevos or
                               any(("rechazo", r) in nuevos for r in tren.recibos)):
-                for fila, in self.ledger.db.execute(
-                        "SELECT payload FROM pre_aterrizajes WHERE repo=? AND pendiente=1", (self.repo,)):
-                    registro = json.loads(fila)
-                    if registro["solicitud"]["tren"] == tren.id and not registro.get("cancelacion_requerida"):
-                        exigir_cancelacion(self.ledger.db, registro)
+                invalidar(self.ledger.db, self.repo, tren.id)
             if importar:
                 retirar(self.ledger, self.repo, "importar", tren.id)
                 self.filas.pop(("importar", tren.id))
@@ -177,10 +230,12 @@ class Hechos:
         rechazadas, entradas = [], []
         for e in estado.entradas:
             r = e.entrega.recibo
-            if r in resolver and not isinstance(e.admision, Rechazado):
+            if r in resolver:
                 e = replace(e, admision=resolver[r], ci_ref_nueva=False)
                 rechazadas.append(e)
-                efectos += (Efecto(clave("caduca", r), "avisar-caducidad", (r,)),)
+                aviso = aviso_caducidad(r)
+                if aviso not in efectos and not efecto_vigente(self.ledger.db, self.repo, aviso):
+                    efectos += (aviso,)
             entradas.append(e)
         return liberar_particiones(replace(estado, entradas=tuple(entradas)), rechazadas), efectos
 

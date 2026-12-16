@@ -830,6 +830,12 @@ class TickActivoTests(Productor, unittest.TestCase):
         self.registrar_fase(tren, Promoviendo(cert), efectos=(efecto_promover(tren.id, 1),))
         # Se inyecta la lectura del CAS para alcanzar REARMAR con una corrida
         # sin confirmar, que una promoción ordinaria ya habría recogido.
+        with patch.object(self.contexto.git, 'reconciliar', return_value=EscritorExterno(
+                c.B, c.C, 'a' * 40)):
+            self.tick()
+            self.tick()
+        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+        self.assertFalse(self.eventos('suite-prelanzada-sin-leer'))
         ajeno = self.commit({'externo': 'avance'}, (c.B,))
         self.push(ajeno, 'refs/heads/main')
         with patch.object(self.contexto.git, 'reconciliar', return_value=EscritorExterno(

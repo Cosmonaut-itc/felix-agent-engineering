@@ -134,7 +134,7 @@ def sha(valor):
 
 def rama_valida(rama):
     # Reglas de refs/heads sin consultar Git durante la relectura.
-    return (isinstance(rama, str) and not rama.endswith(".")
+    return (isinstance(rama, str) and not rama.startswith("-") and rama != "@" and not rama.endswith(".")
             and ".." not in rama and "@{" not in rama
             and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", rama)
             and all(p and not p.startswith(".") and not p.endswith(".lock")
@@ -186,6 +186,7 @@ class GitHubGit:
 
     def reiniciar_transporte(self):
         self.identidades = {}
+        self.destino = {}
         self.parciales = {}
         self._puntas = {}
         self._controles = {}
@@ -376,7 +377,7 @@ class GitHubGit:
             suites = {n for n, origen in ramas.items() if origen == (head, rama)}
         # A re-run leaves the superseded run (often cancelled) on the same head;
         # only the newest run per check name decides.
-        checks = {}
+        checks, por_id = {}, {}
         for c in (c for pagina in paginas for c in pagina["check_runs"]):
             if suites is not None:
                 numero = (c.get("check_suite") or {}).get("id")
@@ -387,11 +388,11 @@ class GitHubGit:
                 raise ValueError("check inválido")
             if not self.sombra and c["name"] == "pao-tren/resultado":
                 continue
+            if por_id.setdefault(c["id"], c) != c:
+                raise ValueError("check contradictorio")
             anterior = checks.get(c["name"])
             if anterior is None or anterior["id"] < c["id"]:
                 checks[c["name"]] = c
-            elif anterior["id"] == c["id"] and anterior != c:
-                raise ValueError("check contradictorio")
         try:
             paginas_status = self.api("repos/{}/commits/{}/statuses?per_page=100".format(repo, head), True)
         except (LimiteGitHub, *ERRORES_LECTURA) as exc:
@@ -436,16 +437,28 @@ class GitHubGit:
         valores = {n: CONCLUSIONES_CI.get(c.get("conclusion"), "pendiente")
                    if c["status"] == "completed" else "pendiente"
                    for n, c in checks.items()}
-        for n, c in checks.items():
-            if (valores[n] == "rojo" and c.get("conclusion") == "failure" and
-                    (c.get("app") or {}).get("slug") == "github-actions"):
-                valores[n] = self.fallo_actions(repo, head, c)
         # Un status identifica C por SHA. Sólo los checks deciden el rojo de la ref.
         estados = ({n: STATUS_CI.get(s, "pendiente") for n, s in ultimos.items()}
                    if rama is None else
                    {n: "pendiente" for n, s in ultimos.items() if s != "success"})
-        rojos = tuple(sorted({n for n, v in list(valores.items()) + list(estados.items())
-                              if v == "rojo"}))
+        # Ningún failure de Actions es concluyente antes de acreditar su job,
+        # tampoco los que siguen a la consulta que agota la cuota.
+        jobs = [n for n, c in checks.items() if valores[n] == "rojo" and
+                c.get("conclusion") == "failure" and (c.get("app") or {}).get("slug") == "github-actions"]
+        for n in jobs:
+            valores[n] = None
+
+        def concluyentes():
+            return tuple(sorted({n for grupo in (valores, estados)
+                                 for n, v in grupo.items() if v == "rojo"}))
+
+        try:
+            for n in jobs:
+                valores[n] = self.fallo_actions(repo, head, checks[n])
+        except LimiteGitHub as exc:
+            exc.rojos = concluyentes()
+            raise
+        rojos = concluyentes()
         # Un esperado ausente impide verde, pero no oculta un rojo presente.
         if rojos:
             return ResultadoCI("rojo", rojos)
@@ -480,12 +493,26 @@ class GitHubGit:
                 return releer()
         return vista
 
+    def _identificar(self, payload, repo, pr):
+        with self.mutex:
+            identificador = identidad_pr(payload, repo, pr, self.identidades.get(pr))
+            destino = payload["base"]["repo"]
+            for k in ("id", "node_id"):
+                if k not in destino:
+                    continue
+                valor = destino[k]
+                if ((k == "id" and (type(valor) is not int or valor <= 0)) or
+                        (k == "node_id" and (not isinstance(valor, str) or not valor.strip())) or
+                        self.destino.get(k, valor) != valor):
+                    raise ValueError("identidad de destino incierta")
+            self.destino.update({k: destino[k] for k in ("id", "node_id") if k in destino})
+            self.identidades[pr] = identificador
+
     def _leer_vista(self, entrega, paralela=False):
         repo, pr = entrega.repo, entrega.pr
         payload = self.api("repos/{}/pulls/{}".format(repo, pr))
+        self._identificar(payload, repo, pr)
         with self.mutex:
-            identificador = identidad_pr(payload, repo, pr, self.identidades.get(pr))
-            self.identidades[pr] = identificador
             self._puntas[entrega.recibo] = payload["base"]["sha"]
         head = payload["head"]["sha"]
         vista = VistaPR(pr, head, base=payload["base"]["ref"],
@@ -548,6 +575,8 @@ class GitHubGit:
             # Un renombre también saca el archivo de su ruta anterior.
             anteriores = [a["previous_filename"] for pagina in archivos for a in pagina
                           if a.get("status") == "renamed"]
+            if any(not isinstance(n, str) or not n for n in anteriores):
+                raise ValueError("renombre incompleto")
             categorias = categorias_sensibles(nombres + anteriores, self.config)
             if ci is SIN_LEER:
                 ci = self.ci(repo, head).estado
@@ -586,7 +615,7 @@ class GitHubGit:
     def _releer_vista(self, vista, repo, base, primera):
         try:
             final = self.api("repos/{}/pulls/{}".format(repo, vista.pr))
-            identidad_pr(final, repo, vista.pr, primera["id"])
+            self._identificar(final, repo, vista.pr)
             head, destino, estado = final["head"]["sha"], final["base"], final["state"]
             if head != vista.head or destino["ref"] != vista.base or estado == "closed":
                 return self._negativa(VistaPR(vista.pr, head, base=destino["ref"],

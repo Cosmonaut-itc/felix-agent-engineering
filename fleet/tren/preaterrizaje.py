@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import time
+from uuid import uuid4
 
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, EnBase, EscritorExterno,
                      EsperaPrevia, Incierto, Terminal, VentanaAutorizada,
@@ -143,38 +144,68 @@ class Envio:
         self.descriptor = previo.ledger.fd_candado
         self.local = os.path.isabs(previo.git.remoto)
         self.gancho = deepcopy(previo.config.get("pre_aterrizaje"))
+        self.autorizados = deepcopy(previo.config.get("heads_autorizados"))
+        self.operacion = uuid4().hex
+
+    def vigente(self):
+        p = self.previo
+        fila = p.ledger.db.execute("SELECT payload FROM obligaciones WHERE repo=? AND tipo='envio' "
+                                   "AND identidad=?", (p.repo, self.tren.id)).fetchone()
+        actual = json.loads(fila[0]) if fila else None
+        esperada = p.envios.get(self.tren.id)
+        # El paso que emite el siguiente intento consume la marca anterior
+        # y puede drenar el efecto nuevo en este mismo tick.
+        if esperada and esperada["intento"] != self.tren.fase.intentos:
+            esperada = None
+        if esperada and esperada["estado"] == "local-finalizado":
+            esperada = dict(esperada, estado="posible")
+        if actual != esperada:
+            if actual:
+                p.envios[self.tren.id] = actual
+            return False
+        return p.ledger.db.execute("SELECT 1 FROM outbox WHERE clave=? AND estado='ejecutando'",
+                                   (self.efecto.clave,)).fetchone() is not None
 
     def marcar(self, estado):
         p = self.previo
         cert = self.tren.fase.certificado
-        marca = dict(clave=self.efecto.clave, intento=self.tren.fase.intentos, estado=estado,
+        marca = dict(clave=self.efecto.clave, operacion=self.operacion,
+                     intento=self.tren.fase.intentos, estado=estado,
                      B=cert.B, C=cert.C, local=self.local)
-        if p.envios.get(self.tren.id) == marca:
-            return
         with p.ledger.transaccion():
+            if not self.vigente():
+                return False
+            if estado in ("omitido", "rechazado", "incierto"):
+                obligaciones.invalidar(p.ledger.db, p.repo, self.tren.id)
             obligaciones.guardar(p.ledger, p.repo, "envio", self.tren.id, marca, self.obs.ahora)
         p.envios[self.tren.id] = marca
+        return True
 
     def abrir(self):
         if self.descriptor is None:
             raise ValueError("transporte sin exclusión")
         self.previo.frontera("antes-envio", self.efecto)
-        self.marcar("posible")
+        cert = self.tren.fase.certificado
+        if not self.marcar("posible"):
+            return Incierto(cert.B, cert.C, "operacion-distinta")
         self.previo.frontera("envio-guardado", self.efecto)
+        if not self.vigente():
+            return Incierto(cert.B, cert.C, "operacion-distinta")
         # Puede haber vencido esperando el escritor de SQLite.
         motivo = "seguir"
-        if self.gancho != self.previo.config.get("pre_aterrizaje"):
+        if (self.gancho != self.previo.config.get("pre_aterrizaje") or
+                self.autorizados != self.previo.config.get("heads_autorizados")):
             motivo = "configuracion-distinta"
         if self.gancho:
-            registro = next((r for r in self.previo.pendientes(self.previo.repo)
-                             if r["solicitud"]["tren"] == self.tren.id), None)
-            if not registro or self.previo.reloj() >= registro["vence_espera"]:
+            registro = self.previo.verificada
+            if not registro or not obligaciones.vigente(self.previo.ledger.db, registro):
+                motivo = "preparacion-distinta"
+            elif self.previo.reloj() >= registro["vence_espera"]:
                 motivo = "gancho-espera-vencida"
         if motivo == "seguir":
             motivo = self.previo.ventana(self.tren, self.obs)
         if motivo != "seguir":
             self.marcar("omitido")
-            cert = self.tren.fase.certificado
             return (EsperaPrevia(cert.B, cert.C) if motivo == "esperar" else
                     BloqueoPrevia(cert.B, cert.C, motivo))
 
@@ -208,11 +239,7 @@ class Previo:
         self.cancelaciones = set()
         self.envios = {}
         self.hechos = {}
-        # Diario privado separado de eventos: contiene el argv que deberá
-        # cancelar incluso si se retira o cambia la configuración del repo.
-        ledger.db.execute("CREATE TABLE IF NOT EXISTS pre_aterrizajes ("
-                          "id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, "
-                          "pendiente INTEGER NOT NULL)")
+        self.verificada = None
 
     def recuperar_envios(self, repo, filas):
         self.repo = repo
@@ -268,17 +295,18 @@ class Previo:
         return ("pre_aterrizaje" in self.config or exige_gancho(self.config) or
                 any(v.ventana is not None for v in observacion.prs))
 
-    def terminar(self, identificador):
+    def terminar(self, registro):
         with self.ledger.transaccion():
+            if not obligaciones.vigente(self.ledger.db, registro):
+                return False
             self.ledger.db.execute("UPDATE pre_aterrizajes SET pendiente=0 WHERE id=?",
-                                   (identificador,))
+                                   (registro["solicitud"]["id"],))
+            return True
 
     def guardar_cancelacion(self, registro, error):
         # La obligación precede al IO y no depende de que la pausa siga viva.
-        if registro.get("cancelacion_requerida") and registro.get("ultimo_error") == error:
-            return
         with self.ledger.transaccion():
-            obligaciones.exigir_cancelacion(self.ledger.db, registro, error)
+            return obligaciones.exigir_cancelacion(self.ledger.db, registro, error)
 
     def reconciliar(self, B, C, arbol, heads, lectura=None):
         lectura = lectura or self.git.reconciliar(B, C, arbol, heads)
@@ -314,18 +342,17 @@ class Previo:
 
     def cancelar(self, registro, lectura=None):
         solicitud = registro["solicitud"]
-        self.guardar_cancelacion(registro, registro.get("ultimo_error", "cancelacion-sin-confirmar"))
+        if not self.guardar_cancelacion(registro, registro.get("ultimo_error", "cancelacion-sin-confirmar")):
+            return False
         if solicitud["id"] in self.cancelaciones:
             if isinstance(lectura, Aterrizado):
-                self.terminar(solicitud["id"])
-                return True
+                return self.terminar(registro)
             return False
         self.cancelaciones.add(solicitud["id"])
         B, C = solicitud["B"], solicitud["C"]
         lectura = self.reconciliar(B, C, registro["arbol"], registro["heads"], lectura)
         if isinstance(lectura, Aterrizado):
-            self.terminar(solicitud["id"])
-            return True
+            return self.terminar(registro)
         if not isinstance(lectura, (EnBase, EscritorExterno)):
             self.guardar_cancelacion(registro, "reconciliacion-incierta")
             return False  # Nunca deshacer un efecto cuyo push pudo aterrizar.
@@ -338,8 +365,7 @@ class Previo:
         if resultado != "cancelado":
             self.guardar_cancelacion(registro, "cancelar-" + resultado)
             return False
-        self.terminar(solicitud["id"])
-        return True
+        return self.terminar(registro)
 
     def pendientes(self, repo):
         return [json.loads(r[0]) for r in self.ledger.db.execute(
@@ -401,21 +427,29 @@ class Previo:
                 registro = json.loads(anterior[0])
                 if registro.get("cancelacion_requerida"):
                     return EsperaPrevia(B, C)
-                registro.setdefault("vence_espera",
-                    self.reloj() + config.get("espera_max_s", ESPERA_MAX_S))
+                if (registro["solicitud"] != solicitud or registro["arbol"] != cert.arbol
+                        or registro["heads"] != [p["head"] for p in solicitud["prs"]]
+                        or registro.get("gancho_original", registro["gancho"]) != config
+                        or "vence_espera" not in registro):
+                    self.cancelar(registro)
+                    return EsperaPrevia(B, C)
             else:
                 registro = {"gancho": config, "solicitud": solicitud, "arbol": cert.arbol,
+                            "apertura": uuid4().hex, "efecto": efecto.clave,
                             "heads": [p["head"] for p in solicitud["prs"]],
                             "vence_espera": self.reloj() + config.get("espera_max_s", ESPERA_MAX_S)}
                 if self.operador is not None and self.operador.checkout is not None:
                     # El EnBase previo al CAS certificó main == B.
                     registro["gancho"], registro["snapshot"] = self.operador.gancho(config, B)
                     registro["gancho_original"] = config
-            if not anterior or "vence_espera" not in json.loads(anterior[0]):
                 with self.ledger.transaccion():
                     self.ledger.db.execute("INSERT INTO pre_aterrizajes VALUES (?, ?, ?, 1) "
-                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, pendiente=1",
+                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, pendiente=1 WHERE pendiente=0",
                         (solicitud["id"], estado.repo, json.dumps(registro, sort_keys=True)))
+            if registro.get("efecto", efecto.clave) != efecto.clave or not obligaciones.vigente(self.ledger.db, registro):
+                self.cancelar(registro)
+                return EsperaPrevia(B, C)
+            self.verificada = deepcopy(registro)
             self.frontera("antes-pre-aterrizaje", efecto)
             resultado = ("espera-vencida" if self.reloj() >= registro["vence_espera"] else
                          self.llamar(registro, "verificar"))

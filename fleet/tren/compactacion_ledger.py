@@ -6,7 +6,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from almacenamiento_eventos import conectar_ledger, crear_eventos, formato
-from ledger import Ledger, candado_programa, directorio_estado, lectura_medicion
+from ledger import Ledger, actualizar_escritor, candado_programa, directorio_estado, lectura_medicion
 
 
 # sqlite3 empezó a exportar los códigos de SQLite en Python 3.11.
@@ -91,8 +91,7 @@ def convertir(db):
             db.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'event_rows', ? "
                        "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='event_rows')",
                        secuencia)
-        db.execute("CREATE INDEX IF NOT EXISTS eventos_tipo ON event_rows(repo,tipo,seq)")
-        db.execute(f"PRAGMA user_version={Ledger.VERSION}")
+        actualizar_escritor(db, 4)
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("VACUUM")
 
@@ -128,9 +127,8 @@ def compactar(seco=False):
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
-                if version in (3, 4):
-                    db.execute("CREATE INDEX IF NOT EXISTS eventos_tipo ON event_rows(repo,tipo,seq)")
-                    db.execute(f"PRAGMA user_version={Ledger.VERSION}")
+                if formato(version) in (3, 4):
+                    actualizar_escritor(db, version)
                     db.execute("COMMIT")
                     return 0, {"estado": "compactado"}
                 db.execute("COMMIT")
