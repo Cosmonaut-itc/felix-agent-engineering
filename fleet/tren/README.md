@@ -230,6 +230,105 @@ Por causa informa episodios, minutos y quién resolvió cada uno:
 - `tick`: la pausa se fue sola.
 - `abierta`: sigue vigente; sus minutos llegan hasta `--hasta`.
 
+### Consultar una noche
+
+```sh
+pao-tren noche --noche 2025-12-15
+pao-tren noche --desde 2025-12-15T23:00:00-06:00 --hasta 2025-12-16T07:00:00-06:00
+pao-tren noche --desde 2025-12-16T05:00:00Z --repo example/project --pr 42
+pao-tren noche --cambios-desde "$cursor"
+pao-tren noche --lectura "$cursor" --evidencia "$id"
+```
+
+La fecha local abre a las 23 y cierra a las 07 del día siguiente en
+`America/Mexico_City`. Los extremos explícitos requieren zona. Se incluye
+`desde` y se excluye `hasta`, limitado al instante de lectura. Los instantes
+del JSON son segundos Unix. Se puede repetir `--repo` con nombres del registro.
+`--pr` requiere un único repo y conserva el contexto del lote compartido.
+Sólo los inscritos activos aportan tiempos y casos. Sombra y ambigüedad
+aparecen por separado en `repos`.
+
+Conserva el `cursor` de la respuesta y el `id` de cada caso para abrir su
+cronología del ledger en otro proceso. El cursor fija filtros y ventana.
+Sin `--hasta`, cada lectura avanza hasta ahora. Una noche o intervalo con fin
+explícito deja de avanzar al llegar al cierre, pero admite eventos tardíos.
+`--cambios-desde` devuelve las altas, actualizaciones y resoluciones, incluso
+altas ya cerradas entre lecturas. Omite el mero paso del tiempo y conserva
+los totales completos. Usa el nuevo cursor para continuar. Para cambiar filtros
+o ante error de cursor (código 2), repite la consulta inicial. El cursor
+contiene huellas para detectar cambios del historial y corrupción accidental.
+La consulta vuelve a comprobar la inscripción y reconstruye la evidencia.
+El primer carácter del cursor usa `+` si la codificación anterior producía
+`-`. Para leer uno antiguo que empiece por guion usa `--cambios-desde="$cursor"`
+o `--lectura="$cursor"` junto con `--evidencia "$id"`.
+
+Cada aviso registrado cuenta como novedad aunque vuelva a fallar en el mismo
+instante. Si hay varios entre lecturas, se devuelve un solo caso. La cronología
+los distingue por secuencia. La verificación de un juicio o su aviso puede
+llegar tras la admisión. Si ya viste la resolución, recibes una actualización
+del mismo expediente y se conserva la hora de cierre.
+
+`carril_s` suma las uniones de pausas de cada repo. `reloj_s` cuenta sólo una
+vez el solapamiento entre repos. Las retenciones individuales y el seguimiento
+de recibos tras una relegación se miden aparte. Una extensión manual conserva
+el inicio. Una nueva aparición recibe otro identificador. El lote se representa
+por una huella. La causa omite los detalles privados. El responsable y la
+acción orientan según la política. Una autorización del head pendiente se
+distingue de un juicio registrado. Un aviso nunca acredita resolución.
+
+Si el operador aparta un lote en el mismo paso, `tipo: seguimiento` empieza
+al liberar los recibos y aporta cero segundos de carril. Si ya había una
+pausa, el seguimiento continúa en su expediente. Se comprueban el lote
+anterior, sus recibos, la base, el efecto y el evento de la misma operación.
+Las pausas manuales y de etapa 1 conservan las retenciones sólo mientras
+la admisión de cada recibo siga pendiente o falte evidencia de su cierre.
+
+Una autorización registrada para ese PR y head pide confirmar la admisión
+en el siguiente tick. Una ventana vencida requiere renovar la autorización
+y reanudar. La consulta sólo muestra los hechos registrados y nunca concede
+permisos. La observación incompleta deja `parcial` en el intervalo afectado.
+Al recuperar una foto válida, la acción vuelve a reflejar la evidencia actual.
+
+Un dato desconocido aparece como `null`. El origen es la primera foto de la
+aparición conservada. Si falta el comienzo, la edad es un mínimo observado.
+Los tiempos abiertos llegan al corte, incluso si falta evidencia para cerrar.
+Comprueba `parcial`, `ultimo_tick` y `operador` antes de interpretar un cero.
+`sin_latido_s` suma tramos observables que exceden los 900 segundos de vigencia
+del tick. La última pasada de guardia es independiente. Si el archivo actual
+es incompatible, posterior o se podó, quedan los hechos atribuibles del
+ledger. Se distinguen el primer fallo con reintento y el segundo proceso
+del agente de los reenvíos de aviso. Un proceso que agota su plazo cuenta
+como lanzamiento. Un error al iniciarlo no lo acredita. Una clave de retención
+redondeada al mismo segundo puede ser ambigua. El informe omite las
+atribuciones dudosas.
+Un aviso terminal de la guardia deja el juicio pendiente a cargo de la sesión.
+
+Una respuesta válida acredita un lanzamiento incluso si se rechaza el juicio
+o el agente pide escalar. El contador del agente reconstruido del ledger es
+un mínimo si faltan eventos. Un juicio puede reintentarse con la misma
+propuesta. Sólo el archivo compatible acredita su contador, una reserva aún
+sin registrar y, en algunos casos, la detección y la próxima pasada.
+El cursor separa la huella del ledger de la de esos datos adicionales.
+Perder la copia o adelantar la pasada fuera del corte no genera un cambio.
+La consulta inicial muestra lo aún observable. Un aviso nuevo o un cambio
+del contador de juicio en una copia compatible sí puede generar una actualización.
+
+Si falla la escritura del aviso en el ledger, una copia compatible puede
+acreditar un reenvío posterior al fallo. La cronología sigue mostrando sólo
+el registro durable. Sin la copia se pierde el detalle exclusivo de esa pasada.
+La lectura reconoce la firma única de los cursores antiguos cuando la vista
+coincide. Si falta la copia necesaria para reproducirla o la firma anterior
+no distingue los fallos que sólo constan en ella, puede aparecer una
+actualización al cambiar de versión.
+
+La consulta abre el ledger en modo de medición, sin candado de escritura,
+envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y
+la evidencia recorren por tramos el prefijo histórico de los repos elegidos.
+El coste depende de las filas, el tamaño de las fotos reconstruidas y los casos
+abiertos. Se conservan las apariciones abiertas y las de la ventana. El cursor
+crece con el número de casos. Para acotar una lectura muy grande (cursor de
+más de 120 000 caracteres), reduce el intervalo o filtra por repo.
+
 ### Resumen diario
 
 ```sh

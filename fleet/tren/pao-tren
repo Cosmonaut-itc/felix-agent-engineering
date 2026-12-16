@@ -15,6 +15,8 @@ import time
 import uuid
 
 ARRANQUE = time.monotonic()
+if sys.argv[1:2] == ["noche"]:
+    sys.dont_write_bytecode = True
 
 # Script location is trusted, independent of cwd, including python -I invocations.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -129,6 +131,20 @@ def parser():
     resumen.add_argument("--dia", required=True, type=dia)
     resumen.add_argument("--repo", action="append", type=repositorio)
     resumen.add_argument("--escribir", action="store_true")
+    noche = comandos.add_parser("noche", help="consultar bloqueos por intervalo", allow_abbrev=False)
+    noche.add_argument("--noche", metavar="AAAA-MM-DD")
+    noche.add_argument("--desde", type=instante_iso)
+    noche.add_argument("--hasta", type=instante_iso)
+    noche.add_argument("--repo", action="append", type=repositorio)
+    noche.add_argument("--pr", type=positivo)
+    noche.add_argument("--cambios-desde", metavar="CURSOR")
+    noche.add_argument("--evidencia", metavar="ID")
+    noche.add_argument("--lectura", metavar="CURSOR")
+    if sys.argv[1:2] == ["noche"]:
+        # argparse suele repetir argumentos privados en sus diagnósticos.
+        def invalido(mensaje):
+            sys.exit(emitir([(2, {"error": "argumentos de noche inválidos"})]))
+        cli.error = noche.error = invalido
     archivar = comandos.add_parser("archivables", help="entregar evidencia y podar checkouts sin uso")
     archivar.add_argument("--seco", action="store_true")
     ledger = comandos.add_parser("ledger", help="mantenimiento del ledger local")
@@ -163,6 +179,9 @@ def parser():
 
 def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, frontera=None,
              escritor=None, instalando=False):
+    if args.comando == "noche":
+        from noche import consultar
+        return consultar(args, time.time() if ahora is None else ahora)
     if args.comando == "ledger":
         from compactacion_ledger import compactar
         return compactar(seco=args.seco)
