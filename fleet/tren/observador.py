@@ -180,7 +180,7 @@ class GitHubGit:
         self.almacen = almacen
         self.paralelas = paralelas
         self.cache = cache
-        self._autorizados_observacion = SIN_LEER
+        self._contexto_observacion = (SIN_LEER, None)
         self.reloj = time.monotonic
         self.reiniciar_transporte()
 
@@ -188,7 +188,6 @@ class GitHubGit:
         self.identidades = {}
         self.destino = {}
         self.parciales = {}
-        self._puntas = {}
         self._controles = {}
         self.mutex = Lock()
         self.preparado = False
@@ -488,7 +487,7 @@ class GitHubGit:
     def vista(self, entrega):
         vista, cerrar = self._leer_vista(entrega)
         if cerrar is not None:
-            vista, releer = cerrar(self._autorizados_observacion)
+            vista, releer = cerrar(*self._contexto_observacion)
             if releer is not None:
                 return releer()
         return vista
@@ -512,8 +511,6 @@ class GitHubGit:
         repo, pr = entrega.repo, entrega.pr
         payload = self.api("repos/{}/pulls/{}".format(repo, pr))
         self._identificar(payload, repo, pr)
-        with self.mutex:
-            self._puntas[entrega.recibo] = payload["base"]["sha"]
         head = payload["head"]["sha"]
         vista = VistaPR(pr, head, base=payload["base"]["ref"],
                         abierto=payload["state"] == "open", recibo=entrega.recibo,
@@ -531,14 +528,13 @@ class GitHubGit:
             dirigida = self.evidencia(entrega.dirigida, repo, pr)
             if not isinstance(apto, dict) or not isinstance(dirigida, dict):
                 raise ValueError("evidencia debe ser objeto JSON")
+            punta = payload["base"]["sha"]
             controles = controles_pr(payload)
             _, etiquetas, _ = controles
+            firma = (punta, controles)
             with self.mutex:
-                if self._controles.setdefault(entrega.recibo, controles) != controles:
+                if self._controles.setdefault(entrega.recibo, firma) != firma:
                     raise ValueError("controles cambiaron entre observaciones")
-            base = payload["base"]["sha"]
-            if not sha(base):
-                raise ValueError("base inválida")
         except (FalloGit, *ERRORES_LECTURA):
             return replace(vista, completa=False), None
 
@@ -549,14 +545,19 @@ class GitHubGit:
             except (FalloGit, *ERRORES_LECTURA):
                 # El cierre aún debe pasar por Git, como cuando el fallo se lee en serie.
                 ci = None
-        return vista, partial(self._cerrar_vista, vista, repo, payload, base, archivos,
+        return vista, partial(self._cerrar_vista, vista, repo, payload, punta, archivos,
                               nombres, etiquetas, apto, dirigida, ci)
 
-    def _cerrar_vista(self, vista, repo, payload, base, archivos, nombres, etiquetas,
-                      apto, dirigida, ci, autorizados):
+    def _cerrar_vista(self, vista, repo, payload, punta, archivos, nombres, etiquetas,
+                      apto, dirigida, ci, autorizados, principal):
         pr, head = vista.pr, vista.head
         try:
+            # GitHub puede conservar una punta anterior en el PR. Verificar
+            # su ascendencia y calcular la fusión y la cobertura sobre main.
+            base = principal or punta
             leer = self.lector(pr, base, head)
+            if punta != base and leer("merge-base", punta, base) != punta:
+                raise ValueError("punta ajena a main")
             ancestro = leer("merge-base", base, head)
             if not sha(ancestro):
                 raise ValueError("ancestro inválido")
@@ -584,9 +585,12 @@ class GitHubGit:
                 return replace(vista, completa=False), None
             from apartados import declaracion
             deps = declaracion(apto, head, base)
+            cobertura = apto.get("dependencias")
+            base_valida = (apto.get("base", base) == base and
+                           (not isinstance(cobertura, dict) or cobertura.get("base", base) == base))
             vista = replace(vista,
                 dependencias=deps, base_dependencias=base if deps is not None else "",
-                apto=apto.get("veredicto") == "APTO" and apto.get("head") == head,
+                apto=base_valida and apto.get("veredicto") == "APTO" and apto.get("head") == head,
                 hallazgos=apto.get("hallazgos_abiertos")
                 if type(apto.get("hallazgos_abiertos")) is int else None,
                 dirigida=dirigida.get("head") == head and dirigida.get("resultado") == "limpio",
@@ -600,7 +604,7 @@ class GitHubGit:
                 verificado=apto.get("verificado") == "Verificado" and apto.get("head") == head,
                 autorizado=head in autorizados,
                 ventana=autorizados.get(head) if self.activo else None)
-            return vista, partial(self._releer_vista, vista, repo, base, payload)
+            return vista, partial(self._releer_vista, vista, repo, punta, payload)
         except (FalloGit, *ERRORES_LECTURA):
             return replace(vista, completa=False), None
 
@@ -612,7 +616,7 @@ class GitHubGit:
             self.parciales[vista.recibo] = vista
         return vista
 
-    def _releer_vista(self, vista, repo, base, primera):
+    def _releer_vista(self, vista, repo, punta, primera):
         try:
             final = self.api("repos/{}/pulls/{}".format(repo, vista.pr))
             self._identificar(final, repo, vista.pr)
@@ -620,7 +624,7 @@ class GitHubGit:
             if head != vista.head or destino["ref"] != vista.base or estado == "closed":
                 return self._negativa(VistaPR(vista.pr, head, base=destino["ref"],
                     abierto=estado == "open", recibo=vista.recibo, mergeado=final.get("merged") is True))
-            if (destino["sha"] != base or controles_pr(final) != controles_pr(primera)
+            if (destino["sha"] != punta or controles_pr(final) != controles_pr(primera)
                     or final.get("mergeable") is not primera.get("mergeable")):
                 return replace(vista, completa=False)
             return vista
@@ -698,7 +702,7 @@ class GitHubGit:
         if self.paralelas > 1:
             with ThreadPoolExecutor(max_workers=self.paralelas) as pool:
                 lecturas = list(pool.map(self._leer_entrega, entregas))
-                cierres = [cerrar(autorizados) if cerrar is not None else (vista, None)
+                cierres = [cerrar(autorizados, base) if cerrar is not None else (vista, None)
                            for vista, cerrar in lecturas]
                 relecturas = [pool.submit(releer) if releer is not None else None
                               for _, releer in cierres]
@@ -707,7 +711,7 @@ class GitHubGit:
         else:
             vistas = []
             # El camino serial sigue pasando por el método público vista.
-            self._autorizados_observacion = autorizados
+            self._contexto_observacion = (autorizados, base)
             try:
                 for entrega in entregas:
                     try:
@@ -715,9 +719,7 @@ class GitHubGit:
                     except ERRORES_LECTURA:
                         vistas.append(self._vista_incompleta(entrega))
             finally:
-                self._autorizados_observacion = SIN_LEER
-        vistas = [replace(v, completa=False) if self._puntas.get(v.recibo, base) != base else v
-                  for v in vistas]
+                self._contexto_observacion = (SIN_LEER, None)
         observacion = Observacion(ahora, base, tuple(vistas),
                                  self.config.get("excluir_alto_riesgo", True),
                                  costo_suite_sana_s=self.config.get("costo_suite_sana_s", 0)

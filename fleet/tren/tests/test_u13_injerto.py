@@ -159,15 +159,19 @@ sys.exit(9)
         with contexto() as c:
             estado = c.terminar()
             self.assertEqual(estado.trenes[0].fase, Terminal("ATERRIZADO"))
-            with patch.object(c.contexto.observador, "vista", return_value=None) as vista:
-                obs = c.contexto.observador.observar(estado, 5000)
+            observador = c.contexto.observador
+            with patch.object(observador, "vista", wraps=observador.vista) as vista:
+                obs = observador.observar(estado, 5000)
                 self.assertEqual(vista.call_count, 0, "consultó PR terminal")
                 self.assertEqual(obs.prs, ())
             # Sólo el modo activo recibe el filtro; sombra conserva su lectura.
             sombra = GitHubGit(c.contexto.config, ejecutar=c.contexto.gh, sombra=True)
-            with patch.object(sombra, "vista", return_value=None) as vista:
-                sombra.observar(estado, 5000)
+            with patch.object(sombra, "vista", wraps=sombra.vista) as vista:
+                obs = sombra.observar(estado, 5000)
                 self.assertEqual(vista.call_count, len(estado.entradas))
+                self.assertEqual([v.recibo for v in obs.prs],
+                                 [e.entrega.recibo for e in estado.entradas])
+                self.assertTrue(all(v.mergeado and not v.abierto for v in obs.prs))
 
 
 class SeguridadRecuperacionTests(unittest.TestCase):

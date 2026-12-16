@@ -850,6 +850,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     # main es mutable: el ACK guardado no sustituye la lectura
                     # actual, aunque ningún efecto nuevo vaya a ejecutarse.
                     lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
+                    # Con el rechazo del propio intento y B comprobada, U15
+                    # readmite antes del reintento. La negativa sigue en
+                    # observacion.rechazos y obliga a pausar este mismo tren.
+                    envio = previo.envios.get(tren.id)
+                    if (isinstance(lectura, EnBase) and envio and envio["estado"] == "rechazado"
+                            and envio["clave"] == efecto.clave and envio["intento"] == tren.fase.intentos
+                            and (envio["B"], envio["C"]) == (cert.B, cert.C)
+                            and Rechazado(Motivo.HEAD) in caducidades.values()):
+                        estado = actualizar_tren(estado, replace(tren, fase=replace(
+                            tren.fase, caducidades=())))
                     if punta_sin_verificar(lectura):
                         # Conservar también el resultado original (incluido
                         # un bloqueo del gancho) hasta poder decidir la llegada.

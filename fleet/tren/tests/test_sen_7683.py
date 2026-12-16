@@ -662,6 +662,23 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(610)
         self.assert_pool(pool, set(), 0)
 
+    def escritor_externo(self, main):
+        self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main)
+        self.git.traer = Mock(return_value=main)
+        self.git.git = Mock(return_value=subprocess.CompletedProcess([], 1))
+        self.git.texto = Mock(return_value='false')
+
+    def comprobar_divergencia(self, main):
+        self.git.traer.assert_called_once_with(main)
+        self.git.git.assert_called_once_with('merge-base', '--is-ancestor', CANDIDATO.C,
+                                             main, aislado=True)
+        self.git.texto.assert_called_once_with('rev-parse', '--is-shallow-repository')
+
+    def comprobar_liberacion(self, tren):
+        filas = self.registro.db.execute(
+            "SELECT payload FROM events WHERE repo=? AND tipo='relevo-boat-liberado'", (REPO,))
+        self.assertEqual([json.loads(fila[0])['lote'] for fila in filas], [tren.id])
+
     def test_reanudar_no_recrea_un_relevo_ya_liberado(self):
         pool, inicio = self.preparar_pool()
         tren = self.guardar_promocion()
@@ -673,7 +690,7 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), set())
             pool.api.now = inicio + 120
-            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
+            self.escritor_externo(main_ajeno)
 
             clase_ledger = type(self.registro)
             evento = clase_ledger.evento
@@ -688,6 +705,7 @@ with open({str(self.log)!r}, 'a') as log:
                     codigo, salida = self.intento_tick(220)
 
             self.assertEqual(codigo, 0, salida)
+            self.comprobar_divergencia(main_ajeno)
             self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
             self.assertEqual(self.estado().pausa, Pausa('escritor-externo', main=main_ajeno))
             self.assertEqual(self.registro.relevos_boat(REPO), {tren.id: inicio + 120})
@@ -714,6 +732,7 @@ with open({str(self.log)!r}, 'a') as log:
         self.assertNotEqual(sucesor.id, tren.id)
         self.assertEqual(sucesor.recibos, tren.recibos)
         self.assertEqual(self.reservas_pool(pool), {sucesor.id})
+        self.comprobar_liberacion(tren)
 
     def test_sqlite_ocupado_al_registrar_el_fallo_conserva_la_salida_del_tick(self):
         pool, inicio, lote = self.iniciar_cierre_lento()
@@ -863,9 +882,10 @@ with open({str(self.log)!r}, 'a') as log:
             self.tick(100)
             self.assertEqual(self.reservas_pool(pool), set())
             pool.api.now = inicio + 120
-            self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, main_ajeno)
+            self.escritor_externo(main_ajeno)
             self.tick(220)
 
+        self.comprobar_divergencia(main_ajeno)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
         self.assertEqual(self.estado().pausa, Pausa('escritor-externo', main=main_ajeno))
         self.assert_pool(pool, set(), 0)
@@ -880,6 +900,7 @@ with open({str(self.log)!r}, 'a') as log:
         self.assertNotEqual(sucesor.id, tren.id)
         self.assertEqual(sucesor.recibos, tren.recibos)
         self.assertEqual(self.reservas_pool(pool), {sucesor.id})
+        self.comprobar_liberacion(tren)
 
     def comprobar_cierre_sin_sucesor(self, viejo, pausar):
         pool, inicio = self.preparar_pool()

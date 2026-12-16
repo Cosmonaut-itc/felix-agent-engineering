@@ -1161,6 +1161,9 @@ recuperarse la admisión, una lectura fresca basta para emitir el reintento.
 Después de tres intentos pausa `promocion-rechazada`. El ejecutor aplica la
 misma admisión antes de empujar: si no admite, sólo reconcilia, de modo que
 un ACK perdido todavía puede terminar `ATERRIZADO` con los PR ya cerrados.
+Si el servidor rechazó el intento exacto, Git confirma B y cambió un head,
+el tren conserva la pausa `head-cambiado-en-tren` antes de otro intento.
+El operador puede abortar o expulsar al miembro en esa misma generación.
 Una lectura incierta conserva el estado.
 Una punta ajena que excluye C termina en `REARMAR`, devuelve los miembros
 a la fila sin cambiar sus fechas FIFO y pausa `escritor-externo` con el SHA observado. Al reanudar, el
@@ -1846,6 +1849,11 @@ en ambas respuestas del par ordinario y, con custodia, también en el par del
 refresco. Si cambian el riesgo, la cobertura, la fusión, el permiso de viajar
 en lote o la ventana, se necesita otra evaluación suficiente. El CAS protege
 la base del envío. GitHub aún puede cambiar el PR después de la última lectura.
+
+El PR puede seguir indicando una punta anterior de `main` si se mantiene
+estable durante las lecturas y Git acredita que es antecesora de la punta
+vigente. El tren comprueba la fusión sobre la base vigente. Cuando el APTO
+o su declaración de dependencias indican una base, debe ser esa misma base.
 
 El dueño del ledger recoge las negativas acreditadas, también cuando otra
 lectura falla por cuota. Guarda el rechazo por recibo y el rojo por solicitud
