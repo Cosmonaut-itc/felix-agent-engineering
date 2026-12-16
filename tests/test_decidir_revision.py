@@ -109,15 +109,30 @@ class Decision(unittest.TestCase):
             return git("rev-parse", "HEAD")
 
         git("init", "-q")
-        base = commit("archivo", "base")
-        anterior = commit("archivo", "cambio")
+        base = commit("archivo", "base\nmedio\nfin\n")
+        anterior = commit("archivo", "cambio\nmedio\nfin\n")
         git("checkout", "-q", "--detach", base)
         destino = commit("otro", "nuevo")
-        git("merge", "-qm", "mezcla", anterior)
-        self.d.update(destino=destino, head=git("rev-parse", "HEAD"), GPT=revision(anterior))
+        git("checkout", "-q", "--detach", anterior)
+        git("merge", "-qm", "mezcla", destino)
+        self.d.update(destino=destino, head=git("rev-parse", "HEAD"),
+                      GPT=revision(anterior, tipo="completa", alcance="producción"))
         self.assertIn("APTO vigente", self.plan("omitir")["consulta"])
         self.d["doble"] = True
-        self.plan("delta", "completa")
+        self.assertIn("APTO vigente", self.plan("delta", "completa")["consulta"])
+        for alcance in ("enfoque", "comportamiento"):
+            self.d.update(doble=False, GPT=revision(anterior, alcance=alcance))
+            self.plan("completa")
+        self.d.update(nivel="alto", GPT=revision(anterior))
+        self.plan("completa", "completa")
+        self.d["GPT"] = revision(anterior, nivel="alto", tipo="completa")
+        self.plan("completa", "completa")
+        self.d["Claude"] = revision(anterior, nivel="alto", veredicto="NO APTO")
+        self.plan("delta")
+        self.d["Claude"] = revision(anterior, nivel="alto")
+        self.plan("omitir")
+        self.d.update(nivel="normal", GPT=None, Claude=None)
+        self.plan("completa")
         self.d.update(doble=False, GPT=revision(veredicto="NO APTO"),
                       constancia_cierre={**prueba(), "sobre": anterior})
         self.assertIn(git("rev-parse", "--short", anterior), self.plan("omitir")["consulta"])
@@ -127,6 +142,20 @@ class Decision(unittest.TestCase):
         self.d["destino"] = commit("archivo", "destino")
         self.d["head"] = commit("archivo", "resuelto")
         self.plan("sincronización")
+
+        git("checkout", "-q", "--detach", base)
+        destino = commit("archivo", "base\nmedio\ndestino\n")
+        git("checkout", "-q", "--detach", anterior)
+        git("merge", "-qm", "interacción", destino)
+        self.d.pop("constancia_cierre")
+        self.d.update(destino=destino, head=git("rev-parse", "HEAD"), doble=True,
+                      GPT=revision(anterior, tipo="completa"))
+        self.assertIn("Ronda delta:", self.plan("sincronización", "completa")["consulta"])
+        self.d["Claude"] = revision(anterior, alcance="enfoque")
+        self.plan("sincronización", "completa")
+        self.d.update(Claude=revision(anterior), GPT=revision(self.d["head"]))
+        puestos = self.plan("omitir", "sincronización")["puestos"]
+        self.assertIn("Ronda delta:", puestos["Claude"]["consulta"])
 
 
 if __name__ == "__main__":

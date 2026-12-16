@@ -59,13 +59,21 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
     Pon `continuar` sólo tras aplicar **Rondas**, incluidas sus pausas.
     En `evidencia` cita las salidas y el registro que justifican esos datos.
     Para renovar, da en `destino` el SHA de la rama destino actualizada.
-    La ayuda llama a `apto-vigente` y conserva su salida. Fuera de esa
-    comprobación usa `null`.
+    La ayuda llama a `apto-vigente` desde cada origen acreditado que deba
+    renovar. Guarda la salida en `consulta` del puesto y repite la de GPT
+    en la raíz. Fuera de esa comprobación usa `null` en `destino`.
   - Por puesto copia de **Constancia** el último dictamen literal y su
     evidencia, con tipo `completa`, `delta` o `sincronización`. Usa `null`
     sólo si nunca revisó. Desde el head que juzgó ese puesto, indica
     `enfoque`, `comportamiento` o `producción` si aplica la excepción
     correspondiente de **Ronda delta**, y `acotado` en otro caso.
+    Evalúa el parche propio. Si `APTO vigente` confirma que sólo se incorporó
+    el destino al head revisado, sus archivos de producción entrantes no
+    exigen completa. Si imprime `Ronda delta` para un alcance acotado, el
+    puesto hace una sincronización que no cuenta para el límite de **Rondas**.
+    Aplica después **APTO doble** por puesto. Con vigencia y sin veredicto
+    literal sobre la entrega, el puesto que ya revisó hace delta y quien
+    nunca revisó hace completa.
     Un intento sin dictamen sigue **Normal** dentro del despacho original.
     No avanza el historial ni abre otra ronda.
   - Para solicitar **Cierre por comando** añade `cierre` con `desde` y
