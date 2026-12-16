@@ -12,7 +12,7 @@ from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      BloqueoPrevia, EsperaPrevia,
                      Observacion, Promoviendo, RamaOcupada, ResultadoCI, admision_entrada,
                      clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
-                     intento_suite, lectura_ci, rama_ci, recibo_ci)
+                     exigir_custodia, intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
 from git_ops import FalloGit, Publicado
 from adaptadores.hasito import ResultadoInvalido
@@ -36,6 +36,7 @@ class Ejecucion:
 
 
 def lote_admitido(estado, tren, observacion):
+    observacion = exigir_custodia(estado, observacion)
     vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
     entradas = {e.entrega.recibo: e for e in estado.entradas}
     return all(isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
@@ -93,13 +94,14 @@ def pedidos_adelantados(fase, git, adaptador, tren):
         yield solicitud, commit
 
 
-def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None,
+def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None, refrescar=None,
              solo_recibos=False):
     """Repetible sobre la misma instantánea; los leases hacen converger el IO.
 
     Devuelve Ejecucion; sólo completo=True permite cerrar el efecto del outbox.
     Incierto queda pendiente. Otros errores de IO quedan en EfectoFallido.
     """
+    observacion = exigir_custodia(estado, observacion)
     if not efecto.datos:
         raise ValueError("efecto sin tren")
     tren = next(t for t in estado.trenes if t.id == efecto.datos[0])
@@ -257,6 +259,13 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     ci = (candidato_ci[1] if candidato_ci and candidato_ci[0] == tren
                           else ResultadoCI("ilegible"))
                     return EsperaPrevia(cert.B, cert.C, ci)
+                if observacion.custodia:
+                    fresca = refrescar() if refrescar else None
+                    if (not fresca or fresca.base != cert.B or lectura_ci(tren, fresca) != "verde"
+                            or not lote_admitido(estado, tren, fresca)):
+                        if requiere_previa:
+                            previo.resolver(estado, tren, None)
+                        return EsperaPrevia(cert.B, cert.C)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)

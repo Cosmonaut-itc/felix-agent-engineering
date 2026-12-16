@@ -411,6 +411,7 @@ class Diagnosticando:
     reenganches: int = 0
     registro_reenganche: str = ""
     registro_absuelto: str = ""
+    origen_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -423,8 +424,22 @@ class Promoviendo:
 
 
 @dataclass(frozen=True)
+class Expediente:
+    tren: "Tren"
+    entradas: Tuple[Entrada, ...]
+    pausa: Pausa
+    sha256: str
+    detectado: float
+    liberado: float
+    politica: str
+    identidad_politica: str
+    reingreso: str = "resolver-todos-los-fallos-y-revalidar-en-base-vigente"
+
+
+@dataclass(frozen=True)
 class Terminal:
     resultado: str
+    expediente: Optional[Expediente] = None
 
 
 Fase = Union[Congelado, Armado, EsperandoCI, Corriendo, Certificado,
@@ -488,6 +503,8 @@ class VistaPR:
     ventana: Optional[VentanaAutorizada] = None
     sensible_en_lote: bool = False
     alto_riesgo_en_lote: bool = False
+    dependencias: Optional[Tuple[Tuple[int, str], ...]] = None
+    base_dependencias: str = ""
 
     @property
     def requiere_solo(self):
@@ -528,6 +545,10 @@ class Observacion:
     suite_de_ci_vigente: bool = False
     lectura_incierta: bool = False
     recibo_invalido: bool = False
+    custodia: Tuple[str, ...] = ()
+    independencia: Tuple[Tuple[str, Optional[bool]], ...] = ()
+    base_independencia: str = ""
+    origen_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -567,12 +588,28 @@ def admision(vista, observacion):
     return Admitido()
 
 
+def apartados(estado):
+    return tuple(t for t in estado.trenes if isinstance(t.fase, Terminal)
+                 and t.fase.resultado == "APARTADO")
+
+
+def exigir_custodia(estado, observacion):
+    ids = tuple(t.id for t in apartados(estado))
+    if ids and ids != observacion.custodia:
+        return replace(observacion, custodia=ids, independencia=())
+    return observacion
+
+
 def admision_entrada(entrada, vistas, observacion):
     """Misma regla para el reductor y la barrera previa al push."""
     if isinstance(entrada.admision, Rechazado):
         return entrada.admision
     entrega = entrada.entrega
     vista = vistas.get(entrega.recibo, vistas.get(str(entrega.pr)))
+    if observacion.custodia and (
+            observacion.base_independencia != observacion.base or
+            dict(observacion.independencia).get(entrega.recibo) is not True):
+        return Retenido(Motivo.INCIERTO)
     if vista is None:
         return Retenido(Motivo.INCIERTO)
     if vista.head != entrega.head:
@@ -1234,7 +1271,8 @@ def avanzar_suite(estado, tren, observacion, despachar=True, *, al_vencer=False)
                 return replace(estado, pausa=Pausa("necesita-juicio", detalle="resultado-desconocido")), ()
             costo_sano = observacion.costo_suite_sana_s or estado.costo_suite_sana_s
             fase = Diagnosticando(fase.candidato, resultado.fallos, fase.suite, fase.ci,
-                                   min(3600, 0.5 * costo_sano), restantes=resultado.restantes)
+                                   min(3600, 0.5 * costo_sano), restantes=resultado.restantes,
+                                   origen_sha256=observacion.origen_sha256)
             estado = cambiar_fase(estado, tren, fase)
         elif fase.esperar_hasta is not None:
             if observacion.ahora < fase.esperar_hasta or not despachar:
@@ -1484,6 +1522,7 @@ def paso(estado, observacion):
 
 
 def reducir(estado, observacion):
+    observacion = exigir_custodia(estado, observacion)
     if observacion.decision is not None:
         from juicios import resolver
         return resolver(estado, observacion)
@@ -1751,7 +1790,7 @@ _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrad
           Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, EscritorExterno,
           Incierto, EsperaPrevia, BloqueoPrevia, VentanaAutorizada, Fallo, Completo, Incompleto, RechazoLanzador, Atribucion, Congelado,
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
-          Promoviendo, Terminal, Tren, Estado, Efecto, Intento, UnidadRepetida,
+          Promoviendo, Terminal, Expediente, Tren, Estado, Efecto, Intento, UnidadRepetida,
           Repeticion, Reproduccion, Evidencia, Causa, ResultadoCI)}
 
 
@@ -1784,6 +1823,12 @@ def datos(valor):
                                 and f.name == "registro_absuelto" and not valor.registro_absuelto)
                        and not (isinstance(valor, RechazoLanzador) and f.name == "relanzable"
                                 and valor.relanzable)
+                       and not (isinstance(valor, Diagnosticando) and f.name == "origen_sha256"
+                                and not valor.origen_sha256)
+                       and not (isinstance(valor, Terminal) and f.name == "expediente"
+                                and valor.expediente is None)
+                       and not (isinstance(valor, VistaPR) and f.name in ("dependencias", "base_dependencias")
+                                and getattr(valor, f.name) in (None, ""))
                        and not (isinstance(valor, VistaPR) and f.name == "ventana"
                                 and valor.ventana is None)
                        and not (isinstance(valor, Certificado) and f.name in

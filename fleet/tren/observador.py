@@ -109,6 +109,8 @@ def configuracion(ruta, repo):
         raise ValueError("política de piloto inválida")
     if not isinstance(config.get("alto_riesgo_en_lote", False), bool):
         raise ValueError("alto_riesgo_en_lote debe ser booleano")
+    if not isinstance(config.get("apartar_diagnosticos", False), bool):
+        raise ValueError("apartar_diagnosticos debe ser booleano")
     if not isinstance(config.get("refs_origen", False), bool):
         raise ValueError("refs_origen debe ser booleano")
     from operador import checkout_configurado
@@ -471,7 +473,10 @@ class GitHubGit:
                 ci = self.ci(repo, head).estado
             if ci is None:
                 return replace(vista, completa=False), None
+            from apartados import declaracion
+            deps = declaracion(apto, head, base)
             vista = replace(vista,
+                dependencias=deps, base_dependencias=base if deps is not None else "",
                 apto=apto.get("veredicto") == "APTO" and apto.get("head") == head,
                 hallazgos=apto.get("hallazgos_abiertos")
                 if type(apto.get("hallazgos_abiertos")) is int else None,
@@ -602,6 +607,8 @@ class GitHubGit:
                     except FalloGit:
                         archivos = None
                     observacion = replace(observacion, archivos_lote=archivos)
+            from apartados import acreditar
+            observacion = acreditar(estado, observacion, self.almacen)
         return observacion
 
 

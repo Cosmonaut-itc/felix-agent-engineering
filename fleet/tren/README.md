@@ -31,12 +31,58 @@ entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
 Un head nuevo exige otra entrega. Las rutas relativas se fijan al entregar.
 
+### Apartar un diagnóstico
+
+La opción booleana por repositorio `apartar_diagnosticos` está apagada por
+defecto. Sólo durante el paso que agota el presupuesto de una unidad o deja
+inconclusa su confirmación en candidato o base puede cerrarse la ocupación
+del carril. Se exige el resultado definitivo, el origen rojo intacto, las
+mismas reglas de diagnóstico y ausencia de promoción, preparaciones abiertas,
+adelantos inciertos, ventanas y decisiones pendientes. Una pausa ya guardada
+sigue necesitando su resolución ordinaria.
+
+`APARTADO` indica fin de ocupación. Su `expediente` conserva el diagnóstico sin
+veredicto, el tren original y las fechas anteriores a la pausa. Sus recibos,
+evidencias y snapshots siguen protegidos tras desactivar la opción. Todos los
+heads de esos PR quedan retenidos. No hay reingreso automático. Resolver los
+fallos exige además acreditar la cobertura pendiente y revalidar los recibos.
+Otra base requiere nuevo armado, CI, suite y certificado.
+
+Mientras haya apartados, el APTO vigente de cada PR que quiera avanzar debe
+declarar sus dependencias directas completas. Por ejemplo, para una única
+dependencia del PR 42, el objeto APTO incluye estos campos adicionales al
+veredicto y los hallazgos.
+
+```json
+{
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "dependencias": {
+    "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "completa": true,
+    "directas": [[42, "cccccccccccccccccccccccccccccccccccccccc"]]
+  }
+}
+```
+
+Una lista vacía declara que no hay dependencias. El observador vuelve a
+comprobar la cadena de entregas sobre la misma base y contrasta ascendencia,
+rutas y fusión con todos los apartados, también antes del push. Se retiene
+ante ciclos, identidades ausentes, evidencia incompleta o límites de lectura
+(64 dependencias por declaración, 64 niveles y 4096 commits por historia).
+La declaración tiene la misma fuente de confianza que el APTO.
+
+El evento `diagnostico-apartado` mide desde el registro del resultado rojo
+hasta el paso de liberación. El tick devuelve `liberacion_confirmada_s` tras
+el commit. La meta es de 300 segundos con trabajo elegible. El primer armado
+independiente aceptado genera `avance-independiente` desde el mismo origen.
+Sin trabajo acreditado ese segundo intervalo queda sin observación.
+
 ### Fotos del estado
 
 Las fotos de `operativo`, `sombra` y `sombra-doble-camino` retiran los
 lotes terminales y las entradas cerradas o rechazadas cuando su fila ya era
 igual en la última foto del carril y en una anterior al corte de 24 horas.
-La regla también incluye las entradas asignadas a cualquier lote terminal.
+La regla excluye los lotes en custodia con resultado `APARTADO` y sus entradas.
 La foto conserva los recibos de los lotes visibles, las referencias de efectos
 pendientes y el último rearme durante una pausa por escritor externo.
 

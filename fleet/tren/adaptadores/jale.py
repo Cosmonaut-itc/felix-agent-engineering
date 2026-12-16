@@ -499,6 +499,32 @@ class Jale:
             for n in ('1', '2'):
                 yield self.estado / raiz / n / '0', modo
 
+    def sin_adelantos_pendientes(self, tren):
+        if self.archivo_prelanzamiento_aplazado(tren.id).exists():
+            return False
+        indice = self.indice_adelantos(tren.id)
+        for archivo in indice.iterdir() if indice.exists() else ():
+            if (not re.fullmatch(r'[0-9a-f]{64}\.(contract|e2e)\.json', archivo.name)
+                    or leer_json(archivo) is not True):
+                return False
+        for registro, modo in self.registros_prelanzados(tren.id, tren.fase):
+            if not registro.exists():
+                continue
+            if especulativa(registro) or con_candado(registro) or (registro / CANCELAR).exists():
+                return False
+            for marca in ('prelanzada.json', 'confirmada.json'):
+                if (registro / marca).exists() and leer_json(registro / marca) is not True:
+                    return False
+            argv = leer_json(registro / 'solicitud.json')
+            if (not isinstance(argv, list) or len(argv) < 6 or argv[4] != modo or not sha(argv[5])
+                    or argv[3] != str(registro / 'corrida.log') or argv[2] not in HOSTS):
+                return False
+            recibido = leer_salida(registro, registro / 'corrida.log', registro / 'codigo.json',
+                                   argv[5], modo, tuple(argv[6:]))
+            if not isinstance(recibido, dict):
+                return False
+        return True
+
     def prelanzadas_sin_leer(self, tren_id, fase):
         for registro, modo in self.registros_prelanzados(tren_id, fase):
             if especulativa(registro):

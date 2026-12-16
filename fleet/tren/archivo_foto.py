@@ -43,6 +43,7 @@ def separar_foto(estado, anterior, antigua, efectos_pendientes):
         return vigentes
 
     retirados = {}
+    referencias.update(t["id"] for t in trenes if t["fase"].get("resultado") == "APARTADO")
     retirables = terminales - referencias
     vigentes = separar("trenes", lambda t: t["id"], lambda t: t["id"] in retirables)
     protegidos = referencias | {r for t in vigentes for r in t["recibos"]}

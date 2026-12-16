@@ -271,6 +271,21 @@ class Hasito:
                 except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
                     continue
 
+    def sin_adelantos_pendientes(self, tren):
+        from operador import lanzamiento_activo
+        raiz = self.adelantos(tren.id)
+        candidato = tren.fase.candidato
+        for registro in raiz.iterdir() if raiz.exists() else ():
+            solicitud = leer_json(registro / "solicitud.json")
+            if (not isinstance(solicitud, dict) or solicitud.get("tren") != tren.id
+                    or (solicitud.get("B"), solicitud.get("C")) != (candidato.B, candidato.C)
+                    or registro.name != clave(candidato.B, candidato.C)
+                    or (registro / "cancelar.json").exists()
+                    or any(lanzamiento_activo(registro / c)
+                           for c in ("prelanzando", "cancelando", "candado"))):
+                return False
+        return True
+
     def cancelar_corridas(self, terminales, confirmadas):
         # La clave sólo decide si nacen adelantos: los que ya existen se cancelan aunque se apague.
         self.reintentar_cancelaciones()

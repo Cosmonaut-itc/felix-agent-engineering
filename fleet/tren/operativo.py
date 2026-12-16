@@ -15,7 +15,8 @@ import time
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     recibo_ci, reiniciar_plazo_tras_pausa)
+                     exigir_custodia, recibo_ci, reiniciar_plazo_tras_pausa)
+from apartados import apartar, deteccion, integro
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
@@ -221,9 +222,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         ci = ledger.primer_inicio(repo, clave("ci", tren.id, tren.fase.solicitud))
         return ci is not None and ci < inicio
 
+    politica = config.get("apartar_diagnosticos") is True
+    habilitado = (politica and decision is None and adaptador is not None
+                  and not estado.pausa and not previo.pendientes(repo))
     previo.limpiar(estado)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
-    observacion = observador.observar(estado, ahora)
+    observacion = exigir_custodia(estado, observador.observar(estado, ahora))
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(
@@ -246,8 +250,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             repeticiones_en_paralelo=getattr(adaptador, "repeticiones_paralelas", 1) > 1)
     previo.limpiar(estado, observacion)
 
-    def guardar_paso(nuevo, efectos, consumido=None, fallo=None, *, instante=ahora):
-        cerrados = {t.id for t in nuevo.trenes if isinstance(t.fase, Terminal)}
+    def guardar_paso(nuevo, efectos, consumido=None, fallo=None, *, instante=ahora, expediente=None):
+        cerrados = {t.id for t in nuevo.trenes if isinstance(t.fase, Terminal)
+                    and t.fase.resultado != "APARTADO"}
         terminales = [t for t in trenes_antes if t.id in cerrados and
                       not isinstance(t.fase, Terminal)]
         # Captura las corridas sin leer sólo de los trenes que este paso cierra.
@@ -256,8 +261,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         prelanzadas = cancelar(terminales, confirmadas) if terminales and cancelar is not None else ()
         relegados = {t.id for t in nuevo.trenes if t.fase == Terminal("RELEGADO")}
         liberar = tuple((t.id, time.time()) for t in terminales if t.id in relegados or certificado_de(t.fase))
+        if expediente:
+            instante = expediente.liberado
         ledger.guardar_paso(nuevo, efectos, instante, consumido, fallo_operador=fallo,
-                            cierres_sin_relevo=liberar,
+                            expediente=expediente, cierres_sin_relevo=liberar,
                             prelanzadas=prelanzadas,
                             suites_sin_leer=(aviso for _, aviso in confirmadas))
 
@@ -330,7 +337,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             if (efecto.tipo in ("solicitar-ci", "iniciar-suite") and
                     base_vieja(tren.fase, observacion)):
                 continue
-            if efecto.tipo == "solicitar-ci":
+            if efecto.tipo == "solicitar-ci" or (observacion.custodia and efecto.tipo == "armar-candidato"):
                 # La clave puede preceder una muerte/cambio de evidencia. La
                 # emisión pasada no autoriza publicar con admisión hoy retenida.
                 vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
@@ -355,6 +362,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 else:
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
+                                         refrescar=(lambda: observador.observar(estado, ahora))
+                                         if observacion.custodia else None,
                                          solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
                         ledger.evento(repo, "prelanzamiento-fallido", ahora, ejecucion.aviso)
@@ -382,6 +391,11 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     resultado = {"observacion": resultado_observacion(
                         efecto, ejecucion.observacion, conserva_ci=not ci_numerado)}
                     completo = ejecucion.completo
+                    if politica and completo and efecto.tipo in ("iniciar-suite", "reanudar-suite"):
+                        marca = deteccion(ejecucion.observacion, reloj() if reloj else ahora, config)
+                        if marca:
+                            resultado["deteccion"] = marca
+                            resultado["observacion"]["origen_sha256"] = marca["sha256"]
                     if not completo:
                         resultado["error"] = "ejecucion-incompleta"
                 frontera("efecto-ejecutado", efecto)
@@ -535,6 +549,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         guardar_paso(nuevo, efectos, instante=aplicacion)
         frontera("paso-guardado", None)
         return terminar(actualizar_plazos(ledger, nuevo, aplicacion), efectos)
+    if activo and not estado.pausa and isinstance(activo.fase, Diagnosticando):
+        fase = activo.fase
+        if fase.origen_sha256 and not integro(fase.suite, fase.origen_sha256):
+            retenido = replace(estado, pausa=Pausa("necesita-juicio", detalle="origen-distinto"))
+            guardar_paso(retenido, ())
+            return terminar(retenido, ())
     if activo and not estado.pausa and plazo_progreso_vencido(estado, activo, observacion):
         tren = activo
         antes_de_leer = estado
@@ -628,6 +648,11 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                         continue
                 observacion = replace(observacion, **{
                     k: desde_datos(v) for k, v in recibida.items()})
+                if (observacion.origen_sha256 and
+                        not integro(observacion.suite, observacion.origen_sha256)):
+                    retenido = replace(estado, pausa=Pausa("necesita-juicio", detalle="origen-distinto"))
+                    guardar_paso(retenido, ())
+                    return terminar(retenido, ())
                 consumido = fila["clave"]
                 break
     if (not estado.pausa and activo is not None and isinstance(activo.fase, Promoviendo)
@@ -652,6 +677,15 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             # La misma salida se vuelve a observar cuando el lote sea readmitido.
             consumido = None
     nuevo = limpiar(nuevo)
-    guardar_paso(nuevo, efectos, consumido, fallo)
+    expediente = None
+    if (habilitado and nuevo.pausa and not efectos and not fallo
+            and not previo.fallo_snapshot and not previo.pendientes(repo)):
+        nuevo, expediente = apartar(ledger, estado, nuevo, observacion, adaptador,
+                                     consumido, reloj or (lambda: ahora), config)
+    guardar_paso(nuevo, efectos, consumido, fallo, expediente=expediente)
+    confirmado = reloj() if expediente and reloj else ahora
     frontera("paso-guardado", None)
-    return terminar(nuevo, efectos)
+    salida = terminar(nuevo, efectos)
+    if expediente:
+        salida["liberacion_confirmada_s"] = confirmado - expediente.detectado
+    return salida

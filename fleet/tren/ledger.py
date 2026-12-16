@@ -251,7 +251,7 @@ class Ledger:
         return replace(estado, entradas=estado.entradas + nuevas)
 
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
+                     expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
             for lote, hasta in cierres_sin_relevo:
@@ -305,17 +305,36 @@ class Ledger:
                 self.db.execute("INSERT OR IGNORE INTO outbox VALUES (?, 'pendiente')",
                                 (efecto.clave,))
             if consumido is not None:
-                self.db.execute("UPDATE outbox SET estado='completo' WHERE clave=? AND estado='resultado'",
-                                (consumido,))
+                ack = self.db.execute("UPDATE outbox SET estado='completo' WHERE clave=? AND estado='resultado'",
+                                      (consumido,))
+                if expediente:
+                    if ack.rowcount != 1 or self.siguiente_decision(estado.repo):
+                        raise ValueError("apartamiento sin ACK exclusivo")
+                    demora = expediente.liberado - expediente.detectado
+                    self.evento(estado.repo, "diagnostico-apartado", expediente.liberado, {
+                        "tren": expediente.tren.id, "detectado": expediente.detectado,
+                        "segundos": demora, "en_plazo": 0 <= demora <= 300,
+                        "politica": expediente.politica, "sha256": expediente.sha256})
             if fallo_operador is not None:
                 efecto, detalle = fallo_operador
                 self._guardar_resultado(estado.repo, efecto, ahora,
                     {"error": {"codigo": "checkout-operador", "detalle": detalle}})
             # Una nueva generación no puede consumir ni recuperar IO de la
             # anterior. El feedback conserva el orden y se drena igualmente.
-            from dominio import Terminal
+            from dominio import Armado, Terminal, apartados
             from feedback import FEEDBACK
-            terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)}
+            if consumido and estado.trenes and isinstance(estado.trenes[-1].fase, Armado):
+                for lote in apartados(estado):
+                    exp = lote.fase.expediente
+                    if exp and not self.db.execute(
+                            "SELECT 1 FROM events WHERE repo=? AND tipo='avance-independiente' "
+                            "AND json_extract(payload, '$.apartado')=? LIMIT 1",
+                            (estado.repo, lote.id)).fetchone():
+                        self.evento(estado.repo, "avance-independiente", ahora, {
+                            "apartado": lote.id, "tren": estado.trenes[-1].id,
+                            "segundos": ahora - exp.detectado})
+            terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
+                          and t.fase.resultado != "APARTADO"}
             cancelados = []
             pendientes = []
             for fila in self.outbox(estado.repo):
