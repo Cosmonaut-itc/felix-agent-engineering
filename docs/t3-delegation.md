@@ -32,6 +32,9 @@ síguelo, o cancélalo y confirma que se detuvo antes de lanzar el respaldo.
 
 ## Despachar
 
+Aplica el [seguimiento común](native-subagents.md#seguimiento-común)
+para identificar el encargo, recoger una sola vez y centralizar avisos.
+
 ```json
 {
   "task": "<brief completo>",
@@ -61,17 +64,19 @@ síguelo, o cancélalo y confirma que se detuvo antes de lanzar el respaldo.
 - Para escribir, usa `isolation: "worktree"`. El worktree parte del último
   commit local y no copia cambios sin commitear: commitea antes. Localiza el
   worktree del hijo con `t3_worktree_list` e integra tú sus cambios.
-- `clientRequestId` cambia en cada ronda y se repite en los reintentos de la
-  misma ronda.
+- Guarda `clientRequestId` antes de llamar. El slug distingue unidad, rol,
+  puesto, alcance, instantánea e intento autorizado. Cambia la clave en
+  cada nuevo despacho, incluida cada ronda. Repite la misma clave y los
+  mismos argumentos sólo al recuperar un lanzamiento incierto.
 - El `taskId` identifica el encargo. `childThreadId` es sólo el
   almacenamiento del hijo.
 
 ## Recoger
 
-Cuando el hijo termina, una notificación despierta al hilo: termina tu turno
-en vez de sondear. Usa `task_status` sólo si necesitas el resultado a mitad de
-turno; `workState: result_available` y `summary` traen el resultado. El hijo
-puede quedar esperando de dos formas:
+Sigue la acción `next` que devuelva T3. Cuando indique esperar el evento,
+termina tu turno y recoge al despertar por `taskId`, sin sondeos de
+`task_status` ni temporizadores. `workState: result_available` y `summary`
+traen el resultado. El orquestador atiende también estos bloqueos:
 
 - `hasPendingQuestion`: con `t3_pending_request`, `action: list` y
   `threadId: childThreadId` lista la pregunta, `action: read` con su
