@@ -784,8 +784,9 @@ def podar(repo, ahora):
 
 
 class Efectos:
-    """Las tres costuras con el mundo: aviso, agente y juicio."""
-    def __init__(self, notificar=None, lanzar=None, juicio=None):
+    """Reloj, aviso, agente y juicio de la pasada."""
+    def __init__(self, notificar=None, lanzar=None, juicio=None, reloj=time.time):
+        self.reloj = reloj
         self.intentos_aviso = set()
         self.notificar = notificar or notificar_macos
         self.lanzar = lanzar or lanzar_agente
@@ -1043,7 +1044,8 @@ def verificar(repo, episodio, ahora):
     return None
 
 
-def enviar(repo, destino, texto, registro, estado_g, ruta_g, ahora, efectos):
+def enviar(repo, destino, texto, registro, estado_g, ruta_g, efectos):
+    ahora = efectos.reloj()
     llave = (repo, dia_de(ahora) if registro["resultado"] == "tope-diario" else registro["clave"])
     if destino.get("aviso") in AVISO_TERMINAL or llave in efectos.intentos_aviso:
         return
@@ -1051,6 +1053,7 @@ def enviar(repo, destino, texto, registro, estado_g, ruta_g, ahora, efectos):
     destino.update(aviso="reservado", reservado_en=ahora, registro_aviso=registro)
     guardar(ruta_g, estado_g, ahora)
     estado = efectos.avisar(texto)
+    ahora = efectos.reloj()
     if estado == "fallido":
         intentos = destino.get("aviso_intentos", 0) + 1
         destino["aviso_intentos"] = intentos
@@ -1071,13 +1074,18 @@ def terminar_aviso(repo, destino, estado, estado_g, ruta_g, ahora):
         if estado == "fallido":
             destino["registro_aviso"] = registro
     guardar(ruta_g, estado_g, ahora)
-    registrar(repo, "guardia-escalo", dict(registro, aviso=estado, avisado=estado == "entregado"),
-              destino["reservado_en"])
+    registro = dict(registro, aviso=estado, avisado=estado == "entregado", reservado_en=destino["reservado_en"])
+    if estado == "entregado":
+        registro["avisado_en"] = ahora
+    registrar(repo, "guardia-escalo", registro, destino["reservado_en"] if estado == "incierto" else ahora)
 
 
-def avisar_episodio(repo, episodio, caso, minutos, detalle, registro, ahora, efectos, estado_g, ruta_g):
-    registro = dict(episodio.get("registro_aviso", registro), detalle=detalle, minutos=minutos)
-    enviar(repo, episodio, mensaje(repo, caso, minutos, detalle), registro, estado_g, ruta_g, ahora, efectos)
+def avisar_episodio(repo, episodio, caso, minutos, detalle, registro, efectos, estado_g, ruta_g):
+    registro = dict(episodio.get("registro_aviso", registro), detalle=detalle, minutos=minutos,
+                    detectado=episodio.get("detectado"))
+    texto = (f"{repo}: {detalle}" if registro["resultado"].startswith("juicio-")
+             else mensaje(repo, caso, minutos, detalle))
+    enviar(repo, episodio, texto, registro, estado_g, ruta_g, efectos)
 
 
 def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
@@ -1111,7 +1119,7 @@ def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
             registrar(repo, "guardia-actuo", registro, ahora)
         else:
             caso = {"tipo": episodio.get("tipo", "pausa"), "causa": episodio.get("causa", "")}
-            avisar_episodio(repo, episodio, caso, minutos, detalle, registro, ahora, efectos, estado_g, ruta_g)
+            avisar_episodio(repo, episodio, caso, minutos, detalle, registro, efectos, estado_g, ruta_g)
         guardar(ruta_g, estado_g, ahora)
 
 
@@ -1139,7 +1147,7 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         if not dia.get("aviso_tope"):
             registro = {"clave": caso["clave"], "causa": caso["causa"],
                         "minutos": minutos, "resultado": "tope-diario"}
-            enviar(repo, dia, texto, registro, estado_g, ruta_g, ahora, efectos)
+            enviar(repo, dia, texto, registro, estado_g, ruta_g, efectos)
         return reporte
     duracion = episodio.get("duracion_s", 0.0)
     if accion == "avisar":
@@ -1168,9 +1176,63 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         # El primer fallo del agente no avisa: la pasada siguiente lo reintenta una vez.
         registrar(repo, "guardia-escalo", dict(registro, reintento=True), ahora)
     else:
-        avisar_episodio(repo, episodio, caso, minutos, detalle, registro, ahora, efectos, estado_g, ruta_g)
+        avisar_episodio(repo, episodio, caso, minutos, detalle, registro, efectos, estado_g, ruta_g)
     guardar(ruta_g, estado_g, ahora)
     return reporte
+
+
+def registros_v1(repo):
+    """Una ventana compartida para la migración, incluso si falló uno de los dos registros."""
+    with lectura_medicion() as db:
+        ultima = db.execute("SELECT seq FROM events WHERE repo=? ORDER BY seq DESC LIMIT 1", (repo,)).fetchone()
+        piso = ultima[0] - 4096 if ultima else 0
+        filas = list(db.execute("SELECT tipo, instante, payload FROM events WHERE repo=? AND seq>? "
+                                "AND tipo IN ('guardia-actuo','guardia-escalo')", (repo, piso)))
+    for fila in filas:
+        try:
+            registro = json.loads(fila["payload"])
+        except ValueError:
+            continue
+        if isinstance(registro, dict):
+            yield dict(registro, tipo=fila["tipo"], instante=fila["instante"])
+    try:
+        with ruta_estado(repo).with_suffix(".jsonl").open("rb") as archivo:
+            inicio = max(0, archivo.seek(0, os.SEEK_END) - 1024 * 1024)
+            archivo.seek(inicio)
+            if inicio:
+                archivo.readline()
+            for linea in archivo:
+                try:
+                    registro = json.loads(linea)
+                except ValueError:
+                    continue
+                if isinstance(registro, dict) and registro.get("repo", repo) == repo:
+                    yield registro
+    except OSError:
+        return
+
+
+def fechas_v1(repo, antiguos):
+    detecciones = {}
+    entregas = {}
+    for registro in registros_v1(repo):
+        identidad = registro.get("clave")
+        episodio = antiguos.get(identidad) if isinstance(identidad, str) else None
+        instante = registro.get("instante")
+        if (not episodio or not episodio.get("causa") or registro.get("causa") != episodio["causa"]
+                or not registro.get("resultado") or not isinstance(episodio.get("visto"), (int, float))
+                or registro.get("tipo") not in ("guardia-actuo", "guardia-escalo")
+                or type(instante) not in (int, float) or not 0 < instante <= episodio["visto"]):
+            continue
+        detecciones[identidad] = min(instante, detecciones.get(identidad, instante))
+        if (registro["tipo"] == "guardia-escalo" and registro.get("avisado") is True
+                and registro.get("resultado") == episodio.get("resultado")):
+            entregas.setdefault(identidad, set()).add(instante)
+    for identidad, episodio in antiguos.items():
+        fechas = entregas.get(identidad, set())
+        episodio["detectado"] = detecciones.get(identidad) if len(fechas) <= 1 else None
+        if episodio.get("avisado") and len(fechas) == 1:
+            episodio["avisado_en"], = fechas
 
 
 def recuperar_v1(repo, estado_g):
@@ -1181,6 +1243,7 @@ def recuperar_v1(repo, estado_g):
         episodio["sin_evidencia"] = "sin foto de origen"
     if not antiguos:
         return
+    fechas_v1(repo, antiguos)
     fotos = {}
     for nombre, racha in estado_g["rachas"].items():
         seq = racha.get("seq")
@@ -1233,11 +1296,16 @@ def retenida(entrada, estado):
 def observar(estado_g, caso, lectura, ahora):
     episodio = estado_g["episodios"].setdefault(caso["clave"], {})
     if "observacion" not in episodio:
-        detectado = episodio.get("visto", ahora)
+        detectado = episodio.get("detectado", ahora)
+        if detectado is not None and detectado < caso["desde"]:
+            detectado = None
+        if episodio.get("avisado_en") is not None and episodio["avisado_en"] < caso["desde"]:
+            episodio.pop("avisado_en")
         episodio.setdefault("aviso", "omitido")
         episodio.update(tipo=caso["tipo"], causa=caso["causa"], carril="bloqueado", seguimiento="abierto",
                         desde=caso["desde"], detectado=detectado, avance=detectado,
-                        proxima=detectado + PASADA_S, origen=caso.get("origen", lectura["seq"]),
+                        proxima=detectado + PASADA_S if detectado is not None else None,
+                        origen=caso.get("origen", lectura["seq"]),
                         base=caso.get("base"), motivo=caso.get("motivo"), tren=caso["tren"],
                         huella=caso.get("huella"), recibos=caso.get("recibos", {}))
     anterior = episodio.get("observacion", {})
@@ -1253,8 +1321,9 @@ def retorno_de(repo, episodio, anterior, fila, estado, tren):
     base = episodio["base"]
     miembros = {e.entrega.recibo: e.entrega.pr for e in estado.entradas
                 if e.entrega.recibo in tren.recibos and not isinstance(e.admision, Rechazado)}
-    if not base or not miembros or any(e.tren or e.relegada_en_base != base for e in estado.entradas
-                                       if e.entrega.recibo in miembros):
+    if not base or not tren.recibos or any(
+            e.tren or (e.entrega.recibo in miembros and e.relegada_en_base != base)
+            for e in estado.entradas if e.entrega.recibo in tren.recibos):
         return None
     efectos = json.loads(fila["payload"]).get("efectos", ())
     detalles = [json.loads(e["datos"][1]) for e in efectos
@@ -1269,9 +1338,9 @@ def retorno_de(repo, episodio, anterior, fila, estado, tren):
         detalle = json.loads(evento["payload"])
         if (detalle in detalles and detalle.get("tren") == tren.id and detalle.get("B") == base
                 and detalle.get("motivo") and detalle["motivo"] == episodio["motivo"]
-                and sorted(miembros.values()) == sorted(detalle.get("prs", ()))):
+                and isinstance(detalle.get("prs"), list) and sorted(miembros.values()) == sorted(detalle["prs"])):
             return dict(seq=evento["seq"], tren=tren.id, B=base, causa=detalle["motivo"], prs=detalle["prs"],
-                        apartado_en=fila["instante"], pendientes=sorted(miembros), regresos={}, terminales={},
+                        apartado_en=fila["instante"], pendientes=sorted(tren.recibos), regresos={}, terminales={},
                         condicion="admitido en tren nuevo, otra base o la misma si queda solo "
                                   "sin otro lote disponible")
     return None
@@ -1301,11 +1370,25 @@ def comprobar_regresos(retorno, estado, fila):
 
 def vinculos_completos(caso, estado):
     recibos = caso["recibos"]
-    trenes = {t.id: t.recibos for t in estado.trenes}
-    if caso["tren"] and (caso["tren"] not in trenes or set(trenes[caso["tren"]]) != set(recibos)):
+    trenes = {t.id: t for t in estado.trenes}
+    if caso["tren"] and (caso["tren"] not in trenes or set(trenes[caso["tren"]].recibos) != set(recibos)):
         return False
-    acreditados = {e.entrega.recibo for e in estado.entradas if e.entrega.recibo in recibos
-                   and (not e.tren or e.entrega.recibo in trenes.get(e.tren, ()))}
+    acreditados = set()
+    for e in estado.entradas:
+        recibo = e.entrega.recibo
+        if recibo not in recibos:
+            continue
+        if recibo in acreditados or e.entrega.pr != recibos[recibo] or e.entrega.repo != estado.repo:
+            return False
+        tren = trenes.get(e.tren)
+        if e.tren and (not tren or recibo not in tren.recibos):
+            # expulsar vincula el head nuevo al último lote relegado del mismo PR.
+            if not (tren and tren.fase == Terminal("RELEGADO") and e.terminal == Terminal("DEVUELTO")
+                    and any(otra.entrega.repo == estado.repo and otra.entrega.pr == e.entrega.pr
+                            and otra.entrega.recibo in tren.recibos
+                            for otra in estado.entradas)):
+                return False
+        acreditados.add(recibo)
     return acreditados == recibos.keys()
 
 
@@ -1357,6 +1440,21 @@ def contrastar(repo, episodio, fila, estado):
 
 def reconciliar(repo, estado_g, lectura, ahora):
     """Un tramo compartido por repo, desde el cursor más atrasado. No salta fotos intermedias."""
+    # La clave v1 sólo guarda segundos enteros. Para un tick basta la última foto viva del repo.
+    for identidad, episodio in estado_g["episodios"].items():
+        if ("observacion" in episodio or episodio.get("tipo") != "tick"
+                or episodio.get("causa") not in ("tick-parado", "tick-atorado")):
+            continue
+        prefijo, _, segundos = identidad.partition(":")
+        if prefijo != "tick-parado" or not segundos.isdecimal() or len(segundos) > 12:
+            continue
+        desde = int(segundos)
+        momento = lectura["ultimo_tick"]
+        if int(momento) <= desde or momento <= episodio.get("visto", 0) or lectura["foto"].repo != repo:
+            continue
+        caso = dict(clave=identidad, tipo="tick", causa=episodio["causa"], tren=None, origen=None, desde=desde)
+        observar(estado_g, caso, lectura, ahora)
+        episodio.update(carril="libre", liberado_en=momento, avance=momento, seguimiento="resuelto", proxima=None)
     pendientes = {k: e for k, e in estado_g["episodios"].items()
                   if k not in lectura["vigentes"] and e["seguimiento"] != "resuelto"
                   and e.get("resultado") not in VERIFICANDO and "observacion" in e
@@ -1442,8 +1540,12 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
         for episodio in list(estado_g["episodios"].values()):
             if episodio.get("aviso") == "fallido" and "registro_aviso" in episodio:
                 registro = episodio["registro_aviso"]
-                avisar_episodio(repo, episodio, episodio, registro["minutos"], registro["detalle"],
-                                registro, ahora, efectos, estado_g, ruta_g)
+                if registro["resultado"].startswith("juicio-"):
+                    avisar_episodio(repo, episodio, episodio, registro["minutos"], registro["detalle"],
+                                    registro, efectos, estado_g, ruta_g)
+                elif episodio.get("carril") == "libre":
+                    episodio.pop("registro_aviso")
+                    episodio.update(aviso="omitido", cerrado=True)
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())
@@ -1454,7 +1556,7 @@ def pasada(repos=None, *, seco=False, ruta_config=None, ahora=None, notificar=No
            juicio=None):
     """Una pasada sobre los repos inscritos activos; devuelve el reporte JSON."""
     reloj = ahora if callable(ahora) else time.time if ahora is None else (lambda: ahora)
-    efectos = Efectos(notificar, lanzar, juicio)
+    efectos = Efectos(notificar, lanzar, juicio, reloj)
     ruta = Path(ruta_config) if ruta_config else directorio_estado() / "config.json"
     try:
         configurados = json.loads(ruta.read_text(encoding="utf-8"))["repos"]

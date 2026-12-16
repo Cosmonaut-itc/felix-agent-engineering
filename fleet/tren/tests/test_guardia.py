@@ -1837,6 +1837,139 @@ class SeguimientoTests(GuardiaBase):
     def episodio(self):
         return self.estado_guardia()["episodios"][self.identidad]
 
+    def test_reserva_y_confirmacion_cruzan_medianoche(self):
+        self.respuesta = self.escalada()
+        ahora = self.pausar(25)
+        self.tarda = 420
+
+        def entregar(texto):
+            self.avisos.append(texto)
+            self.mono += 9
+
+        self.notificar = entregar
+        with patch.object(guardia, "dia_de", side_effect=lambda t: "hoy" if t < ahora + 425 else "mañana"):
+            self.pasar(lambda: ahora + self.mono)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["detectado"], ahora)
+        for dato in (episodio, self.registro_local()[0], self.eventos()[0][1]):
+            self.assertEqual(dato["reservado_en"], ahora + 420)
+            self.assertEqual(dato["avisado_en"], ahora + 429)
+        self.assertEqual(self.registro_local()[0]["instante"], ahora + 429)
+
+    def test_tick_recuperado_cancela_aviso_fallido(self):
+        self.sembrar(T0, None)
+        self.aviso_falla = True
+        self.pasar(T0 + 960)
+        self.aviso_falla = False
+        self.sembrar(T0 + 1020, None)
+        self.pasar(T0 + 1020)
+        self.pasar(T0 + 1080)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["seguimiento"], "resuelto")
+        self.assertEqual(self.avisos, [])
+        self.assertNotIn("registro_aviso", episodio)
+
+    def test_expulsion_con_lote_de_otro_head_del_mismo_pr(self):
+        vieja = replace(estado_tren().entradas[0], admision=Retenido(Motivo.INFRAESTRUCTURA))
+        lote = Tren("anterior", (vieja.entrega.recibo,), Terminal("RELEGADO"))
+        estado = Estado(REPO, (vieja,), trenes=(lote,), relegaciones_sin_atribucion=((1, 2),))
+        nueva = replace(vieja.entrega, head="d" * 40)
+        obs = observacion(1, T0)
+        obs = replace(obs, prs=(replace(obs.prs[0], head=nueva.head),))
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(estado, (), T0 - MIN)
+            ledger.entregar(nueva, T0)
+            estado, efectos = paso(ledger.estado(REPO, operativo=True), obs)
+            ledger.guardar_paso(estado, efectos, T0)
+            self.pasar(T0)
+            decision = Decision("id", REPO, None, "expulsar", 1, "revisado", T0 + MIN, "", None)
+            ledger.registrar_decision(decision)
+            final, efectos = paso(estado, replace(obs, ahora=T0 + MIN, decision=decision, pausa_id=""))
+            ledger.guardar_paso(final, efectos, T0 + MIN)
+        self.pasar(T0 + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["recibos"], {nueva.recibo: 1})
+        self.assertEqual(episodio["seguimiento"], "resuelto")
+        self.assertFalse(guardia.vinculos_completos(episodio, replace(final, entradas=final.entradas[-1:])))
+        activa = replace(final.entradas[-1], terminal=None, admision=Admitido())
+        self.assertFalse(guardia.vinculos_completos(episodio, replace(final, entradas=(vieja, activa))))
+
+    def test_relegacion_registra_rechazados_incluso_sin_pendientes(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+                self.setUp()
+                entradas = tuple(replace(e, tren="lote-1", admision=Admitido()) for e in estado_tren(n).entradas)
+                recibos = tuple(e.entrega.recibo for e in entradas)
+                pausa = Pausa("infraestructura", detalle="lanzador-rechazo")
+                ahora = self.pausar(65, pausa, entradas=entradas, recibos=recibos)
+                self.pasar(ahora)
+                obs = observacion(n, ahora + MIN)
+                prs = (replace(obs.prs[0], head="e" * 40),) + obs.prs[1:]
+                with closing(Ledger()) as ledger:
+                    final, efectos = paso(ledger.estado(REPO, operativo=True), replace(obs, base=CANDIDATO.B, prs=prs))
+                    ledger.guardar_paso(final, efectos, ahora + MIN)
+                self.pasar(ahora + MIN)
+                episodio, = self.estado_guardia()["episodios"].values()
+                self.assertEqual(episodio["seguimiento"], "resuelto" if n == 1 else "relegado")
+                retorno = episodio["retorno"]
+                self.assertIn(recibos[0], retorno["terminales"])
+                self.assertEqual(retorno["terminales"][recibos[0]]["resultado"], Motivo.HEAD.value)
+                self.assertEqual(retorno["pendientes"], list(recibos[1:]))
+
+    def test_tick_v1_sin_racha_exige_foto_posterior(self):
+        for atrasada in (False, True):
+            with self.subTest(atrasada=atrasada):
+                self.setUp()
+                self.migrar_tick(atrasada)
+
+    def migrar_tick(self, atrasada):
+        self.sembrar(T0, None)
+        self.pasar(T0 + 960)
+        estado = self.estado_guardia()
+        self.identidad, = estado["episodios"]
+        estado["episodios"][self.identidad] = dict(tipo="tick", causa="tick-parado", visto=T0 + 960,
+                                                   avisado=True, cerrado=True, resultado="aviso-directo")
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        # Una foto atrasada puede parecer viva al sondear y seguir siendo anterior al aviso.
+        if atrasada:
+            self.sembrar(T0 + 300, None)
+            self.pasar(T0 + 1020)
+            self.assertEqual(self.episodio()["seguimiento"], "abierto")
+        self.sembrar(T0 + 1080, None)
+        self.pasar(T0 + 1080)
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
+        self.assertEqual(len(self.avisos), 1)
+
+    def test_v1_recupera_fechas_sin_usar_la_ultima_consulta(self):
+        for modo in ("ambos", "ledger", "local", "ausente", "ambiguo"):
+            with self.subTest(modo=modo):
+                self.setUp()
+                ahora = self.iniciar()
+                tarde = ahora + 14 * 3600
+                estado = self.estado_guardia()
+                estado["episodios"][self.identidad] = dict(tipo="pausa", causa=CAUSA, resultado="escalo",
+                                                           visto=tarde, cerrado=True, avisado=True)
+                ruta = guardia.ruta_estado(REPO)
+                ruta.write_text(json.dumps(estado))
+                registro, = self.registro_local()
+                if modo in ("local", "ausente"):
+                    with closing(Ledger()) as ledger, ledger.transaccion():
+                        ledger.db.execute("UPDATE event_rows SET repo=? WHERE tipo='guardia-escalo'", (REPO2,))
+                if modo in ("ledger", "ausente"):
+                    ruta.with_suffix(".jsonl").write_text('{"truncado":')
+                if modo == "ambiguo":
+                    with ruta.with_suffix(".jsonl").open("a") as archivo:
+                        archivo.write(json.dumps(dict(registro, instante=ahora + MIN)) + "\n")
+                self.sembrar(tarde, CONFIRMACION)
+                for instante in (tarde, tarde + MIN):
+                    self.pasar(instante)
+                    e = self.episodio()
+                    fecha = None if modo in ("ausente", "ambiguo") else ahora
+                    self.assertEqual((e["detectado"], e["avance"], e["proxima"]),
+                                     (fecha, fecha, fecha and fecha + 300))
+                    self.assertEqual(e.get("avisado_en"), fecha)
+                    self.assertEqual(len(self.avisos), 1)
+
     def test_catorce_horas_con_aviso_y_recuperacion(self):
         ahora = self.iniciar()
         antes = self.episodio()
@@ -1884,6 +2017,8 @@ class SeguimientoTests(GuardiaBase):
         self.pasar(ahora + MIN)
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual(episodio["aviso"], "incierto")
+        self.assertNotIn("avisado_en", episodio)
+        self.assertNotIn("avisado_en", self.registro_local()[-1])
         self.assertTrue(episodio["cerrado"])
         self.assertEqual(episodio["seguimiento"], "abierto")
         self.assertEqual(len(self.avisos), 1)
@@ -2046,6 +2181,8 @@ class SeguimientoTests(GuardiaBase):
         self.sembrar(ahora + 2 * MIN, None)
         self.pasar(ahora + 2 * MIN)
         self.assertEqual(len(self.avisos), 1)
+        self.assertNotIn("tren detenido", self.avisos[0])
+        self.assertIn("rechazó el juicio", self.avisos[0])
         self.assertNotIn(LIBRE, str((self.avisos, self.eventos(), envio.call_args)))
 
     def test_corte_antes_de_revalidar_conserva_propuesta(self):

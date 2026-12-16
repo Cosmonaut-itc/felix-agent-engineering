@@ -780,8 +780,16 @@ comprobación y última `observacion` por secuencia e instante. La comprobación
 se programa a 300 segundos de la detección o del avance. Consultar sin cambios
 deja ese plazo intacto. La guardia recupera episodios antiguos con la racha
 guardada. Si falta una foto verificable, deja constancia en `sin_evidencia`.
+Para un tick antiguo sin racha exige una foto viva posterior tanto al segundo
+de la clave como a la última consulta. Al migrar busca la primera actuación
+acreditada y la entrega confirmada por repo, clave y causa en las últimas
+4096 secuencias desde el último evento del repo y el último MiB de su JSONL.
+Una fecha desconocida o ambigua queda sin determinar. La última consulta
+no inicia otro plazo.
 
-El aviso se reserva antes de enviarlo. Una entrega confirmada deja `avisado_en`.
+La guardia lee el reloj al reservar el aviso (`reservado_en`) y de nuevo al
+confirmar la entrega (`avisado_en`). Al liberar el carril descarta los avisos
+de bloqueo pendientes. Los rechazos de juicio se comunican por separado.
 Un fallo de lanzamiento admite hasta cinco intentos, uno por pasada. Un plazo
 vencido o una reserva interrumpida dejan la entrega incierta e impiden repetir
 el envío, también al alcanzar el tope diario. La guardia guarda la propuesta
@@ -792,7 +800,10 @@ manual se verifican los juicios y se conserva el bloqueo. Al liberar el carril
 por relegación se contrastan efecto y evento `lote-relegado` del mismo paso,
 tren, base, causa, PR y recibos. Cada recibo sigue pendiente hasta su desenlace
 terminal o su regreso en otro tren. Puede regresar en la misma base cuando
-no queda otro trabajo disponible. La reconciliación comparte hasta 100 fotos
+no queda otro trabajo disponible. Si todos fueron rechazados, el evento debe
+traer la lista vacía y la foto debe acreditar cada rechazo. Una expulsión
+terminal puede remitir al lote relegado de un head anterior del mismo PR.
+La reconciliación comparte hasta 100 fotos
 por repo y pasada, incluidas las compactas, y continúa desde el cursor guardado.
 Se conservan bloqueos abiertos y verificaciones pendientes. Los sondeos sin
 actuación no generan eventos.
