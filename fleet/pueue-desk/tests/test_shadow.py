@@ -33,17 +33,88 @@ class Policy(unittest.TestCase):
         self.assertEqual(self.q.short, {4})
         self.assertEqual(self.q.plan(), [3, 4, 5])
         self.assertEqual(self.q.plan(), [3, 4, 5])
-        self.send(26, "start", 3) 
+        self.send(26, "start", 3)
         self.send(30026, "finish", (3, True))
         self.send(30027, "add", Job(7, "r", "x"))
         self.assertEqual(self.q.short, {4})
 
     def test_missing_identity(self):
-        for label in ("", " ", None):
+        for label in ("-", " ? ", "", " ", None):
             self.setUp()
             self.train(label)
             self.send(26, "add", Job(3, "r", label))
             self.assertFalse(self.q.short)
+            self.assertFalse(self.q.history)
+
+    def test_flags_require_booleans(self):
+        for flag in ("false", 1, None):
+            for kind, value in (("add", Job(2, "r", "x", ready=flag)),
+                                ("ready", (1, flag)), ("finish", (0, flag))):
+                self.setUp()
+                self.send(0, "add", Job(0, "r", "x"))
+                self.send(0, "start", 0)
+                self.send(1, "add", Job(1, "r", "y", needs=(0,)))
+                with self.assertRaises(ValueError):
+                    self.send(2, kind, value)
+                self.assertFalse(self.q.plan())
+                self.assertNotIn(0, self.q.finished)
+
+    def test_b_batch_restart_and_progress(self):
+        self.q = Queue("h", 3, "B")
+        self.train()
+        self.send(30, "add", Job(3, "r", "new", resources=("db",)))
+        self.send(30, "add", Job(4, "r", "new"))
+        for i in range(5, 11):
+            self.send(31, "add", Job(i, "r", "x"))
+        self.send(31, "add", Job(11, "r", "x", priority=1, resources=("db",)))
+        self.assertEqual(self.q.plan(), [11, 5, 6])
+        for i in self.q.plan():
+            self.send(32, "start", i)
+        self.assertEqual(self.q.passed[3], 0)
+        self.assertEqual(self.q.passed[4], 2)
+        for i in (11, 5, 6):
+            self.send(33, "finish", (i, True))
+        restored = Queue("h", 3, "B")
+        for event in self.events * 2:
+            restored.apply(*event)
+        self.assertEqual(restored.plan(), [7, 3, 4])
+        self.assertEqual(self.q.plan(), restored.plan())
+        for i in self.q.plan():
+            self.send(34, "start", i)
+        self.assertEqual(self.q.passed[4], 3)
+        self.assertEqual(self.q.turns[4], 5)
+
+    def test_b_drift_and_freeze(self):
+        self.q = Queue("h", 3, "B")
+        self.train()
+        self.send(26, "add", Job(3, "r", "x"))
+        self.send(26, "start", 3)
+        self.send(30026, "finish", (3, True))
+        self.send(30026, "add", Job(4, "r", "x"))
+        self.send(30027, "add", Job(5, "r", "x"))
+        self.assertEqual(self.q.short, {3, 4})
+        self.assertEqual(self.q.drift, {5})
+        self.assertNotIn(5, self.q.enough)
+
+    def test_b_continuous_shorts_and_long(self):
+        self.q = Queue("h", 1, "B")
+        self.train()
+        for i, duration in enumerate((240000, 250000, 270000), 3):
+            t = i*300000
+            self.send(t, "add", Job(i, "r", "slow"))
+            self.send(t, "start", i)
+            self.send(t+duration, "finish", (i, True))
+        self.send(1800000, "add", Job(6, "r", "slow"))
+        self.send(1800000, "add", Job(7, "r", "unknown"))
+        self.assertEqual(self.q.estimates[6], 260000)
+        for i in range(8, 18):
+            t = 1800000 + i*10
+            self.send(t, "add", Job(i, "r", "x"))
+            chosen, = self.q.plan()
+            self.send(t, "start", chosen)
+            self.send(t+5, "finish", (chosen, True))
+        self.assertEqual([self.q.turns[i] for i in (6, 7)], [4, 5])
+        self.assertLessEqual(max(self.q.passed.values()), 3)
 
     def test_continuous_arrivals(self):
         self.train()
@@ -121,6 +192,16 @@ class Policy(unittest.TestCase):
 
 
 class History(unittest.TestCase):
+    def test_missing_repo_in_reader(self):
+        data = "host\tid\tentrada_local\tpueue_s\tocupacion_s\tprioridad\tn_dependencias\trepositorio\tetiqueta\n"
+        for marker in ("-", "?", " ", ""):
+            rows = read_rows(io.StringIO(data + "".join(
+                f"h\t{i}\t2025-01-01T00:00:0{i}\t0\t0.1\t0\t0\t{marker}\tx\n"
+                for i in range(5))))
+            self.assertFalse(rows[0].job.repo)
+            for policy in ("observed", "A", "B"):
+                self.assertFalse(replay(rows, 3, policy).enough)
+
     def test_independent_clocks_and_paired_waits(self):
         data = "host\tid\tentrada_local\tpueue_s\tocupacion_s\tprioridad\tn_dependencias\trepositorio\tetiqueta\n"
         for i, (t, duration, label) in enumerate([

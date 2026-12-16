@@ -1458,7 +1458,8 @@ eventos de un ensayo con observaciones.
 - `add` recibe un `Job` de identidad única. El lector aporta prioridad entera,
   dependencias por ID y recursos exclusivos por nombre. Usa `ready=False`
   mientras falte confirmar el estado Queued, la disponibilidad o cualquier
-  condición externa. `ready` recibe (ID, disponible).
+  condición externa. `ready` recibe (ID, disponible). Disponibilidad y éxito
+  exigen booleanos explícitos, incluso en eventos repetidos.
 - `pause` recibe un booleano y `limit` el máximo concurrente por presión
   (cero cierra la admisión). Inicializa ambos antes de consultar.
 - `start` recibe el ID realmente iniciado y `finish` recibe (ID, éxito).
@@ -1470,7 +1471,11 @@ eventos de un ensayo con observaciones.
   serializa eventos y consultas y vuelve a consultar ante cada cambio.
 
 Se respeta prioridad descendente, con desempate por ID salvo en prioridad
-cero. En ésta se congela al llegar la clase breve si los últimos tres finales
+cero. Se rechaza un host desconocido. Repositorio o etiqueta ausentes,
+en blanco, `-` o `?` impiden aprender y predecir. Se conserva la identidad
+exacta de los demás valores. Toda estimación se congela al llegar.
+
+En `A` (predeterminado) la clase es breve si los últimos tres finales
 estrictamente anteriores de idénticos host, repositorio y etiqueta no vacíos
 duraron cada uno menos de 30 s. Un final mayor o igual reinicia la racha.
 Cada cuatro inicios ordinarios, tres prefieren breves y el cuarto al resto,
@@ -1479,6 +1484,21 @@ anteriores del resto, incluidas las bloqueadas, la espera hasta iniciar
 es como máximo 4(k+1) despachos ordinarios si la tarea permanece elegible
 y se siguen las decisiones. Sin elegibilidad continua o ante prioridades
 superiores no hay garantía de tiempo.
+
+En `Queue(host, slots, "B")` se toman hasta cinco finales estrictamente
+anteriores de la misma identidad. Con al menos tres, la estimación es la
+mediana más la desviación absoluta mediana. Menos de 30 s cuenta como breve.
+Un final de al menos 30 s que supere el doble de su estimación inicia una
+nueva serie con ese dato. Sin suficientes muestras se ordena después de
+las estimadas, sin usar datos de otras pruebas del repositorio.
+
+B elige la menor estimación por plaza, desempatando por llegada e ID.
+Cada elegible ordinaria adelantada acumula un turno de protección. Tras
+tres adelantamientos, ella y las anteriores son las únicas candidatas
+ordinarias mientras sea elegible. Con k anteriores pendientes, incluso
+bloqueadas, hay a lo sumo k+4 despachos ordinarios durante su elegibilidad,
+incluido el propio, si se siguen las decisiones. Al reconstruir se cuentan
+los inicios reales. Una recomendación por sí sola no consume turnos.
 
 Para comparar sin servicio, ejecuta desde la raíz del repositorio
 
@@ -1489,7 +1509,8 @@ python3 -I fleet/pueue-desk/shadow.py < muestra.tsv > informe.json
 El TSV usa las columnas de `read_rows`, hora local ISO sin zona, segundos
 con precisión de milisegundos y cero dependencias. Por host, `observed`
 reconstruye inicios con la espera registrada, `base` simula prioridad e ID
-y `A` aplica la cuota. Ambas simulaciones parten vacías con tres plazas,
+y se comparan la cuota de `A` y los adelantamientos limitados de `B`.
+Las simulaciones parten vacías con tres plazas,
 sin pausas ni restricciones adicionales. Cada una aprende de sus propios
 finales. La duración sólo programa el final tras seleccionar. A igual hora
 se procesan altas, finales e inicios por ID dentro de cada tipo antes de
@@ -1499,8 +1520,10 @@ El informe agrupa por host, repositorio, duración real (cortes de 30 y
 240 s) y clase prevista en cada serie. Los percentiles usan rango superior.
 Los desplazamientos, factor y objetivo de p95 dividido entre 100 usan la
 base simulada para los mismos IDs. Un cociente indefinido es null.
-`after_drift` cuenta solicitudes tras romper una racha breve, hasta otro
-final. `contested_rest / contested` mide la cuota efectiva cuando ambas
+`after_drift` cuenta solicitudes tras romper una racha breve (en B, tras
+reiniciar la serie), hasta otro final. La serie observada y la base usan
+el predictor de A sólo para informar. `missing_repo` agrupa ausencias
+sólo para estadísticas. `contested_rest / contested` mide la cuota efectiva cuando ambas
 filas tienen candidatos. Los turnos incluyen el propio despacho. Para
 observaciones son aproximaciones bajo los mismos supuestos de elegibilidad.
 La ocupación divide trabajo por plazas nominales desde la primera llegada

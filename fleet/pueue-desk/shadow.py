@@ -7,7 +7,12 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
-from math import ceil
+from math import ceil, inf
+from statistics import median
+
+
+def known(value):
+    return isinstance(value, str) and value.strip() not in ("", "-", "?")
 
 
 @dataclass(frozen=True)
@@ -21,13 +26,18 @@ class Job:
     ready: bool = True
     group: str = "rapidas"
 
+    @property
+    def identity(self):
+        if known(self.repo) and known(self.label):
+            return self.repo, self.label
+
 
 class Queue:
     """One host, one immutable ordered stream. Replay from sequence zero."""
-    version = 1
+    version = 2
 
     def __init__(self, host, slots, policy="A"):
-        if not host or slots < 1 or policy not in ("observed", "base", "A"):
+        if not known(host) or slots < 1 or policy not in ("observed", "base", "A", "B"):
             raise ValueError("invalid scenario")
         self.host, self.slots, self.policy = host, slots, policy
         self.limit = slots
@@ -39,6 +49,7 @@ class Queue:
         self.ready, self.arrival, self.started = {}, {}, {}
         self.short, self.enough, self.drift = set(), set(), set()
         self.history = defaultdict(list)
+        self.estimates = {}
         self.turns, self.passed = Counter(), Counter()
         self.contested, self.reserved = set(), set()
 
@@ -47,15 +58,30 @@ class Queue:
         if i in self.arrival or job.group != "rapidas":
             raise ValueError("duplicate or foreign job")
         self.arrival[i], self.pending[i], self.ready[i] = time, job, job.ready
-        if not (job.label and job.label.strip() and job.repo and job.repo.strip()):
+        if not job.identity:
             return
-        history = self.history[job.repo, job.label]
-        prior = [duration for end, duration in history if end < time]
+        prior = []
+        for end, duration, reset in reversed(self.history[job.identity]):
+            if end >= time:
+                continue
+            prior.append(duration)
+            if reset:
+                if len(prior) == 1:
+                    self.drift.add(i)
+                break
+            if len(prior) == 5:
+                break
+        prior.reverse()
         if len(prior) >= 3:
             self.enough.add(i)
-            if max(prior[-3:]) < 30000:
+            if self.policy == "B":
+                center = median(prior)
+                self.estimates[i] = center + median(abs(x-center) for x in prior)
+                if self.estimates[i] < 30000:
+                    self.short.add(i)
+            elif max(prior[-3:]) < 30000:
                 self.short.add(i)
-            if len(prior) >= 4 and max(prior[-4:-1]) < 30000 <= prior[-1]:
+            elif len(prior) >= 4 and max(prior[-4:-1]) < 30000 <= prior[-1]:
                 self.drift.add(i)
 
     def _eligible(self, busy):
@@ -75,17 +101,28 @@ class Queue:
             return []
         selected = []
         phase = self.phase
+        extra = Counter()
         busy = self._busy()
         for _ in range(min(self.slots, self.limit) - len(self.running)):
             candidates = [i for i in self._eligible(busy) if i not in selected]
             if not candidates:
                 break
             first = min(candidates, key=lambda i: (-self.pending[i].priority, i))
-            if self.pending[first].priority == 0 and self.policy == "A":
-                ordinary = (i for i in candidates if self.pending[i].priority == 0)
-                first = min(ordinary, key=lambda i: ((i in self.short) != (phase != 3),
-                                                     self._order(i)))
-                phase = (phase + 1) % 4
+            if self.pending[first].priority == 0:
+                ordinary = [i for i in candidates if self.pending[i].priority == 0]
+                if self.policy == "A":
+                    first = min(ordinary, key=lambda i: ((i in self.short) != (phase != 3),
+                                                         self._order(i)))
+                    phase = (phase + 1) % 4
+                elif self.policy == "B":
+                    # Include the oldest protected job but nobody behind it.
+                    prefix = []
+                    for i in sorted(ordinary, key=self._order):
+                        prefix.append(i)
+                        if self.passed[i] + extra[i] >= 3:
+                            break
+                    first = min(prefix, key=lambda i: self.estimates.get(i, inf))
+                    extra.update(prefix[:prefix.index(first)])
             selected.append(first)
             busy.update(self.pending[first].resources)
         return selected
@@ -97,7 +134,7 @@ class Queue:
             self.passed.update(k for k in eligible if self._order(k) < self._order(i))
             if eligible & self.short and eligible - self.short:
                 self.contested.add(i)
-            if self.phase == 3:
+            if self.policy == "A" and self.phase == 3:
                 self.reserved.add(i)
             self.phase = (self.phase + 1) % 4
         self.started[i] = time
@@ -105,9 +142,16 @@ class Queue:
 
     def apply(self, seq, time, kind, value):
         event = (seq, time, kind, value)
-        if 0 <= seq < len(self.events) and self.events[seq] == event:
-            return
         try:
+            # Validate before duplicate detection because True == 1.
+            if kind in ("finish", "ready"):
+                i, flag = value
+                if type(flag) is not bool:
+                    raise ValueError("expected boolean")
+            if kind == "add" and type(value.ready) is not bool:
+                raise ValueError("expected boolean")
+            if 0 <= seq < len(self.events) and self.events[seq] == event:
+                return
             if (not self.determinate or seq != len(self.events)
                     or (self.events and time < self.events[-1][1])):
                 raise ValueError("stream discontinuity")
@@ -116,19 +160,21 @@ class Queue:
             elif kind == "start":
                 self._start(time, value)
             elif kind == "finish":
-                i, success = value
                 job = self.running.pop(i)
-                self.finished[i] = success
-                self.history[job.repo, job.label].append((time, time - self.started[i]))
-            elif kind == "ready" and value[0] in self.pending:
-                self.ready[value[0]] = value[1]
+                self.finished[i] = flag
+                if job.identity:
+                    duration = time - self.started[i]
+                    reset = duration >= 30000 and duration > 2*self.estimates.get(i, inf)
+                    self.history[job.identity].append((time, duration, reset))
+            elif kind == "ready" and i in self.pending:
+                self.ready[i] = flag
             elif kind == "limit" and type(value) is int and value >= 0:
                 self.limit = value
             elif kind == "pause" and type(value) is bool:
                 self.paused = value
             else:
                 raise ValueError("invalid event")
-        except (KeyError, ValueError, TypeError, IndexError) as exc:
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
             self.determinate = False
             raise ValueError("invalid stream, rebuild from origin") from exc
         self.events.append(event)
@@ -162,7 +208,10 @@ def read_rows(stream):
             raise ValueError("expected local milliseconds and no dependencies")
         elapsed = date - datetime(1970, 1, 1)
         arrival = (elapsed.days * 86400 + elapsed.seconds) * 1000 + elapsed.microseconds // 1000
-        job = Job(int(r["id"]), r["repositorio"], r["etiqueta"], int(r["prioridad"]))
+        if not known(r["host"]):
+            raise ValueError("missing host")
+        repo, label = (v if known(v) else "" for v in (r["repositorio"], r["etiqueta"]))
+        job = Job(int(r["id"]), repo, label, int(r["prioridad"]))
         rows.append(Row(r["host"], job, arrival, milliseconds(r["pueue_s"]),
                         milliseconds(r["ocupacion_s"])))
     return rows
@@ -243,13 +292,13 @@ def compare(rows, slots=3):
         hosts[row.host].append(row)
     report = {}
     for host, sample in hosts.items():
-        queues = {p: replay(sample, slots, p) for p in ("observed", "base", "A")}
+        queues = {p: replay(sample, slots, p) for p in ("observed", "base", "A", "B")}
         durations = {r.job.id: r.duration for r in sample}
         horizon = max(q.started[i]+d for q in queues.values()
                       for i, d in durations.items()) - min(r.arrival for r in sample)
         groups = defaultdict(set)
         for row in sample:
-            repo = "repo/" + row.job.repo
+            repo = "repo/" + row.job.repo if known(row.job.repo) else "missing_repo"
             bucket = band(row.duration)
             for key in ("all", bucket, repo, bucket+"/"+repo):
                 groups[key].add(row.job.id)
