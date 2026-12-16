@@ -20,7 +20,7 @@ from test_activo import REPO, cli
 from test_tren import estado as estado_tren, observacion
 import guardia
 from dominio import (Admitido, Candidato, Certificado, Corriendo, Decision, Diagnosticando, Entrada, Entrega,
-                     Estado, Fallo, Motivo, Pausa, Promoviendo, Rechazado, Retenido, Tren, clave, paso)
+                     Efecto, Estado, Fallo, Motivo, Pausa, Promoviendo, Rechazado, Retenido, Terminal, Tren, clave, paso)
 from feedback import EscritorGitHub
 from ledger import Ledger, conectar_ledger, lectura_medicion
 
@@ -436,7 +436,9 @@ class PropuestasTests(GuardiaBase):
         self.assertEqual(linea["stderr"], "timed out")
         self.assertTrue(linea["stderr_truncado"] and linea["stdout_truncado"])
         self.assertNotIn("timed out", str((self.eventos(), self.avisos)))
-        self.assertIn("pasó del plazo", self.avisos[0])
+        self.assertIn("pasó del plazo", linea["detalle"])
+        self.assertEqual(linea["aviso"], "incierto")
+        self.assertEqual(self.avisos, [])
         self.assertEqual(self.juicios, [])
 
     def test_salida_sin_json_o_con_error_es_error_del_agente(self):
@@ -510,7 +512,8 @@ class PropuestasTests(GuardiaBase):
             self.sembrar(ahora + vuelta * MIN, Pausa("necesita-juicio", detalle="verde-incoherente"))
             self.pasar(ahora + vuelta * MIN + 30)
         episodio, = self.estado_guardia()["episodios"].values()
-        self.assertEqual((episodio["aviso_intentos"], episodio["cerrado"]), (5, True))
+        self.assertEqual((episodio["aviso_intentos"], episodio["aviso"]), (5, "agotado"))
+        self.assertFalse(episodio.get("cerrado"))
         self.aviso_falla = False
         self.pasar(ahora + 10 * MIN)
         self.assertEqual(self.avisos, [])
@@ -788,14 +791,14 @@ class VerificacionDelJuicioTests(GuardiaBase):
         self.pasar(ahora)
         return ahora
 
-    def test_juicio_aplicado_cierra_el_episodio(self):
+    def test_juicio_aplicado_deja_abierta_la_pausa(self):
         ahora = self.lanzar_pendiente()
         self.resolver("j1", "aplicada")
         self.sembrar(ahora + MIN, CONFIRMACION)
         self.pasar(ahora + 2 * MIN)
         self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado", "juicio-aplicado"])
         self.assertEqual(self.avisos, [])
-        self.assertTrue(list(self.estado_guardia()["episodios"].values())[0]["cerrado"])
+        self.assertFalse(list(self.estado_guardia()["episodios"].values())[0].get("cerrado"))
 
     def test_juicio_rechazado_por_el_tick_avisa(self):
         ahora = self.lanzar_pendiente()
@@ -1437,7 +1440,7 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 2))
         self.assertEqual(self.juicios[0], self.juicios[1])
 
-    def test_una_decision_ajena_posterior_a_la_propuesta_cierra_el_episodio_sin_ejecutarla(self):
+    def test_una_decision_ajena_descarta_la_propuesta_sin_cerrar_el_bloqueo(self):
         self.respuesta = self.propuesta()
         ahora = self.pausar(25)
         # Felix registra su decisión sobre el repo entre la lectura de la guardia y su juicio.
@@ -1458,7 +1461,7 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
         self.assertIn("después de la propuesta", self.avisos[0])
         episodio, = self.estado_guardia()["episodios"].values()
-        self.assertTrue(episodio["cerrado"])
+        self.assertFalse(episodio.get("cerrado"))
         self.sembrar(ahora + 3 * MIN, CONFIRMACION)
         self.pasar(ahora + 4 * MIN)
         self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
@@ -1780,6 +1783,162 @@ class PlaybookTests(unittest.TestCase):
         self.assertNotIn("sqlite3 -readonly", playbook + readme)
         for texto in ("**Freno de bucle.**", "dontAsk", "no acotan nada", "--safe-mode", "presupuesto_usd"):
             self.assertIn(texto, readme)
+
+
+class SeguimientoTests(GuardiaBase):
+    def iniciar(self, **opciones):
+        self.respuesta = self.escalada()
+        ahora = self.pausar(25, **opciones)
+        caso, = self.casos(self.pasar(ahora))
+        self.identidad = caso["clave"]
+        return ahora
+
+    def episodio(self):
+        return self.estado_guardia()["episodios"][self.identidad]
+
+    def test_catorce_horas_con_aviso_y_recuperacion(self):
+        ahora = self.iniciar()
+        antes = self.episodio()
+        self.assertEqual(antes["avisado_en"], ahora)
+        self.assertEqual(antes["desde"], T0)
+        self.assertFalse(antes.get("cerrado"))
+        tarde = ahora + 14 * 3600
+        self.sembrar(tarde, CONFIRMACION)
+        self.pasar(tarde)
+        self.pasar(tarde + MIN)
+        despues = self.episodio()
+        for campo in ("detectado", "avance", "proxima", "avisado_en"):
+            self.assertEqual(antes[campo], despues[campo])
+        self.assertGreater(despues["observacion"]["seq"], antes["observacion"]["seq"])
+        self.assertEqual((len(self.avisos), len(self.eventos()), len(self.lanzamientos)), (1, 1, 1))
+        self.sembrar(tarde + 2 * MIN, None)
+        self.pasar(tarde + 2 * MIN)
+        self.assertTrue(self.episodio()["cerrado"])
+        self.assertEqual(self.episodio()["avance"], tarde + 2 * MIN)
+        self.assertEqual(self.episodio()["avisado_en"], ahora)
+
+    def test_v1_atendido_recupera_seguimiento_sin_repetir(self):
+        ahora = self.iniciar()
+        estado = self.estado_guardia()
+        estado["episodios"][self.identidad] = dict(tipo="pausa", causa=CAUSA, resultado="escalo",
+                                                   visto=ahora, cerrado=True, avisado=True, intentos=1)
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        self.pasar(ahora + MIN)
+        self.assertFalse(self.episodio().get("cerrado"))
+        self.assertEqual(self.episodio()["desde"], T0)
+        self.assertEqual((len(self.avisos), len(self.lanzamientos)), (1, 1))
+
+    def test_interrupcion_despues_del_envio(self):
+        def corte(texto):
+            self.avisos.append(texto)
+            raise SystemExit
+        self.notificar = corte
+        self.respuesta = self.escalada()
+        ahora = self.pausar(25)
+        with self.assertRaises(SystemExit):
+            self.pasar(ahora)
+        self.pasar(ahora + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["aviso"], "incierto")
+        self.assertFalse(episodio.get("cerrado"))
+        self.assertEqual(len(self.avisos), 1)
+
+    def test_no_cierra_por_filtro_pausa_manual_reposo_o_tick_antiguo(self):
+        ahora = self.iniciar()
+        real = guardia.leer
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        with patch.object(guardia, "leer", lambda *a, **k: dict(real(*a, **k), casos=[])):
+            self.pasar(ahora + MIN)
+        self.assertFalse(self.episodio().get("cerrado"))
+        tarde = ahora + 16 * 86400
+        self.sembrar(tarde, Pausa("manual"))
+        self.pasar(tarde)
+        self.pasar(tarde + MIN)
+        self.pasar(tarde + 20 * MIN)
+        self.pasar(tarde + 21 * MIN)
+        self.assertFalse(self.episodio().get("cerrado"))
+
+    def test_relegacion_y_reingreso_en_la_misma_base_por_recibo(self):
+        entrada = Entrada(entrega(), T0, Admitido(), tren="lote-1")
+        recibos = (entrada.entrega.recibo,)
+        ahora = self.iniciar(entradas=(entrada,), recibos=recibos)
+        base = CANDIDATO.B
+        detalle = dict(tren="lote-1", B=base, C=CANDIDATO.C, motivo="infraestructura", prs=[5])
+        efecto = Efecto("apartar", "lote-relegado", ("lote-1", json.dumps(detalle)))
+        aparte = replace(entrada, tren=None, relegada_en_base=base)
+        viejo = Tren("lote-1", recibos, Terminal("RELEGADO"))
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(Estado(REPO, entradas=(aparte,), trenes=(viejo,)), (efecto,), ahora + MIN)
+        self.pasar(ahora + MIN)
+        episodio = self.episodio()
+        self.assertEqual(episodio["carril"], "libre")
+        self.assertFalse(episodio.get("cerrado"))
+        self.assertEqual(episodio["retorno"]["pendientes"], list(recibos))
+        self.assertIn("solo", episodio["retorno"]["condicion"])
+        otra = replace(entrada, entrega=entrega(head="e" * 40), tren="otro")
+        ajeno = Tren("otro", (otra.entrega.recibo,), Corriendo(CANDIDATO, ""))
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(Estado(REPO, entradas=(aparte, otra), trenes=(viejo, ajeno)), (), ahora + 90)
+        self.pasar(ahora + 90)
+        self.assertEqual(self.episodio()["retorno"]["pendientes"], list(recibos))
+        self.assertEqual(self.episodio()["avance"], ahora + MIN)
+        nuevo = Tren("lote-2", recibos, Corriendo(CANDIDATO, ""))
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(Estado(REPO, entradas=(replace(entrada, tren=nuevo.id),),
+                                       trenes=(viejo, nuevo)), (), ahora + 2 * MIN)
+        self.pasar(ahora + 2 * MIN)
+        self.assertTrue(self.episodio()["cerrado"])
+        regreso = self.episodio()["retorno"]["regresos"][recibos[0]]
+        self.assertEqual((regreso["tren"], regreso["B"]), (nuevo.id, base))
+
+    def test_pausa_identica_nueva_ignora_evento_tardio_y_seco_no_escribe(self):
+        ahora = self.iniciar()
+        self.sembrar(ahora + MIN, None)
+        self.sembrar(ahora + 2 * MIN, CONFIRMACION)
+        ruta = guardia.ruta_estado(REPO)
+        antes = ruta.read_bytes()
+        self.pasar(ahora + 2 * MIN, seco=True)
+        self.assertEqual(ruta.read_bytes(), antes)
+        nuevo, = self.casos(self.pasar(ahora + 2 * MIN))
+        self.assertNotEqual(nuevo["clave"], self.identidad)
+        self.assertTrue(self.episodio()["cerrado"])
+        with closing(Ledger()) as ledger, ledger.transaccion():
+            ledger.evento(REPO, "lote-relegado", ahora, dict(tren="lote-1", prs=[5], B=CANDIDATO.B))
+        self.sembrar(ahora + 3 * MIN, CONFIRMACION)
+        self.pasar(ahora + 3 * MIN)
+        vigente = self.estado_guardia()["episodios"][nuevo["clave"]]
+        self.assertEqual(vigente["carril"], "bloqueado")
+        self.assertNotIn("retorno", vigente)
+        self.assertGreater(vigente["origen"], self.episodio()["origen"])
+
+    def test_pausa_manual_verifica_juicio_sin_dar_por_resuelto_el_bloqueo(self):
+        self.respuesta = self.propuesta()
+        self.estado_juicio = "pendiente"
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        self.resolver("j1", "aplicada")
+        self.sembrar(ahora + MIN, Pausa("manual"))
+        self.pasar(ahora + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["resultado"], "juicio-aplicado")
+        self.assertFalse(episodio.get("cerrado"))
+        self.assertEqual((len(self.juicios), len(self.lanzamientos)), (1, 1))
+
+    def test_lectura_partida_por_tick_concurrente_no_acredita_desaparicion(self):
+        ahora = self.iniciar()
+        real = guardia.origen_pausa
+
+        def intercalar(*args):
+            origen = real(*args)
+            self.sembrar(ahora + MIN, None)
+            return origen
+
+        with patch.object(guardia, "origen_pausa", intercalar):
+            reporte = self.pasar(ahora + MIN)
+        self.assertEqual(reporte["guardia"][0]["omitido"], "lectura-incompleta")
+        self.assertFalse(self.episodio().get("cerrado"))
+        self.pasar(ahora + 2 * MIN)
+        self.assertTrue(self.episodio()["cerrado"])
 
 
 if __name__ == "__main__":

@@ -731,7 +731,7 @@ otro caso del mismo repo: el otro caso espera a la pasada siguiente, sin contar
 intento ni avisar. Lo mismo vale si el CLI responde `decision-pendiente`: el
 episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio.
 Antes de reintentarlo comprueba que nadie haya registrado otra decisión del repo
-después de la propuesta: si la hay, cierra el episodio sin ejecutar y avisa. No
+después de la propuesta: si la hay, descarta la propuesta y avisa. No
 cuentan como ajenas las decisiones de la propia guardia: se reconocen por el
 motivo exacto de sus juicios, que es una plantilla fija guardada en su estado, no
 por texto libre. Un episodio con juicio pendiente cuyo caso desaparece (la pausa o la retención ya no
@@ -741,7 +741,7 @@ una desaparición: mientras dura, los episodios pendientes quedan suspendidos, s
 cerrarse. Sólo una retención puede quedar así, porque el CLI no pausa un carril ya
 pausado. Al levantarla vuelve la retención con la misma clave. El reintento llega a
 la comprobación de decisión ajena (el `pausar` de Felix es posterior a la
-propuesta), cierra el episodio y avisa. Una pausa del tren que Felix resuelve antes
+propuesta), descarta la propuesta y avisa. Una pausa del tren que Felix resuelve antes
 de pausar cambia de clave: su episodio se cierra sin aviso, porque decidió él. Si la pausa de Felix
 aparece entre la lectura de la pasada y la revalidación, el juicio también espera.
 Un episodio es una pausa por
@@ -772,6 +772,23 @@ lista en los primeros 8 KiB de `result` sólo si stdout es un objeto JSON con
 local. Ese dato tampoco acredita que se haya contactado al proveedor.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
+
+**Seguimiento.** El JSON de versión 1 conserva el origen del bloqueo (`desde`
+y secuencia `origen`), la detección, el último `avance`, la `proxima` comprobación
+y la última `observacion` por secuencia e instante. Cada pasada comprueba el
+estado aunque el plazo haya vencido. Consultar sin cambios deja el plazo
+intacto. El resultado del juicio y el estado del aviso son independientes
+del carril. La guardia reserva el aviso antes de enviarlo, anota `avisado_en`
+si se entrega y deja de intentar tras cinco fallos. Si encuentra la reserva
+al reiniciar, registra entrega incierta y evita repetirla. Recupera los
+episodios antiguos atendidos sin repetir la actuación.
+
+Sólo una foto operativa posterior acredita la recuperación. La guardia
+verifica juicios durante una pausa manual, pero conserva el bloqueo. Cuando
+el paso que libera el carril registra `lote-relegado`, enlaza tren, base, causa,
+PR y recibos. Sigue cada recibo hasta verlo en otro tren, incluso en la misma
+base si queda solo. Recorre hasta 100 fotos pendientes por episodio y pasada.
+Sólo poda episodios cerrados. Los sondeos sin actuación no generan eventos.
 
 **Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
 episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
