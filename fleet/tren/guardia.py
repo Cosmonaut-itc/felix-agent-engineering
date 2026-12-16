@@ -5,17 +5,20 @@ lleva detenido el tren y, pasado el umbral, lanza al agente con el playbook. El 
 la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`.
 """
 from contextlib import closing
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import selectors
 import shlex
 import signal
 import sqlite3
 import subprocess
 import sys
 import time
+from typing import Optional
 
 from dominio import LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo, Retenido, clave, datos, desde_datos
 from inscripcion import activacion
@@ -37,7 +40,9 @@ REPOSO_S = 600
 REGLA_SIN_EFECTO = 3
 # Un intento por episodio; el segundo sólo si el primero falló por error del agente.
 INTENTOS = 2
-AGENTE_REINTENTABLE = ("lanzado", "error-agente")
+AGENTE_REINTENTABLE = ("lanzado", "error-agente", "lanzamiento-agente", "salida-agente", "respuesta-invalida")
+MAX_STDOUT = 1024 * 1024
+MAX_STDERR = 8192
 # Veces que se intenta `pao-tren juicio` cuando el candado del repo sigue ocupado (código 75).
 JUICIO_INTENTOS = 3
 AVISOS_FALLIDOS = 5
@@ -507,17 +512,77 @@ def argv_agente(cfg, config, repo, causa, ruta_expediente):
     return argv
 
 
-def lanzar_agente(argv, plazo_s, cwd):
-    """(código, salida) del agente; código None si se pasó del plazo y se mató su grupo."""
-    proceso = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                               stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+@dataclass(frozen=True)
+class ResultadoAgente:
+    fase: str
+    codigo: Optional[int]
+    salida: str = ""
+    stderr: str = ""
+    stdout_truncado: bool = False
+    stderr_truncado: bool = False
+
+
+def diagnostico(datos, desconocido="no clasificado"):
+    # Sólo frases constantes, nunca argumentos, rutas ni fragmentos contiguos.
+    texto = datos.lower()
+    for frase in (b"permission denied", b"unknown option", b"invalid api key", b"not logged in",
+                  b"authentication failed", b"rate limit", b"connection refused", b"timed out",
+                  b"no such file or directory", b"command not found"):
+        if frase in texto:
+            return frase.decode()
+    return desconocido if texto else ""
+
+
+def error_cli(salida):
     try:
-        salida, _ = proceso.communicate(timeout=plazo_s)
-    except subprocess.TimeoutExpired:
-        os.killpg(proceso.pid, signal.SIGKILL)
-        proceso.communicate()
-        return None, ""
-    return proceso.returncode, salida
+        envoltorio = json.loads(salida)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(envoltorio, dict) or envoltorio.get("is_error") is not True:
+        return ""
+    mensaje = envoltorio.get("result")
+    if not isinstance(mensaje, str):
+        return ""
+    return diagnostico(mensaje.encode("utf-8", "replace")[:MAX_STDERR], desconocido="")
+
+
+def lanzar_agente(argv, plazo_s, cwd):
+    fin = time.monotonic() + plazo_s
+    try:
+        proceso = subprocess.Popen(argv, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+    except (OSError, ValueError):
+        return ResultadoAgente("lanzamiento", None)
+    stdout, stderr = bytearray(), bytearray()
+    with proceso, selectors.DefaultSelector() as canales:
+        canales.register(proceso.stdout, selectors.EVENT_READ, (stdout, MAX_STDOUT))
+        canales.register(proceso.stderr, selectors.EVENT_READ, (stderr, MAX_STDERR))
+        try:
+            # Drenar incluso después del límite. Un byte adicional acredita el recorte.
+            while canales.get_map():
+                restante = fin - time.monotonic()
+                if restante <= 0:
+                    raise subprocess.TimeoutExpired(argv, plazo_s)
+                for canal, _ in canales.select(restante):
+                    bloque = os.read(canal.fd, 65536)
+                    if not bloque:
+                        canales.unregister(canal.fd)
+                    destino, limite = canal.data
+                    destino.extend(bloque[:limite + 1 - len(destino)])
+            codigo = proceso.wait(timeout=max(0, fin - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proceso.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            codigo = None
+    try:
+        salida = stdout.decode() if len(stdout) <= MAX_STDOUT else ""
+    except UnicodeDecodeError:
+        salida = ""
+    return ResultadoAgente("plazo" if codigo is None else "proceso", codigo, salida,
+                           diagnostico(stderr[:MAX_STDERR]), len(stdout) > MAX_STDOUT,
+                           len(stderr) > MAX_STDERR)
 
 
 def ejecutar_juicio(argv):
@@ -592,34 +657,44 @@ def motivo_publico(modelo, caso, minutos, decision):
             f"playbook {caso['regla']}{pr}")[:500]
 
 
+ESCALADA = "el agente solicita revisión manual"
+RECHAZOS = {
+    "comando": "comando que no es un pao-tren juicio bien formado",
+    "pr": "referencia de PR inválida",
+    "caso": "el comando no corresponde al caso",
+    "decision": "decisión no admitida",
+}
+
+
 def proponer(respuesta, caso, repo, minutos, modelo):
     """(resultado, detalle, juicio): lo que la guardia hará con la respuesta del agente.
 
     juicio es (argv, decisión, pr) sólo si el resultado es «juicio». El argv se reconstruye:
-    del comando del agente sólo se toman decisión y PR, y deben estar permitidos. El motivo del
-    agente se queda en el detalle local, recortado.
+    del comando del agente sólo se toman decisión y PR, y deben estar permitidos.
     """
     if not isinstance(respuesta, dict):
-        return "error-agente", "sin línea JSON", None
+        return "respuesta-invalida", "revisa la salida JSON del agente", None
     accion, motivo = respuesta.get("accion"), respuesta.get("motivo")
     if accion not in ("juicio", "escalar") or not isinstance(motivo, str) or not motivo.strip():
-        return "error-agente", "respuesta inválida", None
-    motivo = " ".join(motivo.split())[:400]
+        return "respuesta-invalida", "revisa el formato de la propuesta", None
     if accion == "escalar":
-        return "escalo", motivo, None
+        return "escalo", ESCALADA, None
     valores = analizar_comando(respuesta.get("comando"))
     if valores is None:
-        return "fuera-de-lista", "comando que no es un pao-tren juicio bien formado: " + motivo, None
+        return "fuera-de-lista", RECHAZOS["comando"], None
     decision = valores["--decision"]
-    pr = int(valores["--pr"]) if "--pr" in valores else None
+    try:
+        pr = int(valores["--pr"]) if "--pr" in valores else None
+    except ValueError:
+        return "fuera-de-lista", RECHAZOS["pr"], None
     if valores["--repo"] != repo or valores.get("--tren", caso["tren"]) != caso["tren"]:
-        return "fuera-de-lista", "el comando no corresponde al caso: " + motivo, None
+        return "fuera-de-lista", RECHAZOS["caso"], None
     if decision not in caso["permitidas"] or (decision, pr) not in caso["admitidas"]:
-        return "fuera-de-lista", f"propuso {decision}" + (f" PR {pr}" if pr else "") + ": " + motivo, None
+        return "fuera-de-lista", RECHAZOS["decision"], None
     argv = ["juicio", "--repo", repo] + (["--tren", caso["tren"]] if caso["tren"] else []) + [
         "--decision", decision] + (["--pr", str(pr)] if pr is not None else []) + [
         "--motivo", motivo_publico(modelo, caso, minutos, decision)]
-    return "juicio", " ".join(argv[:-2]) + ": " + motivo, (argv, decision, pr)
+    return "juicio", " ".join(argv[:-2]), (argv, decision, pr)
 
 
 def anotar(repo, tipo, payload, ahora):
@@ -639,9 +714,10 @@ def anotar(repo, tipo, payload, ahora):
 def registrar(repo, tipo, payload, ahora):
     """Línea en el JSONL de la guardia, siempre, y evento del ledger si se pudo escribir.
 
-    El detalle trae texto libre del agente: sólo va al JSONL local, nunca al ledger.
+    El detalle y el diagnóstico depurado sólo van al JSONL local.
     """
-    en_ledger = anotar(repo, tipo, {k: v for k, v in payload.items() if k != "detalle"}, ahora)
+    privados = ("detalle", "stderr", "error_cli", "stderr_truncado", "stdout_truncado")
+    en_ledger = anotar(repo, tipo, {k: v for k, v in payload.items() if k not in privados}, ahora)
     linea = json.dumps(dict(payload, tipo=tipo, instante=ahora, en_ledger=en_ledger),
                        sort_keys=True, ensure_ascii=False)
     ruta = directorio_guardia() / (prefijo_archivos(repo) + ".jsonl")
@@ -690,6 +766,14 @@ class Efectos:
         return True
 
 
+def reintentable(episodio):
+    resultado = episodio.get("resultado")
+    # El estado antiguo sólo distinguía el plazo en el detalle.
+    if resultado == "error-agente" and episodio.get("detalle", "").startswith("pasó del plazo"):
+        return False
+    return resultado in AGENTE_REINTENTABLE and episodio.get("intentos", 0) < INTENTOS
+
+
 def decidir(caso, episodio, dia, cfg, ahora, repetido):
     """Qué hace la guardia con el caso en esta pasada."""
     resultado = episodio.get("resultado")
@@ -710,7 +794,7 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
     intentos = episodio.get("intentos", 0)
     # El segundo intento es sólo para el error del agente: si ya respondió y el aviso falló,
     # la pasada siguiente repite el aviso, nunca al agente ni el juicio.
-    if intentos and (resultado not in AGENTE_REINTENTABLE or intentos >= INTENTOS):
+    if intentos and not reintentable(episodio):
         return "avisar"
     if dia.get("lanzamientos", 0) >= cfg["max_diario"]:
         return "tope"
@@ -718,6 +802,12 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
 
 
 def motivo_de_aviso(caso, episodio, repetido):
+    if episodio.get("resultado") == "escalo":
+        return ESCALADA
+    if episodio.get("resultado") == "fuera-de-lista":
+        # Un estado antiguo puede contener texto libre o una escalada mal atribuida.
+        detalle = episodio.get("detalle")
+        return detalle if detalle in RECHAZOS.values() else "propuesta rechazada por la guardia"
     if episodio.get("detalle") and episodio.get("resultado") not in (None, "lanzado"):
         return episodio["detalle"]
     if caso["tipo"] == "tick":
@@ -816,7 +906,8 @@ def aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos):
     if juicio["decision"] == "absolver" and candidato:
         estado_g["absoluciones"].append({"instante": ahora, "c": candidato["c"],
                                          "prs": candidato["prs"]})
-    return "juicio-ejecutado", juicio["resumen"]
+    # El resumen antiguo incluía el motivo libre. Usa el argv validado sin --motivo.
+    return "juicio-ejecutado", " ".join(juicio["argv"][:-2])
 
 
 def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos):
@@ -825,6 +916,7 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
     inicio = time.monotonic()
     episodio["intentos"] = episodio.get("intentos", 0) + 1
     episodio["resultado"] = "lanzado"
+    episodio.pop("agente", None)
     dia = estado_g["dias"].setdefault(dia_de(ahora), {})
     dia["lanzamientos"] = dia.get("lanzamientos", 0) + 1
     # Con el intento ya anotado, una muerte a medias no relanza al agente sin contarlo.
@@ -834,15 +926,32 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
                                         ensure_ascii=False, indent=1).encode("utf-8"))
     argv = argv_agente(cfg, config, repo, caso["causa"], ruta_expediente)
     try:
-        codigo, salida = efectos.lanzar(argv, cfg["plazo_agente_s"], directorio_guardia())
-    except OSError as exc:
-        return "error-agente", "no se pudo lanzar: " + type(exc).__name__, time.monotonic() - inicio
+        agente = efectos.lanzar(argv, cfg["plazo_agente_s"], directorio_guardia())
+    except OSError:
+        agente = ResultadoAgente("lanzamiento", None)
+    if isinstance(agente, tuple):
+        codigo, salida = agente
+        agente = ResultadoAgente("plazo" if codigo is None else "proceso", codigo, salida)
     duracion = time.monotonic() - inicio
-    if codigo is None:
-        return "error-agente", f"pasó del plazo de {cfg['plazo_agente_s']} s", duracion
-    if codigo != 0:
-        return "error-agente", f"salió con {codigo}", duracion
-    resultado, detalle, juicio = proponer(leer_respuesta(salida), caso, repo, minutos, cfg["modelo"])
+    episodio["agente"] = {"fase": agente.fase, "codigo": agente.codigo, "stderr": agente.stderr,
+                          "stdout_truncado": agente.stdout_truncado, "stderr_truncado": agente.stderr_truncado}
+    if agente.fase == "lanzamiento":
+        return "lanzamiento-agente", "no se pudo lanzar, revisa el ejecutable y sus permisos", duracion
+    if agente.codigo is None:
+        return "plazo-agente", f"pasó del plazo de {cfg['plazo_agente_s']} s, revisa el episodio", duracion
+    if agente.codigo != 0:
+        if agente.codigo == 1 and not agente.stderr:
+            categoria = error_cli(agente.salida)
+            if categoria:
+                episodio["agente"]["error_cli"] = categoria
+        return "salida-agente", f"el agente salió con {agente.codigo}, revisa el JSONL local", duracion
+    try:
+        respuesta = leer_respuesta(agente.salida)
+        resultado, detalle, juicio = proponer(respuesta, caso, repo, minutos, cfg["modelo"])
+    except (RecursionError, ValueError):
+        return "respuesta-invalida", "revisa la salida JSON del agente", duracion
+    if resultado != "respuesta-invalida":
+        episodio["agente"]["fase"] = "respuesta"
     if juicio is None:
         return resultado, detalle, duracion
     argv_juicio, decision, pr = juicio
@@ -963,6 +1072,7 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
     registro = {"clave": caso["clave"], "causa": caso["causa"], "minutos": minutos,
                 "modelo": cfg["modelo"] if accion == "lanzar" else None,
                 "duracion_s": round(duracion, 1), "resultado": resultado, "detalle": detalle[:500]}
+    registro.update(episodio.get("agente", {}))
     if resultado == "juicio-ejecutado":
         # Sigue abierto: verificar_pendientes cierra el episodio cuando el tick lo aplica.
         registrar(repo, "guardia-actuo", registro, ahora)
@@ -972,10 +1082,11 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         # Otra pausa tomó su lugar (o se levantó): el episodio nuevo se evalúa por su cuenta.
         episodio["cerrado"] = True
         registrar(repo, "guardia-escalo", dict(registro, avisado=False), ahora)
-    elif resultado == "error-agente" and accion == "lanzar" and episodio.get("intentos", 0) < INTENTOS:
+    elif accion == "lanzar" and reintentable(episodio):
         # El primer fallo del agente no avisa: la pasada siguiente lo reintenta una vez.
         registrar(repo, "guardia-escalo", dict(registro, reintento=True), ahora)
     else:
+        guardar(ruta_g, estado_g, ahora)
         avisar_episodio(repo, caso["clave"], episodio, caso, minutos, detalle, registro, ahora, efectos)
     guardar(ruta_g, estado_g, ahora)
     return reporte

@@ -303,7 +303,7 @@ class PropuestasTests(GuardiaBase):
         self.assertEqual(caso["resultado"], "fuera-de-lista")
         self.assertEqual(self.juicios, [])
         self.assertEqual(len(self.avisos), 1)
-        self.assertIn("propuso abortar", self.avisos[0])
+        self.assertIn("decisión no admitida", self.avisos[0])
         self.assertIn(REPO, self.avisos[0])
         self.assertIn(UNIDAD, self.avisos[0])
         self.assertEqual([tipo for tipo, _ in self.eventos()], ["guardia-escalo"])
@@ -363,20 +363,20 @@ class PropuestasTests(GuardiaBase):
         self.assertIn("Sin decisión delegable", self.avisos[0])
         self.assertEqual(guardia.permitidas("head-cambiado-en-tren"), ())
 
-    def test_el_agente_que_escala_avisa_con_su_motivo(self):
+    def test_el_agente_que_escala_avisa_sin_su_motivo(self):
         caso = self.lanzar_con(self.escalada("falta el log de la corrida"))
         self.assertEqual(caso["resultado"], "escalo")
         self.assertEqual(self.juicios, [])
-        self.assertIn("falta el log de la corrida", self.avisos[0])
+        self.assertNotIn("falta el log", self.avisos[0])
         self.assertEqual(len(self.estado_guardia()["episodios"]), 1)
 
     def test_agente_que_falla_se_reintenta_una_vez_y_luego_avisa(self):
         self.respuesta = (3, "")
         ahora = self.pausar(25)
-        self.assertEqual(self.casos(self.pasar(ahora))[0]["resultado"], "error-agente")
+        self.assertEqual(self.casos(self.pasar(ahora))[0]["resultado"], "salida-agente")
         self.assertEqual(self.avisos, [])
         self.sembrar(ahora + MIN, CONFIRMACION)
-        self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN))[0]["resultado"], "error-agente")
+        self.assertEqual(self.casos(self.pasar(ahora + 2 * MIN))[0]["resultado"], "salida-agente")
         self.assertEqual(len(self.lanzamientos), 2)
         self.assertEqual(len(self.avisos), 1)
         self.assertIn("salió con 3", self.avisos[0])
@@ -393,12 +393,49 @@ class PropuestasTests(GuardiaBase):
         self.pasar(ahora + 2 * MIN)
         self.assertEqual((len(self.lanzamientos), len(self.juicios), self.avisos), (2, 1, []))
 
-    def test_agente_que_se_pasa_de_plazo_cuenta_como_error_del_agente(self):
-        self.respuesta = (None, "")
+    def test_pr_inconvertible_no_repite_el_lanzamiento(self):
+        self.respuesta = self.propuesta(pr="9" * 5000)
         ahora = self.pausar(25)
-        self.assertEqual(self.casos(self.pasar(ahora))[0]["detalle"], "pasó del plazo de 900 s")
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual(caso["resultado"], "fuera-de-lista")
+        self.pasar(ahora + MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.avisos), self.juicios), (1, 1, []))
+
+    def test_plazo_avisa_de_inmediato_sin_reservar_reintento(self):
+        caso = self.lanzar_con((None, self.propuesta()[1]))
+        self.assertEqual(caso["resultado"], "plazo-agente")
+        self.assertEqual((len(self.avisos), self.juicios), (1, []))
+        self.assertNotIn("reintento", self.eventos()[0][1])
+
+    def test_estado_anterior_con_error_generico_conserva_el_segundo_intento(self):
+        ahora = self.pausar(25)
+        self.respuesta = (3, "")
+        self.pasar(ahora)
+        estado = self.estado_guardia()
+        episodio, = estado["episodios"].values()
+        episodio.pop("agente")
+        episodio.update(resultado="error-agente", detalle="salió con 3")
+        guardia.guardar(guardia.ruta_estado(REPO), estado, ahora)
+        self.respuesta = self.propuesta()
+        self.pasar(ahora + MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (2, 1))
+
+    def test_plazo_es_terminal_incluso_si_se_interrumpe_el_aviso(self):
+        self.respuesta = guardia.ResultadoAgente("plazo", None, stderr="timed out",
+                                               stdout_truncado=True, stderr_truncado=True)
+        ahora = self.pausar(25)
+        with patch.object(self, "notificar", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.pasar(ahora)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["resultado"], "plazo-agente")
         self.sembrar(ahora + MIN, CONFIRMACION)
         self.pasar(ahora + 2 * MIN)
+        self.assertEqual(len(self.lanzamientos), 1)
+        self.assertEqual(self.eventos()[-1][1]["resultado"], "plazo-agente")
+        linea, = self.registro_local()
+        self.assertEqual(linea["stderr"], "timed out")
+        self.assertTrue(linea["stderr_truncado"] and linea["stdout_truncado"])
+        self.assertNotIn("timed out", str((self.eventos(), self.avisos)))
         self.assertIn("pasó del plazo", self.avisos[0])
         self.assertEqual(self.juicios, [])
 
@@ -407,7 +444,7 @@ class PropuestasTests(GuardiaBase):
                        json.dumps({"accion": "otra", "motivo": "m"}), json.dumps({"accion": "escalar"})):
             with self.subTest(salida=salida):
                 self.setUp()
-                self.assertEqual(self.lanzar_con((0, salida))["resultado"], "error-agente")
+                self.assertEqual(self.lanzar_con((0, salida))["resultado"], "respuesta-invalida")
                 self.assertEqual(self.juicios, [])
 
     def test_si_el_episodio_cambia_mientras_el_agente_trabaja_no_se_ejecuta(self):
@@ -487,25 +524,54 @@ class AvisoFallidoTests(GuardiaBase):
         self.sembrar(ahora + MIN, CONFIRMACION)
         return self.casos(self.pasar(ahora + 2 * MIN))
 
+    def comprobar_aviso(self, caso, resultado, detalle):
+        episodio, = self.estado_guardia()["episodios"].values()
+        for dato in (caso, episodio, self.registro_local()[-1]):
+            self.assertEqual((dato["resultado"], dato["detalle"]), (resultado, detalle))
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((len(self.lanzamientos), self.juicios, len(self.avisos)), (1, [], 1))
+        self.assertTrue(self.avisos[0].endswith(detalle), self.avisos)
+
     def test_agente_que_escala_con_el_aviso_caido_no_se_relanza(self):
         self.aviso_falla = True
         self.respuesta = self.escalada("falta el log")
         ahora = self.pausar(25)
         self.pasar(ahora)
         caso, = self.reintentar_aviso(ahora)
-        self.assertEqual((caso["accion"], caso["resultado"]), ("avisar", "escalo"))
-        self.assertEqual((len(self.lanzamientos), len(self.avisos)), (1, 1))
-        self.assertIn("falta el log", self.avisos[0])
+        self.comprobar_aviso(caso, "escalo", "el agente solicita revisión manual")
+        self.assertNotIn("falta el log", self.avisos[0])
 
     def test_propuesta_fuera_de_la_lista_con_el_aviso_caido_no_ejecuta_un_juicio_despues(self):
         self.aviso_falla = True
         respuestas = [self.propuesta("abortar"), self.propuesta()]
         self.respuesta = lambda: respuestas.pop(0)
         ahora = self.pausar(25)
-        self.pasar(ahora)
+        inicial, = self.casos(self.pasar(ahora))
+        self.assertEqual(inicial["detalle"], "decisión no admitida")
         caso, = self.reintentar_aviso(ahora)
-        self.assertEqual(caso["resultado"], "fuera-de-lista")
-        self.assertEqual((len(self.lanzamientos), self.juicios, len(self.avisos)), (1, [], 1))
+        self.comprobar_aviso(caso, "fuera-de-lista", inicial["detalle"])
+
+    def test_aviso_historico_no_reutiliza_texto_libre_ni_confunde_resultados(self):
+        for resultado, anterior, esperado in (
+            ("fuera-de-lista", "decisión no admitida: PRIVADO", "propuesta rechazada por la guardia"),
+            ("fuera-de-lista", "el agente solicita revisión manual", "propuesta rechazada por la guardia"),
+            ("escalo", "PRIVADO", "el agente solicita revisión manual"),
+        ):
+            with self.subTest(resultado=resultado, anterior=anterior):
+                self.setUp()
+                self.aviso_falla = True
+                self.respuesta = self.escalada() if resultado == "escalo" else self.propuesta("abortar")
+                ahora = self.pausar(25)
+                self.pasar(ahora)
+                estado = self.estado_guardia()
+                episodio, = estado["episodios"].values()
+                episodio.pop("agente")
+                episodio["detalle"] = anterior
+                guardia.guardar(guardia.ruta_estado(REPO), estado, ahora)
+                caso, = self.reintentar_aviso(ahora)
+                self.comprobar_aviso(caso, resultado, esperado)
+                self.assertNotIn("PRIVADO", str((caso, self.estado_guardia(), self.avisos,
+                                                 self.registro_local(), self.eventos())))
 
     def test_juicio_rechazado_con_el_aviso_caido_no_repite_el_juicio(self):
         self.aviso_falla = True
@@ -648,6 +714,23 @@ class JuicioPendienteDeCandadoTests(GuardiaBase):
         self.assertEqual(len(self.juicios), 2)
         self.assertEqual(self.juicios[0], self.juicios[1])
         self.assertEqual(self.avisos, [])
+
+    def test_reintento_historico_descarta_el_motivo_del_resumen(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        estado = self.estado_guardia()
+        episodio, = estado["episodios"].values()
+        episodio.pop("agente")
+        episodio["juicio"]["resumen"] += ": PRIVADO"
+        guardia.guardar(guardia.ruta_estado(REPO), estado, ahora)
+        reporte = self.pasar(ahora + MIN)
+        caso, = self.casos(reporte)
+        self.assertEqual(caso["resultado"], "juicio-ejecutado")
+        self.assertEqual(self.juicios, [self.juicios[0]] * 2)
+        self.assertEqual(caso["detalle"], " ".join(self.juicios[0][:-2]))
+        self.assertNotIn("PRIVADO", str((reporte, self.eventos(), self.avisos, self.registro_local())))
 
     def test_tres_intentos_con_el_candado_ocupado_avisan(self):
         self.codigos_juicio = [75, 75, 75]
@@ -853,14 +936,14 @@ class MotivoPublicoTests(GuardiaBase):
             registrado = "\n".join(p for p, in db.execute("SELECT payload FROM events"))
         self.assertNotIn(LIBRE, registrado)
 
-    def test_el_texto_libre_solo_queda_en_el_jsonl_y_el_estado_y_recortado(self):
+    def test_el_texto_libre_se_descarta_tambien_en_jsonl_y_estado(self):
         self.respuesta = self.propuesta(motivo=LIBRE + " " + "x" * 900)
         self.pasar(self.pausar(25))
         linea, = self.registro_local()
-        self.assertIn(LIBRE, linea["detalle"])
+        self.assertNotIn(LIBRE, str(linea))
         self.assertLessEqual(len(linea["detalle"]), 500)
         episodio, = self.estado_guardia()["episodios"].values()
-        self.assertIn(LIBRE, episodio["detalle"])
+        self.assertNotIn(LIBRE, str(episodio))
         self.assertLessEqual(len(episodio["detalle"]), 500)
         self.assertNotIn("detalle", self.eventos()[0][1])
 
@@ -1482,6 +1565,7 @@ class AgenteTests(GuardiaBase):
         guion = self.raiz / "agente.py"
         guion.write_text("import json, sys\n"
                          "texto = open(sys.argv[1]).read()\n"
+                         f"assert sys.argv[2] == {CAUSA!r} and json.loads(texto)['minutos'] == 25\n"
                          "print(json.dumps({'accion': 'escalar', 'motivo': 'vi ' + sys.argv[2]"
                          " + ' ' + str(json.loads(texto)['minutos'])}))\n")
         self.configurar(agente=[sys.executable, str(guion), "{expediente}", "{causa}"])
@@ -1489,18 +1573,98 @@ class AgenteTests(GuardiaBase):
         reporte = guardia.pasada(ahora=ahora, notificar=self.notificar, juicio=self.juicio)
         caso, = self.casos(reporte)
         self.assertEqual(caso["resultado"], "escalo")
-        self.assertIn("vi necesita-juicio:confirmacion-candidato:" + UNIDAD + " 25", self.avisos[0])
+        self.assertNotIn("vi necesita-juicio", self.avisos[0])
+
+    def test_salida_uno_con_diagnostico_privado_y_canales_grandes(self):
+        self.configurar(agente=[sys.executable, "-c",
+            "import sys; sys.stderr.buffer.write(b'permission denied PRIVADO\\xff' + b'a'*2000000); "
+            "sys.stdout.buffer.write(b'PRIVADO'*300000); sys.exit(1)"])
+        ahora = self.pausar(25)
+        for instante in (ahora, ahora + MIN):
+            self.sembrar(instante, CONFIRMACION)
+            reporte = guardia.pasada(ahora=instante, notificar=self.notificar, juicio=self.juicio)
+            self.assertEqual(self.casos(reporte)[0]["resultado"], "salida-agente")
+        for _, evento in self.eventos():
+            self.assertEqual((evento["codigo"], evento["fase"]), (1, "proceso"))
+            self.assertNotIn("stderr", evento)
+        linea = self.registro_local()[0]
+        self.assertEqual(linea["stderr"], "permission denied")
+        self.assertTrue(linea["stderr_truncado"] and linea["stdout_truncado"])
+        self.assertIn("salió con 1", self.avisos[0])
+        self.assertIn("revisa", self.avisos[0])
+        self.assertEqual(self.juicios, [])
+        self.assertNotIn("PRIVADO", str((reporte, self.avisos, self.eventos(), self.registro_local(),
+                                         self.estado_guardia())))
+        for ruta in (self.directorio / "guardia/expedientes").glob("*.json"):
+            self.assertNotIn("PRIVADO", ruta.read_text())
+
+    def test_error_del_cli_solo_en_evidencia_privada(self):
+        for error, esperado in ((True, "authentication failed"), (False, None)):
+            with self.subTest(error=error):
+                self.setUp()
+                salida = json.dumps({"type": "result", "is_error": error,
+                                     "result": "Authentication failed PRIVADO"})
+                self.configurar(agente=[sys.executable, "-c", f"print({salida!r}); raise SystemExit(1)"])
+                reporte = guardia.pasada(ahora=self.pausar(25), notificar=self.notificar, juicio=self.juicio)
+                linea, = self.registro_local()
+                self.assertEqual(linea["stderr"], "")
+                self.assertEqual(linea.get("error_cli"), esperado)
+                evento = self.eventos()[0][1]
+                self.assertEqual((evento["resultado"], evento["fase"], evento["codigo"], evento["reintento"]),
+                                 ("salida-agente", "proceso", 1, True))
+                self.assertNotIn("error_cli", str((reporte, evento, self.avisos)))
+                self.assertNotIn("PRIVADO", str((reporte, evento, linea, self.estado_guardia())))
+                self.assertEqual(self.juicios, [])
+
+    def test_salida_inmediata_uno_no_presupone_fase_interna(self):
+        resultado = guardia.lanzar_agente(
+            [sys.executable, "-c", "import sys; sys.stderr.write('PRIVADO'); sys.exit(1)"], 5, self.raiz)
+        self.assertEqual((resultado.codigo, resultado.fase, resultado.stderr), (1, "proceso", "no clasificado"))
+
+    def test_ejecutable_ausente(self):
+        self.configurar(agente=[str(self.raiz / "ausente")])
+        guardia.pasada(ahora=self.pausar(25), notificar=self.notificar, juicio=self.juicio)
+        evento = self.eventos()[0][1]
+        self.assertEqual((evento["resultado"], evento["fase"]), ("lanzamiento-agente", "lanzamiento"))
+        self.assertTrue(evento["reintento"])
+        self.assertIsNone(evento["codigo"])
+
+    def test_stdout_invalido_o_truncado_no_autoriza_ni_con_propuesta(self):
+        for ruido in ("b'\\xff'", "b'x'*2000000"):
+            self.setUp()
+            self.configurar(agente=[sys.executable, "-c",
+                f"import sys; sys.stdout.buffer.write({ruido} + b'\\n' + {self.propuesta()[1].encode()!r})"])
+            reporte = guardia.pasada(ahora=self.pausar(25), notificar=self.notificar, juicio=self.juicio)
+            self.assertEqual(self.casos(reporte)[0]["resultado"], "respuesta-invalida")
+            self.assertEqual(self.juicios, [])
+
+    def test_compatibilidad_con_error_historico(self):
+        self.assertTrue(guardia.reintentable({"resultado": "error-agente", "intentos": 1}))
+        self.assertFalse(guardia.reintentable({"resultado": "error-agente", "intentos": 1,
+                                              "detalle": "pasó del plazo de 900 s"}))
 
     def test_lanzar_agente_mata_el_grupo_al_vencer_el_plazo(self):
         inicio = time.monotonic()
-        resultado = guardia.lanzar_agente(
-            [sys.executable, "-c", "import time; time.sleep(30)"], 1, self.raiz)
-        self.assertEqual(resultado, (None, ""))
+        guion = ("import os, time, fcntl; f = open('grupo', 'w'); "
+                 "fcntl.flock(f, fcntl.LOCK_EX); os.fork(); time.sleep(30)")
+        resultado = guardia.lanzar_agente([sys.executable, "-c", guion], 1, self.raiz)
+        with (self.raiz / "grupo").open() as archivo:
+            for _ in range(100):
+                try:
+                    fcntl.flock(archivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.01)
+            else:
+                self.fail("el hijo conserva el candado")
+        self.assertIsNone(resultado.codigo)
+        self.assertEqual(resultado.fase, "plazo")
         self.assertLess(time.monotonic() - inicio, 10)
 
     def test_lanzar_agente_devuelve_codigo_y_salida(self):
-        self.assertEqual(guardia.lanzar_agente(
-            [sys.executable, "-c", "print('hola'); raise SystemExit(4)"], 10, self.raiz), (4, "hola\n"))
+        resultado = guardia.lanzar_agente(
+            [sys.executable, "-c", "print('hola'); raise SystemExit(4)"], 10, self.raiz)
+        self.assertEqual((resultado.codigo, resultado.salida), (4, "hola\n"))
 
     def test_leer_respuesta_desenvuelve_la_salida_de_claude(self):
         linea = {"accion": "escalar", "motivo": "m"}
