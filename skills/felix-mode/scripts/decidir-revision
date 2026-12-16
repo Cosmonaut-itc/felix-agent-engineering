@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Plan de despachos a partir de la constancia y el veto. Véase revision.md."""
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def exigir(condicion, motivo):
+    if not condicion:
+        raise ValueError(motivo)
+
+
+def sha(valor):
+    return isinstance(valor, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", valor)
+
+
+def texto(valor):
+    return isinstance(valor, str) and valor.strip()
+
+
+def cierre(prueba, anterior, head):
+    if not isinstance(prueba, dict) or anterior["tipo"] != "delta" or anterior["nivel"] != "normal":
+        return False
+    ids = prueba.get("abiertos")
+    comandos = prueba.get("comandos")
+    if not (prueba.get("critical") is False and prueba.get("desde") == anterior["head"]
+            and prueba.get("sobre") == head and texto(prueba.get("dirigida_verde"))
+            and isinstance(ids, list) and ids and all(map(texto, ids))
+            and isinstance(comandos, dict) and len(ids) == len(comandos) and set(ids) == comandos.keys()):
+        return False
+    for caso in comandos.values():
+        if not isinstance(caso, dict) or not all(texto(caso.get(k)) for k in
+                                                ("comando", "rojo", "esperada", "después")):
+            return False
+        if caso["rojo"] == caso["esperada"] or caso["después"] != caso["esperada"]:
+            return False
+    return True
+
+
+def renovar(destino, origen, head):
+    try:
+        resultado = subprocess.run(
+            [Path(__file__).with_name("apto-vigente"), destino, origen, head],
+            capture_output=True, text=True)
+    except OSError as error:
+        return "delta", str(error)
+    consulta = resultado.stdout + resultado.stderr
+    if resultado.returncode == 0:
+        if resultado.stdout.startswith("APTO vigente:"):
+            return "omitir", consulta
+        if resultado.stdout.startswith("Ronda delta:"):
+            return "sincronización", consulta
+    return "delta", consulta
+
+
+def decidir(d):
+    head, nivel, doble = d["head"], d["nivel"], d["doble"]
+    exigir(sha(head) and nivel in ("normal", "alto") and type(doble) is bool, "head, nivel o doble")
+    exigir(texto(d["evidencia"]) and d["rondas"] == "continuar", "revisar evidencia y Rondas")
+    exigir(d["destino"] is None or sha(d["destino"]), "destino")
+    puestos = {"GPT": d["GPT"], "Claude": d["Claude"]}
+    motivos = {}
+    for nombre, r in puestos.items():
+        if r is None:
+            motivos[nombre] = "primera revisión del puesto"
+            continue
+        exigir(sha(r["head"]) and r["nivel"] in ("normal", "alto")
+               and r["tipo"] in ("completa", "delta", "sincronización")
+               and r["veredicto"] in ("APTO", "NO APTO") and texto(r["evidencia"]), nombre)
+        if r["head"] == head:
+            exigir(r["veredicto"] == "APTO" and r["nivel"] == nivel, "resolver veto o nivel en " + nombre)
+        elif nivel == "alto" and r["nivel"] == "normal":
+            motivos[nombre] = "sube a alto"
+        elif r["alcance"] != "acotado":
+            exigir(r["alcance"] in ("enfoque", "comportamiento", "producción"), "alcance")
+            motivos[nombre] = r["alcance"]
+
+    g, c = puestos.values()
+    alto = nivel == "alto"
+    falta_alto = alto and (not c or c["nivel"] != "alto")
+    if not doble and not falta_alto and g and g["nivel"] == "alto" and g["tipo"] == "completa":
+        exigir(c and c["head"] == g["head"] and c["nivel"] == "alto", "falta el par de la completa")
+    cierre_previo = None
+    if "constancia_cierre" in d:
+        linea = d["constancia_cierre"]
+        exigir(g and g["veredicto"] == "NO APTO" and sha(linea["sobre"])
+               and linea["sobre"] != g["head"] and cierre(linea, g, linea["sobre"]), "cierre previo")
+        cierre_previo = linea["sobre"]
+
+    plan = {}
+    consultas = {}
+    for nombre, r in puestos.items():
+        accion, motivo = "delta", "delta sin cierre"
+        consulta = None
+        origen = cierre_previo if nombre == "GPT" else None
+        veto_par = (nombre == "GPT" and not doble and g and c and c["head"] == g["head"]
+                    and c["veredicto"] == "NO APTO")
+        if r and r["veredicto"] == "APTO" and not veto_par:
+            origen = r["head"]
+        if origen and d["destino"] and (nombre == "GPT" or doble):
+            if origen not in consultas:
+                consultas[origen] = renovar(d["destino"], origen, head)
+            accion, consulta = consultas[origen]
+            if accion == "omitir":
+                motivo = "APTO vigente desde " + origen
+            elif accion == "sincronización":
+                motivo = "interacción con destino"
+        elif origen == head:
+            accion, motivo = "omitir", "constancia sobre el head"
+        elif (nombre == "GPT" and r and r["veredicto"] == "NO APTO" and not alto
+              and not origen and not d["destino"]
+              and cierre(d.get("cierre"), r, head)):
+            accion, motivo = "omitir", "cierre por comando"
+
+        # Una mezcla exacta no añade producción propia al parche revisado.
+        causa = motivos.get(nombre)
+        solo_destino = consulta and accion == "omitir" and origen == r["head"]
+        if causa and not (causa == "producción" and solo_destino):
+            accion, motivo = "completa", causa
+        if doble:
+            if r and r["head"] == head:
+                accion, motivo = "omitir", "veredicto literal sobre la entrega"
+            elif accion == "omitir":
+                accion, motivo = "delta", "falta veredicto sobre la entrega"
+        plan[nombre] = dict(acción=accion, motivo=motivo, historial=r, consulta=consulta)
+
+    if not doble:
+        if falta_alto and plan["GPT"]["acción"] != "completa":
+            plan["GPT"].update(acción="completa", motivo=motivos["Claude"])
+        if alto and plan["GPT"]["acción"] == "completa":
+            plan["Claude"].update(acción="completa", motivo=plan["GPT"]["motivo"])
+        else:
+            plan["Claude"].update(acción="omitir", motivo="fuera de completa alta y APTO doble")
+    return dict(head=head, nivel=nivel, doble=doble, destino=d["destino"],
+                evidencia=d["evidencia"], consulta=plan["GPT"]["consulta"], puestos=plan,
+                cierre=d.get("constancia_cierre") or d.get("cierre"),
+                despachos=sum(p["acción"] != "omitir" for p in plan.values()))
+
+
+def campos_unicos(pares):
+    datos = dict(pares)
+    exigir(len(datos) == len(pares), "campos duplicados")
+    return datos
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(decidir(json.load(sys.stdin, object_pairs_hook=campos_unicos)),
+                         ensure_ascii=False, indent=2))
+    except (KeyError, TypeError, ValueError) as error:
+        sys.exit(f"Sin decisión, verifica el registro: {error}")
