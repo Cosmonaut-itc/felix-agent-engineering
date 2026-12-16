@@ -686,8 +686,8 @@ leer cualquier archivo del usuario. La defensa es otra: nada de su texto libre
 sale del equipo. El `--motivo` del juicio lleva una plantilla fija (guardia,
 modelo, causa, minutos, decisión y sección del playbook, más el PR si el caso
 tiene uno: así dos retenciones a la vez no comparten motivo) y es lo único que el
-ledger y el comentario del PR en GitHub reciben. El motivo libre del agente
-vive en el JSONL y en el estado locales, recortado a 400 caracteres.
+ledger y el comentario del PR en GitHub reciben. La guardia valida y descarta el motivo
+libre del agente. Los avisos usan mensajes fijos.
 Tampoco puede escribir: se bloquean `--output` y `git diff --no-index`, y
 `pao-tren panel` no está permitido porque escribe un cursor.
 
@@ -718,8 +718,11 @@ frena nada. La guardia cuenta sus propios `absolver` por candidato (el commit C,
 o el conjunto de PR si C cambia) en su estado. Desde el segundo `absolver` sobre
 el mismo candidato en 24 h escala sin despertar al agente.
 
-**Topes.** Un intento por episodio. El segundo lanzamiento del agente es sólo
-para su propio error (código distinto de 0, plazo vencido o sin línea JSON). Si
+**Topes.** Un intento por episodio. La guardia reintenta una vez si no pudo
+lanzar el agente (`lanzamiento-agente`), si salió con error (`salida-agente`)
+o si devolvió una `respuesta-invalida`. Al vencer el plazo mata al grupo,
+guarda `plazo-agente` y avisa de inmediato. Un `error-agente` antiguo admite
+reintento salvo que su detalle indique que venció el plazo. Si
 el agente ya respondió (escaló, propuso algo fuera de la lista, o el juicio se
 rechazó) y el aviso falla, la pasada siguiente repite el aviso, nunca al agente
 ni el juicio. Nunca hay dos juicios por episodio. Tras un juicio ejecutado, o
@@ -757,6 +760,14 @@ prefijo ni por el último del repo. Tras un reposo de la máquina el plazo de 15
 min empieza de nuevo, pero la búsqueda sigue acotada por el instante real del
 lanzamiento. Si el tick lo rechazó, o no lo aplicó en 15 min, avisa. Si el tick se para mientras el agente
 trabajaba, avisa en el acto y no ejecuta el juicio.
+
+**Diagnóstico del agente.** El ledger registra el código de salida cuando lo hay
+y la fase observada (lanzamiento, proceso, plazo o respuesta). La duración no
+indica si el proceso llegó a deliberar. Sólo el estado y el JSONL locales
+guardan los indicadores de recorte y una frase de una lista fija reconocida en
+los primeros 8 KiB de stderr, o `no clasificado` si el texto es desconocido.
+La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
+mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
 
 **Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
 episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
