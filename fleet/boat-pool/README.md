@@ -318,8 +318,9 @@ REMOTE_RUN_HOST=desk remote-run wait -q <id>
 
 `boat-pool presupuesto [--datos archivo.json] [--json]` consulta únicamente
 los límites y el inventario de la organización de `pool.json`. Hace un GET
-de límites y hasta diez páginas de 200 máquinas con timeout de 10 s por
-petición. No lee diarios, completa arriendos ni evalúa la admisión.
+de límites y lee hasta diez páginas de 200 máquinas. Si hay varias páginas,
+repite la lectura y exige los mismos ID, costes y agregado de eliminadas
+(máximo 21 GET, timeout de 10 s por petición). No lee diarios, completa arriendos ni evalúa la admisión.
 La salida 0 significa que se emitió el informe. Consulta `incertidumbre`
 y `margen_usd` antes de interpretarlo. Un valor desconocido sale como
 `null` en JSON. El dinero se entrega como texto decimal en USD.
@@ -347,8 +348,11 @@ con saldo actual de 15 USD y un cargo de plan en el mes.
   "org": "demo", "moneda": "USD", "completa": true,
   "desde": "2026-12-01T00:00:00Z", "hasta": "2026-12-16T00:00:00Z",
   "inicio_ciclo": "2026-12-02T00:00:00Z", "saldo_inicial": "15",
+  "total": {"fuente":"extracto", "unidad":"segundos_ponderados", "segundos":250000,
+            "desde":"2026-12-01T00:00:00Z", "hasta":"2026-12-16T00:00:00Z"},
   "movimientos": [
-    {"id":"a","tipo":"plan","estado":"pagado","fecha":"2026-12-02T00:00:00Z","usd":"100","monedero":"0"},
+    {"id":"a","tipo":"plan","estado":"pagado","fecha":"2026-12-02T00:00:00Z","usd":"100","monedero":"0",
+     "desde":"2026-12-02T00:00:00Z","hasta":"2027-01-02T00:00:00Z"},
     {"id":"b","tipo":"paquete","estado":"pagado","fecha":"2026-12-03T00:00:00Z","usd":"10","monedero":"0"},
     {"id":"c","tipo":"otro","estado":"pendiente","fecha":"2026-12-04T00:00:00Z","usd":"3","monedero":"0"}
   ],
@@ -365,7 +369,18 @@ con saldo actual de 15 USD y un cargo de plan en el mes.
   y comprobantes de CI desde el inicio del mes hasta el corte, máximo
   15 minutos atrás. Usa listas vacías solo para ausencias comprobadas.
   Se requiere exactamente un pago del plan al precio vigente para
-  confirmar margen. Un ciclo sin ese comprobante queda sin certificar.
+  confirmar margen. Sus campos `desde` y `hasta` acreditan el ciclo vigente
+  y deben coincidir con los límites publicados, incluido el inicio si consta.
+  Incluye también el comprobante si fue anticipado en un mes anterior.
+  En ese caso su cargo y variación de saldo quedan fuera del mes actual.
+- `total` acredita por una fuente independiente el consumo de toda la
+  organización en segundos ponderados desde el inicio del mes hasta el
+  mismo corte que los comprobantes. Para certificar margen, el corte debe
+  coincidir con el inicio de lectura UTC al segundo. Un extracto reciente
+  de otro corte permite ver cargos pero deja el margen desconocido.
+  Se comparan el mes y las últimas 24 h por inclusión de intervalos.
+  Los segundos incluidos usados son un mínimo del consumo del ciclo.
+  Los identificadores deben venir sin espacios en los extremos.
 - Cada movimiento lleva ID estable, fecha, cargo externo `usd` y variación
   firmada de saldo `monedero`. Para un movimiento interno usa tipo
   `monedero` con cargo cero. Un pendiente tiene variación cero. Un pago
@@ -375,6 +390,7 @@ con saldo actual de 15 USD y un cargo de plan en el mes.
   de VM o del único agregado `eliminadas`. Usa ID único e intervalos
   disjuntos por origen, clasificando cada tramo como `ci`, `pool` u `otro`.
   No dupliques una ejecución de CI como uso del pool. El informe distribuye
-  el acumulado mensual de Boat una sola vez y deja el resto en
-  `desconocido_s`. Este total mensual y la cuota del ciclo pueden cubrir
-  intervalos distintos.
+  el inventario mensual (`inventario.total_s`) una sola vez. Para CI fuera
+  del inventario usa origen `externo`, limitado a la diferencia entre
+  `total.segundos` y el inventario. El saldo sin atribuir de todos los
+  orígenes queda en `desconocido_s`.

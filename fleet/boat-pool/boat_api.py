@@ -123,7 +123,7 @@ class Boat:
             raise BoatError('deletedCost cambió entre páginas')
         raise BoatError('deletedCost cambió entre páginas en dos lecturas')
 
-    def _org_inventory(self, *, max_pages=None):
+    def _org_inventory(self, *, max_pages=None, verify=True):
         query = {'limit': 200, 'include': 'cost,deletedCost'}
         sandboxes = {}
         cursors = set()
@@ -146,6 +146,12 @@ class Boat:
                     raise BoatError('inventario de la organización inválido')
                 sandboxes[identifier] = sandbox
             if not page['hasMore']:
+                if max_pages and cursors and verify:
+                    again = self._org_inventory(max_pages=max_pages, verify=False)
+                    if again is None or again[1] != deleted or {
+                            vm['id']: vm.get('cost') for vm in again[0]
+                    } != {key: vm.get('cost') for key, vm in sandboxes.items()}:
+                        raise BoatError('inventario paginado inestable')
                 return sandboxes.values(), deleted
             cursor = page.get('nextCursor')
             if not isinstance(cursor, str) or not cursor or cursor in cursors:

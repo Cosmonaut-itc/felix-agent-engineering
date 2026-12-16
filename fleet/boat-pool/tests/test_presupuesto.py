@@ -54,11 +54,14 @@ class Presupuesto(unittest.TestCase):
         self.page = dict(sandboxes=[dict(id=VM, cost=cost(200000))],
                          deletedCost=cost(50000), pageInfo=dict(hasMore=False))
         self.data = dict(org='demo', moneda='USD', desde=MONTH, hasta=NOW, completa=True,
-                         inicio_ciclo='2026-11-17T00:00:00Z', saldo_inicial='15',
+                         inicio_ciclo=MONTH, saldo_inicial='15',
+                         total=dict(fuente='extracto', unidad='segundos_ponderados', segundos=250000,
+                                    desde=MONTH, hasta=NOW),
                          movimientos=[movement('a', 'plan', '100'), movement('b', 'paquete', '10.01'),
                                       movement('c', 'otro', '0.02'), movement('d', 'otro', '3', 'pendiente')],
                          usos=[allocation('1', VM, 'pool', 200000),
                                allocation('2', 'eliminadas', 'ci', 30000)])
+        self.data['movimientos'][0].update(desde=MONTH, hasta=END)
         self.calls = []
 
     def transport(self, method, path, headers, body, timeout):
@@ -120,12 +123,80 @@ class Presupuesto(unittest.TestCase):
         self.limits.update(subscriptionCurrentPeriodEnd='2027-01-16T00:00:00Z',
                            subscriptionRemainingSeconds=10500000)
         self.data['inicio_ciclo'] = NOW
+        self.assertIsNone(self.run_cli()['margen_usd'])
+        self.data['movimientos'][0].update(desde=NOW, hasta=self.limits['subscriptionCurrentPeriodEnd'])
         r = self.run_cli()
         self.assertEqual(r['ciclo']['usados_s'], 0)
         self.assertEqual(r['ciclo']['monedero_usd'], '15')
         self.assertEqual(r['margen_usd'], '136.97')
 
+    def test_total_acreditado_y_ci_externo(self):
+        total = self.data['total']
+        total['segundos'] += 500
+        self.data['usos'].append(allocation('3', 'externo', 'ci', 450))
+        r = self.run_cli()
+        self.assertEqual(r['margen_usd'], '136.97')
+        self.assertEqual(r['inventario']['residual_s']['externo'], 50)
+        self.assertEqual(r['inventario']['desconocido_s'], 20050)
+        self.assertEqual(r['inventario']['proyectos']['demo']['ci'], 30450)
+        self.assertEqual(r['total']['fuente'], 'extracto')
+        total['segundos'] -= 51
+        self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_incertidumbre_de_cobertura(self):
+        for change in [dict(fuente=' x'), dict(unidad='minutos'), dict(desde=NOW),
+                       dict(hasta=MONTH), dict(segundos=249999)]:
+            with self.subTest(change=change), patch.dict(self.data['total'], change):
+                self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.data, total=None):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.data['movimientos'][0], id='a '):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.limits, subscriptionCurrentPeriodStart=NOW):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.page['deletedCost'], dollars=-1):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_ventanas_contradictorias(self):
+        with patch.dict(self.data['usos'][0], hasta='2026-12-14T00:00:00Z'):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.limits, last24hUsageSeconds=250001):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        with patch.dict(self.limits, subscriptionRemainingSeconds=0):
+            self.assertIsNone(self.run_cli()['margen_usd'])
+        self.data['usos'] = []
+        self.page.update(sandboxes=[], deletedCost=cost(0))
+        self.data['total']['segundos'] = 0
+        self.assertIsNone(self.run_cli()['margen_usd'])
+
+    def test_corte_reciente_pero_distinto(self):
+        r = self.run_cli(clock=lambda: pool.epoch(NOW) + 1)
+        self.assertIsNone(r['margen_usd'])
+        self.assertIsNotNone(r['cargos'])
+
+    def test_mes_contenido_en_ventana(self):
+        cutoff = '2026-12-01T12:00:00Z'
+        self.data['hasta'] = self.data['total']['hasta'] = cutoff
+        self.data['usos'] = []
+        self.assertIsNone(self.run_cli(clock=lambda: pool.epoch(cutoff))['margen_usd'])
+        self.limits['last24hUsageSeconds'] = 250001
+        self.assertEqual(self.run_cli(clock=lambda: pool.epoch(cutoff))['margen_usd'], '136.97')
+
+    def test_anticipo_del_mes_anterior_no_se_vuelve_a_cobrar(self):
+        self.data['movimientos'][0]['fecha'] = '2026-11-30T00:00:00Z'
+        self.assertEqual(self.run_cli()['margen_usd'], '236.97')
+
+    def test_cambio_entre_pasadas(self):
+        first = dict(self.page, pageInfo=dict(hasMore=True, nextCursor='b'))
+        last = dict(self.page, sandboxes=[dict(id='bx_ijklmnop', cost=cost(120))])
+        self.data['total']['segundos'] += 120
+        for change in [dict(id='bx_zzzzzzzz'), dict(cost=cost(119))]:
+            changed = dict(last, sandboxes=[dict(last['sandboxes'][0], **change)])
+            with patch.object(self, 'transport', side_effect=[self.limits, first, last, first, changed]):
+                self.assertIsNone(self.run_cli()['margen_usd'])
+
     def test_agotado_y_sobregiro(self):
+        self.data['total']['segundos'] = 10500000
         self.limits.update(subscriptionRemainingSeconds=0, packBalanceDollars=0,
                            wallet=dict(balanceDollars=0))
         self.data['movimientos'][2]['monedero'] = '-15'
@@ -184,8 +255,9 @@ class Presupuesto(unittest.TestCase):
     def test_inventario_paginado_y_eliminadas_una_vez(self):
         first = dict(self.page, pageInfo=dict(hasMore=True, nextCursor='b'))
         second = dict(self.page, sandboxes=[dict(id='bx_ijklmnop', cost=cost(120))])
+        self.data['total']['segundos'] += 120
         for last, valid in [(second, True), (self.page, False), (dict(second, deletedCost=cost(0)), False)]:
-            with patch.object(self, 'transport', side_effect=[self.limits, first, last]):
+            with patch.object(self, 'transport', side_effect=[self.limits, first, last, first, last]):
                 r = self.run_cli()
                 if valid:
                     self.assertEqual(r['inventario']['desconocido_s'], 20120)

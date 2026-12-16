@@ -20,7 +20,7 @@ def require(condition):
 
 
 def identifier(value):
-    require(isinstance(value, str) and value.strip() and value.isprintable())
+    require(isinstance(value, str) and value and value == value.strip() and value.isprintable())
     return value
 
 
@@ -49,7 +49,8 @@ def limits(data, now):
     rate = seconds(data['creditSecondsPerDollar'])
     require(now < end <= now + timedelta(days=31) and remaining <= quota and rate > 0)
     day = seconds(data['last24hUsageSeconds'])
-    cycle = dict(desde=None, hasta=end, plan_usd=money(data['sandboxPlanDollars']),
+    start = instant(data['subscriptionCurrentPeriodStart']) if 'subscriptionCurrentPeriodStart' in data else None
+    cycle = dict(desde=start, hasta=end, plan_usd=money(data['sandboxPlanDollars']),
                  incluidos_s=quota, restantes_s=remaining, usados_s=quota - remaining,
                  segundos_por_usd=rate, valor_incluido_usd=Decimal(quota) / rate,
                  paquetes_disponibles_usd=money(data['packBalanceDollars']),
@@ -69,26 +70,55 @@ def inventory(boat, month):
     sources = {'eliminadas': deleted}
     for vm in machines:
         key = identifier(vm['id'])
-        require(key not in sources)
+        require(key not in sources and key != 'externo')
         sources[key] = vm['cost']
     buckets = {}
     for key, cost in sources.items():
         require(instant(cost['since']) == month)
+        money(cost['dollars'])
         buckets[key] = seconds(cost['seconds'])
     total = sum(buckets.values())
     return dict(total_s=total, por_origen_s=buckets, desconocido_s=total, proyectos=None)
 
 
-def attribute(rows, buckets, month, cutoff):
+def monthly_total(row, month, cutoff):
+    require(row['unidad'] == 'segundos_ponderados')
+    require(instant(row['desde']) == month and instant(row['hasta']) == cutoff)
+    return dict(fuente=identifier(row['fuente']), unidad=row['unidad'], desde=month,
+                hasta=cutoff, segundos=seconds(row['segundos']))
+
+
+def check_windows(total, window, cycle):
+    month, amount = total['desde'], total['segundos']
+    require(total['hasta'] == window['hasta'])
+    if month == total['hasta']:
+        require(amount == 0)
+    if month <= window['desde']:
+        require(amount >= window['uso_s'])
+    if month >= window['desde']:
+        require(amount <= window['uso_s'])
+    # Solo el consumo incluido del ciclo está medido, no todo su consumo.
+    if cycle['desde'] >= month:
+        require(cycle['usados_s'] <= amount)
+    if cycle['desde'] >= window['desde']:
+        require(cycle['usados_s'] <= window['uso_s'])
+    if cycle['desde'] == total['hasta']:
+        require(cycle['usados_s'] == 0)
+
+
+def attribute(rows, buckets, month, cutoff, total, window):
     require(isinstance(rows, list))
     seen = set()
     ranges = {}
     projects = {}
     allocation = {}
     residual = buckets.copy()
+    residual['externo'] = total - sum(buckets.values())
+    require(residual['externo'] >= 0)
     for row in rows:
         key = identifier(row['id'])
-        source, kind = row['origen'], row['tipo']
+        source, kind = identifier(row['origen']), row['tipo']
+        require(source != 'externo' or kind == 'ci')
         start, end = instant(row['desde']), instant(row['hasta'])
         require(key not in seen and kind in ('ci', 'pool', 'otro') and month <= start < end <= cutoff)
         seen.add(key)
@@ -100,6 +130,12 @@ def attribute(rows, buckets, month, cutoff):
         allocation[key] = dict(origen=source, proyecto=name, tipo=kind, desde=start, hasta=end, segundos=amount)
         project = projects.setdefault(name, {})
         project[kind] = project.get(kind, 0) + amount
+    if window and window['hasta'] == cutoff:
+        inside = sum(u['segundos'] for u in allocation.values() if u['desde'] >= window['desde'])
+        outside = sum(u['segundos'] for u in allocation.values() if u['hasta'] <= window['desde'])
+        require(inside <= window['uso_s'])
+        if month <= window['desde']:
+            require(outside <= total - window['uso_s'])
     for intervals in ranges.values():
         previous = month
         for start, end in sorted(intervals):
@@ -117,7 +153,11 @@ def charges(data, month, cutoff, cycle):
         require(kind in ('plan', 'paquete', 'otro', 'monedero') and status in ('pagado', 'pendiente'))
         date = instant(row['fecha'])
         amount, delta = money(row['usd']), money(row['monedero'], signed=True)
-        require(month <= date <= cutoff and (status == 'pagado' or delta == 0))
+        if kind == 'plan' and status == 'pagado':
+            require(instant(row['desde']) == cycle['desde'] and instant(row['hasta']) == cycle['hasta'])
+        else:
+            require(month <= date)
+        require(date <= cutoff and (status == 'pagado' or delta == 0))
         require(kind != 'monedero' or amount == 0)
         states = entries.setdefault(key, {})
         entry = (kind, amount, date, delta)
@@ -135,10 +175,11 @@ def charges(data, month, cutoff, cycle):
         if 'pendiente' in states:
             before = states['pendiente']
             require(before[:2] == (kind, amount) and before[2] <= date)
-        paid[kind] += amount
-        delta += change
         if kind == 'plan':
             plans.append(amount)
+        if date >= month:
+            paid[kind] += amount
+            delta += change
     opening = money(data['saldo_inicial'])
     require(plans == [cycle['plan_usd']] and opening + delta == cycle['monedero_usd'])
     return dict(plan_usd=paid['plan'], paquetes_usd=paid['paquete'], otros_usd=paid['otro'],
@@ -164,14 +205,14 @@ def read_private(path, org, month, now):
 
 
 def snapshot(org, boat, path, clock):
-    now = datetime.fromtimestamp(clock(), timezone.utc)
+    now = datetime.fromtimestamp(clock(), timezone.utc).replace(microsecond=0)
     month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     issues = []
     result = dict(org=org, moneda='USD', lectura=now, mes_desde=month, tope_usd=CAP,
                   fuentes=dict(ciclo='Boat /limits', inventario='Boat /sandboxes',
                                cargos_y_proyectos='comprobantes privados'),
                   ciclo=None, ventana_24h=None, escenarios=None, inventario=None,
-                  comprobantes_hasta=None, cargos=None, margen_usd=None, admision=None,
+                  total=None, comprobantes_hasta=None, cargos=None, margen_usd=None, admision=None,
                   incertidumbre=issues)
     try:
         result['ciclo'], result['ventana_24h'], result['escenarios'] = limits(boat.limits(), now)
@@ -193,13 +234,21 @@ def snapshot(org, boat, path, clock):
             try:
                 start = instant(data['inicio_ciclo'])
                 require(start <= cutoff and cycle['hasta'] - start <= timedelta(days=31))
+                require(cycle['desde'] in (None, start))
                 cycle['desde'] = start
                 result['cargos'] = charges(data, month, cutoff, cycle)
             except INVALID:
                 issues.append('ciclo, cargos o monedero sin conciliar')
-        if usage:
+        try:
+            result['total'] = monthly_total(data['total'], month, cutoff)
+            if cycle and cycle['desde']:
+                check_windows(result['total'], result['ventana_24h'], cycle)
+        except INVALID:
+            issues.append('total mensual o ventanas de consumo sin conciliar')
+        if usage and result['total']:
             try:
-                usage.update(attribute(data['usos'], usage['por_origen_s'], month, cutoff))
+                usage.update(attribute(data['usos'], usage['por_origen_s'], month, cutoff,
+                                       result['total']['segundos'], result['ventana_24h']))
             except INVALID:
                 issues.append('atribución privada incompleta o contradictoria')
     finish = datetime.fromtimestamp(clock(), timezone.utc)
