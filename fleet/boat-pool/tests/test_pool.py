@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import pool
+import authority
 from boat_api import Boat, BoatError
 
 
@@ -156,6 +157,25 @@ class Double:
         pool.atomic_json(self.path, vms)
 
 
+class CoveredProvider(authority.Authority):
+    """Las pruebas históricas aíslan fila, transporte y TTL con cobertura ilimitada."""
+    def expansion(self):
+        pass
+
+    def reserve(self, *args):
+        pass
+
+    def recover(self, args):
+        pass
+
+    def grant(self, *args):
+        pass
+
+    def update(self, *args):
+        return True
+
+
+@patch.object(authority, 'Authority', CoveredProvider)
 def worker():
     state = Path(os.environ['XDG_STATE_HOME']) / 'boat-pool'
     double = Double(state)
@@ -172,6 +192,7 @@ def wait_for_marker(path):
     raise AssertionError('no apareció ' + path.name)
 
 
+@patch.object(authority, 'Authority', CoveredProvider)
 def launchd_worker():
     state = Path(os.environ['XDG_STATE_HOME']) / 'boat-pool'
     double = Double(state)
@@ -191,7 +212,7 @@ def launchd_worker():
     return code
 
 
-class Harness(unittest.TestCase):
+class PoolFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -331,6 +352,13 @@ class Harness(unittest.TestCase):
 
     def usage_calls(self):
         return [route for method, route, _ in self.api.calls if method == 'GET' and '/usage?' in route]
+
+class Harness(PoolFixture):
+    def setUp(self):
+        super().setUp()
+        provider = patch.object(authority, 'Authority', CoveredProvider)
+        provider.start()
+        self.addCleanup(provider.stop)
 
     def test_solo_un_lugar_con_dos_procesos(self):
         requests = [self.start_worker(*self.args(run, 'contract', '--esperar', '1'))
@@ -3949,7 +3977,7 @@ class Install(unittest.TestCase):
             log = base / 'commands.txt'
             stubs.mkdir()
             (config / 'boat-pool').mkdir(parents=True)
-            (config / 'boat-pool' / 'pool.json').write_text('{}')
+            (config / 'boat-pool' / 'pool.json').write_text('{"org":"org-prueba"}')
             for binary in ('plutil', 'launchctl', 'sleep'):
                 command = stubs / binary
                 command.write_text(

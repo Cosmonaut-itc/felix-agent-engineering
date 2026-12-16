@@ -14,7 +14,8 @@ import sys
 import time
 
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_iniciada,
-                                       clave_registro, guardar)
+                                       clave_registro, guardar, identidad_boat as identidad_publicada,
+                                       publicacion, recuperacion)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
 from adaptadores.salud_desk import GRUPOS_DESK, sondear
 from atribucion import id_reproduccion, identidad
@@ -103,6 +104,10 @@ def es_fallback_desk(lineas):
 
 
 def fin_75_pueue(lineas):
+    if not publicacion(lineas):
+        return False
+    if [l for l in lineas if l.startswith('PUEUE_EXIT=')] != ['PUEUE_EXIT=75']:
+        return False
     # El sondeo de Jale agrega el estado y la salida de Pueue al final de la carga.
     for i in range(len(lineas) - 1, -1, -1):
         if lineas[i].startswith('PUEUE_STATE='):
@@ -123,13 +128,6 @@ def identidad_boat(registro):
     return identidad
 
 
-def pendiente_boat_recuperable(pendiente):
-    # Boat conserva indefinidamente estas salidas sin un resultado recuperable.
-    return not re.search(
-        r'\b(?:interrupted|interrumpid[ao]s?|resultado desconocido|sin VM)\b|\bcancelaci',
-        pendiente['cause'], re.IGNORECASE)
-
-
 def identidad_boat_pendiente(registro):
     codigo = registro / 'codigo.json'
     if not codigo.exists() or leer_json(codigo) != 75:
@@ -139,7 +137,7 @@ def identidad_boat_pendiente(registro):
         return None
     lineas, pendiente = leer_evidencia_75(registro / 'corrida.log')
     if pendiente is not None:
-        return identidad if pendiente_boat_recuperable(pendiente) else None
+        return identidad if recuperacion(registro) != 'terminal' else None
     # Un 75 incierto del desk en el fallback puede no dejar pendiente ni recibo.
     if (es_fallback_desk(lineas) and
             not any(linea.startswith(('RECIBO ', 'RESULT ')) for linea in lineas) and
@@ -185,6 +183,24 @@ def resultados_por_caso(casos):
     return resultados
 
 
+def producto_75(lineas, commit, modo, filtros):
+    resultados = [l for l in lineas if l.startswith('RESULT ')]
+    salidas = [l for l in lineas if l.startswith('EXIT=')]
+    if not resultados and not salidas:
+        return False
+    exigir(len(resultados) == 1 and salidas == ['EXIT=75'] and
+           lineas.index(resultados[0]) + 1 == lineas.index('EXIT=75') and
+           all(l == 'PUEUE_EXIT=75' for l in lineas if l.startswith('PUEUE_EXIT=')),
+           'salida-no-corresponde')
+    campos = objeto(c.partition('=')[::2] for c in resultados[0].split()[1:])
+    esperado = dict(mode=modo, requested=commit, executed=commit, filters=','.join(filtros),
+                    scope='partial' if filtros else 'full', exit='75')
+    exigir(all(campos.get(k) == v for k, v in esperado.items())
+           and campos.get('coverage', 'full') == 'full' and sin_campos_duplicados(campos),
+           'salida-no-corresponde')
+    return True
+
+
 def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(type(codigo) is int, 'salida-no-utilizable')
     if codigo == 64:
@@ -206,7 +222,7 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
                 return FIN_PUEUE_75
             return None
         coordinador = str(Path(log).with_name('coordinador.log'))
-        if codigo == 125 and 'PUEUE_INTERRUPTED=1' in lineas:
+        if codigo == 125 and publicacion(lineas) and 'PUEUE_INTERRUPTED=1' in lineas:
             return RechazoLanzador(coordinador, 'corrida-interrumpida')
         return RechazoLanzador(coordinador, 'salida-sin-recibo')
     exigir(len(recibos) == 1, 'salida-sin-recibo')
@@ -269,6 +285,10 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
            (not fallas or codigo != 0 or modo == 'e2e'), 'veredicto-incoherente')
     # Un error completo sin fallos no demuestra un resultado de producto.
     exigir(codigo != 2 and (codigo in (0, 75) or fallas or not completo), 'salida-sin-fallo')
+    if codigo == 75:
+        if producto_75(lineas, commit, modo, filtros) and fallas:
+            return r
+        return FIN_PUEUE_75 if fin_75_pueue(lineas) and not fallas else None
     return r
 
 
@@ -282,8 +302,17 @@ def leer_salida_con_pendiente(registro, log, codigo, commit, modo, filtros):
     lineas, pendiente = leer_evidencia_75(log) if estado == 75 else (None, None)
     if pendiente is not None:
         return None, pendiente
-    host = leer_json(registro / 'solicitud.json')[2]
+    solicitud = leer_json(registro / 'solicitud.json')
+    host = solicitud[2]
     resultado = leer_recibo(log, estado, commit, modo, filtros, host=host, lineas=lineas)
+    if host == 'boat' and estado == 75 and (isinstance(resultado, dict) or resultado is FIN_PUEUE_75):
+        entorno = leer_json(registro / 'entorno.json')
+        exigir(identidad_boat(registro) and entorno.get('SEN_RUN_OWNER') == 'pao-tren'
+               and not entorno.get('SEN_E2E_FRAGMENTO'), 'entorno-invalido')
+        _, corrida = identidad_publicada(solicitud, entorno)
+        encabezados = [l for l in lineas if l.startswith(('HOST=boat ', 'HOST=desktop fallback='))]
+        exigir(len(encabezados) == 1 and encabezados[0].endswith(' run_id=' + corrida),
+               'recibo-no-corresponde')
     # Tras un reenganche la tarea original puede seguir viva: un 64 no autoriza otra clave.
     if (isinstance(resultado, RechazoLanzador) and resultado.detalle == 'lanzador-rechazo' and
             any(registro.glob('codigo-reenganche-*.json'))):
@@ -305,8 +334,7 @@ def corrida_puede_seguir_viva(registro, commit, modo, filtros, registro_absuelto
         if resultado is FIN_PUEUE_75:
             return False
         if resultado is None:
-            return pendiente is None or (identidad_boat(registro) is not None and
-                                         pendiente_boat_recuperable(pendiente))
+            return recuperacion(registro) != 'terminal'
     except ResultadoInvalido:
         return True
     return (isinstance(resultado, RechazoLanzador) and resultado.detalle == 'salida-sin-recibo' and
@@ -761,6 +789,10 @@ class Jale:
                     if renovar:
                         if not permitir_lanzar:
                             return False
+                        if recuperacion(registro) not in ('consulta', 'sin-despacho'):
+                            guardar(registro / 'espera.json',
+                                    'No reenviar. Acreditar alta por clave o cierre del intento')
+                            return
                         if identidad_boat_pendiente(registro):
                             variables = leer_json(entorno)
                             espera = str(self.espera_boat(registro))
@@ -840,7 +872,7 @@ class Jale:
     def recoger_corrida(self, registro, proceso, commit, modo, filtros):
         cache = registro.parent / 'completo.json'
         r = self.recoger(registro, proceso, commit, modo, filtros)
-        if isinstance(r, dict) and r['codigo'] != 75 and not cache.exists():
+        if isinstance(r, dict) and not cache.exists():
             guardar(cache, int(registro.name))
         return r
 
@@ -903,7 +935,7 @@ class Jale:
             return str(raiz), elegido
         if any(r is False for r in recibos):
             return None
-        if any(r is None or r['codigo'] == 75 for r in recibos):
+        if any(r is None for r in recibos):
             return str(raiz), Incompleto(75, str(raiz))
         ruta = raiz / 'suite.json'
         guardar(ruta, recibos)
@@ -990,8 +1022,13 @@ class Jale:
         existente = (not ronda and previo == registro and not any(raiz.glob('efecto-*.json')))
         if previo is not None and not existente:
             log_previo = str(previo / 'coordinador.log')
-            if suite and reenganche and reenganche[1] == log_previo:
-                # En la suite el reenganche explícito vuelve a consultar el modo de la pausa.
+            codigo = previo / 'codigo.json'
+            if codigo.exists() and isinstance(leer_salida(
+                    previo, previo / 'corrida.log', codigo, commit, modo, filtros), dict):
+                # La respuesta pudo sobrevivir al tick que iba a escribir completo.json.
+                registro = previo
+            elif (suite or self.repeticiones_paralelas == 1) and reenganche and reenganche[1] == log_previo:
+                # Conserva el nombre histórico del archivo de la ronda explícita.
                 marca = str(ronda) if previo == registro else f'{intento}-{ronda}'
                 registro = previo
             elif (reenganche and previo == registro and reenganche[1] == log_previo and
@@ -1021,7 +1058,6 @@ class Jale:
         filtros = (fallo.unidad,)
         fallo_al_lanzar = None
         paralelo = self.repeticiones_paralelas > 1
-        conserva_claves = paralelo or any(raiz.glob('*/efecto-*.json'))
 
         def lanzar_intentos():
             nonlocal fallo_al_lanzar
@@ -1032,14 +1068,14 @@ class Jale:
                 registro = raiz_corrida / str(intento)
                 reenganche_local = reenganche
                 try:
-                    if conserva_claves and not (raiz_corrida / 'completo.json').exists():
+                    if not (raiz_corrida / 'completo.json').exists():
                         registro, reenganche_local = self.registro_por_efecto(
                             raiz_corrida, intento, ronda, reenganche, commit, fallo.check, filtros,
                             permitir_lanzar, registro_absuelto)
                     # Otro tren pudo completar el caché mientras éste estaba pausado.
                     desde_base = cache_disponible and not (
                         reenganche_local and reenganche_local[1] == str(registro / 'coordinador.log') or
-                        conserva_claves and corrida_en_curso(registro))
+                        corrida_en_curso(registro))
                     if desde_base:
                         puntero = leer_json(cache)
                         exigir(isinstance(puntero, str) and re.fullmatch(
@@ -1050,7 +1086,7 @@ class Jale:
                     else:
                         registro, proceso = self.lanzar_corrida(raiz_corrida, commit, fallo.check,
                             filtros, int(registro.name), permitir_lanzar, tren_id, reenganche_local,
-                            reenganche_individual=conserva_claves, solo_recibos=solo_recibos)
+                            reenganche_individual=True, solo_recibos=solo_recibos)
                 except ResultadoInvalido as exc:
                     fallo_al_lanzar = fallo_al_lanzar or exc
                     if not paralelo:
@@ -1074,11 +1110,11 @@ class Jale:
             try:
                 if desde_base:
                     r = self.recoger(ultimo, proceso, commit, fallo.check, filtros)
-                    exigir(r is EN_CURSO or (isinstance(r, dict) and r['codigo'] != 75),
+                    exigir(r is EN_CURSO or isinstance(r, dict),
                            'cache-invalida')
                 else:
                     r = self.recoger_corrida(ultimo, proceso, commit, fallo.check, filtros)
-                    if isinstance(r, dict) and r['codigo'] != 75:
+                    if isinstance(r, dict):
                         if cache is not None and not cache_disponible:
                             cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                             guardar(cache, str(ultimo.relative_to(self.estado)))
@@ -1093,12 +1129,11 @@ class Jale:
                 continue
             if impedimento is not SIN_IMPEDIMENTO:
                 # Un recibo malformado decide aunque el otro intento siga en un 75.
-                # Un 75 llega como None (pendiente de Boat) o como recibo con código 75.
                 if isinstance(r, RechazoLanzador) and (impedimento is None
                                                        or isinstance(impedimento, dict)):
                     impedimento = r
                 continue
-            if isinstance(r, dict) and r['codigo'] != 75:
+            if isinstance(r, dict):
                 u = r['unidades'][0]
                 resultados = resultados_por_caso(u.get('casos')) or {}
                 intentos.append(Intento(n, 'omitida' if u['resultado'] == 'no-corrida' else

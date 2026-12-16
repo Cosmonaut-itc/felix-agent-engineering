@@ -1,0 +1,245 @@
+"""Contabilidad pura. Tiempo Unix UTC entero, segundos ponderados y microdólares."""
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+
+import budget
+
+MICRO = 1_000_000
+CAP = int(budget.CAP) * MICRO
+SOURCES = ('incluidos', 'factura', 'monedero')
+PRODUCERS = {'altas', 'renovaciones', 'ci', 'alineacion', 'legado', 'otros'}
+POLICY = dict(unidad='segundos_ponderados', moneda='microUSD', hora_s=3600,
+              minimo_s=1, redondeo_s=1, cargos_fijos=0, paquetes=False,
+              consumo='fuente-exclusiva', imputacion='mes-UTC', redondeo_usd='techo-micro',
+              horas='enteras-truncadas')
+
+
+def require(ok, reason='evidencia incoherente'):
+    if not ok:
+        raise Denied(reason)
+
+
+class Denied(RuntimeError):
+    cause = 'puerta'
+
+    def __init__(self, reason):
+        super().__init__(reason + '. Reintentar tras conciliar cobertura y cierre')
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def digest(data):
+    return sha256(canonical(data).encode()).hexdigest()
+
+
+def amount(value):
+    return budget.seconds(value)
+
+
+def usd(value):
+    micros = budget.money(value) * MICRO
+    require(micros == int(micros))
+    return amount(int(micros))
+
+
+def utc(t):
+    return datetime.fromtimestamp(amount(t), timezone.utc)
+
+
+def month(t):
+    return utc(t).strftime('%Y-%m')
+
+
+def next_month(t):
+    d = utc(t)
+    return int(datetime(d.year + (d.month == 12), d.month % 12 + 1, 1, tzinfo=timezone.utc).timestamp())
+
+
+@dataclass(frozen=True)
+class Session:
+    vm: str
+    generation: str
+    start: int
+    end: int
+    factor: int
+    source: str = 'incluidos'
+    starts: int = 0
+    quantum: int = 1
+    minimum: int = 1
+
+    def __post_init__(self):
+        budget.identifier(self.vm)
+        budget.identifier(self.generation)
+        require(amount(self.start) < amount(self.end) <= self.start + 31 * 86400)
+        require(self.source in SOURCES and amount(self.starts) <= 1)
+        for value in (self.factor, self.quantum, self.minimum):
+            require(0 < amount(value) <= 86400)
+
+    @property
+    def key(self):
+        return digest([self.vm, self.generation])
+
+    def extend(self, end, factor):
+        # Ante una transición incierta se cobra el mayor tamaño en toda la unión.
+        require(amount(factor) > 0 and amount(end) > self.start)
+        return replace(self, end=max(self.end, amount(end)), factor=max(self.factor, amount(factor)))
+
+    def seconds(self):
+        duration = max(self.end - self.start, self.minimum)
+        return ((duration + self.quantum - 1) // self.quantum) * self.quantum * self.factor
+
+    def split(self, cycles):
+        cursor = self.start
+        while cursor < self.end:
+            cycle = next((c for c in cycles if c['desde'] <= cursor < c['hasta']), None)
+            require(cycle is not None, 'ciclo sin cobertura')
+            end = min(self.end, cycle['hasta'], next_month(cursor))
+            # La tarifa acreditada imputa el mínimo y redondeo al último tramo.
+            extra = self.seconds() - (self.end - self.start) * self.factor if end == self.end else 0
+            yield month(cursor), cycle['desde'], (end - cursor) * self.factor + extra
+            cursor = end
+
+
+@dataclass(frozen=True)
+class Settlement:
+    id: str
+    session: str
+    through: int
+    seconds: int
+    closed: bool
+    proof: str
+
+    def check(self, session, cutoff):
+        budget.identifier(self.id)
+        budget.identifier(self.proof)
+        require(type(self.closed) is bool and session.key == self.session)
+        require(session.start <= amount(self.through) <= min(session.end, cutoff))
+        require(amount(self.seconds) == (self.through - session.start) * session.factor)
+        require(self.closed or self.through < session.end, 'falta acreditar cierre')
+
+
+def obligations(previous, rows, cutoff):
+    """Un solo cargo por ID. Un pago sustituye indivisiblemente al pendiente."""
+    result = previous.copy()
+    for item in rows:
+        key = budget.identifier(item['id'])
+        kind, state = item['tipo'], item['estado']
+        require(kind in ('plan', 'paquete', 'otro', 'monedero') and state in ('pagado', 'pendiente'))
+        date = int(budget.instant(item['fecha']).timestamp())
+        require(state == 'pendiente' or date <= cutoff)
+        row = dict(kind=kind, state=state, date=date, micro=usd(item['usd']))
+        old = result.get(key)
+        if old:
+            require((kind, row['micro']) == (old['kind'], old['micro']))
+            if old['state'] == state:
+                require(old == row)
+            elif state == 'pendiente':
+                require(date <= old['date'] and any(r['id'] == key and r['estado'] == 'pagado'
+                                                    for r in rows))
+                continue
+            else:
+                require(date >= old['date'])
+        result[key] = row
+    return result
+
+
+def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, settled):
+    """Proyección completa, sin restar dos veces un prefijo ya incorporado."""
+    credit = {}
+    previous_end = 0
+    for c in cycles:
+        begin = amount(c['desde'])
+        require(previous_end <= begin < amount(c['hasta']))
+        previous_end = c['hasta']
+        credit[begin] = amount(c['saldo']) - amount(c['piso']) - amount(c['externo'])
+    free = {m: CAP - amount(cost) for m, cost in bills.items()}
+    cash = amount(wallet) - max(10 * MICRO, amount(floor))
+    debit = amount(authorized)
+    remaining = amount(starts)
+    require(amount(rate) > 0)
+    allocations = {}
+    require(set(settled) <= sessions.keys())
+    for key, s in sessions.items():
+        require(key == s.key)
+        paid = settled.get(key)
+        if paid:
+            paid.check(s, s.end)
+            require(s.source == 'incluidos' and s.quantum == s.minimum == 1)
+            if paid.closed:
+                continue
+            s = replace(s, start=paid.through)
+        remaining -= s.starts
+        parts = allocations[key] = []
+        for m, cycle, seconds in s.split(cycles):
+            require(m in free, 'mes sin cobertura')
+            charge = (seconds * MICRO + rate - 1) // rate
+            if s.source == 'incluidos':
+                credit[cycle] -= seconds
+                charge = 0
+            elif s.source == 'monedero':
+                cash -= charge
+                debit -= charge
+            else:
+                free[m] -= charge
+            parts.append(dict(month=m, cycle=cycle, source=s.source, seconds=seconds, micro=charge))
+    require(credit and min(credit.values()) >= 0, 'crédito insuficiente')
+    require(free and min(free.values()) >= 0, 'tope mensual')
+    require(min(cash, debit) >= 0, 'monedero sin margen autorizado')
+    require(remaining >= 0, 'reserva de arranques')
+    return dict(months=free, cycles={str(k): v for k, v in credit.items()},
+                wallet=cash, starts=remaining, allocations=allocations)
+
+
+def check_cut(data, org, limits, thresholds, now, previous):
+    require(data['version'] == 1 and type(data['version']) is int and data['org'] == org)
+    require(canonical(data['politica']) == canonical(POLICY), 'tarifa no admitida')
+    cutoff = amount(data['corte'])
+    valid = amount(data['vigente_hasta'])
+    require(cutoff <= now < valid <= cutoff + budget.FRESHNESS.total_seconds(), 'corte vencido')
+    require(month(cutoff) == month(int(now)) and data['moneda'] == 'USD')
+    require(data['completa'] is True and data['drenado'] is True)
+    for name in ('facturacion', 'garantia', 'derechos', 'drenaje'):
+        budget.identifier(data['fuentes'][name])
+    cycle, _, _ = budget.limits(limits, utc(cutoff))
+    begin = int(cycle['desde'].timestamp())
+    end = int(cycle['hasta'].timestamp())
+    require(begin <= cutoff <= now < end and end - begin <= 31 * 86400)
+    require(cycle['desde'].microsecond == cycle['hasta'].microsecond == 0)
+    require(cycle['paquetes_disponibles_usd'] == 0, 'paquetes sin equivalencia')
+    require(canonical(data['limites']) == canonical(limits), 'límites cambiaron')
+    require(amount(limits['planIncluded']['vmHoursRemaining']) == cycle['restantes_s'] // 3600)
+    start_month = utc(cutoff).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    budget.charges(data, start_month, utc(cutoff), cycle)
+    charges = obligations(previous, data['movimientos'] + data['futuros'], cutoff)
+    for row in data['futuros']:
+        require(row['estado'] == 'pendiente' and budget.instant(row['fecha']) > utc(cutoff))
+        require(budget.money(row['monedero']) == 0)
+    if end < next_month(cutoff):
+        renewal = charges[data['renovacion']]
+        require(renewal['kind'] == 'plan' and renewal['date'] == end
+                and renewal['micro'] == usd(cycle['plan_usd']))
+    total = sum(r['micro'] for r in charges.values() if month(r['date']) == month(cutoff))
+    external = data['externos']
+    require(set(external) == PRODUCERS, 'faltan cotas externas')
+    seconds = debits = starts = 0
+    for bound in external.values():
+        budget.identifier(bound['prueba'])
+        require(amount(bound['desde']) <= cutoff and amount(bound['hasta']) >= max(end, next_month(cutoff)))
+        total += amount(bound['factura'])
+        seconds += amount(bound['incluidos'])
+        debits += amount(bound['debito'])
+        starts += amount(bound['arranques'])
+    floor = budget.money(thresholds['horas_plan']) * 3600
+    require(int(floor) == floor and int(floor) % 3600 == 0)
+    require(debits <= amount(data['autorizado']))
+    require(debits <= usd(cycle['monedero_usd']))
+    rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], piso=int(floor), externo=seconds)]
+    available = amount(limits['starts']['day']['remaining']) - thresholds['reserva_arranques'] - starts
+    require(available >= 0, 'reserva de arranques')
+    return charges, dict(cycles=rights, bills={month(cutoff): total},
+                         wallet=usd(cycle['monedero_usd']) - debits, floor=usd(thresholds['monedero_usd']),
+                         authorized=data['autorizado'] - debits, starts=available, rate=cycle['segundos_por_usd'])

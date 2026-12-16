@@ -1,0 +1,347 @@
+"""Último candado del pool. Sólo transacciones locales, nunca transporte."""
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+
+import budget
+from admission import Denied, Session, Settlement, amount, canonical, check_cut, digest, project, require
+from pool import TOKEN, atomic_json, epoch, lock, private_dir, remove
+
+FILES = ('boat-pool', 'boat_api.py', 'budget.py', 'pool.py', 'admission.py', 'authority.py')
+INVALID = budget.INVALID + (AttributeError, IndexError)
+
+
+def read(path):
+    with path.open('rb') as stream:
+        raw = stream.read(4 * 1024 * 1024 + 1)
+    require(len(raw) <= 4 * 1024 * 1024)
+    return json.loads(raw, object_pairs_hook=budget.unique_fields)
+
+
+def release(directory):
+    return {name: sha256((directory / name).read_bytes()).hexdigest() for name in FILES}
+
+
+@dataclass(frozen=True)
+class Request:
+    key: str
+    body: str
+
+    @classmethod
+    def of(cls, org, args, vms):
+        names = args.candidatas or [vm.name for vm in vms if vm.repo == args.repo
+                                    and (not args.vm or vm.name == args.vm)]
+        return cls(digest([org, args.repo, args.corrida]),
+                   digest([args.clase, args.vm, sorted(set(names)), args.prioridad, args.ttl]))
+
+
+@dataclass(frozen=True)
+class Effect:
+    session: str
+    action: str
+    until: int
+    state: str
+    proof: str
+
+    def checked(self, sessions):
+        require(self.state in ('cubierto', 'incierto', 'cerrado'))
+        require(amount(self.until) <= sessions[self.session].end)
+        budget.identifier(self.proof)
+        budget.identifier(self.action)
+        return self
+
+
+def reconcile(book, cut, budget_args):
+    sessions = {k: Session(**v) for k, v in book['sessions'].items()}
+    settlements = {}
+    incorporated = 0
+    for row in cut['liquidaciones']:
+        item = Settlement(**row)
+        session = sessions[item.session]
+        item.check(session, cut['corte'])
+        require(item.session not in settlements)
+        previous = book['settled'].get(item.session)
+        if previous:
+            require(row == previous or (not previous['closed'] and item.through >= previous['through']))
+        incorporated += item.seconds - (previous['seconds'] if previous else 0)
+        require(book['receipts'].setdefault(item.id, row) == row)
+        settlements[item.session] = item
+        if item.closed:
+            for op in book['operations'].values():
+                if op['session'] == item.session:
+                    require(op['state'] == 'released' or epoch(op['lease']['vence']) <= cut['corte'])
+            for effect in book['effects'].values():
+                if effect['session'] == item.session:
+                    effect.update(state='cerrado', proof=item.proof)
+    require(set(book['settled']) <= settlements.keys(), 'falta conciliación previa')
+    current, = budget_args['cycles']
+    old = book.get('cycle')
+    if old and old['desde'] == current['desde']:
+        require(old['hasta'] == current['hasta']
+                and current['saldo'] + incorporated <= old['saldo'], 'cruce de saldo incompatible')
+    elif old:
+        require(old['hasta'] <= current['desde'], 'ciclos solapados')
+    book['cycle'] = current
+    book['settled'] = {k: asdict(v) for k, v in settlements.items()}
+    for key, session in sessions.items():
+        prefix = settlements.get(key)
+        if prefix and prefix.closed:
+            continue
+        require(session.end > cut['corte'], 'sesión sin cierre')
+        if session.start < cut['corte']:
+            require(prefix and prefix.through == cut['corte'], 'falta cruce de consumo')
+    book['projection'] = project(**budget_args, sessions=sessions, settled=settlements)
+
+
+class Authority:
+    def __init__(self, pool, config):
+        self.pool = pool
+        self.org = config['org']
+        self.config = digest(config)
+        self.home = Path.home().resolve()
+        self.root = self.home / '.local/state/boat-authority'
+        self.directory = Path(__file__).resolve().parent
+        self.file = self.root / 'book.json'
+        self.head = self.root / 'head.json'
+        self.intent = self.root / 'intent.json'
+        self.config_dir = self.home / '.config/boat-pool'
+        self.proof = self.config_dir / 'cobertura.json'
+
+    def installation(self):
+        entry = self.home / '.local/bin/boat-pool'
+        manifest = read(self.directory / 'release.json')
+        require(entry.resolve(strict=True) == self.directory / 'boat-pool'
+                and read(self.root / 'active.json') == digest(manifest)
+                and manifest['files'] == release(self.directory)
+                and manifest['home'] == str(self.home)
+                and manifest['org'] == self.org
+                and self.pool.state.resolve() == self.home / '.local/state/boat-pool'
+                and Path(os.environ.get('XDG_CONFIG_HOME') or self.home / '.config').resolve()
+                == self.config_dir.parent
+                and self.root.resolve() == self.root
+                and digest(read(self.config_dir / 'pool.json')) == self.config,
+                'instalación o raíz divergente')
+        return digest(manifest)
+
+    def commit(self, book):
+        book['revision'] += 1
+        require(len(json.dumps(book)) < 4 * 1024 * 1024, 'libro lleno')
+        head = [book['revision'], digest(book)]
+        atomic_json(self.intent, dict(before=read(self.head) if self.head.exists() else None, after=head))
+        atomic_json(self.file, book)
+        atomic_json(self.head, head)
+        remove(self.intent)
+
+    def load(self):
+        book = read(self.file)
+        head = read(self.head) if self.head.exists() else None
+        current = [amount(book['revision']), digest(book)]
+        if self.intent.exists():
+            change = read(self.intent)
+            require(head in (change['before'], change['after']))
+            if current == change['after']:
+                atomic_json(self.head, current)
+                head = current
+            else:
+                require(head == current == change['before'])
+            remove(self.intent)
+        require(canonical(head) == canonical(current) and amount(book['version']) == 1 and book['org'] == self.org,
+                'libro incoherente')
+        sessions = {k: Session(**v) for k, v in book['sessions'].items()}
+        require(all(s.key == key for key, s in sessions.items()))
+        for key, effect in book['effects'].items():
+            budget.identifier(key)
+            Effect(**effect).checked(sessions)
+        tokens = set()
+        for key, op in book['operations'].items():
+            lease = op['lease']
+            token = lease['arriendo']
+            require(key == digest([self.org, lease['repo'], lease['corrida']]))
+            require(TOKEN.fullmatch(token) and token not in tokens)
+            tokens.add(token)
+            require(op['session'] in book['sessions'] and op['state'] in ('granted', 'released'))
+            session = sessions[op['session']]
+            require(op['id'] == session.vm and epoch(lease['vence']) <= amount(op['limit']) <= session.end)
+        return book
+
+    @contextmanager
+    def transaction(self, *, initial=False):
+        try:
+            if initial:
+                private_dir(self.root)
+            require(self.root.is_dir(), 'falta autoridad')
+            with lock(self.root / 'org.lock'):
+                if initial:
+                    require(not any(path.exists() for path in (self.file, self.intent, self.head,
+                                                               self.config_dir / 'activated.json')),
+                            'autoridad ya inicializada')
+                    book = dict(version=1, org=self.org, revision=0, sessions={}, operations={},
+                                effects={}, receipts={}, settled={}, charges={}, cutoff=0)
+                else:
+                    book = self.load()
+                yield book
+        except INVALID as exc:
+            raise Denied('libro o comprobante no disponible') from exc
+
+    def sample(self):
+        try:
+            data = read(self.proof)
+            limits = self.pool.boat.limits()
+            return data, limits
+        except INVALID as exc:
+            raise Denied('faltan límites o comprobante') from exc
+
+    def validate(self, book, sample, *, publish=False):
+        data, limits = sample
+        now = self.pool.now()
+        generation = self.installation()
+        require(digest(read(self.proof)) == digest(data), 'cambió el corte')
+        require(data['instalacion'] == generation and data['config'] == self.config)
+        if publish:
+            require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
+            require(amount(data['corte']) > book['cutoff'], 'corte regresivo')
+        else:
+            require(not book.get('blocked') and book['generation'] == generation
+                    and book['proof'] == digest(data), 'conciliación pendiente')
+        charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'])
+        if publish:
+            reconcile(book, data, args)
+            book.update(charges=charges, cutoff=data['corte'], generation=generation,
+                        proof=digest(data), policy=digest(data['politica']), blocked=False)
+        return args
+
+    def publish(self, initial):
+        sample = self.sample()
+        with self.transaction(initial=initial) as book:
+            self.validate(book, sample, publish=True)
+            if initial:
+                atomic_json(self.config_dir / 'activated.json', dict(org=self.org))
+            self.commit(book)
+            return dict(revision=book['revision'], **book['projection'])
+
+    def before_stop(self):
+        if (self.root / 'active.json').exists():
+            require(self.pool.state.resolve() == self.home / '.local/state/boat-pool',
+                    'comprobar arriendos en la raíz canónica')
+
+    def repair_shadows(self, vm):
+        # Se llama con VM y fila tomadas. Nadie puede publicar otra sombra
+        # de esta VM entre leer el libro y terminar la proyección.
+        shadows = {}
+        vm.include_grant(shadows)
+        if not shadows:
+            return
+        with self.transaction() as book:
+            require(self.installation() == book['generation'])
+            confirmed = {op['lease']['arriendo']: op['lease'] for op in book['operations'].values()
+                         if op['vm'] == vm.name and op['state'] == 'granted'}
+        for token, shadow in shadows.items():
+            if token in confirmed:
+                lease = confirmed[token]
+                vm.finish_lease_change()
+                if not vm.lease_path(token).exists():
+                    vm.change_lease('concedido', epoch(lease['desde']), lease)
+                else:
+                    atomic_json(vm.lease_path(token), lease)
+            vm.clear_grant(shadow)
+
+    def reserve(self, vm, info, action, duration=0):
+        sample = self.sample()
+        with self.transaction() as book:
+            try:
+                args = self.validate(book, sample)
+                data = sample[0]
+                bound = data['sesiones'][vm.id]
+                s = Session(vm.id, bound['generacion'], bound['inicio'], bound['fin'], bound['factor'])
+                deadline = amount(bound['servicio_hasta'])
+                require(bound['tipo'] == vm.tipo == info.get('type', vm.tipo)
+                        and amount(info.get('billingMultiplier', s.factor)) == s.factor
+                        and bound['nombre'] == vm.name
+                        and bound['creada'] == info['createdAt'] and bound['repo'] == vm.repo
+                        and s.start <= self.pool.now() and deadline <= s.end
+                        and epoch(info['archiveAfter']) == deadline and info['state'] in ('ready', 'idle', 'running')
+                        and bound['sin_pendientes'] is True, 'sesión sin garantía')
+                require(amount(bound['cola_s']) + deadline <= s.end)
+                proof = budget.identifier(bound['prueba'])
+                require(not any(raw['end'] <= self.pool.now() and
+                                not book['settled'].get(key, {}).get('closed')
+                                for key, raw in book['sessions'].items()), 'cierre pendiente')
+                require(not book['settled'].get(s.key, {}).get('closed'))
+                require(s.key not in book['sessions'] or book['sessions'][s.key] == asdict(s))
+            except (Denied,) + INVALID:
+                if not book.get('blocked'):
+                    book['blocked'] = True
+                    self.commit(book)
+                raise
+            require(self.pool.now() + duration < deadline, 'plazo sin cubrir')
+            book['sessions'][s.key] = asdict(s)
+            sessions = {k: Session(**v) for k, v in book['sessions'].items()}
+            paid = {k: Settlement(**v) for k, v in book['settled'].items()}
+            book['projection'] = project(**args, sessions=sessions, settled=paid)
+            effect = Effect(s.key, action, deadline, 'cubierto', proof)
+            book['effects'][digest([s.key, action])] = asdict(effect)
+            self.commit(book)
+            return s.key, deadline, book['proof']
+
+    def request(self, args):
+        return Request.of(self.org, args, self.pool.vms.values())
+
+    @staticmethod
+    def expansion():
+        # El proveedor no admite vencimiento absoluto de aplicación.
+        raise Denied('POST/PATCH sin vencimiento vinculante')
+
+    def recover(self, args):
+        if not self.root.exists():
+            return None
+        req = self.request(args)
+        with self.transaction() as book:
+            op = book['operations'].get(req.key)
+            if not op:
+                return None
+            require(self.installation() == book['generation'])
+            token = op['lease']['arriendo']
+            require(not (self.pool.vms[op['vm']].path / 'sueltos' / (token + '.json')).exists(),
+                    'arriendo soltado')
+            require(req.body == op['body'], 'corrida con cuerpo distinto')
+            require(op['state'] == 'granted' and epoch(op['lease']['vence']) > self.pool.now(),
+                    'arriendo cerrado. Acreditar otra corrida')
+            return op
+
+    def grant(self, vm, args, lease, funding):
+        key, limit, proof = funding
+        req = self.request(args)
+        with self.transaction() as book:
+            require(req.key not in book['operations'], 'recuperar corrida existente')
+            require(book['generation'] == self.installation() and not book['blocked'])
+            data = read(self.proof)
+            require(proof == book['proof'] == digest(data) and
+                    data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
+            require(self.pool.now() < epoch(lease['vence']) <= limit, 'plazo sin cubrir')
+            book['operations'][req.key] = dict(body=req.body, session=key, lease=lease,
+                                                vm=vm.name, id=vm.id, state='granted', limit=limit)
+            # La sombra ocupa lugar incluso si se pierde el libro antes de la proyección.
+            vm.shadow(lease)
+            self.commit(book)
+
+    def update(self, vm, lease, release):
+        key = digest([self.org, lease['repo'], lease['corrida']])
+        with self.transaction() as book:
+            op = book['operations'].get(key)
+            if not op or op['lease']['arriendo'] != lease['arriendo']:
+                return False
+            if release:
+                op['state'] = 'released'
+            else:
+                require(book['generation'] == self.installation())
+                if (op['id'] != vm.id or op['state'] != 'granted'
+                        or epoch(op['lease']['vence']) <= self.pool.now()
+                        or epoch(lease['vence']) > op['limit']):
+                    return False
+                op['lease'] = lease
+                vm.shadow(lease)
+            self.commit(book)
+            return True

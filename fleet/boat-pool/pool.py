@@ -26,6 +26,7 @@ import time
 from uuid import uuid4
 
 from boat_api import Boat, BoatError
+from admission import Denied
 
 
 POOL_TYPES = ('default', 'large', 'xlarge')
@@ -86,7 +87,7 @@ class JournalError(Unavailable):
 
 
 def print_unavailable(error):
-    cause = error.cause if isinstance(error, Unavailable) else 'api'
+    cause = error.cause if isinstance(error, (Unavailable, Denied)) else 'api'
     print(f'boat-pool: {cause}: {error}', file=sys.stderr)
 
 
@@ -562,6 +563,7 @@ class VM:
         # espera.lock serializa los cambios vivos. La VM puede estar recuperando un cambio pendiente.
         change = self.pending_lease_change()
         leases = dict(self.lease_files())
+        self.include_grant(leases)
         if change is not None:
             token = change['evento']['arriendo']
             if change['arriendo'] is None:
@@ -570,16 +572,35 @@ class VM:
                 leases[token] = change['arriendo']
         return [lease for lease in leases.values() if epoch(lease['vence']) > now]
 
+    def include_grant(self, leases):
+        for path in (self.path / 'concesiones').glob('*.json'):
+            try:
+                grant = read_json(path)
+            except FileNotFoundError:
+                continue
+            token = grant['arriendo']
+            if token not in leases or epoch(grant['vence']) > epoch(leases[token]['vence']):
+                leases[token] = grant
+
     def leases(self, now, *, expire=False):
         self.finish_lease_change()
         live = []
-        for _, lease in self.lease_files():
+        files = dict(self.lease_files())
+        self.include_grant(files)
+        for lease in files.values():
             expiry = epoch(lease['vence'])
             if expiry > now:
                 live.append(lease)
             elif expire:
                 self.change_lease('vencido', expiry, lease)
+                self.clear_grant(lease)
         return live
+
+    def clear_grant(self, lease):
+        remove(self.path / 'concesiones' / (lease['arriendo'] + '.json'))
+
+    def shadow(self, lease):
+        atomic_json(private_dir(self.path / 'concesiones') / (lease['arriendo'] + '.json'), lease)
 
     def used_places(self, leases):
         return sum(self.weights.get(lease['clase'], 1) for lease in leases)
@@ -696,6 +717,8 @@ class Pool:
         self.host = socket.gethostname()
         self.prohibited = read_prohibited(config['prohibidos'])
         self.state = private_dir(state)
+        from authority import Authority
+        self.authority = Authority(self, config)
         self.boat = boat_factory(label(config['org']), label(config['llavero']))
         default_idle = number(config['inactividad_min'], 0)
         self.thresholds = {
@@ -883,6 +906,10 @@ class Pool:
             append_event(vm.journal, vm.event(kind, when, operacion=operation['id']))
 
     def send_power(self, vm, action, *, restart=False, before_resume=None):
+        if action == 'resume':
+            self.authority.expansion()
+        else:
+            self.authority.before_stop()
         self.validate(vm)
         previous = self.power_operation(vm)
         now = self.now()
@@ -927,6 +954,7 @@ class Pool:
             self.check_resumed(vm, info, pending, wait=wait)
 
     def resume_step(self, vm, state, pending, *, send, requested_at, deadline, before_resume=None):
+        self.authority.expansion()
         until = resume_deadline(pending)
         can_restart = False
         if until is not None:
@@ -959,7 +987,9 @@ class Pool:
         pending = self.power_operation(vm)
         self.check_start_credentials(vm, state, info, pending, wait=True)
         if state in READY:
+            self.authority.reserve(vm, info, 'encender')
             return info
+        self.authority.expansion()
         if state in STOPPING and resume_deadline(pending) is None:
             self.wait_power(vm, STOPPED, STOPPING)
             state = 'archived'
@@ -1183,6 +1213,7 @@ class Pool:
                     locks.close()
                     continue
                 try:
+                    self.authority.repair_shadows(vm)
                     leases = vm.leases(self.now())
                 except JournalError:
                     eligible = True
@@ -1219,6 +1250,7 @@ class Pool:
         return None, [], False, False, contended, eligible, locked_until
 
     def ask_resume(self, vm, state, pending, waits, *, send, requested_at, deadline, before_resume):
+        self.authority.expansion()
         if resume_deadline(pending) is None and state in STARTING | STOPPING:
             # Boat también puede iniciar una transición sin una marca local.
             timeout = RESUME_TIMEOUT if state in STARTING else POWER_TIMEOUT
@@ -1250,6 +1282,28 @@ class Pool:
                 if self.vms[name].repo != args.repo:
                     raise InvalidUse(f'la VM pertenece a otro repositorio: {name}')
             turn['candidatas'] = args.candidatas
+        key = self.authority.request(args).key
+        with lock(private_dir(self.state / 'solicitudes') / (key + '.lock')):
+            op = self.authority.recover(args)
+            if op:
+                vm = self.vms[op['vm']]
+                with lock(vm.path / 'lock'):
+                    vm.id, vm.prepared, vm.apt = vm.registration(self.now())
+                    op = self.authority.recover(args)
+                    if op['id'] != vm.id:
+                        raise Denied('VM sustituida')
+                    lease = op['lease']
+                    vm.finish_lease_change()
+                    path = vm.lease_path(lease['arriendo'])
+                    if not path.exists():
+                        vm.change_lease('concedido', epoch(lease['desde']), lease)
+                    elif read_json(path) != lease:
+                        atomic_json(path, lease)
+                    vm.clear_grant(lease)
+                    return self.grant_result(vm, lease)
+            return self.wait_for_place(args, turn)
+
+    def wait_for_place(self, args, turn):
         registered = self.candidates(repo=args.repo, name=args.vm)
         candidates = [vm for vm in registered if vm.accepts(turn)]
         if not candidates:
@@ -1305,6 +1359,11 @@ class Pool:
                                     raise BoatError('VM con arriendos vivos fuera de servicio')
                                 self.check_start_credentials(vm, state, info, pending, wait=False)
                             if state in READY:
+                                if can_grant:
+                                    probe = self.probes.get(args.repo) if args.clase != 'preparar' else None
+                                    args.funding = self.authority.reserve(
+                                        vm, info, 'pedir:' + self.authority.request(args).key,
+                                        args.ttl + (probe.timeout if probe else 0))
                                 if (not can_grant and vm.name not in blocked
                                         and (pending_until is not None or vm.id in followed)
                                         and vm.fits(leases, turn['clase'])):
@@ -1348,7 +1407,7 @@ class Pool:
                         except JournalError as rejected:
                             self.reject(str(rejected), nombre=vm.name, repo=args.repo, corrida=args.corrida)
                             error = rejected
-                        except (Unavailable, BoatError) as rejected:
+                        except (Unavailable, BoatError, Denied) as rejected:
                             self.reject(str(rejected), vm, repo=args.repo, corrida=args.corrida)
                             error = rejected
                         else:
@@ -1461,7 +1520,13 @@ class Pool:
                  'host': self.host, 'pid': os.getpid(), 'clase': args.clase,
                  'prioridad': args.prioridad,
                  'desde': stamp(now), 'latido': stamp(now), 'vence': stamp(now + args.ttl)}
+        self.authority.grant(vm, args, lease, args.funding)
         vm.change_lease('concedido', now, lease)
+        vm.clear_grant(lease)
+        return self.grant_result(vm, lease)
+
+    @staticmethod
+    def grant_result(vm, lease):
         return {'arriendo': lease['arriendo'], 'vm': vm.name, 'id': vm.id, 'vence': lease['vence']}
 
     def lease_command(self, token, ttl=None):
@@ -1470,16 +1535,17 @@ class Pool:
         for vm in self.candidates():
             if not (vm.path / 'arriendos' / (token + '.json')).exists() and not (
                 vm.path / 'arriendo-pendiente.json'
-            ).exists():
+            ).exists() and not (vm.path / 'concesiones' / (token + '.json')).exists():
                 continue
             with lock(vm.path / 'lock'):
                 self.validate(vm)
                 vm.finish_lease_change()
                 path = vm.lease_path(token)
-                try:
-                    lease = read_json(path)
-                except FileNotFoundError:
+                leases = {token: read_json(path)} if path.exists() else {}
+                vm.include_grant(leases)
+                if token not in leases:
                     continue
+                lease = leases[token]
                 expiry = epoch(lease['vence'])
                 if ttl is not None and expiry > self.now():
                     try:
@@ -1490,12 +1556,22 @@ class Pool:
                     now = self.now()
                     if expiry <= now:
                         vm.change_lease('vencido', expiry, lease)
+                        vm.clear_grant(lease)
                         return 0 if ttl is None else 69
                     if ttl is None:
+                        atomic_json(private_dir(vm.path / 'sueltos') / (token + '.json'), True)
+                        with suppress(Denied):
+                            self.authority.update(vm, lease, True)
                         vm.change_lease('soltado', now, lease)
                     else:
                         lease.update(latido=stamp(now), vence=stamp(now + ttl))
+                        try:
+                            if not self.authority.update(vm, lease, False):
+                                return 69
+                        except Denied:
+                            return 69
                         atomic_json(path, lease)
+                    vm.clear_grant(lease)
                 if ttl is not None and vm.idle is not None:
                     self.try_renew_vm(vm)
                 return 0
@@ -1514,11 +1590,14 @@ class Pool:
                 if pending and pending.get('credenciales'):
                     state = info['state']
                 self.stop(vm, state, wait=True)
+            elif command == 'despertar' and state in READY:
+                before_resume(None)
+                self.authority.reserve(vm, info, 'lote')
             elif command != 'despertar' or state in STOPPED | STOPPING:
                 if leases and state not in READY:
                     raise BoatError('VM con arriendos vivos fuera de servicio')
                 self.start(vm, state, info, before_resume=before_resume)
-        except (Unavailable, BoatError) as error:
+        except (Unavailable, BoatError, Denied) as error:
             self.reject(str(error), vm)
             print_unavailable(error)
             return False
@@ -1644,6 +1723,7 @@ class Pool:
                     return
         self.validate(vm)
         now = self.now()
+        self.authority.expansion()
         result = self.boat.renew_lifetime(vm, seconds)
         if (not isinstance(result, dict)
                 or (result.get('id'), result.get('name')) != (vm.id, vm.name)
@@ -1658,7 +1738,7 @@ class Pool:
     def try_renew_vm(self, vm, info=None):
         try:
             self.renew_vm(vm, info)
-        except (Unavailable, BoatError, KeyError, ValueError, TypeError, OverflowError):
+        except (Unavailable, BoatError, Denied, KeyError, ValueError, TypeError, OverflowError):
             return False
         return True
 
@@ -1668,7 +1748,8 @@ class Pool:
                 queue = self.turns()
                 if not locks.enter_context(lock(vm.path / 'lock', wait=False)):
                     return
-                busy = bool(vm.leases(self.now(), expire=True)) or any(vm.accepts(turn) for turn in queue)
+                busy = bool(vm.leases(self.now(), expire=True))
+                waiting = any(vm.accepts(turn) for turn in queue)
             self.check_identity(vm)
             info = self.sandbox_info(vm)
             state = self.observe(vm, info)
@@ -1683,12 +1764,23 @@ class Pool:
                     notices['disco:' + vm.name] = 'Retención de disco cerca del límite para ' + vm.name
             with lock(self.state / 'espera.lock'):
                 covered = floor_open and vm.covered_by_batch(self.reservations(self.now()))
-            if vm.idle is None or busy or covered:
+            protect = vm.idle is None or waiting or covered
+            if protect and not busy:
+                try:
+                    self.authority.reserve(vm, info, 'vigilar')
+                except Denied as error:
+                    notices['ttl:' + vm.name] = str(error)
+                    protect = False
+            if busy or protect:
                 renewable = READY | STOPPED if vm.idle is None else READY
                 if state in renewable and not self.try_renew_vm(vm, info):
                     notices['ttl:' + vm.name] = 'No se pudo renovar el plazo de Boat de ' + vm.name
                 return covered and not busy and state in STOPPED | STOPPING and not vm.blocks_wake(pending)
             if info['state'] not in READY:
+                return
+            if vm.idle is None:
+                if state in READY:
+                    self.stop(vm, state, wait=False)
                 return
             try:
                 deadline = epoch(info.get('archiveAfter'))
@@ -1731,7 +1823,7 @@ class Pool:
                 try:
                     if self.watch_vm(vm, notices, floor_open=floor_open):
                         wake_repos.add(vm.repo)
-                except (Unavailable, BoatError, ValueError, TypeError, OverflowError) as error:
+                except (Unavailable, BoatError, Denied, ValueError, TypeError, OverflowError) as error:
                     detail = str(error) if isinstance(error, (Unavailable, BoatError)) else 'datos de Boat inválidos'
                     with lock(self.state / 'eventos.lock'):
                         append_event(self.state / 'eventos.jsonl',
@@ -2119,6 +2211,8 @@ def parser():
         target.add_argument('--todas', action='store_true')
     commands.add_parser('despertar').add_argument('--repo', required=True)
     commands.add_parser('vigilar')
+    cmd = commands.add_parser('conciliar')
+    cmd.add_argument('--inicio', action='store_true')
     commands.add_parser('reporte').add_argument('--dia', type=iso_day)
     cmd = commands.add_parser('presupuesto', help='consultar el gasto mensual de la organización sin modificar el pool')
     cmd.add_argument('--datos', type=Path, help='JSON privado de cargos y atribución mensual en UTC')
@@ -2172,7 +2266,9 @@ def main(argv=None, **pool_options):
         print('configuración o argumentos del pool inválidos', file=sys.stderr)
         return 64
     try:
-        if args.command == 'pedir':
+        if args.command == 'conciliar':
+            print(json.dumps(pool.authority.publish(args.inicio)))
+        elif args.command == 'pedir':
             print(json.dumps(pool.ask(args), ensure_ascii=False))
         elif args.command == 'latido':
             return pool.lease_command(args.arriendo, args.ttl)
@@ -2211,7 +2307,7 @@ def main(argv=None, **pool_options):
     except InvalidUse as error:
         print(str(error), file=sys.stderr)
         return 64
-    except (Unavailable, BoatError) as error:
+    except (Unavailable, BoatError, Denied) as error:
         print_unavailable(error)
         pool.reject(str(error))
         return 75

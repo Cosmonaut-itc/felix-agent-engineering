@@ -79,8 +79,27 @@ f = trabajo['plan']
 log = Path(log)
 if filtros and 'por_intento' in f:
     f = f['por_intento'][log.parent.parent.name]
+if f.get('sin_publicar'):
+    # Alta aceptada. Corte antes de persistir su clave y de contestar.
+    registro.unlink()
+    sys.exit(f['sin_publicar'])
 sidecar = log.with_name(log.name + '.boat-pendiente')
-run_id = 'jale-' + registro.stem[:40]
+publicacion = 'PUEUE_ID=' + str(trabajo['id']) + '\nPUEUE_REF=job-abcdefgh\n'
+if host == 'boat':
+    identidad = dict(owner=boat['SEN_RUN_OWNER'], mode=modo, sha=sha, filters=filtros, repetition=clave)
+    texto = json.dumps(identidad, sort_keys=True, separators=(',', ':'))
+    run_id = 'jale-' + hashlib.sha256(texto.encode()).hexdigest()[:40]
+    carpeta = Path.home() / '.local/state/jale/boat/runs' / run_id
+    carpeta.mkdir(parents=True, exist_ok=True)
+    (carpeta / 'request.json').write_text(json.dumps(identidad))
+    (carpeta / 'vm.json').write_text('{"nombre":"demo"}')
+    previo = 'pendiente' in f and trabajo['conexiones'] <= f.get('pendientes', 1)
+    fase = 'desk' if f.get('fallback') and not previo else f.get('fase', 'dispatched')
+    (carpeta / 'state.json').write_text(json.dumps(dict(phase=fase, cause='prueba', en=1)))
+    if f.get('interrupcion_acreditada'):
+        (carpeta / 'receipt.json').write_text('{"phase":"interrupted","dispatched":true}')
+else:
+    log.write_text(publicacion)
 if trabajo['conexiones'] <= f.get('transportes', 0):
     codigo = f.get('codigo_transporte', 255)
     if codigo == 127:
@@ -88,12 +107,10 @@ if trabajo['conexiones'] <= f.get('transportes', 0):
             print('PUEUE_ID=' + str(trabajo['id']), flush=True)
         print('Wsl/Service/WSAETIMEDOUT', file=sys.stderr, flush=True)
     if host == 'boat' and f.get('fallback'):
-        log.write_text(f'HOST=desktop fallback=sin-lugar run_id={run_id}\n')
-    elif host != 'boat':
-        log.write_text('')
+        log.write_text(f'HOST=desktop fallback=sin-lugar run_id={run_id}\n' + publicacion)
     sys.exit(codigo)
 if trabajo['conexiones'] <= f.get('transportes', 0) + f.get('consultas_75', 0):
-    log.write_text(f.get('salida_consulta', ''))
+    log.write_text(publicacion + f.get('salida_consulta', ''))
     sys.exit(75)
 if 'pendiente' in f and (f.get('pendiente_fijo') or
         trabajo['conexiones'] <= f.get('transportes', 0) + f.get('pendientes', 1)):
@@ -104,7 +121,7 @@ if 'pendiente' in f and (f.get('pendiente_fijo') or
     sys.exit(75)
 if f.get('fallback_75') and trabajo['conexiones'] == 1:
     linea = f'HOST=desktop fallback=sin-lugar run_id={run_id}\n'.encode()
-    log.write_bytes(linea + (b'salida: \xff\n' if f.get('log_no_utf8') else b''))
+    log.write_bytes(linea + publicacion.encode() + (b'salida: \xff\n' if f.get('log_no_utf8') else b''))
     sys.exit(75)
 if f.get('barrera'):
     (raiz / ('listo-' + modo)).touch()
@@ -154,6 +171,8 @@ if f.get('sin_linea'):
     linea = ''
 if f.get('interrumpida'):
     linea += 'PUEUE_INTERRUPTED=1\n'
+if host != 'boat' or f.get('fallback'):
+    linea = publicacion + linea
 if host == 'boat':
     encabezado = 'HOST=desktop fallback=sin-lugar' if f.get('fallback') else 'HOST=boat fallback=none'
     linea = f'{encabezado} run_id={run_id}\n' + f.get('cobertura', '') + linea
@@ -164,6 +183,10 @@ if f.get('terminal'):
     linea += f'RESULT mode={modo} exit={codigo_suite}\nEXIT={codigo_suite}\n'
     if codigo_suite != codigo:
         linea += f'PUEUE_EXIT={codigo}\n'
+if f.get('canonico'):
+    alcance = 'partial' if filtros else 'full'
+    linea += (f'RESULT mode={modo} ref={sha} requested={sha} executed={sha} '
+              f'filters={",".join(filtros)} scope={alcance} logs=demo exit={codigo}\nEXIT={codigo}\n')
 linea += f.get('salida_pueue', '')
 salida = linea.encode()
 if f.get('aviso'):
@@ -243,7 +266,7 @@ class JaleTests(Aislado):
     def configurar_rechazo(self, respuesta, *, interrumpida=False):
         filas = {
             '64': {'codigo': 64, 'sin_linea': True},
-            '75': {'codigo': 75},
+            '75': {'codigo': 75, 'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n'},
             '127': {'transportes': 3, 'codigo_transporte': 127},
             '125': {'codigo': 125, 'sin_linea': True, 'interrumpida': interrumpida},
             'rojo': {'estados': ['falla']},
@@ -333,6 +356,67 @@ class JaleTests(Aislado):
         self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
         primera, segunda = [i for i in self.invocaciones() if i['modo'] == 'e2e']
         self.assertEqual((segunda['log'], segunda['clave']), (primera['log'], primera['clave']))
+
+    def test_frontera_producto_75_persiste(self):
+        self.plan({'contract': [{'codigo': 75, 'estados': ['falla'], 'canonico': True}, {}]})
+        for intento in (0, 1):
+            _, resultado = self.suite(intento=intento)
+            self.assertIsInstance(resultado, Completo)
+            self.assertEqual(resultado.fallos[0].firma, FIRMA)
+        self.assertEqual(len(self.lanzamientos()), 2)
+
+    def test_frontera_producto_en_repeticion_y_cache(self):
+        origen = self.origen()
+        self.plan([{'codigo': 75, 'estados': ['falla'], 'canonico': True}])
+        resultado = self.repetir(origen, 'B')
+        self.assertIsInstance(resultado, Repeticion)
+        self.assertEqual([i.firma for i in resultado.unidades[0].intentos], [FIRMA, FIRMA])
+        self.plan([{}])
+        self.assertEqual(self.repetir(origen, 'B').unidades, resultado.unidades)
+        self.assertEqual(len(self.lanzamientos()), 4)
+
+    def test_frontera_corte_antes_de_cache(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        self.plan([{'codigo': 75, 'estados': ['falla'], 'canonico': True}, {}])
+        _, rojo = self.suite()
+        registro = Path(self.lanzamientos()[0][1]).parent
+        (registro.parent / 'completo.json').unlink()
+        self.assertEqual(self.suite(intento=1)[1], rojo)
+        self.assertEqual(len(self.invocaciones()), 1)
+
+    def test_frontera_recibo_sin_result_en_repeticion(self):
+        origen = self.origen()
+        self.plan([{'codigo': 75, 'estados': ['falla']}])
+        self.assertIsInstance(self.repetir(origen, 'B'), Incompleto)
+        self.assertIsInstance(self.repetir(origen, 'B', intento=1), Incompleto)
+        self.assertEqual(len(self.lanzamientos()), 3)
+
+    def test_frontera_75_contradictorio(self):
+        self.invalido({'codigo': 75, 'estados': ['falla'], 'canonico': True,
+                       'salida_pueue': 'EXIT=0\n'}, 'salida-no-corresponde')
+
+    def test_frontera_capacidad_y_fragmento(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        for n, causa in enumerate(('capacidad-agotada: sin_lugar', 'fragmento requiere Boat: puerta')):
+            self.plan([{'pendiente': causa, 'fase': 'new'}])
+            tren = 'espera' + str(n)
+            raiz, resultado = self.suite(tren)
+            self.assertIsInstance(resultado, Incompleto)
+            _, siguiente = self.suite(tren, intento=1, reanudar=raiz)
+            self.assertIsInstance(siguiente, Incompleto if n else Completo)
+            self.assertEqual(len(self.lanzamientos()), n + 1)
+
+    def test_frontera_corte_antes_de_publicar_clave(self):
+        for codigo in (255, 127, 75, 69, 125):
+            with self.subTest(codigo=codigo):
+                antes = len(self.lanzamientos())
+                self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+                self.plan([{'sin_publicar': codigo}])
+                tren = 't-' + str(codigo)
+                self.suite(tren)
+                self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+                self.suite(tren, intento=1)
+                self.assertEqual(len(self.lanzamientos()), antes + 1)
 
     def test_75_con_recibo_no_se_usa_como_fallo(self):
         self.plan({'contract': [{'codigo': 75, 'estados': ['falla']}]})
@@ -788,7 +872,8 @@ class JaleTests(Aislado):
         nuevo = replace(CANDIDATO, C='e' * 40)
         ruta, _ = esperar_resultado(self.adaptador.suite, nuevo, 'otro')
         antes = len(self.lanzamientos())
-        self.plan([{}] * (antes + 1) + [{'codigo': 75, 'estados': ['falla']}, {}])
+        self.plan([{}] * (antes + 1) + [{'codigo': 75, 'estados': ['pasa'],
+                                        'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n'}, {}])
         r = self.repetir(origen, 'B')
         self.assertIsInstance(r, Incompleto)
         self.assertIsNone(esperar_resultado(self.adaptador.repetir, nuevo, ruta, Reproduccion('otra', FALLO, 'B'),
@@ -801,7 +886,8 @@ class JaleTests(Aislado):
 
     def test_repeticion_75_reanuda_sin_repetir_primer_intento(self):
         origen = self.origen()
-        self.plan([{}, {}, {}, {'codigo': 75, 'sin_linea': True}, {}])
+        self.plan([{}, {}, {}, {'codigo': 75, 'sin_linea': True,
+                               'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n'}, {}])
         r = self.repetir(origen)
         self.assertIsInstance(r, Incompleto)
         final = self.repetir(origen, intento=1, reanudar=r.reanudar)
@@ -1027,7 +1113,7 @@ class JaleTests(Aislado):
         self.assertEqual(len(self.invocaciones()), 2)
 
     def test_u23_clave_estable_y_distinta_por_intento_modo_y_tren(self):
-        self.plan({'contract': [{'codigo': 75}, {}]})
+        self.plan({'contract': [{'codigo': 75, 'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n'}, {}]})
         _, incompleto = self.suite()
         primero = next(i for i in self.invocaciones() if i['modo'] == 'contract')
         registro = Path(primero['log']).parent
@@ -1593,14 +1679,17 @@ class JaleTests(Aislado):
             with self.subTest(causa=causa):
                 tren = 'lote-' + str(n)
                 antes = len(self.lanzamientos())
-                self.plan([{}] * antes + [{'pendiente': causa, 'pendiente_fijo': True}, {}])
+                terminal = n < 2
+                self.plan([{}] * antes + [{'pendiente': causa, 'pendiente_fijo': terminal,
+                                          'fase': 'desconocida' if n == 1 else 'dispatched',
+                                          'interrupcion_acreditada': n == 0}, {}])
                 raiz, resultado = self.suite(tren=tren)
                 self.assertEqual(resultado, Incompleto(75, raiz))
                 self.assertEqual(self.suite(tren=tren, intento=1, reanudar=raiz)[1],
                                  Completo('verde', costo_s=4))
                 primera, segunda = self.invocaciones()[-2:]
-                self.assertNotEqual(primera['boat']['SEN_RUN_ID'], segunda['boat']['SEN_RUN_ID'])
-                self.assertEqual(len(self.lanzamientos()), antes + 2)
+                self.assertEqual(primera['boat']['SEN_RUN_ID'] != segunda['boat']['SEN_RUN_ID'], terminal)
+                self.assertEqual(len(self.lanzamientos()), antes + 1 + int(terminal))
 
     def test_boat_125_interrumpido_reintenta_con_identidad_nueva(self):
         self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
@@ -1654,7 +1743,7 @@ class JaleTests(Aislado):
     def test_r7_suite_75_sin_contacto_conserva_clave(self):
         self.comprobar_reanudacion_suite_75('desktop', {
             'consultas_75': 1,
-            'salida_consulta': 'PUEUE_ID=1\nPueue: fallo tras 2 h sin contacto con el desk\n',
+            'salida_consulta': 'Pueue: fallo tras 2 h sin contacto con el desk\n',
         }, 1)
 
     def test_r7_suite_75_confirmado_en_fallback_de_boat_abre_clave(self):
@@ -1895,8 +1984,8 @@ class JaleTests(Aislado):
     def test_r6_absolver_repeticion_paralela_con_hermano_incierto(self):
         self.comprobar_absolucion_paralela({'transportes': 3, 'codigo_transporte': 127})
 
-    def comprobar_repeticion_boat_irrecuperable(self, causa):
-        pendiente = {'pendiente': causa, 'pendiente_fijo': True}
+    def comprobar_repeticion_boat_irrecuperable(self, causa, terminal=True):
+        pendiente = {'pendiente': causa, 'pendiente_fijo': terminal, 'interrupcion_acreditada': terminal}
         estado, obs, efecto = self.preparar_repeticiones_de_prueba([pendiente, pendiente, {}, {}])
         self.adaptador.host = 'boat'
         llegada = self.llegada_repeticion(efecto, estado, obs)
@@ -1907,11 +1996,14 @@ class JaleTests(Aislado):
         obs = replace(obs, ahora=esperando.trenes[0].fase.esperar_hasta)
         siguiente, (efecto,) = paso(esperando, obs)
         llegada = self.llegada_repeticion(efecto, siguiente, obs)
-        self.assertEqual(self.trabajos_y_claves_por_intento(), ((2, 2), (2, 2)))
+        self.assertEqual(self.trabajos_y_claves_por_intento(), ((2, 2) if terminal else (1, 1),) * 2)
         self.assertIsInstance(llegada.repeticion, Repeticion)
 
     def test_r6_boat_75_paralelo_cancelado_abre_clave(self):
         self.comprobar_repeticion_boat_irrecuperable('cancelación sin resultado acreditado')
+
+    def test_frontera_cancelacion_viva_no_abre_clave(self):
+        self.comprobar_repeticion_boat_irrecuperable('cancelación sin resultado acreditado', False)
 
     def test_r6_boat_75_paralelo_interrumpido_abre_clave(self):
         self.comprobar_repeticion_boat_irrecuperable('intento interrupted')
@@ -2043,7 +2135,8 @@ class JaleTests(Aislado):
 
     def test_repeticion_en_serie_75_conserva_la_reanudacion(self):
         diagnostico, obs, repetir = self.preparar_repeticiones_de_prueba(
-            [{'codigo': 75, 'sin_linea': True}, {}, {}], paralelo=False)
+            [{'codigo': 75, 'sin_linea': True, 'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n'},
+             {}, {}], paralelo=False)
         llegada = self.llegada_repeticion(repetir, diagnostico, obs)
         self.assertIsInstance(llegada.repeticion, Incompleto)
         self.assertEqual(llegada.repeticion.codigo, 75)
@@ -2098,7 +2191,8 @@ class JaleTests(Aislado):
         primera, segunda = [i for i in self.invocaciones() if i['modo'] == 'e2e']
         self.assertEqual([Path(i['log']).parent.name for i in (primera, segunda)], ['0', '1'])
         self.assertNotEqual(primera['clave'], segunda['clave'])
-        self.assertEqual(Path(primera['log']).read_text(), 'RESULT mode=e2e exit=1\nEXIT=1\n')
+        self.assertRegex(Path(primera['log']).read_text(),
+                         r'^PUEUE_ID=\d+\nPUEUE_REF=job-abcdefgh\nRESULT mode=e2e exit=1\nEXIT=1\n$')
         self.assertCountEqual([i['modo'] for i in self.invocaciones()], ['contract', 'e2e', 'e2e'])
 
     def test_boat_rechaza_un_recibo_con_bytes_no_utf8(self):
@@ -2265,7 +2359,7 @@ Jale({str(self.lanzador)!r}, host='boat').suite(Candidato({B!r}, (), {C!r}, 'd' 
                               Repeticion)
         primera, segunda, tercera = self.invocaciones()[1:]
         self.assertEqual([Path(i['log']).parent.name for i in (primera, segunda, tercera)],
-                         ['0', '1', '1'])
+                         ['0', '0', '1'])
         self.assertEqual(Path(primera['log']).parent.parent, Path(segunda['log']).parent.parent)
         self.assertEqual(segunda['boat']['SEN_RUN_ID'], primera['boat']['SEN_RUN_ID'])
         self.assertNotEqual(tercera['boat']['SEN_RUN_ID'], primera['boat']['SEN_RUN_ID'])
