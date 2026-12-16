@@ -19,7 +19,7 @@ from adaptadores.hasito import ResultadoInvalido
 from adaptadores.jale import EN_CURSO
 from observador import LimiteGitHub
 from operador import FalloSnapshot
-from preaterrizaje import Envio
+from preaterrizaje import Envio, punta_sin_verificar
 
 
 class EfectoFallido(Exception):
@@ -291,7 +291,9 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                      marca["estado"] in ("rechazado", "aceptado"))
         if (not pendiente and not terminado and not fase.caducidades and lote_admitido(estado, tren, observacion)
                 and isinstance(lectura, (EnBase, Incierto))):
-            if observacion.custodia and isinstance(lectura, Incierto):
+            # El CAS sin custodia tolera un fallo al leer main, pero no una
+            # punta distinta ya observada que podría contener el candidato.
+            if punta_sin_verificar(lectura) or (observacion.custodia and isinstance(lectura, Incierto)):
                 return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), False)
             if lectura_ci(tren, observacion) != "verde":
                 if isinstance(lectura, EnBase):

@@ -226,6 +226,11 @@ class Envio:
         return self.tren.fase.certificado.C + ":refs/heads/main"
 
 
+def punta_sin_verificar(lectura):
+    return isinstance(lectura, Incierto) and lectura.motivo in (
+        "ascendencia-incierta", "movimiento-no-verificado")
+
+
 class Previo:
     def __init__(self, ledger, git, config, frontera, operador=None):
         self.ledger, self.git, self.config = ledger, git, config
@@ -327,15 +332,19 @@ class Previo:
                     return Incierto(B, C, "movimiento-no-verificado")
         if isinstance(lectura, EscritorExterno):
             try:
-                self.git.traer(lectura.main)
+                if self.git.traer(lectura.main) != lectura.main:
+                    return Incierto(B, C, "ascendencia-incierta")
                 contiene = self.git.git("merge-base", "--is-ancestor", C, lectura.main,
                                         aislado=True).returncode
                 if contiene == 0:
                     self.git.verificar(B, C, arbol, heads)
                     return Aterrizado(B, C, arbol)
-                if contiene == 1 and not self.incierto(B, C):
+                # Un límite superficial puede ocultar el camino de main a C,
+                # incluso cuando el servidor rechazó nuestro propio envío.
+                if (contiene == 1 and not self.incierto(B, C) and
+                        self.git.texto("rev-parse", "--is-shallow-repository") == "false"):
                     return lectura
-            except FalloGit:
+            except (FalloGit, UnicodeError):
                 pass
             return Incierto(B, C, "ascendencia-incierta")
         return lectura

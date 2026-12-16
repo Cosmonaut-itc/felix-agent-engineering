@@ -1134,7 +1134,14 @@ La respuesta porcelain de rechazo sólo vale para la ref e intento exactos.
 Una desconexión ambigua o una marca de posible envío remoto sin respuesta
 impiden repetir el envío y cancelar la preparación, aunque main siga en B.
 El tick sigue conciliando. Si se acredita C o un sucesor que lo contiene,
-confirma el éxito. Sin prueba de llegada ni terminación se requiere que el
+confirma el éxito. Otro actor puede haber incorporado C incluso si el servidor
+rechazó el envío del tren. Una negativa de ascendencia sólo demuestra
+divergencia con historia completa. Si la copia es superficial o Git no puede
+comprobarlo, se conservan el intento, la preparación y las decisiones pendientes
+hasta poder verificar la llegada o la divergencia. El tick no profundiza la
+copia automáticamente.
+
+Sin prueba de llegada ni terminación se requiere que el
 responsable autorizado del repositorio concilie con el proveedor. El tick
 carece de una orden para dar por terminado un transporte remoto incierto.
 Ni un juicio ni el paso del tiempo otorgan esa facultad. Este límite también
@@ -1368,12 +1375,13 @@ mismos nombre/evidencia para reenganchar su coordinador idempotente. Esto
 requiere ese contrato del lanzador: no se puede garantizar una sola suite
 con un lanzador que cree otro trabajo al recibir el mismo identificador.
 Promover primero reconcilia: `main == C` verifica árbol/ancestros y confirma
-sin otro push; `main == B` permite el CAS; otro SHA pausa por escritor externo.
+sin otro push. `main == B` permite el CAS. Ante otro SHA se comprueba si
+contiene C antes de pausar por escritor externo.
 Una lectura incierta conserva el intento. La pausa impide despachar efectos
 de git/suite; permite despachar feedback.
 También se relee main al consumir un resultado de promoción ya guardado:
 un ACK antiguo no oculta un escritor externo entre dos ticks.
-Si la lectura previa al IO es incierta, se conserva el contrato U2: se puede
+Si falla la lectura inicial de main sin constancia de otra punta, se puede
 intentar el CAS protegido por lease y sólo su reconciliación decide el resultado.
 
 Los efectos sin ejecutor (`caduca` y feedback futuro) quedan pendientes y

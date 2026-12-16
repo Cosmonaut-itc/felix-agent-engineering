@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 import test_barrera_ci as b
 import test_u16_r1 as u16
-from test_obligaciones import escenario, respuestas
+from test_obligaciones import certificado, escenario, respuestas
+from compactacion_ledger import compactar
+import obligaciones
 from dominio import EsperandoCI, Motivo, Promoviendo, Rechazado, Terminal, clave
 from git_ops import FalloGit
 from ledger import CandadoOcupado
@@ -50,6 +52,192 @@ os.execvp('git', sys.argv[2:])
 
     ctx.git.ejecutar = interceptar
     ctx.tick(400)
+
+
+class Ascendencia(unittest.TestCase):
+    def mover(self, a, c, padre, profundidad=1, anterior=None):
+        y = a.comando(a.origen, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit-tree", c.arbol, "-p", padre, "-m", "otro")
+        a.comando(a.origen, "update-ref", "refs/heads/main", y, anterior or c.B)
+        copia = a.ctx.git.ruta
+        a.comando(copia, "fetch", f"--depth={profundidad}", a.origen.as_uri(), "main")
+        self.assertEqual(a.comando(copia, "rev-parse", "--is-shallow-repository"), "true")
+        for ruta, esperado in ((a.origen, padre == c.C), (copia, profundidad > 1 and padre == c.C)):
+            prueba = subprocess.run(["git", "-C", str(ruta), "merge-base", "--is-ancestor", c.C, y],
+                                    timeout=30)
+            self.assertEqual(prueba.returncode, 0 if esperado else 1)
+        return y
+
+    def pendiente(self, a, tren):
+        self.assertIsInstance(a.original(tren.id).fase, Promoviendo)
+        self.assertFalse(a.avisos("avisar-aterrizaje") + a.avisos("avisar-caducidad") + a.avisos("devolver"))
+        with a.ledger() as l:
+            self.assertTrue(any(json.loads(f["payload"])["tipo"] == "promover" for f in l.outbox(b.REPO)))
+            return obligaciones.pendientes(l.db, b.REPO)
+
+    def completar(self, a, tren):
+        a.comando(a.ctx.git.ruta, "fetch", "--unshallow", a.origen.as_uri(), "main")
+        for t in (760, 880, 1000):
+            a.reiniciar()
+            a.ctx.tick(t)
+        with a.ledger() as l:
+            self.assertFalse(obligaciones.pendientes(l.db, b.REPO))
+            self.assertFalse(l.db.execute("SELECT 1 FROM pre_aterrizajes WHERE pendiente").fetchone())
+        self.assertEqual(len(a.comando(a.origen, "reflog", "show", "main").splitlines()), 1)
+        return a.original(tren.id).fase
+
+    def test_rechazo_propio_y_punta_de_tercero(self):
+        for custodia in (True, False):
+            for llega in (True, False):
+                with self.subTest(custodia=custodia, llega=llega), escenario() as a:
+                    c = certificado(a, custodia)
+                    tren = a.estado().trenes[-1]
+                    a.ctx.config.update(apartar_diagnosticos=custodia,
+                                        pre_aterrizaje=dict(comando=[sys.executable], plazo_s=10))
+                    hook = a.origen / "hooks/pre-receive"
+                    hook.write_text("#!/bin/sh\ncat >> ../rechazos\nexit 1\n")
+                    hook.chmod(0o700)
+                    a.cortar(400, "envio-terminado")
+                    y = self.mover(a, c, c.C if llega else c.B)
+                    with patch("preaterrizaje.invocar", return_value="cancelado") as gancho:
+                        for t in (520, 640):
+                            a.reiniciar()
+                            with respuestas(a, lambda i, d: None) as vistas:
+                                a.ctx.tick(t)
+                            self.assertEqual(vistas[0]["merged"], llega)
+                            gancho.assert_not_called()
+                            hechos = self.pendiente(a, tren)
+                            self.assertEqual(hechos["envio", tren.id]["estado"], "rechazado")
+                            self.assertEqual(hechos["movimiento", tren.id]["punta"], y)
+                            if llega:
+                                self.assertEqual(hechos["rechazo", tren.recibos[0]]["motivo"], Motivo.CERRADO.value)
+                            with a.ledger() as l:
+                                fila, = l.db.execute("SELECT payload FROM pre_aterrizajes WHERE pendiente")
+                                self.assertTrue(json.loads(fila[0])["cancelacion_requerida"])
+                        self.assertEqual(compactar()[0], 0)
+                        fase = self.completar(a, tren)
+                        self.assertEqual([x.args[-1] for x in gancho.call_args_list], [] if llega else ["cancelar"])
+                    self.assertEqual(fase, Terminal("ATERRIZADO" if llega else "REARMAR"))
+                    if not llega:
+                        self.assertEqual(a.estado().pausa.motivo, "escritor-externo")
+                    self.assertEqual(len(a.avisos("avisar-aterrizaje")), int(llega))
+                    self.assertFalse(a.avisos("avisar-caducidad"))
+                    self.assertEqual((a.raiz / "rechazos").read_text().splitlines(),
+                                     [f"{c.B} {c.C} refs/heads/main"])
+                    self.assertEqual(sum(p.endswith(":refs/heads/main") for p in
+                                         b.activo.ActivoTests.lineas(a, "pushes.log")), 1)
+
+    def test_rojo_o_rechazo_sin_gancho(self):
+        for rojo in (True, False):
+            with self.subTest(rojo=rojo), escenario() as a:
+                c = a.certificar()
+                tren = a.estado().trenes[-1]
+                if rojo:
+                    a.cortar(400, lectura="rojo")
+                else:
+                    (a.raiz / "rechazar-push").touch()
+                    a.cortar(400, "efecto-ejecutado")
+                self.mover(a, c, c.C)
+                for t in (520, 640):
+                    a.reiniciar()
+                    a.ctx.tick(t)
+                    hechos = self.pendiente(a, tren)
+                    self.assertIn(("rojo" if rojo else "envio", tren.id), hechos)
+                self.assertEqual(self.completar(a, tren), Terminal("ATERRIZADO"))
+                self.assertEqual(len(a.avisos("avisar-aterrizaje")), 1)
+                self.assertFalse(a.avisos("avisar-caducidad") + a.avisos("devolver"))
+
+    def test_cambio_entre_observacion_y_efecto(self):
+        with escenario() as a:
+            c = certificado(a, False)
+            a.ctx.config["apartar_diagnosticos"] = False
+            tren = a.estado().trenes[-1]
+
+            def cambiar(nombre, efecto):
+                if nombre == "antes-ejecutar" and efecto.tipo == "promover":
+                    self.mover(a, c, c.C)
+
+            a.ctx.tick(400, frontera=cambiar)
+            self.assertNotEqual(a.remoto(), c.B)
+            a.reiniciar()
+            a.ctx.tick(520)
+            self.pendiente(a, tren)
+            self.assertEqual(self.completar(a, tren), Terminal("ATERRIZADO"))
+            self.assertFalse(any(p.endswith(":refs/heads/main") for p in
+                                 b.activo.ActivoTests.lineas(a, "pushes.log")))
+
+    def test_sucesor_tras_resultado_guardado(self):
+        for profundidad in (1, 3):
+            with self.subTest(profundidad=profundidad), escenario() as a:
+                c = a.certificar()
+                tren = a.estado().trenes[-1]
+                a.ctx.tick(400)
+                with a.ledger() as l:
+                    fila, = l.outbox(b.REPO)
+                    self.assertEqual(fila["estado"], "resultado")
+                self.mover(a, c, c.C, profundidad, anterior=c.C)
+                a.reiniciar()
+                a.ctx.tick(520)
+                if profundidad == 1:
+                    self.pendiente(a, tren)
+                    a.comando(a.ctx.git.ruta, "fetch", "--unshallow", a.origen.as_uri(), "main")
+                else:
+                    self.assertEqual(a.original(tren.id).fase, Terminal("ATERRIZADO"))
+                for t in (640, 760, 880):
+                    a.reiniciar()
+                    a.ctx.tick(t)
+                self.assertEqual(a.original(tren.id).fase, Terminal("ATERRIZADO"))
+                self.assertEqual(len(a.avisos("avisar-aterrizaje")), 1)
+                self.assertFalse(a.avisos("avisar-caducidad"))
+
+    def test_bloqueo_guardado_y_punta_incompleta(self):
+        with escenario() as a:
+            c = certificado(a, False)
+            tren = a.estado().trenes[-1]
+            a.ctx.config["pre_aterrizaje"] = dict(comando=[sys.executable], plazo_s=10)
+            with patch("preaterrizaje.invocar", side_effect=["pausar", "cancelado"]):
+                a.ctx.tick(400)
+            with a.ledger() as l:
+                fila, = l.outbox(b.REPO)
+                self.assertEqual(json.loads(fila["resultado"])["observacion"]["main"]["_tipo"], "BloqueoPrevia")
+            self.mover(a, c, c.B)
+            a.reiniciar()
+            a.ctx.tick(520)
+            self.pendiente(a, tren)
+            self.assertIsNone(a.estado().pausa)
+            self.assertEqual(self.completar(a, tren), Terminal("REARMAR"))
+            self.assertEqual(a.estado().pausa.motivo, "escritor-externo")
+
+    def test_prueba_ilegible(self):
+        for error in ("historia", "ilegible", "ascendencia", "descarga", "otra-punta"):
+            with self.subTest(error=error), escenario() as a:
+                c = certificado(a, False)
+                tren = a.estado().trenes[-1]
+                a.cortar(400, "antes-ejecutar")
+                y = self.mover(a, c, c.B)
+                a.reiniciar()
+                git = a.ctx.git.git
+                alcanzado = []
+
+                def fallar(*args, **kw):
+                    if error == "otra-punta" and args == ("rev-parse", "--verify", "FETCH_HEAD^{commit}"):
+                        alcanzado.append(args)
+                        return subprocess.CompletedProcess(args, 0, c.B, "")
+                    if ((error == "descarga" and args[0] == "fetch" and args[-1] == y) or
+                            (error == "ascendencia" and args == ("merge-base", "--is-ancestor", c.C, y)) or
+                            (error in ("historia", "ilegible") and args == ("rev-parse", "--is-shallow-repository"))):
+                        alcanzado.append(args)
+                        if error == "ilegible":
+                            return subprocess.CompletedProcess(args, 0, "?", "")
+                        return subprocess.CompletedProcess(args, 128, "false", "")
+                    return git(*args, **kw)
+
+                with patch.object(a.ctx.git, "git", fallar):
+                    a.ctx.tick(520)
+                self.assertTrue(alcanzado)
+                self.pendiente(a, tren)
+                self.assertEqual(self.completar(a, tren), Terminal("REARMAR"))
+                self.assertEqual(a.estado().pausa.motivo, "escritor-externo")
 
 
 class Conciliacion(unittest.TestCase):

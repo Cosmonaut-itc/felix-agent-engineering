@@ -24,7 +24,7 @@ from git_ops import FalloGit
 from obligaciones import Hechos, promocion_abierta
 from observador import LimiteGitHub
 from operador import FalloSnapshot, Snapshots
-from preaterrizaje import Previo
+from preaterrizaje import Previo, punta_sin_verificar
 
 
 EJECUTABLES = frozenset(("armar-candidato", "solicitar-ci", "iniciar-suite",
@@ -832,6 +832,12 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     # main es mutable: el ACK guardado no sustituye la lectura
                     # actual, aunque ningún efecto nuevo vaya a ejecutarse.
                     lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
+                    if punta_sin_verificar(lectura):
+                        # Conservar también el resultado original (incluido
+                        # un bloqueo del gancho) hasta poder decidir la llegada.
+                        observacion = replace(observacion, main=lectura, tren_id=tren.id,
+                                              intento_promocion=tren.fase.intentos)
+                        continue
                     if isinstance(guardada, Aterrizado) and isinstance(lectura, EnBase):
                         lectura = EscritorExterno(cert.B, cert.C, cert.B)
                     bloqueo = isinstance(guardada, BloqueoPrevia) and not caducidades
