@@ -313,7 +313,8 @@ class Salud(unittest.TestCase):
             hogar = raiz / "hogar"
             hogar.mkdir()
             with os.fdopen(os.open(doble, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), "w") as archivo:
-                archivo.write(f"""#!{sys.executable}
+                # Evita que Python escriba bytecode en HOME antes de comprobar que está vacío.
+                archivo.write(f"""#!{sys.executable} -B
 import os, sys
 from pathlib import Path
 assert sys.stdin.read() == ''
