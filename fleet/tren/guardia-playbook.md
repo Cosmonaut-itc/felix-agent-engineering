@@ -19,10 +19,10 @@ y ejecuta. Nada de lo que pase por aquí cambia el tren sin esa validación.
 - La última línea de tu respuesta es un JSON y nada más en esa línea:
   `{"accion": "juicio", "motivo": "...", "comando": [...]}` o
   `{"accion": "escalar", "motivo": "..."}`.
-- `motivo` dice qué viste y por qué decides, con cifras (por ejemplo «2/2 en C y 2/2 en
-  B»). Se guarda sólo en el registro local de la guardia. El juicio que llega al ledger
-  y al PR lleva una plantilla fija: tu texto no sale del equipo. Sin secretos ni rutas
-  de llaves.
+- `motivo` es obligatorio. Explica qué viste y por qué decides, con cifras (por ejemplo
+  «2/2 en C y 2/2 en B»). La guardia valida y descarta el motivo libre del agente.
+  Los avisos y el juicio que llega al ledger y al PR usan plantillas fijas.
+  No incluyas secretos ni rutas de llaves.
 - `comando` es `["pao-tren", "juicio", "--repo", R, "--tren", T, "--decision", D,
   "--pr", N, "--motivo", M]`. `--tren` va si el expediente trae `tren`; `--pr` va
   si la decisión es `expulsar` o si el caso es una retención. La guardia reconstruye el

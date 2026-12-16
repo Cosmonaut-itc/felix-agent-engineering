@@ -524,14 +524,21 @@ class AvisoFallidoTests(GuardiaBase):
         self.sembrar(ahora + MIN, CONFIRMACION)
         return self.casos(self.pasar(ahora + 2 * MIN))
 
+    def comprobar_aviso(self, caso, resultado, detalle):
+        episodio, = self.estado_guardia()["episodios"].values()
+        for dato in (caso, episodio, self.registro_local()[-1]):
+            self.assertEqual((dato["resultado"], dato["detalle"]), (resultado, detalle))
+        self.assertEqual(caso["accion"], "avisar")
+        self.assertEqual((len(self.lanzamientos), self.juicios, len(self.avisos)), (1, [], 1))
+        self.assertTrue(self.avisos[0].endswith(detalle), self.avisos)
+
     def test_agente_que_escala_con_el_aviso_caido_no_se_relanza(self):
         self.aviso_falla = True
         self.respuesta = self.escalada("falta el log")
         ahora = self.pausar(25)
         self.pasar(ahora)
         caso, = self.reintentar_aviso(ahora)
-        self.assertEqual((caso["accion"], caso["resultado"]), ("avisar", "escalo"))
-        self.assertEqual((len(self.lanzamientos), len(self.avisos)), (1, 1))
+        self.comprobar_aviso(caso, "escalo", "el agente solicita revisión manual")
         self.assertNotIn("falta el log", self.avisos[0])
 
     def test_propuesta_fuera_de_la_lista_con_el_aviso_caido_no_ejecuta_un_juicio_despues(self):
@@ -539,10 +546,32 @@ class AvisoFallidoTests(GuardiaBase):
         respuestas = [self.propuesta("abortar"), self.propuesta()]
         self.respuesta = lambda: respuestas.pop(0)
         ahora = self.pausar(25)
-        self.pasar(ahora)
+        inicial, = self.casos(self.pasar(ahora))
+        self.assertEqual(inicial["detalle"], "decisión no admitida")
         caso, = self.reintentar_aviso(ahora)
-        self.assertEqual(caso["resultado"], "fuera-de-lista")
-        self.assertEqual((len(self.lanzamientos), self.juicios, len(self.avisos)), (1, [], 1))
+        self.comprobar_aviso(caso, "fuera-de-lista", inicial["detalle"])
+
+    def test_aviso_historico_no_reutiliza_texto_libre_ni_confunde_resultados(self):
+        for resultado, anterior, esperado in (
+            ("fuera-de-lista", "decisión no admitida: PRIVADO", "propuesta rechazada por la guardia"),
+            ("fuera-de-lista", "el agente solicita revisión manual", "propuesta rechazada por la guardia"),
+            ("escalo", "PRIVADO", "el agente solicita revisión manual"),
+        ):
+            with self.subTest(resultado=resultado, anterior=anterior):
+                self.setUp()
+                self.aviso_falla = True
+                self.respuesta = self.escalada() if resultado == "escalo" else self.propuesta("abortar")
+                ahora = self.pausar(25)
+                self.pasar(ahora)
+                estado = self.estado_guardia()
+                episodio, = estado["episodios"].values()
+                episodio.pop("agente")
+                episodio["detalle"] = anterior
+                guardia.guardar(guardia.ruta_estado(REPO), estado, ahora)
+                caso, = self.reintentar_aviso(ahora)
+                self.comprobar_aviso(caso, resultado, esperado)
+                self.assertNotIn("PRIVADO", str((caso, self.estado_guardia(), self.avisos,
+                                                 self.registro_local(), self.eventos())))
 
     def test_juicio_rechazado_con_el_aviso_caido_no_repite_el_juicio(self):
         self.aviso_falla = True

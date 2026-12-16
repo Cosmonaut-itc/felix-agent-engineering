@@ -657,6 +657,15 @@ def motivo_publico(modelo, caso, minutos, decision):
             f"playbook {caso['regla']}{pr}")[:500]
 
 
+ESCALADA = "el agente solicita revisión manual"
+RECHAZOS = {
+    "comando": "comando que no es un pao-tren juicio bien formado",
+    "pr": "referencia de PR inválida",
+    "caso": "el comando no corresponde al caso",
+    "decision": "decisión no admitida",
+}
+
+
 def proponer(respuesta, caso, repo, minutos, modelo):
     """(resultado, detalle, juicio): lo que la guardia hará con la respuesta del agente.
 
@@ -669,19 +678,19 @@ def proponer(respuesta, caso, repo, minutos, modelo):
     if accion not in ("juicio", "escalar") or not isinstance(motivo, str) or not motivo.strip():
         return "respuesta-invalida", "revisa el formato de la propuesta", None
     if accion == "escalar":
-        return "escalo", "el agente solicita revisión manual", None
+        return "escalo", ESCALADA, None
     valores = analizar_comando(respuesta.get("comando"))
     if valores is None:
-        return "fuera-de-lista", "comando que no es un pao-tren juicio bien formado", None
+        return "fuera-de-lista", RECHAZOS["comando"], None
     decision = valores["--decision"]
     try:
         pr = int(valores["--pr"]) if "--pr" in valores else None
     except ValueError:
-        return "fuera-de-lista", "referencia de PR inválida", None
+        return "fuera-de-lista", RECHAZOS["pr"], None
     if valores["--repo"] != repo or valores.get("--tren", caso["tren"]) != caso["tren"]:
-        return "fuera-de-lista", "el comando no corresponde al caso", None
+        return "fuera-de-lista", RECHAZOS["caso"], None
     if decision not in caso["permitidas"] or (decision, pr) not in caso["admitidas"]:
-        return "fuera-de-lista", "decisión no admitida", None
+        return "fuera-de-lista", RECHAZOS["decision"], None
     argv = ["juicio", "--repo", repo] + (["--tren", caso["tren"]] if caso["tren"] else []) + [
         "--decision", decision] + (["--pr", str(pr)] if pr is not None else []) + [
         "--motivo", motivo_publico(modelo, caso, minutos, decision)]
@@ -793,8 +802,12 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
 
 
 def motivo_de_aviso(caso, episodio, repetido):
-    if episodio.get("resultado") in ("escalo", "fuera-de-lista"):
-        return "el agente solicita revisión manual"
+    if episodio.get("resultado") == "escalo":
+        return ESCALADA
+    if episodio.get("resultado") == "fuera-de-lista":
+        # Un estado antiguo puede contener texto libre o una escalada mal atribuida.
+        detalle = episodio.get("detalle")
+        return detalle if detalle in RECHAZOS.values() else "propuesta rechazada por la guardia"
     if episodio.get("detalle") and episodio.get("resultado") not in (None, "lanzado"):
         return episodio["detalle"]
     if caso["tipo"] == "tick":
