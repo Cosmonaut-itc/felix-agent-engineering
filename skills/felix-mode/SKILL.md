@@ -217,6 +217,9 @@ también las demás reglas que este archivo cita por su nombre en negrita:
 **Rondas**, **Ronda delta**, **APTO doble**, **Hallazgos**, **Registro**,
 **Regla por hallazgo** y **Sin revisor**.
 
+Para preparar el encargo de cada ronda, usa la
+[guía de briefs de revisión](references/briefs-revision.md).
+
 ## Merge
 
 En un repo inscrito, sigue [Entrega al tren](references/merge.md#entrega-al-tren).
