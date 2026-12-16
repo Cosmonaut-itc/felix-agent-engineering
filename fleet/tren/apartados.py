@@ -186,6 +186,16 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git, rel
             r not in vistas or not vistas[r].completa or vistas[r].ventana is not None
             or vistas[r].head != e.entrega.head for r, e in entradas.items()):
         return nuevo, None
+    from preaterrizaje import autorizaciones
+    try:
+        ventanas = autorizaciones(config)
+    except (ValueError, TypeError):
+        return nuevo, None
+    if (any(ventanas.get(e.entrega.head) is not None or vistas[r].pr != e.entrega.pr
+            or not vistas[r].abierto or vistas[r].base != "main" for r, e in entradas.items())
+            or ledger.db.execute("SELECT 1 FROM obligaciones WHERE repo=? AND tipo!='rechazo'",
+                                 (nuevo.repo,)).fetchone()):
+        return nuevo, None
     identidad = tuple((entradas[r].entrega.pr, entradas[r].entrega.head) for r in tren.recibos)
     if identidad != tuple((pr, head) for pr, head, _ in fase.candidato.eslabones):
         return nuevo, None

@@ -11,8 +11,10 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
-from almacenamiento_eventos import conectar_ledger, crear_eventos, descomprimir_payload
-from archivo_foto import (TIPOS_FOTO, VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
+from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, formato, conectar_ledger,
+                                    crear_eventos, descomprimir_payload)
+import obligaciones
+from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
                           eventos_completos, existe_archivo, guardar_foto, leer_archivo,
                           leer_estado, limites_archivo, ultima_foto)
 
@@ -104,15 +106,14 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
             fcntl.flock(handle, fcntl.LOCK_EX)
         else:
             tomar_con_plazo(handle, plazo, al_esperar)
-        try:
-            yield handle.fileno()
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+        # El cierre del último descriptor libera el flock. LOCK_UN aquí
+        # también lo soltaría para un escritor Git que todavía lo hereda.
+        yield handle.fileno()
 
 
 class Ledger:
-    VERSION = VERSION_FOTOS_COMPACTAS
-    VERSIONES = (1, 2, 3, VERSION)
+    VERSION = VERSION_ACTUAL
+    VERSIONES = (1, 2, 3, 4, 11, 12, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -141,10 +142,16 @@ class Ledger:
                     ):
                         self.db.execute(sql)
                     crear_eventos(self.db)
-                if version in (0, 3):
-                    # El formato 3 ya tiene el mismo esquema de eventos. La
-                    # barrera queda publicada antes de escribir fotos compactas.
-                    self.db.execute(f"PRAGMA user_version={self.VERSION}")
+                if version < VERSION_ESCRITOR:
+                    nueva = VERSION_ESCRITOR + version if version in (1, 2) else self.VERSION
+                    self.db.execute(f"PRAGMA user_version={nueva}")
+                    # La consulta de foto, las admisiones y la importación sólo
+                    # necesitan eventos de su tipo, aunque haya mucha historia.
+                    tabla = "events" if version == 1 else "event_rows"
+                    self.db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
+                if not self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                       "AND name='obligaciones'").fetchone():
+                    obligaciones.instalar(self.db)
                 # Extensiones aditivas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
@@ -390,6 +397,7 @@ class Ledger:
                     pendientes.append(efecto)
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
+            obligaciones.consumir(self, estado, ahora)
             guardar_foto(self.db, self.evento, estado, "operativo", ahora,
                          {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 
@@ -626,7 +634,7 @@ class EventosHistoria:
         self.techo = secuencia_repo(db, repo)
         self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
-        self.comprimidos = (columnas == "*" and db.execute("PRAGMA user_version").fetchone()[0] >= 3
+        self.comprimidos = (columnas == "*" and formato(db.execute("PRAGMA user_version").fetchone()[0]) >= 3
                             and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8")
 
     def tramos(self):

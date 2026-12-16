@@ -557,6 +557,11 @@ class Observacion:
     base_independencia: str = ""
     origen_sha256: str = ""
     presupuesto_rojo: Optional[float] = None
+    rechazos: Tuple[Tuple[str, Rechazado], ...] = ()
+
+    @cached_property
+    def rechazados(self):
+        return dict(self.rechazos)
 
     @cached_property
     def acreditaciones(self):
@@ -623,6 +628,8 @@ def admision_entrada(entrada, vistas, observacion):
     if isinstance(entrada.admision, Rechazado):
         return entrada.admision
     entrega = entrada.entrega
+    if entrega.recibo in observacion.rechazados:
+        return observacion.rechazados[entrega.recibo]
     vista = vistas.get(entrega.recibo, vistas.get(str(entrega.pr)))
     if vista is None:
         return Retenido(Motivo.INCIERTO)
@@ -1561,7 +1568,9 @@ def paso(estado, observacion):
         estado = actualizar_tren(estado, replace(tren, infraestructura_en_fase=True))
     nuevo, efectos = reducir(estado, observacion)
     en_pausa = nuevo.pausa is not None
-    if en_pausa and observacion.decision is None:
+    rojo_debido = any(lectura_ci(t, observacion) == "rojo" for t in nuevo.trenes
+                      if not isinstance(t.fase, Terminal))
+    if en_pausa and observacion.decision is None and not rojo_debido:
         from juicios import resolver_pausa_automatica
         nuevo, automaticos = resolver_pausa_automatica(nuevo)
         if any(e.tipo == "lote-relegado" for e in automaticos):
@@ -1602,6 +1611,13 @@ def paso(estado, observacion):
     if actualizado != tren:
         nuevo = actualizar_tren(nuevo, actualizado)
     return nuevo, efectos
+
+
+def conservar_marcas(anterior, estado, tren):
+    marcas = {e.entrega.recibo: e.rearme_ci for e in anterior.entradas}
+    return replace(estado, entradas=tuple(
+        replace(e, rearme_ci=marcas[e.entrega.recibo]) if e.entrega.recibo in tren.recibos
+        else e for e in estado.entradas))
 
 
 def reducir(estado, observacion):
@@ -1687,7 +1703,8 @@ def reducir(estado, observacion):
                            Efecto(clave("caduca", entrega.recibo),
                                   "avisar-caducidad", (entrega.recibo,)))
         else:
-            if isinstance(decision, Rechazado) and entrada.tren is not None:
+            if isinstance(decision, Rechazado) and (entrada.tren is not None or
+                                                   entrega.recibo in observacion.rechazados):
                 efectos.append(Efecto(clave("caduca", entrega.recibo),
                                       "avisar-caducidad", (entrega.recibo,)))
             if isinstance(decision, Admitido):
@@ -1716,6 +1733,10 @@ def reducir(estado, observacion):
                      if e.entrega.recibo in solo_vistas else e for e in estado.entradas)
     estado = replace(estado, entradas=entradas)
     if estado.pausa:
+        # Una caducidad puede resolverse en pausa, sin perder la marca
+        # de reincidencia de un rojo que aún espera su juicio.
+        if activos and lectura_ci(activos[0], observacion) == "rojo":
+            estado = conservar_marcas(anterior, estado, activos[0])
         return estado, tuple(efectos)
     activos = [t for t in estado.trenes if not isinstance(t.fase, Terminal)]
     if activos:
@@ -1733,6 +1754,14 @@ def reducir(estado, observacion):
                 ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
                 ocupada.esperado == fase.candidato.C):
             return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
+        # La CI pertenece a la solicitud, aunque hayan cambiado la base o la
+        # cobertura. El juicio usa las marcas anteriores a la readmisión.
+        if lectura_ci(tren, observacion) == "rojo":
+            candidato = certificado_de(fase) or fase.candidato
+            original = conservar_marcas(anterior, estado, tren)
+            nuevo, avisos = cerrar_por_ci_rojo(original, tren, candidato.B, candidato.C,
+                                               observacion.ci_rojos)
+            return nuevo, tuple(efectos) + avisos
         # Una promoción ya pasó por reconciliación antes de esta puerta.
         if sin_acreditacion(tren, observacion):
             if observacion.lectura_incierta:
@@ -1745,9 +1774,7 @@ def reducir(estado, observacion):
             return rearmar(estado, tren, temprano=True), tuple(efectos)
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)
-        # Ante un rojo de CI gana el rearme aunque el plazo de progreso haya vencido.
-        rojo_ci = isinstance(fase, EsperandoCI) and lectura_ci(tren, observacion) == "rojo"
-        if plazo_progreso_vencido(estado, tren, observacion) and not rojo_ci:
+        if plazo_progreso_vencido(estado, tren, observacion):
             if any(isinstance(e.admision, Rechazado) for e in miembros):
                 return expulsar_head_cambiado(estado, tren, efectos)
             if observacion.lectura_incierta or lectura_ci(tren, observacion) == "ilegible":
@@ -1829,6 +1856,8 @@ def reducir(estado, observacion):
             fase = tren.fase
         if any(not isinstance(e.admision, Admitido) for e in miembros):
             return estado, tuple(efectos)
+        if cert and len(miembros) > 1 and any(e.solo for e in miembros):
+            return rearmar(estado, tren, temprano=True), tuple(efectos)
         if isinstance(tren.fase, Congelado) and isinstance(fase, Armado):
             return estado, tuple(efectos)
         if isinstance(fase, Certificado):

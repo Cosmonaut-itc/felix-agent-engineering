@@ -1,4 +1,5 @@
 """Gancho privado por repo; nunca conserva una autorización de push entre ticks."""
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import math
@@ -14,6 +15,7 @@ from dominio import (Admitido, Aterrizado, BloqueoPrevia, EnBase, EscritorExtern
                      admision_entrada, clave)
 from git_ops import FalloGit, entorno, sha
 from operador import FalloSnapshot
+import obligaciones
 
 
 PRESUPUESTO_IO_S = 60
@@ -134,6 +136,65 @@ def resumen_cancelaciones(ledger, repo):
             for r in registros if r.get("cancelacion_requerida")]
 
 
+class Envio:
+    """La oportunidad es efímera. Sólo el posible IO sobrevive al intento."""
+    def __init__(self, previo, tren, efecto, obs):
+        self.previo, self.tren, self.efecto, self.obs = previo, tren, efecto, obs
+        self.descriptor = previo.ledger.fd_candado
+        self.local = os.path.isabs(previo.git.remoto)
+        self.gancho = deepcopy(previo.config.get("pre_aterrizaje"))
+
+    def marcar(self, estado):
+        p = self.previo
+        cert = self.tren.fase.certificado
+        marca = dict(clave=self.efecto.clave, intento=self.tren.fase.intentos, estado=estado,
+                     B=cert.B, C=cert.C, local=self.local)
+        if p.envios.get(self.tren.id) == marca:
+            return
+        with p.ledger.transaccion():
+            obligaciones.guardar(p.ledger, p.repo, "envio", self.tren.id, marca, self.obs.ahora)
+        p.envios[self.tren.id] = marca
+
+    def abrir(self):
+        if self.descriptor is None:
+            raise ValueError("transporte sin exclusión")
+        self.previo.frontera("antes-envio", self.efecto)
+        self.marcar("posible")
+        self.previo.frontera("envio-guardado", self.efecto)
+        # Puede haber vencido esperando el escritor de SQLite.
+        motivo = "seguir"
+        if self.gancho != self.previo.config.get("pre_aterrizaje"):
+            motivo = "configuracion-distinta"
+        if self.gancho:
+            registro = next((r for r in self.previo.pendientes(self.previo.repo)
+                             if r["solicitud"]["tren"] == self.tren.id), None)
+            if not registro or self.previo.reloj() >= registro["vence_espera"]:
+                motivo = "gancho-espera-vencida"
+        if motivo == "seguir":
+            motivo = self.previo.ventana(self.tren, self.obs)
+        if motivo != "seguir":
+            self.marcar("omitido")
+            cert = self.tren.fase.certificado
+            return (EsperaPrevia(cert.B, cert.C) if motivo == "esperar" else
+                    BloqueoPrevia(cert.B, cert.C, motivo))
+
+    def retornar(self, resultado):
+        # Sólo una respuesta porcelain de la ref exacta prueba el rechazo.
+        estado = "incierto"
+        if resultado is not None:
+            if resultado.returncode == 0:
+                estado = "aceptado"
+            elif any(linea.startswith("!\t" + self.efecto_ref() + "\t[" + motivo + "]")
+                     for linea in resultado.stdout.splitlines()
+                     for motivo in ("rejected", "remote rejected")):
+                estado = "rechazado"
+        self.marcar(estado)
+        self.previo.frontera("envio-terminado", self.efecto)
+
+    def efecto_ref(self):
+        return self.tren.fase.certificado.C + ":refs/heads/main"
+
+
 class Previo:
     def __init__(self, ledger, git, config, frontera, operador=None):
         self.ledger, self.git, self.config = ledger, git, config
@@ -145,11 +206,27 @@ class Previo:
         self.reloj_io = time.monotonic
         self.io_s = 0.0
         self.cancelaciones = set()
+        self.envios = {}
+        self.hechos = {}
         # Diario privado separado de eventos: contiene el argv que deberá
         # cancelar incluso si se retira o cambia la configuración del repo.
         ledger.db.execute("CREATE TABLE IF NOT EXISTS pre_aterrizajes ("
                           "id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, "
                           "pendiente INTEGER NOT NULL)")
+
+    def recuperar_envios(self, repo, filas):
+        self.repo = repo
+        self.hechos = filas
+        self.envios = {ident: v for (tipo, ident), v in filas.items() if tipo == "envio"}
+        for marca in self.envios.values():
+            # Reabrir bajo el mismo flock acredita que ya no vive ningún
+            # escritor local que heredó el descriptor del carril.
+            if marca["estado"] == "posible" and marca["local"] and self.ledger.fd_candado is not None:
+                marca["estado"] = "local-finalizado"
+
+    def incierto(self, B, C):
+        return any(m["estado"] in ("posible", "incierto") and (m["B"], m["C"]) == (B, C)
+                   for m in self.envios.values())
 
     def llamar(self, registro, accion):
         restante = PRESUPUESTO_IO_S - self.io_s
@@ -198,13 +275,28 @@ class Previo:
 
     def guardar_cancelacion(self, registro, error):
         # La obligación precede al IO y no depende de que la pausa siga viva.
-        registro.update(cancelacion_requerida=True, ultimo_error=error)
+        if registro.get("cancelacion_requerida") and registro.get("ultimo_error") == error:
+            return
         with self.ledger.transaccion():
-            self.ledger.db.execute("UPDATE pre_aterrizajes SET payload=? WHERE id=?",
-                (json.dumps(registro, sort_keys=True), registro["solicitud"]["id"]))
+            obligaciones.exigir_cancelacion(self.ledger.db, registro, error)
 
     def reconciliar(self, B, C, arbol, heads, lectura=None):
         lectura = lectura or self.git.reconciliar(B, C, arbol, heads)
+        if self.incierto(B, C) and isinstance(lectura, EnBase):
+            return Incierto(B, C, "transporte-pendiente")
+        if isinstance(lectura, EnBase) and any(
+                m["estado"] == "aceptado" and (m["B"], m["C"]) == (B, C)
+                for m in self.envios.values()):
+            return EscritorExterno(B, C, B)
+        if isinstance(lectura, EnBase):
+            for (tipo, _), m in self.hechos.items():
+                if tipo == "movimiento" and (m["B"], m["C"]) == (B, C):
+                    try:
+                        if self.git.traer(m["punta"]) == m["punta"]:
+                            return EscritorExterno(B, C, m["punta"])
+                    except FalloGit:
+                        pass
+                    return Incierto(B, C, "movimiento-no-verificado")
         if isinstance(lectura, EscritorExterno):
             try:
                 self.git.traer(lectura.main)
@@ -213,7 +305,7 @@ class Previo:
                 if contiene == 0:
                     self.git.verificar(B, C, arbol, heads)
                     return Aterrizado(B, C, arbol)
-                if contiene == 1:
+                if contiene == 1 and not self.incierto(B, C):
                     return lectura
             except FalloGit:
                 pass
@@ -319,10 +411,11 @@ class Previo:
                     # El EnBase previo al CAS certificó main == B.
                     registro["gancho"], registro["snapshot"] = self.operador.gancho(config, B)
                     registro["gancho_original"] = config
-            with self.ledger.transaccion():
-                self.ledger.db.execute("INSERT INTO pre_aterrizajes VALUES (?, ?, ?, 1) "
-                    "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, pendiente=1",
-                    (solicitud["id"], estado.repo, json.dumps(registro, sort_keys=True)))
+            if not anterior or "vence_espera" not in json.loads(anterior[0]):
+                with self.ledger.transaccion():
+                    self.ledger.db.execute("INSERT INTO pre_aterrizajes VALUES (?, ?, ?, 1) "
+                        "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, pendiente=1",
+                        (solicitud["id"], estado.repo, json.dumps(registro, sort_keys=True)))
             self.frontera("antes-pre-aterrizaje", efecto)
             resultado = ("espera-vencida" if self.reloj() >= registro["vence_espera"] else
                          self.llamar(registro, "verificar"))
@@ -332,7 +425,7 @@ class Previo:
             resultado = "seguir"
         # Una espera de IO invalida la hora y la base leídas al abrir el tick.
         heads = tuple(e.entrega.head for e in estado.entradas if e.entrega.recibo in tren.recibos)
-        lectura = self.git.reconciliar(B, C, cert.arbol, heads)
+        lectura = self.reconciliar(B, C, cert.arbol, heads)
         if not isinstance(lectura, EnBase):
             if registro:
                 self.cancelar(registro, lectura)

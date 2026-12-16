@@ -13,14 +13,16 @@ import subprocess
 import time
 
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
-                     Motivo, Pausa, Promoviendo, Rechazado, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
-                     caducidades_promocion, cerrar_barrera,
+                     Motivo, Observacion, Pausa, Promoviendo, Rechazado, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
+                     cambiar_plazo_ci_promocion, cerrar_barrera, cerrar_por_ci_rojo,
                      datos, desde_datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      exigir_custodia, rama_ci, RamaOcupada, recibo_ci, sin_acreditacion, reiniciar_plazo_tras_pausa)
 from apartados import apartar, deteccion, ejecucion_diagnostico, integro
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
 from git_ops import FalloGit
+from obligaciones import Hechos, promocion_abierta
+from observador import LimiteGitHub
 from operador import FalloSnapshot, Snapshots
 from preaterrizaje import Previo
 
@@ -41,7 +43,7 @@ def resultado_observacion(efecto, observacion, *, conserva_ci=True):
     return {k: datos(getattr(observacion, k)) for k in campos}
 
 
-def barrera_pendiente(ledger, repo, tren, observacion):
+def barrera_historica(ledger, repo, tren, observacion):
     """Una EsperaPrevia identifica el intento que se detuvo antes del CAS."""
     fase = tren.fase
     if not isinstance(fase, Promoviendo) or fase.reintento_pendiente:
@@ -58,7 +60,7 @@ def barrera_pendiente(ledger, repo, tren, observacion):
     recibo = recibo_ci(tren)
     if (resultado.get("error") != "ejecucion-incompleta" or
             recibida.get("tren_id") != tren.id or recibida.get("intento_promocion") != fase.intentos or
-            recibida.get("ci_recibo", recibo) != recibo or not isinstance(espera, EsperaPrevia) or
+            recibida.get("ci_recibo", cert.ci) != recibo or not isinstance(espera, EsperaPrevia) or
             (espera.B, espera.C) != (cert.B, cert.C)):
         return None
     if espera.caducidades:
@@ -230,11 +232,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     intentados = set()
     frontera = frontera or (lambda nombre, efecto: None)
     escritor = escritor or EscritorGitHub()
-    # Sólo para entregas aún no incorporadas: conserva la primera admisión
-    # muestreada en custodia, sin importar ningún lote simulado de sombra.
     decision = ledger.siguiente_decision(repo)
-    estado = actualizar_plazos(ledger, ledger.estado(repo, operativo=True, historia=True),
-                               ahora, decision)
+    # Conservar la primera admisión sin importar los lotes simulados de sombra.
+    estado = ledger.estado(repo, operativo=True, historia=True)
+    hechos = Hechos(ledger, repo, frontera)
     trenes_antes = estado.trenes
     config = getattr(observador, "config", {})
     snapshots = Snapshots(ledger, repo, git, config, ahora)
@@ -274,10 +275,43 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     # pausar la promoción, fijar primero el vencimiento y el consumo de la orden.
     pausar_promocion = (decision is not None and decision.decision == "pausar" and
                         activo is not None and isinstance(activo.fase, Promoviendo))
+    if activo and ("importar", activo.id) in hechos.filas:
+        vacia = Observacion(ahora, "", ())
+        antigua = barrera_historica(ledger, repo, activo, vacia)
+        heredadas = dict(activo.fase.caducidades)
+        if antigua:
+            heredadas.update(antigua.main.caducidades)
+        hechos.registrar(estado, activo, antigua or vacia, historico=heredadas,
+                         final=bool(antigua and antigua.main.ci))
+    previo.recuperar_envios(repo, hechos.filas)
+
+    def observar(foto, tren, consulta, *, final=False):
+        try:
+            return consulta(foto, ahora)
+        except Exception as exc:
+            vistas = tuple(getattr(observador, "parciales", {}).values())
+            parcial = Observacion(ahora, "", vistas)
+            if isinstance(exc, LimiteGitHub) and exc.solicitud and tren:
+                parcial = replace(parcial, tren_id=tren.id, ci_recibo=exc.solicitud,
+                                  ci_candidato="rojo", ci_rojos=exc.rojos)
+            if vistas or parcial.tren_id:
+                hechos.registrar(foto, tren, parcial, orden=decision, final=final)
+            raise
+
+    refrescar = getattr(observador, "refrescar", observador.observar)
+    observacion = exigir_custodia(estado, observar(estado, activo, observador.observar))
+    hechos.registrar(estado, activo, observacion, orden=decision)
+    observacion = hechos.aplicar(estado, activo, observacion)
+    if activo and ("reloj", activo.id) in hechos.filas:
+        reloj_ci = hechos.filas["reloj", activo.id]
+        if reloj_ci["solicitud"] != recibo_ci(activo):
+            raise ValueError("reloj ajeno")
+        estado = cambiar_plazo_ci_promocion(estado, activo, *reloj_ci["plazos"])
+        ledger.guardar_paso(estado, (), ahora)
+    estado = actualizar_plazos(ledger, estado, ahora, decision)
+    activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     if not pausar_promocion:
         previo.limpiar(estado)
-    observacion = exigir_custodia(estado, observador.observar(estado, ahora))
-    refrescar = getattr(observador, "refrescar", observador.observar)
     sin_cobertura = (activo is not None and not isinstance(activo.fase, Promoviendo)
                      and sin_acreditacion(activo, observacion))
     if sin_cobertura and isinstance(activo.fase, EsperandoCI):
@@ -365,6 +399,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
         nuevo, avisos = cerrar_barrera(estado, tren, final, lectura, caducidades)
         intentados.add(efecto_promover(tren.id, tren.fase.intentos).clave)
+        if isinstance(lectura, Incierto) and caducidades and final.custodia:
+            nuevo = actualizar_tren(nuevo, replace(tren, fase=replace(
+                tren.fase, caducidades=tuple(caducidades.items()))))
+        nuevo, avisos = hechos.resolver_al_cerrar(nuevo, avisos)
         guardar_paso(nuevo, avisos)
         return nuevo, avisos
 
@@ -387,7 +425,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 continue
             if fila["estado"] == "resultado" or fila["clave"] in intentados:
                 continue
-            if efecto.tipo == "promover" and (bloqueo_final or (caducidades and decision)):
+            if efecto.tipo == "promover" and (bloqueo_final or (decision and (
+                    caducidades or hechos.rechazos() or rojo))):
                 continue
             # Los fallos de suite pueden tener una salida durable del lanzador.
             # Incorporarla antes del paso permite recuperar instalaciones viejas.
@@ -417,7 +456,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
-            if efecto.tipo == "promover" and previo.bloqueado(repo):
+            if efecto.tipo == "promover" and (previo.bloqueado(repo) or
+                    previo.incierto(tren.fase.certificado.B, tren.fase.certificado.C)):
                 continue
             # Recuperar, levantar una pausa o reanudar no publica el CI ni lanza
             # la suite de una B que main dejó atrás: el paso la rearma.
@@ -447,9 +487,13 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     resultado = escritor.ejecutar_feedback(efecto, estado, frontera)
                     completo = True
                 else:
+                    def registrar(fresca):
+                        hechos.registrar(estado, tren, fresca, final=True)
+
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
+                                         registrar=registrar,
                                          leer_ci=getattr(observador, "ci_candidato", None),
-                                         refrescar=(lambda: refrescar(estado, ahora))
+                                         refrescar=(lambda: observar(estado, tren, refrescar, final=True))
                                          if observacion.custodia else None,
                                          solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
@@ -519,9 +563,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 completados.add(efecto.clave)
             frontera("resultado-guardado", efecto)
             if efecto.tipo == "promover" and not completo and (observacion.custodia or recuperacion):
-                final = barrera_pendiente(ledger, repo, tren, observacion)
-                if final:
-                    estado, avisos = resolver_barrera(estado, tren, final, dict(final.main.caducidades))
+                final = hechos.aplicar(estado, tren, observacion)
+                negativas = hechos.rechazos(tren.id)
+                if negativas or lectura_ci(tren, final) == "rojo":
+                    estado, avisos = resolver_barrera(estado, tren, final, negativas)
                     if recuperacion:
                         cierre_recuperado = avisos
         return estado, fallo_operador
@@ -612,25 +657,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
 
     # Un juicio ocupa el paso. Retener lo observado sin confirmar todavía
     # caducidades que pudo causar nuestro propio envío.
-    final = barrera_pendiente(ledger, repo, activo, observacion) if activo else None
-    if final and not final.main.caducidades and lectura_ci(activo, final) != "rojo":
-        # Reloj de un diario anterior a ci_recibo.
-        estado, _, _ = avanzar_ci_promocion(estado, activo, final)
-        guardar_paso(estado, ())
-        activo = next(t for t in estado.trenes if t.id == activo.id)
-        final = None
-    caducidades = {}
-    if (activo and isinstance(activo.fase, Promoviendo) and not activo.fase.reintento_pendiente
-            and observacion.custodia):
-        caducidades = dict(activo.fase.caducidades)
-        if final:
-            caducidades.update(final.main.caducidades)
-        for recibo, rechazo in caducidades_promocion(estado, activo, observacion):
-            caducidades.setdefault(recibo, rechazo)
-        if caducidades and tuple(caducidades.items()) != activo.fase.caducidades:
+    caducidades = hechos.rechazos(activo.id) if promocion_abierta(activo) else {}
+    rojo = activo and hechos.filas.get(("rojo", activo.id))
+    bloqueo_final = bool(promocion_abierta(activo) and rojo)
+    if caducidades:
+        observacion = replace(observacion, rechazos=observacion.rechazos + tuple(caducidades.items()))
+        # La foto de una pausa sin custodia conserva fase y miembros intactos.
+        # La proyección ya protege la negativa hasta poder conciliar.
+        if observacion.custodia or not (estado.pausa or decision):
             activo = replace(activo, fase=replace(activo.fase, caducidades=tuple(caducidades.items())))
             estado = actualizar_tren(estado, activo)
-    bloqueo_final = final is not None
 
     # Una muerte con el marcador durable puede haber producido IO sin ACK.
     # Recuperarlo antes del paso evita caducar PR cerrados por nuestro push.
@@ -643,7 +679,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         recuperados = ()
         from juicios import error_decision
         tren = next((t for t in estado.trenes if t.id == decision.tren), None)
-        if (decision.decision == "abortar" and tren is not None and
+        if (decision.decision in ("abortar", "reanudar") and tren is not None and
                 isinstance(tren.fase, Promoviendo) and
                 not error_decision(estado, decision, observacion.pausa_id)):
             cert = tren.fase.certificado
@@ -652,9 +688,13 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             # Sólo lectura: un aborto no puede esconder un CAS sin ACK.
             lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
             if isinstance(lectura, Incierto):
-                # Sigue pendiente; otro tick vuelve a acreditar sin empujar.
+                # Sigue pendiente. Nunca conceder un intento que compita con él.
                 return terminar(estado, ())
-            if isinstance(lectura, Aterrizado):
+            if isinstance(lectura, EscritorExterno) or (
+                    isinstance(lectura, EnBase) and (caducidades or rojo)):
+                estado, recuperados = cerrar_barrera(replace(estado, pausa=None), tren,
+                    observacion, lectura, caducidades)
+            elif isinstance(lectura, Aterrizado):
                 estado, recuperados = aterrizaje(replace(estado, pausa=None), tren,
                     replace(observacion, main=lectura, tren_id=tren.id,
                             intento_promocion=tren.fase.intentos))
@@ -662,7 +702,20 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 # su feedback se guardan atómicamente con ese rechazo.
         nuevo, efectos = paso(estado, observacion)
         aplicada = efectos[0].datos[1] == "aplicada"
+        if aplicada and rojo and decision.tren == activo.id and decision.decision in ("abortar", "reanudar"):
+            siguiente = next(t for t in nuevo.trenes if t.id == activo.id)
+            sustituye = (isinstance(siguiente.fase, EsperandoCI)
+                         and recibo_ci(siguiente) != rojo["solicitud"])
+            if (sustituye and rojo["orden"] != decision.id or
+                    isinstance(siguiente.fase, Terminal) and not recuperados):
+                nuevo, recuperados = cerrar_por_ci_rojo(replace(estado, pausa=None), activo,
+                    rojo["B"], rojo["C"], tuple(rojo["nombres"]))
+                efectos = (replace(efectos[0], datos=(decision.id, "rechazada", "ci-rojo-vigente")),)
+                aplicada = False
         efectos = recuperados + efectos
+        if recuperados or (activo and any(t.id == activo.id and isinstance(t.fase, Terminal)
+                                         for t in nuevo.trenes)):
+            nuevo, efectos = hechos.resolver_al_cerrar(nuevo, efectos)
         frontera("decision-reducida", None)
         if not pausar_promocion:
             nuevo = limpiar(nuevo)
@@ -677,7 +730,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             previo.limpiar(nuevo, observacion)
         return terminar(actualizar_plazos(ledger, nuevo, aplicacion), efectos)
     if bloqueo_final and not estado.pausa:
-        nuevo, avisos = resolver_barrera(estado, activo, final, caducidades)
+        nuevo, avisos = resolver_barrera(estado, activo, observacion, caducidades)
         return terminar(nuevo, avisos)
     if activo and not estado.pausa and not sin_cobertura and isinstance(activo.fase, Diagnosticando):
         fase = activo.fase
@@ -749,7 +802,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     tren = next((t for t in estado.trenes if t.id == efecto.datos[0]), None)
                     if tren is None:
                         continue
-                    if lectura_ci(tren, observacion) == "ilegible":
+                    if rojo or lectura_ci(tren, observacion) == "ilegible":
                         observacion = replace(observacion, suite_de_ci_vigente=False)
                         continue
                     if isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud:
@@ -777,8 +830,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                                   if e.entrega.recibo in tren.recibos)
                     # main es mutable: el ACK guardado no sustituye la lectura
                     # actual, aunque ningún efecto nuevo vaya a ejecutarse.
-                    lector = previo if caducidades else git
-                    lectura = lector.reconciliar(cert.B, cert.C, cert.arbol, heads)
+                    lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
+                    if isinstance(guardada, Aterrizado) and isinstance(lectura, EnBase):
+                        lectura = EscritorExterno(cert.B, cert.C, cert.B)
                     bloqueo = isinstance(guardada, BloqueoPrevia) and not caducidades
                     if not bloqueo or not isinstance(lectura, (EnBase, Incierto)):
                         recibida["main"] = datos(lectura)
@@ -800,17 +854,19 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 break
     if (not estado.pausa and activo is not None and isinstance(activo.fase, Promoviendo)
             and observacion.main is None
-            and (caducidades or lectura_ci(activo, observacion) != "verde")):
+            and (caducidades or lectura_ci(activo, observacion) != "verde" or
+                 previo.incierto(activo.fase.certificado.B, activo.fase.certificado.C))):
         # Un push anterior pudo aterrizar antes de perder el ACK.
         cert = activo.fase.certificado
         heads = tuple(e.entrega.head for e in estado.entradas
                       if e.entrega.recibo in activo.recibos)
-        lector = previo if caducidades else git
-        lectura = lector.reconciliar(cert.B, cert.C, cert.arbol, heads)
+        lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
         if caducidades or isinstance(lectura, (Aterrizado, EscritorExterno, Incierto)):
             observacion = replace(observacion, main=lectura, tren_id=activo.id,
                                   intento_promocion=activo.fase.intentos)
     nuevo, efectos = paso(estado, observacion)
+    if activo and isinstance(activo.fase, Promoviendo):
+        nuevo, efectos = hechos.resolver_al_cerrar(nuevo, efectos)
     if consumido is not None and nuevo.pausa is None:
         resultado = observacion.resultado_suite or observacion.repeticion
         vigente = next((t for t in nuevo.trenes if t.id == observacion.tren_id and

@@ -991,7 +991,7 @@ with patch.object(ContextoR1, "__init__", iniciar):
     def test_r3_corte_previo_al_guardado(self):
         self.certificar()
         tren = self.estado().trenes[-1]
-        self.corte_paso(520, "antes-registrar", "release")
+        self.corte_paso(520, "antes-evidencia", "release")
         self.assertFalse(self.eventos("efecto-fallido"))
         self.comprobar_envios(0)
         self.ctx.tick(640)

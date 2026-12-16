@@ -10,7 +10,7 @@ from unittest.mock import patch
 from test_activo import Contexto
 from test_u18_r2 import ContextoR2
 from dominio import Aterrizado, Incierto, Terminal
-from git_ops import FalloGit
+from subprocess import CompletedProcess
 from preaterrizaje import invocar
 
 
@@ -67,7 +67,9 @@ class ContextoR3(ContextoR2):
                 self.eventos.append(('push', self.fallos[0]))
                 if self.fallos[0]:
                     self.deudas.add(self.identidad)
-                    raise FalloGit('transporte-push')
+                    # Rechazo terminado de la ref concreta. Una desconexión
+                    # genérica se ejercita en test_conciliacion.
+                    return CompletedProcess(args, 1, f'!\t{args[-1]}\t[remote rejected]\n', '')
             return original_git(*args, **kwargs)
 
         def reconciliar(B, C, arbol, heads):

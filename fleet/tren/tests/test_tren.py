@@ -582,7 +582,7 @@ class LedgerTests(Aislado):
 
     def test_schema_y_tablas(self):
         ledger = self.ledger()
-        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 4)
+        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 14)
         tablas = {r[0] for r in ledger.db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertTrue({"requests", "entries", "trains", "effects", "event_rows",
                          "event_payloads", "outbox"}.issubset(tablas))
@@ -742,7 +742,8 @@ class ObservadorTests(Aislado):
         self.apto.write_text(json.dumps({"veredicto": "APTO", "head": HEAD, "hallazgos_abiertos": 0}))
         self.dirigida.write_text(json.dumps({"head": HEAD, "resultado": "limpio"}))
         self.entrega = replace(entrega(), apto=str(self.apto), dirigida=str(self.dirigida))
-        self.pr = {"head": {"sha": HEAD}, "base": {"sha": BASE, "ref": "main"},
+        self.pr = {"number": 1, "id": 9001, "head": {"sha": HEAD},
+                   "base": {"sha": BASE, "ref": "main", "repo": {"full_name": REPO}},
                    "state": "open", "changed_files": 1, "labels": [], "mergeable": True}
         self.archivos = [[{"filename": "src/app.py"}]]
         self.checks = [{"check_runs": [{"id": 1, "name": "lint", "status": "completed", "conclusion": "success"}]}]

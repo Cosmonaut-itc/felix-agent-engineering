@@ -146,7 +146,8 @@ class SombraTests(Aislado):
         def ejecutar(args, **kwargs):
             llamadas.append(args)
             payload = ({"object": {"sha": BASE}} if "/git/ref/" in args[4] else
-                       {"head": {"sha": HEAD}, "base": {"ref": "main"},
+                       {"id": 17, "number": entrega().pr, "head": {"sha": HEAD},
+                        "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
                         "state": "closed", "merged": True})
             return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
         observador = GitHubGit({}, ejecutar=ejecutar, sombra=True)

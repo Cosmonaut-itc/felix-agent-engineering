@@ -5,10 +5,21 @@ import sqlite3
 from sqlar import _sqlar_uncompress, registrar_sqlar
 
 
+# El dígito bajo conserva el formato físico. Un escritor anterior rechaza
+# las versiones con obligaciones incluso si la política está apagada.
+VERSION_ESCRITOR = 10
+VERSION_ACTUAL = VERSION_ESCRITOR + 4
+
+
+def formato(version):
+    return version - VERSION_ESCRITOR if version >= VERSION_ESCRITOR else version
+
+
 def conectar_ledger(ruta, **opciones):
     db = sqlite3.connect(ruta, **opciones)
     try:
         registrar_sqlar(db)
+        db.create_function("escritor_tren", 0, lambda: VERSION_ESCRITOR)
     except BaseException:
         db.close()
         raise

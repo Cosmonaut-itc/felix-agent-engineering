@@ -12,13 +12,14 @@ from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      BloqueoPrevia, EsperaPrevia,
                      Observacion, Promoviendo, RamaOcupada, ResultadoCI, admision_entrada,
                      caducidades_promocion, clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
-                     exigir_custodia, intento_suite, lectura_ci, rama_ci, recibo_ci)
+                     exigir_custodia, intento_suite, lectura_ci, rama_ci, recibo_ci, solo_por_vista)
 from atribucion import planificar
 from git_ops import FalloGit, Publicado
 from adaptadores.hasito import ResultadoInvalido
 from adaptadores.jale import EN_CURSO
 from observador import LimiteGitHub
 from operador import FalloSnapshot
+from preaterrizaje import Envio
 
 
 class EfectoFallido(Exception):
@@ -40,6 +41,8 @@ def lote_admitido(estado, tren, observacion):
     vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
     entradas = {e.entrega.recibo: e for e in estado.entradas}
     return all(isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
+               and (len(tren.recibos) == 1 or not solo_por_vista(
+                   vistas.get(r, vistas.get(str(entradas[r].entrega.pr)))))
                for r in tren.recibos)
 
 
@@ -95,7 +98,7 @@ def pedidos_adelantados(fase, git, adaptador, tren):
 
 
 def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, leer_ci=None, refrescar=None,
-             solo_recibos=False):
+             solo_recibos=False, registrar=None):
     """Repetible sobre la misma instantánea; los leases hacen converger el IO.
 
     Devuelve Ejecucion; sólo completo=True permite cerrar el efecto del outbox.
@@ -226,62 +229,67 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
         cert = fase.certificado
         entradas = {e.entrega.recibo: e for e in estado.entradas}
         heads = tuple(entradas[r].entrega.head for r in tren.recibos)
-        vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
-        if fase.caducidades or any(not isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
-                                   for r in tren.recibos):
-            # Puede haber aterrizado antes de perder el ACK: leer sin empujar.
-            lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
-            return Ejecucion(replace(limpia, main=lectura,
-                                    intento_promocion=fase.intentos),
-                             not isinstance(lectura, Incierto))
-        # Antes de repetir IO, reconciliar: un proceso muerto pudo aterrizar C.
-        # Una lectura incierta conserva el contrato U2: intentar el CAS sigue
-        # siendo seguro por el lease, y su lectura posterior decide el resultado.
-        lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
-        if isinstance(lectura, (EnBase, Incierto)):
-            requiere_previa = previo is not None and previo.necesario(tren, observacion)
+        lector = previo or git
+        lectura = lector.reconciliar(cert.B, cert.C, cert.arbol, heads)
+        requiere_previa = previo is not None and previo.necesario(tren, observacion)
+        envio = Envio(previo, tren, efecto, observacion) if previo else None
 
-            def antes_push():
-                if requiere_previa:
-                    impedimento = previo.verificar(estado, tren, observacion, efecto)
-                    if impedimento is not None:
-                        return impedimento
-                try:
-                    candidato_ci = leer_ci(estado) if leer_ci is not None else None
-                except LimiteGitHub:
-                    if requiere_previa:
-                        previo.resolver(estado, tren, None)
-                    raise
-                if candidato_ci is None or candidato_ci[0] != tren or candidato_ci[1].estado != "verde":
-                    if requiere_previa:
-                        # El próximo verde abre otro plazo para el gancho.
-                        previo.resolver(estado, tren, None)
-                    ci = (candidato_ci[1] if candidato_ci and candidato_ci[0] == tren
-                          else ResultadoCI("ilegible"))
+        def cancelar():
+            if previo:
+                previo.resolver(estado, tren, None)
+
+        def antes_push():
+            if requiere_previa:
+                impedimento = previo.verificar(estado, tren, observacion, efecto)
+                if impedimento is not None:
+                    return impedimento
+            try:
+                candidato_ci = leer_ci(estado) if leer_ci is not None else None
+                ci = (candidato_ci[1] if candidato_ci and candidato_ci[0] == tren
+                      else ResultadoCI("ilegible"))
+                if ci.estado != "verde":
+                    if registrar:
+                        registrar(replace(observacion, tren_id=tren.id, ci_recibo=recibo_ci(tren),
+                                          ci_candidato=ci.estado, ci_rojos=ci.rojos))
+                    cancelar()
                     return EsperaPrevia(cert.B, cert.C, ci)
+                actual = observacion
                 if observacion.custodia:
-                    try:
-                        fresca = refrescar() if refrescar else None
-                    except (LimiteGitHub, FalloGit, OSError, ValueError, subprocess.SubprocessError):
-                        if requiere_previa:
-                            previo.resolver(estado, tren, None)
-                        raise
+                    fresca = refrescar() if refrescar else None
+                    if fresca:
+                        fresca = exigir_custodia(estado, fresca)
+                    if fresca and registrar:
+                        registrar(fresca)
                     if (not fresca or fresca.base != cert.B or lectura_ci(tren, fresca) != "verde"
-                            or not lote_admitido(estado, tren, fresca)):
-                        if requiere_previa:
-                            previo.resolver(estado, tren, None)
+                            or not lote_admitido(estado, tren, fresca)
+                            or any(v not in observacion.prs for v in fresca.prs if v.recibo in tren.recibos)):
+                        cancelar()
                         ci = (ResultadoCI(lectura_ci(tren, fresca), fresca.ci_rojos)
-                              if fresca and fresca.base == cert.B else None)
+                              if fresca and fresca.tren_id == tren.id
+                              and fresca.ci_recibo == recibo_ci(tren) else None)
                         rechazos = caducidades_promocion(estado, tren, fresca) if fresca else ()
                         return EsperaPrevia(cert.B, cert.C, ci, rechazos)
-                if requiere_previa:
-                    # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
-                    ventana = previo.ventana(tren, observacion)
+                    actual = fresca
+                if envio:
+                    envio.obs = actual
+                    ventana = previo.ventana(tren, actual)
                     if ventana != "seguir":
-                        return (EsperaPrevia(cert.B, cert.C, candidato_ci[1]) if ventana == "esperar" else
-                                BloqueoPrevia(cert.B, cert.C, ventana, candidato_ci[1]))
-                return None
+                        cancelar()
+                        return (EsperaPrevia(cert.B, cert.C, ci) if ventana == "esperar" else
+                                BloqueoPrevia(cert.B, cert.C, ventana, ci))
+            except (LimiteGitHub, FalloGit, OSError, ValueError, subprocess.SubprocessError) as exc:
+                if isinstance(exc, LimiteGitHub) and exc.solicitud and registrar:
+                    registrar(replace(observacion, tren_id=tren.id, ci_recibo=exc.solicitud,
+                                      ci_candidato="rojo", ci_rojos=exc.rojos))
+                cancelar()
+                raise
 
+        pendiente = previo and previo.incierto(cert.B, cert.C)
+        marca = previo.envios.get(tren.id) if previo else None
+        terminado = (marca and marca["intento"] == fase.intentos and
+                     marca["estado"] in ("rechazado", "aceptado"))
+        if (not pendiente and not terminado and not fase.caducidades and lote_admitido(estado, tren, observacion)
+                and isinstance(lectura, (EnBase, Incierto))):
             if observacion.custodia and isinstance(lectura, Incierto):
                 return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), False)
             if lectura_ci(tren, observacion) != "verde":
@@ -294,9 +302,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                         and "pre_aterrizaje" in previo.config):
                     raise FalloSnapshot("main-no-disponible")
                 lectura = BloqueoPrevia(cert.B, cert.C, "base-incierta")
-            else:
-                lectura = git.promover(cert.B, cert.C, cert.arbol, heads, antes_push=antes_push)
-        if previo is not None:
+            elif observacion.base == cert.B:
+                lectura = git.promover(cert.B, cert.C, cert.arbol, heads, antes_push=antes_push,
+                                       envio=envio)
+                if previo:
+                    lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads, lectura)
+        if previo is not None and not pendiente:
             lectura = previo.resolver(estado, tren, lectura)
         return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos),
                          not isinstance(lectura, (Incierto, EsperaPrevia)))
