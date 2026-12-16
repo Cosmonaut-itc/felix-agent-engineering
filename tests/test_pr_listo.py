@@ -1,5 +1,6 @@
 """Dobles locales. Cada caso usa un diario nuevo."""
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import subprocess
@@ -33,6 +34,25 @@ T = dict(pr=PR, ci="verde", autorizacion=True, watch=True, autorizado_head=G["he
          decision=D, dirigida=R, apto=A)
 REC = Entrega(G["repo"], 7, G["head"], **REF).recibo
 E = dict(recibo=REC, modo="activo", numero=7)
+
+
+def efecto(path):
+    with (path / "effects").open("x") as f:
+        f.write("1")
+
+
+def cortar(path, foto, version, evidencia, limit):
+    flujo = Flujo()
+    flujo.path, flujo.g = path, foto
+    flujo.version, flujo.evidencia = version, evidencia
+    flujo.create()
+    if limit >= 2:
+        efecto(path)
+    if limit >= 3:
+        flujo.run_step("respuesta", numero=7)
+    if limit >= 4:
+        flujo.run_step("confirmar", pr=PR)
+    os._exit(77)
 
 
 class Flujo(unittest.TestCase):
@@ -329,27 +349,29 @@ class Flujo(unittest.TestCase):
         self.assertEqual([0, 2], sorted(p.wait() for p in processes))
         self.assertEqual(1, sum("argumentos" in s for s in results))
 
-    @unittest.skipUnless(hasattr(os, "fork"), "POSIX")
     def test_cortes(self):
+        # Abrir el diario en un intérprete nuevo sin heredar SQLite tras fork.
+        ctx = multiprocessing.get_context("spawn")
         for limit in range(1, 5):
             with self.subTest(limit=limit):
                 self.setUp()
                 self.ready()
                 effects = self.path / "effects"
-                if not os.fork():
-                    try:
-                        self.create()
-                        if limit >= 2:
-                            effects.write_text("1")
-                        if limit >= 3:
-                            self.run_step("respuesta", numero=7)
-                        if limit >= 4:
-                            self.run_step("confirmar", pr=PR)
-                    except Exception:
-                        os._exit(1)
-                    os._exit(77)
-                self.assertEqual(os.wait()[1], 77 << 8)
-                self.version = self.run_step("estado")["version"]
+                child = ctx.Process(target=cortar, args=(
+                    self.path, self.g, self.version, self.evidencia, limit))
+                child.start()
+                child.join()
+                self.assertEqual(child.exitcode, 77)
+                before = self.ultimo
+                state = self.run_step("estado")
+                for key in ("trabajo", "generacion"):
+                    self.assertEqual(state[key], before[key])
+                self.assertEqual(state["version"], before["version"] + max(1, limit - 1))
+                self.assertTrue(state["hitos"]["crear"])
+                self.assertEqual(effects.exists(), limit >= 2)
+                self.assertEqual(bool(state["hitos"]["respuesta"]), limit >= 3)
+                self.assertEqual(bool(state["hitos"]["listo"]), limit >= 4)
+                self.blocked("crear", listado=LIST, autorizado=True)
                 if limit <= 2:
                     self.blocked("confirmar", pr=PR)
                 if not effects.exists():
@@ -358,7 +380,7 @@ class Flujo(unittest.TestCase):
                     self.run_step("renovar")
                     self.ready()
                     self.create()
-                    effects.write_text("1")
+                    efecto(self.path)
                 out = self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
                 self.assertTrue(out["hitos"]["listo"])
                 self.blocked("crear", listado=LIST, autorizado=True)
