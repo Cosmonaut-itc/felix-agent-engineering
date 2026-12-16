@@ -3,6 +3,37 @@
 Lee únicamente la rama del entorno que ejecuta el encargo. Decide por las
 herramientas expuestas en la sesión, no por el nombre comercial de la app.
 
+## Seguimiento común
+
+También en T3, antes de despachar o retomar, busca en el historial del
+encargo la misma **unidad, rol, puesto, ronda, alcance e instantánea**.
+Anota esos datos y la ruta antes de lanzar. Al recibir el ID asócialo al
+encargo. Si falta el recibo, recupera el ID del historial o de los agentes
+activos. Si hay duda, deja el despacho pendiente de aclaración. En T3 usa
+el reintento idempotente de su guía.
+
+- Si sigue activo, continúa la espera por ID. Un recibo sólo acredita el
+  lanzamiento. Si ya terminó, recupera el resultado válido para esa
+  instantánea y conserva su evidencia. Marca la recogida por ID y cuenta
+  cada dictamen una sola vez aunque vuelvan a llegar el evento o el resultado.
+- Abre otro despacho para una ronda distinta, una corrección, un SHA que
+  requiera revisión, un respaldo autorizado o un segundo puesto independiente.
+  Distingue el intento de respaldo del original y cuenta sólo el dictamen
+  válido del puesto. Un fallo o cancelación llega al orquestador con su
+  evidencia para decidir cómo proceder. Antes de cerrar confirma el estado
+  terminal del hijo y sus descendientes y conserva cambios y evidencia.
+- El orquestador centraliza los avisos al usuario. Comunica una vez cada
+  bloqueo que requiere intervención y vuelve a informar si cambia. Un
+  vencimiento sin novedades no genera aviso. Mantén las actualizaciones
+  obligatorias del entorno.
+
+## Espera nativa
+
+Prefiere eventos. Si sólo hay espera con plazo, tras dos vencimientos
+consecutivos sin cambios duplica el plazo hasta el máximo admitido, dentro
+del presupuesto. Restablece el plazo inicial cuando haya novedades. Mantén
+la espera sobre el mismo ID sin reactivar al agente ni sondear en bucle.
+
 ## Codex
 
 Los nombres siguientes no están verificados desde el CLI: confirma el esquema
