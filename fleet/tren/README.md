@@ -71,7 +71,9 @@ comprobar la cadena de entregas sobre la misma base y contrasta ascendencia,
 rutas y fusión con todos los apartados, también antes del push. Se retiene
 ante ciclos, identidades ausentes, evidencia incompleta o límites de lectura
 (64 dependencias por declaración, 64 niveles y 4096 commits por historia).
-La declaración tiene la misma fuente de confianza que el APTO.
+La declaración tiene la misma fuente de confianza que el APTO. En cada
+enlace, si el APTO también indica una base fuera de `dependencias`, ambas
+deben coincidir con la vigente para acreditar la cadena.
 
 La falta de independencia acreditada retiene una entrega. Si la vista ya
 acredita otro head, el cierre del PR o un destino distinto de `main`, el
@@ -1164,6 +1166,9 @@ un ACK perdido todavía puede terminar `ATERRIZADO` con los PR ya cerrados.
 Si el servidor rechazó el intento exacto, Git confirma B y cambió un head,
 el tren conserva la pausa `head-cambiado-en-tren` antes de otro intento.
 El operador puede abortar o expulsar al miembro en esa misma generación.
+La falta de cobertura del nuevo head ante un lote apartado conserva esta
+pausa, incluso al desactivar la opción. Un rojo simultáneo queda pendiente
+para el juicio.
 Una lectura incierta conserva el estado.
 Una punta ajena que excluye C termina en `REARMAR`, devuelve los miembros
 a la fila sin cambiar sus fechas FIFO y pausa `escritor-externo` con el SHA observado. Al reanudar, el
@@ -1945,6 +1950,10 @@ para los miembros que vuelvan a la fila. Si ya había un rojo propio,
 esos miembros conservan el turno y reciben la marca del primer rojo o
 la partición que corresponda al lote original, incluso cuando sólo el
 miembro rechazado estaba marcado. El aborto no atribuye el fallo a nadie.
+Al expulsar por juicio con un rojo pendiente, sólo el expulsado recibe la
+devolución del juicio. En el mismo paso se aplica el rojo del lote original
+a los recibos que siguen en la fila, con referencia nueva y sin reagrupar
+antes de decidir la partición.
 
 - **Verde:** mantiene el camino existente de suite y promoción de C.
 - **Primer rojo, con uno o más miembros:** si ninguna entrega del lote tiene

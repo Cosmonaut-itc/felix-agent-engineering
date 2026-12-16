@@ -664,7 +664,15 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     # caducidades que pudo causar nuestro propio envío.
     caducidades = hechos.rechazos(activo.id) if promocion_abierta(activo) else {}
     rojo = activo and hechos.filas.get(("rojo", activo.id))
-    bloqueo_final = bool(promocion_abierta(activo) and rojo)
+    envio = previo.envios.get(activo.id) if caducidades else None
+    # Si llegó también un rojo, conservarlo para el juicio. Recuperar el
+    # resultado de este intento terminado sólo vuelve a consultar Git.
+    negativa_head = (envio and envio["estado"] == "rechazado"
+                     and envio["clave"] == efecto_promover(activo.id, activo.fase.intentos).clave
+                     and envio["intento"] == activo.fase.intentos
+                     and (envio["B"], envio["C"]) == (activo.fase.certificado.B, activo.fase.certificado.C)
+                     and Rechazado(Motivo.HEAD) in caducidades.values())
+    bloqueo_final = bool(promocion_abierta(activo) and rojo and not negativa_head)
     if caducidades:
         observacion = replace(observacion, rechazos=observacion.rechazos + tuple(caducidades.items()))
         # La foto de una pausa sin custodia conserva fase y miembros intactos.
@@ -707,24 +715,30 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 # su feedback se guardan atómicamente con ese rechazo.
         nuevo, efectos = paso(estado, observacion)
         aplicada = efectos[0].datos[1] == "aplicada"
-        if aplicada and rojo and decision.tren == activo.id and decision.decision in ("abortar", "reanudar"):
+        if (aplicada and rojo and decision.tren == activo.id
+                and decision.decision in ("abortar", "reanudar", "expulsar")):
             siguiente = next(t for t in nuevo.trenes if t.id == activo.id)
             sustituye = (isinstance(siguiente.fase, EsperandoCI)
                          and recibo_ci(siguiente) != rojo["solicitud"])
             caducados = {e.entrega.recibo for e in estado.entradas
                          if e.entrega.recibo in activo.recibos and isinstance(e.admision, Rechazado)}
             caducados.update(set(activo.recibos).intersection(observacion.rechazados))
-            if (decision.decision == "abortar" and estado.pausa and
-                    estado.pausa.motivo == "rama-tren-ocupada" and caducados):
-                # El juicio cierra la publicación. U16 decide sobre el lote original,
-                # incluso si la única marca previa pertenece a un recibo caducado.
-                vivos = set(activo.recibos) - caducados
+            if (decision.decision == "expulsar" or
+                    (decision.decision == "abortar" and estado.pausa and
+                     estado.pausa.motivo == "rama-tren-ocupada" and caducados)):
+                # U16 decide con las marcas anteriores al juicio. Aplicar sólo
+                # su consecuencia en la fila, sin sustituir el cierre ni el aviso.
+                por_recibo = {e.entrega.recibo: replace(e, rearme_ci=None, ci_ref_nueva=False)
+                              for e in nuevo.entradas if e.entrega.recibo in caducados}
+                vivos = {e.entrega.recibo for e in nuevo.entradas
+                         if e.entrega.recibo in activo.recibos and e.terminal is None} - caducados
                 if vivos:
-                    fila, _ = cerrar_por_ci_rojo(nuevo, activo,
+                    fila, _ = cerrar_por_ci_rojo(estado, activo,
                         rojo["B"], rojo["C"], tuple(rojo["nombres"]))
-                    por_recibo = {e.entrega.recibo: e for e in fila.entradas if e.entrega.recibo in vivos}
-                    nuevo = replace(nuevo, entradas=tuple(
-                        por_recibo.get(e.entrega.recibo, e) for e in nuevo.entradas))
+                    por_recibo.update((e.entrega.recibo, replace(e, ci_ref_nueva=True))
+                                      for e in fila.entradas if e.entrega.recibo in vivos)
+                nuevo = replace(nuevo, entradas=tuple(
+                    por_recibo.get(e.entrega.recibo, e) for e in nuevo.entradas))
             elif (sustituye and rojo["orden"] != decision.id or
                   isinstance(siguiente.fase, Terminal) and not recuperados):
                 nuevo, recuperados = cerrar_por_ci_rojo(replace(estado, pausa=None), activo,
@@ -853,11 +867,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     # Con el rechazo del propio intento y B comprobada, U15
                     # readmite antes del reintento. La negativa sigue en
                     # observacion.rechazos y obliga a pausar este mismo tren.
-                    envio = previo.envios.get(tren.id)
-                    if (isinstance(lectura, EnBase) and envio and envio["estado"] == "rechazado"
-                            and envio["clave"] == efecto.clave and envio["intento"] == tren.fase.intentos
-                            and (envio["B"], envio["C"]) == (cert.B, cert.C)
-                            and Rechazado(Motivo.HEAD) in caducidades.values()):
+                    if isinstance(lectura, EnBase) and negativa_head and tren.id == activo.id:
                         estado = actualizar_tren(estado, replace(tren, fase=replace(
                             tren.fase, caducidades=())))
                     if punta_sin_verificar(lectura):

@@ -238,6 +238,7 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git, rel
 def declaracion(apto, head, base):
     d = apto.get("dependencias")
     if (apto.get("head") != head or apto.get("veredicto") != "APTO"
+            or apto.get("base", base) != base
             or not isinstance(d, dict) or set(d) != {"base", "completa", "directas"}
             or d["base"] != base or d["completa"] is not True):
         return None

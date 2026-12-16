@@ -1210,20 +1210,20 @@ def devolver_atribuidos(estado, tren, fase, causas):
     return separar_devueltos(estado, tren, fase.candidato.B, culpables, efectos)
 
 
-def separar_devueltos(estado, tren, base, culpables, efectos):
+def separar_devueltos(estado, tren, base, culpables, efectos, *, reagrupar=True):
     """D5 compartido por atribución automática y expulsión por juicio."""
     efectos = list(efectos)
     entradas = {e.entrega.recibo: e for e in estado.entradas}
     sobrevivientes = tuple(r for r in tren.recibos if entradas[r].entrega.pr not in culpables
                            and not isinstance(entradas[r].admision, Rechazado))
     estado = cambiar_fase(estado, tren, Terminal("DEVUELTO"))
-    nuevo_id = clave("sobrevivientes", tren.id, sobrevivientes)
+    nuevo_id = clave("sobrevivientes", tren.id, sobrevivientes) if reagrupar else None
     estado = replace(estado, entradas=tuple(
         replace(e, terminal=Terminal("DEVUELTO"), rearme_ci=None, ci_ref_nueva=False)
         if e.entrega.recibo in tren.recibos and
         e.entrega.pr in culpables else replace(e, tren=nuevo_id) if
         e.entrega.recibo in sobrevivientes else e for e in estado.entradas))
-    if sobrevivientes:
+    if sobrevivientes and reagrupar:
         nuevo = Tren(nuevo_id, sobrevivientes, Congelado(base))
         estado = programar_armado(estado, nuevo, efectos)
     devueltos = (entradas[r] for r in tren.recibos if entradas[r].entrega.pr in culpables)
@@ -1754,6 +1754,11 @@ def reducir(estado, observacion):
                 ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
                 ocupada.esperado == fase.candidato.C):
             return replace(estado, pausa=Pausa("rama-tren-ocupada")), tuple(efectos)
+        # La readmisión tras conciliar B debe conservar el juicio del lote.
+        # El head nuevo también deja incompleta la prueba de independencia.
+        if (isinstance(fase, Promoviendo) and fase.reintento_pendiente and
+                any(e.admision == Rechazado(Motivo.HEAD) for e in miembros)):
+            return expulsar_head_cambiado(estado, tren, efectos)
         # La CI pertenece a la solicitud, aunque hayan cambiado la base o la
         # cobertura. El juicio usa las marcas anteriores a la readmisión.
         if lectura_ci(tren, observacion) == "rojo":
