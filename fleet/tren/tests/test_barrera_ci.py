@@ -474,3 +474,417 @@ class Barrera(unittest.TestCase):
         self.assertEqual(self.estado().entradas[-1].rearme_ci, tren.id)
         self.assertEqual(len(self.eventos("efectos-cancelados")), 1)
         self.comprobar_envios(0)
+
+    def orden(self, t, *args, codigo=0):
+        orden = activo.cli.parser().parse_args([*args, "--repo", REPO, "--motivo", "prueba"])
+        rc, resultado = activo.cli.ejecutar(orden, ahora=t)
+        self.assertEqual(rc, codigo, resultado)
+
+    def avisos(self, tipo):
+        return [e["clave"] for p in self.eventos("operativo") for e in p["efectos"]
+                if e["tipo"] == tipo]
+
+    def avanzar_main(self, tren):
+        base = self.commit({"comun": "base\n", "avance": "externo\n"}, (self.B,))
+        self.push(base, "refs/heads/main")
+        self.ctx.config["base"] = base
+        for entrada in self.estado().entradas:
+            if entrada.entrega.recibo in tren.recibos:
+                ruta = self.raiz / f"apto-{entrada.entrega.pr}.json"
+                doc = json.loads(ruta.read_text())
+                doc["dependencias"]["base"] = base
+                ruta.write_text(json.dumps(doc))
+        self.reiniciar()
+        return base
+
+    def sin_envio(self, base):
+        self.assertEqual(self.remoto(), base)
+        envios = activo.ActivoTests.lineas(self, "pushes.log")
+        self.assertFalse([p for p in envios if p.endswith(":refs/heads/main")])
+        log = self.comando(self.origen, "reflog", "show", "--format=%H", "main")
+        self.assertEqual(log.splitlines(), [] if base == self.B else [base])
+
+    def ultimo_rojo(self, t, cortar=True):
+        tren = self.estado().trenes[-1]
+        self.assertIsInstance(tren.fase, Certificado)
+        ref = "tren/" + tren.id + ("-ci-1" if self.estado().entradas[-1].rearme_ci else "")
+        self.assertEqual(self.ctx.git.leer_ref("refs/heads/" + ref), tren.fase.C)
+        ruta = self.raiz / "ci-r1.json"
+
+        def checks(*estados):
+            head = tren.fase.C
+            ruta.write_text(json.dumps(dict(head=head, checks=[
+                dict(check(x, 2, i), head_sha=head) for i, x in enumerate(estados, 1)],
+                suites=[dict(id=2, head_sha=head, head_branch=ref)])))
+
+        checks("success")
+        if cortar:
+            self.cortar(t, lectura="checks")
+        else:
+            refrescar = self.ctx.observador.refrescar
+
+            def final(*args):
+                checks("success", "failure")
+                return refrescar(*args)
+
+            with patch.object(self.ctx.observador, "refrescar", side_effect=final):
+                self.ctx.tick(t)
+        obs = self.eventos("efecto-fallido")[-1]["resultado"]["observacion"]
+        self.assertEqual((obs["tren_id"], obs["ci_recibo"], obs["main"]["ci"]["estado"]),
+                         (tren.id, recibo_ci(tren), "rojo"))
+        print("rojo", t, obs["ci_recibo"], tren.id)
+        checks("success", "failure", "success")
+        self.reiniciar()
+        return tren
+
+    def externo(self, lote=False, segundo=True, corte=True):
+        from juicios import tren_pausado
+        if lote:
+            self.preparar()
+            self.agregar(8)
+            self.agregar(9)
+            for t in range(180, 300, 10):
+                self.ctx.tick(t)
+                if isinstance(self.estado().trenes[-1].fase, Certificado):
+                    break
+        else:
+            self.certificar()
+        self.reiniciar()
+        if segundo:
+            primero = self.ultimo_rojo(400, False)
+            self.assertEqual(self.original(primero.id).fase, Terminal("REARMAR"))
+            (self.raiz / "ci-r1.json").rename(self.raiz / "anterior")
+            for t in range(520, 1120, 120):
+                self.ctx.tick(t)
+            self.assertEqual(self.estado().entradas[-1].rearme_ci, primero.id)
+        tren = self.ultimo_rojo(1240, corte)
+        base = self.avanzar_main(tren)
+        if corte:
+            with patch.object(self.ctx.git, "reconciliar",
+                              return_value=Incierto(self.B, tren.fase.C, "lectura")), \
+                    patch.object(self.ctx.git, "promover", side_effect=AssertionError):
+                self.ctx.tick(1280)
+            self.assertIsInstance(self.original(tren.id).fase, Promoviendo)
+            for t, punto in ((1320, "guardar_foto"), (1360, "guardar_paso")):
+                self.corte_paso(t, punto)
+                if punto == "guardar_foto":
+                    self.assertIsInstance(self.original(tren.id).fase, Promoviendo)
+            self.assertEqual(self.estado().pausa.main, base)
+            self.assertEqual(tren_pausado(self.estado()).id, tren.id)
+        else:
+            self.ctx.tick(1360)
+        resultado = ("PARTIDO" if lote else "DEVUELTO") if segundo else "REARMAR"
+        self.assertEqual(self.original(tren.id).fase, Terminal(resultado))
+        if corte:
+            self.orden(1400, "juicio", "--decision", "reanudar", "--tren", tren.id)
+            self.ctx.tick(1420)
+            self.assertIsNone(self.estado().pausa)
+        if not segundo:
+            self.assertEqual(self.estado().entradas[-1].rearme_ci, tren.id)
+            for t in (1480, 1600, 1720):
+                self.ctx.tick(t)
+            nuevo = self.estado().trenes[-1]
+            self.assertNotEqual(nuevo.id, tren.id)
+            self.assertEqual(nuevo.fase.solicitud, 1)
+            self.assertEqual(nuevo.fase.candidato.B, base)
+        elif lote:
+            self.assertEqual(len(tren.recibos), 2)
+            self.assertTrue(all(e.particion == tren.id for e in self.estado().entradas[-2:]))
+        else:
+            for t in range(1480, 2600, 120):
+                self.reiniciar()
+                self.ctx.tick(t)
+            self.assertEqual(self.estado().entradas[-1].terminal, Terminal("DEVUELTO"))
+            self.assertEqual(self.avisos("devolver"), [clave("devolver", tren.id, tren.recibos[0])])
+        self.sin_envio(base)
+
+    def corte_paso(self, t, punto, destino=""):
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        hijo = activo.ActivoTests.hijo(self, """
+from test_barrera_ci import proceso, cambiar_destino, ContextoR1
+from unittest.mock import patch
+original = ContextoR1.__init__
+def iniciar(ctx, ruta):
+    original(ctx, ruta)
+    if sys.argv[6]:
+        cambiar_destino(ctx, sys.argv[6], 2)
+with patch.object(ContextoR1, "__init__", iniciar):
+    proceso(sys.argv[3], sys.argv[4], sys.argv[5], "promover", "")
+""", str(t), punto, destino)
+        self.addCleanup(lambda: hijo.poll() is None and hijo.kill())
+        salida, error = hijo.communicate(timeout=60)
+        self.assertEqual(hijo.returncode, 78, salida + error)
+        print("muerte", t, punto, hijo.returncode)
+        self.reiniciar()
+
+    def test_r3_externo_reincidencia(self):
+        self.externo()
+
+    def test_r3_externo_sin_corte(self):
+        self.externo(corte=False)
+
+    def test_r3_externo_primer_rojo(self):
+        self.externo(segundo=False)
+
+    def test_r3_externo_lote(self):
+        self.externo(lote=True)
+
+    def caduca(self, caso, destino="release", motivo=Motivo.BASE):
+        cert = self.certificar()
+        tren = self.estado().trenes[-1]
+        self.reiniciar()
+        if caso in ("pendiente", "rojo", "incierto"):
+            self.cortar(400, lectura="pendiente" if caso == "pendiente" else "rojo")
+        if caso == "muerte":
+            self.ctx.config["pre_aterrizaje"] = {"comando": [sys.executable], "plazo_s": 10}
+            self.corte_paso(520, "resultado-guardado", destino)
+            with self.ledger() as diario:
+                self.assertFalse(diario.db.execute("SELECT 1 FROM pre_aterrizajes WHERE pendiente").fetchone())
+            self.ctx.config.pop("pre_aterrizaje")
+        else:
+            cambiar_destino(self.ctx, destino, 2 if caso == "final" else 0)
+            if caso == "incierto":
+                with patch.object(self.ctx.git, "reconciliar",
+                                  return_value=Incierto(cert.B, cert.C, "lectura")):
+                    self.ctx.tick(520)
+                self.assertFalse(self.avisos("avisar-caducidad"))
+            else:
+                self.ctx.tick(520)
+                self.assertEqual(self.estado().entradas[-1].admision, Rechazado(motivo))
+        self.reiniciar()
+        for t in range(640, 2100, 120):
+            self.ctx.tick(t)
+        self.sin_envio(cert.B)
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.assertEqual(self.estado().entradas[-1].admision, Rechazado(motivo))
+        self.assertEqual(self.avisos("avisar-caducidad"), [clave("caduca", tren.recibos[0])])
+        if caso == "muerte":
+            import panel
+            from test_panel import contrato
+            doc = panel.publicar(REPO, 2100)
+            contrato.valid_tren(doc, (REPO,), 2100)
+            self.assertIn(("caducado", "base-no-main"), [(e["etapa"], e["motivo"])
+                          for e in doc["repos"][0]["espera"] if e["pr"] == 9])
+            self.agregar(9, archivo="nuevo", padre=self.estado().entradas[-1].entrega.head)
+            for t in range(2200, 3160, 120):
+                self.ctx.tick(t)
+            self.assertEqual(self.estado().trenes[-1].fase, Terminal("ATERRIZADO"))
+            self.assertNotIn(tren.recibos[0], self.estado().trenes[-1].recibos)
+            self.comprobar_envios(1)
+
+    def test_r3_destino_final(self):
+        self.caduca("final")
+
+    def test_r3_destino_muerte(self):
+        self.caduca("muerte")
+
+    def test_r3_destino_rojo(self):
+        self.caduca("rojo")
+
+    def test_r3_destino_incierto(self):
+        self.caduca("incierto")
+
+    def test_r3_destino_pendiente(self):
+        self.caduca("pendiente")
+
+    def test_r3_cierre_final(self):
+        self.caduca("final", "cerrado", Motivo.CERRADO)
+
+    def test_r3_head_final(self):
+        self.caduca("final", "head", Motivo.HEAD)
+
+    def test_r3_incompleta(self):
+        self.certificar()
+        tren = self.estado().trenes[-1]
+        cambiar_destino(self.ctx, "release", 1)
+        self.ctx.tick(520)
+        self.assertEqual(self.estado().entradas[-1].admision, Retenido(Motivo.INCIERTO))
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+
+    def test_r3_vacia(self):
+        self.certificar()
+        cambiar_destino(self.ctx, "", 2)
+        self.ctx.tick(520)
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.assertNotIsInstance(self.estado().entradas[-1].admision, Rechazado)
+        self.comprobar_envios(0)
+
+    def pausa_rojo(self, levantar, combinar=False):
+        self.certificar()
+        tren = self.estado().trenes[-1]
+        self.cortar(1300, lectura="rojo")
+        self.reiniciar()
+        args = () if levantar else ("--minutos", "1")
+        self.orden(1370, "pausa", *args)
+        if combinar:
+            self.avanzar_main(tren)
+            cambiar_destino(self.ctx, "release", 0)
+        with patch.object(self.ctx.git, "reconciliar", side_effect=AssertionError), \
+                patch.object(self.ctx.git, "promover", side_effect=AssertionError):
+            self.ctx.tick(1420)
+            self.reiniciar()
+        with self.ledger() as diario:
+            self.assertIsNone(diario.siguiente_decision(REPO))
+            self.assertEqual([f["estado"] for f in diario.outbox(REPO)], ["fallido"])
+        self.assertEqual(self.estado().pausa.hasta, 8620 if levantar else 1480)
+        self.assertEqual(self.estado().pausa.motivo, "manual")
+        self.assertIsInstance(self.original(tren.id).fase, Promoviendo)
+        if levantar:
+            self.orden(1440, "pausa", "--levantar")
+            self.corte_paso(1460, "guardar_paso")
+            self.assertIsNone(self.estado().pausa)
+        else:
+            self.ctx.tick(1479)
+            self.assertEqual(self.estado().pausa.hasta, 1480)
+        with patch.object(self.ctx.git, "promover", side_effect=AssertionError):
+            self.ctx.tick(1480)
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.assertEqual(self.estado().entradas[-1].rearme_ci, tren.id)
+        if combinar:
+            self.assertEqual(self.estado().pausa.motivo, "escritor-externo")
+            self.assertEqual(self.estado().entradas[-1].admision, Rechazado(Motivo.BASE))
+            self.assertEqual(self.avisos("avisar-caducidad"), [clave("caduca", tren.recibos[0])])
+        else:
+            self.assertIsNone(self.estado().pausa)
+            self.comprobar_envios(0)
+
+    def test_r3_pausa(self):
+        self.pausa_rojo(False)
+
+    def test_r3_levantar(self):
+        self.pausa_rojo(True)
+
+    def test_r3_pausa_externo_y_caducidad(self):
+        self.pausa_rojo(False, combinar=True)
+
+    def test_r3_juicio_ajeno(self):
+        from dominio import Decision
+        self.certificar()
+        tren = self.estado().trenes[-1]
+        self.cortar(1300, lectura="rojo")
+        with self.ledger() as diario:
+            diario.registrar_decision(Decision("ajena", REPO, "otro", "reanudar",
+                                                None, "prueba", 1370, "", None))
+        self.reiniciar()
+        with patch.object(self.ctx.git, "promover", side_effect=AssertionError):
+            self.ctx.tick(1420)
+            with self.ledger() as diario:
+                self.assertEqual(diario.decisiones(REPO)[-1]["estado"], "rechazada")
+            self.assertIsInstance(self.original(tren.id).fase, Promoviendo)
+            self.ctx.tick(1540)
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.comprobar_envios(0)
+
+    def test_r3_llegada_con_ack(self):
+        from dominio import efecto_promover
+        cert = self.certificar()
+        tren = self.estado().trenes[-1]
+        self.ctx.tick(520)
+        self.assertEqual(self.remoto(), cert.C)
+        self.reiniciar()
+        self.ctx.tick(640)
+        self.assertEqual(self.original(tren.id).fase, Terminal("ATERRIZADO"))
+        self.assertEqual(self.eventos("operativo")[-1]["consumido"], efecto_promover(tren.id, 1).clave)
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.comprobar_envios(1)
+
+    def test_r3_llegada_con_rojo_y_cierre(self):
+        cert = self.certificar()
+        tren = self.estado().trenes[-1]
+        self.cortar(400, lectura="rojo")
+        self.comando(self.origen, "update-ref", "refs/heads/main", cert.C, cert.B)
+        self.reiniciar()
+        with patch.object(self.ctx.git, "promover", side_effect=AssertionError):
+            self.ctx.tick(520)
+        self.assertEqual(self.original(tren.id).fase, Terminal("ATERRIZADO"))
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.assertFalse(self.avisos("devolver"))
+        self.sin_envio(cert.C)
+
+    def test_r3_lote_destino_y_rojo(self):
+        self.preparar()
+        self.agregar(8)
+        self.agregar(9)
+        for t in (300, 420, 540, 660, 780, 900):
+            self.ctx.tick(t)
+        tren = self.estado().trenes[-1]
+        self.assertEqual(len(tren.recibos), 2)
+        self.cortar(1000, lectura="rojo")
+        self.reiniciar()
+        cambiar_destino(self.ctx, "release", 0)
+        self.ctx.tick(1120)
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.assertEqual(self.estado().entradas[-1].admision, Rechazado(Motivo.BASE))
+        self.assertEqual(self.estado().entradas[-2].rearme_ci, tren.id)
+        self.assertEqual(self.avisos("avisar-caducidad"), [clave("caduca", tren.recibos[-1])])
+        self.comprobar_envios(0)
+
+    def test_r3_corte_previo_al_guardado(self):
+        self.certificar()
+        tren = self.estado().trenes[-1]
+        self.corte_paso(520, "antes-registrar", "release")
+        self.assertFalse(self.eventos("efecto-fallido"))
+        self.comprobar_envios(0)
+        self.ctx.tick(640)
+        self.assertEqual(self.original(tren.id).fase, Terminal("ATERRIZADO"))
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.comprobar_envios(1)
+
+    def test_r3_cancelacion_y_pausa(self):
+        self.certificar()
+        tren = self.estado().trenes[-1]
+        self.ctx.config["pre_aterrizaje"] = {"comando": [sys.executable], "plazo_s": 10}
+        refrescar = self.ctx.observador.refrescar
+
+        def rojo(*args):
+            return replace(refrescar(*args), ci_candidato="rojo", ci_rojos=("gate",))
+
+        def morir(nombre, efecto):
+            if nombre == "resultado-guardado" and efecto.tipo == "promover":
+                raise InterruptedError()
+
+        with patch("preaterrizaje.invocar", side_effect=["seguir", "fallo"]), \
+                patch.object(self.ctx.observador, "refrescar", side_effect=rojo), \
+                self.assertRaises(InterruptedError):
+            self.ctx.tick(1300, frontera=morir)
+        self.orden(1370, "pausa", "--minutos", "1")
+        self.reiniciar()
+
+        def incierto(*args):
+            with self.ledger() as diario:
+                self.assertIsNone(diario.siguiente_decision(REPO))
+            return Incierto(self.B, tren.fase.C, "ref")
+
+        with patch.object(self.ctx.git, "reconciliar", side_effect=incierto):
+            self.ctx.tick(1420)
+        self.assertIsNotNone(self.estado().pausa)
+        self.assertEqual(self.estado().pausa.hasta, 1480)
+        with self.ledger() as diario:
+            self.assertTrue(diario.db.execute("SELECT 1 FROM pre_aterrizajes WHERE pendiente").fetchone())
+        self.reiniciar()
+        with patch("preaterrizaje.invocar", return_value="cancelado") as gancho:
+            self.ctx.tick(1480)
+        self.assertEqual([c.args[-1] for c in gancho.call_args_list], ["cancelar"])
+        self.assertEqual(self.original(tren.id).fase, Terminal("REARMAR"))
+        self.comprobar_envios(0)
+
+
+def cambiar_destino(ctx, destino, despues):
+    api = ctx.observador.api
+    lecturas = []
+
+    def cambiar(endpoint, *args, **kwargs):
+        doc = api(endpoint, *args, **kwargs)
+        if endpoint.endswith("/pulls/9"):
+            if len(lecturas) >= despues:
+                if destino == "head":
+                    doc["head"]["sha"] = "f" * 40
+                elif destino == "cerrado":
+                    doc["state"] = "closed"
+                else:
+                    doc["base"]["ref"] = destino
+            lecturas.append(doc["base"]["ref"])
+        return doc
+
+    ctx.observador.api = cambiar

@@ -1781,8 +1781,17 @@ el efecto. El reloj de pendiente y su suspensión por ilegibilidad se guardan
 antes de publicar el resultado. Si el ejecutor muere después de registrar un
 rojo en `EsperaPrevia`, el siguiente tick contrasta la clave del intento,
 tren, B, C y recibo con el certificado y el diario. Reconcilia `main` antes
-de aplicar el rojo. Si sigue en B, el cierre, los avisos y la cancelación de
-esa clave se guardan juntos. Una lectura incierta conserva la obligación.
+de aplicar el rojo. La llegada verificada de C prevalece. Si se descarta la
+llegada, el cierre por rojo, los avisos y la cancelación de esa clave se
+guardan juntos. Un avance externo conserva además su pausa sobre el tren
+que acaba de cerrar, incluso si quedó partido o devuelto.
+
+Con custodia, la última consulta guarda los recibos y motivos de caducidad
+acreditados. Los que se observan durante la recuperación también se conservan
+hasta descartar que el envío haya cerrado los PR. Una lectura incierta impide
+reenviar. Si hay una orden de pausa, primero se aplica con su propio plazo.
+Al vencer o levantar la pausa se retoman las obligaciones pendientes.
+
 Una fila `ejecutando` puede tener el resultado de un IO anterior y exige la
 reconciliación ordinaria. En los registros anteriores, el certificado del
 intento identifica la solicitud y el evento de fallo fecha la lectura.

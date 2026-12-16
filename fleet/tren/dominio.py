@@ -107,6 +107,7 @@ class Pausa:
     detalle: str = ""
     relegable: bool = True
     hasta: Optional[float] = None
+    tren_externo: Optional[str] = None
 
 
 MAX_MINUTOS_PAUSA = 120
@@ -182,6 +183,7 @@ class EsperaPrevia:
     B: str
     C: str
     ci: Optional['ResultadoCI'] = None
+    caducidades: Tuple[Tuple[str, Rechazado], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -422,6 +424,8 @@ class Promoviendo:
     # EnBase ya recibido; la admisión puede diferir el siguiente intento.
     reintento_pendiente: bool = False
     reintento_autorizado: bool = False
+    # Pendientes de descartar que nuestro envío cerrase el PR.
+    caducidades: Tuple[Tuple[str, Rechazado], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -628,6 +632,54 @@ def admision_entrada(entrada, vistas, observacion):
     if not isinstance(decision, Rechazado) and not observacion.independiente(entrega.recibo):
         return Retenido(Motivo.INCIERTO)
     return decision
+
+
+def caducidades_promocion(estado, tren, observacion):
+    """Sólo identidades de la entrega observada y motivos definitivos."""
+    if observacion.tren_id != tren.id or observacion.ci_recibo != recibo_ci(tren):
+        return ()
+    vistas = {v.recibo: v for v in observacion.prs if v.recibo}
+    rechazos = []
+    for entrada in estado.entradas:
+        entrega = entrada.entrega
+        vista = vistas.get(entrega.recibo)
+        if (entrega.recibo not in tren.recibos or entrada.tren != tren.id or
+                not vista or not vista.completa or vista.pr != entrega.pr or
+                isinstance(entrada.admision, Rechazado)):
+            continue
+        decision = admision_entrada(entrada, vistas, observacion)
+        if isinstance(decision, Rechazado):
+            rechazos.append((entrega.recibo, decision))
+    return tuple(rechazos)
+
+
+def cerrar_barrera(estado, tren, observacion, lectura, caducidades):
+    """El rojo se decide con las marcas originales, aun si el recibo caduca."""
+    cert = tren.fase.certificado
+    if (lectura.B, lectura.C) != (cert.B, cert.C):
+        return estado, ()
+    if not isinstance(lectura, (EnBase, EscritorExterno)):
+        return aterrizaje(estado, tren, replace(observacion, main=lectura,
+            tren_id=tren.id, intento_promocion=tren.fase.intentos))
+    if lectura_ci(tren, observacion) == "rojo":
+        estado, efectos, _ = avanzar_ci_promocion(estado, tren, observacion)
+    else:
+        estado, efectos = rearmar(estado, tren, temprano=True), ()
+    if isinstance(lectura, EscritorExterno):
+        estado = replace(estado, pausa=Pausa("escritor-externo", main=lectura.main,
+                                             tren_externo=tren.id))
+    if not caducidades:
+        return estado, efectos
+    rechazadas = []
+    entradas = []
+    for entrada in estado.entradas:
+        recibo = entrada.entrega.recibo
+        if recibo in tren.recibos and recibo in caducidades:
+            entrada = replace(entrada, admision=caducidades[recibo], ci_ref_nueva=False)
+            rechazadas.append(entrada)
+            efectos += (Efecto(clave("caduca", recibo), "avisar-caducidad", (recibo,)),)
+        entradas.append(entrada)
+    return liberar_particiones(replace(estado, entradas=tuple(entradas)), rechazadas), efectos
 
 
 LIMITE_PROMOCION = 3
@@ -1572,6 +1624,10 @@ def reducir(estado, observacion):
                 nuevo, efectos, _ = avanzar_ci_promocion(estado, tren, observacion)
                 return nuevo, efectos
         elif observacion.main is not None:
+            if (fase.caducidades and observacion.tren_id == tren.id and
+                    observacion.intento_promocion == fase.intentos):
+                return cerrar_barrera(estado, tren, observacion, observacion.main,
+                                       dict(fase.caducidades))
             estado, efectos = aterrizaje(estado, tren, observacion)
             # Sólo EnBase del intento vigente permite readmitir y reintentar.
             lectura = observacion.main
@@ -1876,6 +1932,8 @@ def datos(valor):
                        and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)
                        and not (isinstance(valor, Promoviendo) and f.name == "reintento_autorizado"
                                 and not valor.reintento_autorizado)
+                       and not (f.name == "caducidades" and not valor.caducidades)
+                       and not (f.name == "tren_externo" and valor.tren_externo is None)
                        and not (isinstance(valor, UnidadRepetida) and f.name == "existe"
                                 and valor.existe)
                        and not (f.name in ("hasta", "hueco", "minutos")

@@ -65,6 +65,8 @@ def tren_pausado(estado):
     if not estado.pausa or estado.pausa.motivo in ("manual", "etapa-1"):
         return None
     if estado.pausa.motivo == "escritor-externo":
+        if estado.pausa.tren_externo:
+            return next((t for t in estado.trenes if t.id == estado.pausa.tren_externo), None)
         return next((t for t in reversed(estado.trenes)
                      if t.fase == Terminal("REARMAR")), None)
     return next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)

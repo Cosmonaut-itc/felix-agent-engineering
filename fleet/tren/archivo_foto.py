@@ -28,7 +28,7 @@ def separar_foto(estado, anterior, antigua, efectos_pendientes):
     if (estado.get("pausa") or {}).get("motivo") == "escritor-externo":
         rearmado = next((t["id"] for t in reversed(trenes)
                          if t["fase"].get("resultado") == "REARMAR"), None)
-        referencias.add(rearmado)
+        referencias.add(estado["pausa"].get("tren_externo") or rearmado)
 
     def separar(campo, llave, es_retirada):
         previos = {llave(fila): fila for fila in anterior[campo]}

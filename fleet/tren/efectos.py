@@ -11,7 +11,7 @@ from dominio import (Admitido, Armado, Candidato, ConflictoCadena, Congelado,
                      Corriendo, Diagnosticando, Efecto, EnBase, EsperandoCI, Incierto,
                      BloqueoPrevia, EsperaPrevia,
                      Observacion, Promoviendo, RamaOcupada, ResultadoCI, admision_entrada,
-                     clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
+                     caducidades_promocion, clave, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
                      exigir_custodia, intento_suite, lectura_ci, rama_ci, recibo_ci)
 from atribucion import planificar
 from git_ops import FalloGit, Publicado
@@ -227,8 +227,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
         entradas = {e.entrega.recibo: e for e in estado.entradas}
         heads = tuple(entradas[r].entrega.head for r in tren.recibos)
         vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
-        if any(not isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
-               for r in tren.recibos):
+        if fase.caducidades or any(not isinstance(admision_entrada(entradas[r], vistas, observacion), Admitido)
+                                   for r in tren.recibos):
             # Puede haber aterrizado antes de perder el ACK: leer sin empujar.
             lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
             return Ejecucion(replace(limpia, main=lectura,
@@ -272,7 +272,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                             previo.resolver(estado, tren, None)
                         ci = (ResultadoCI(lectura_ci(tren, fresca), fresca.ci_rojos)
                               if fresca and fresca.base == cert.B else None)
-                        return EsperaPrevia(cert.B, cert.C, ci)
+                        rechazos = caducidades_promocion(estado, tren, fresca) if fresca else ()
+                        return EsperaPrevia(cert.B, cert.C, ci, rechazos)
                 if requiere_previa:
                     # La consulta de CI toma tiempo. Verificar de nuevo la ventana local.
                     ventana = previo.ventana(tren, observacion)
