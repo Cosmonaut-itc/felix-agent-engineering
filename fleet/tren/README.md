@@ -258,6 +258,9 @@ los totales completos. Usa el nuevo cursor para continuar. Para cambiar filtros
 o ante error de cursor (código 2), repite la consulta inicial. El cursor
 contiene huellas para detectar cambios del historial y corrupción accidental.
 La consulta vuelve a comprobar la inscripción y reconstruye la evidencia.
+El primer carácter del cursor usa `+` si la codificación anterior producía
+`-`. Para leer uno antiguo que empiece por guion usa `--cambios-desde="$cursor"`
+o `--lectura="$cursor"` junto con `--evidencia "$id"`.
 
 `carril_s` suma las uniones de pausas de cada repo. `reloj_s` cuenta sólo una
 vez el solapamiento entre repos. Las retenciones individuales y el seguimiento
@@ -267,13 +270,30 @@ por una huella. La causa omite los detalles privados. El responsable y la
 acción orientan según la política. Una autorización del head pendiente se
 distingue de un juicio registrado. Un aviso nunca acredita resolución.
 
+Si el operador aparta un lote en el mismo paso, `tipo: seguimiento` empieza
+al liberar los recibos y aporta cero segundos de carril. Si ya había una
+pausa, el seguimiento continúa en su expediente. Se comprueban el lote
+anterior, sus recibos, la base, el efecto y el evento de la misma operación.
+Las pausas manuales y de etapa 1 conservan las retenciones sólo mientras
+la admisión de cada recibo siga pendiente o falte evidencia de su cierre.
+
+Una autorización registrada para ese PR y head pide confirmar la admisión
+en el siguiente tick. Una ventana vencida requiere renovar la autorización
+y reanudar. La consulta sólo muestra los hechos registrados y nunca concede
+permisos. La observación incompleta deja `parcial` en el intervalo afectado.
+Al recuperar una foto válida, la acción vuelve a reflejar la evidencia actual.
+
 Un dato desconocido aparece como `null`. El origen es la primera foto de la
 aparición conservada. Si falta el comienzo, la edad es un mínimo observado.
 Los tiempos abiertos llegan al corte, incluso si falta evidencia para cerrar.
 Comprueba `parcial`, `ultimo_tick` y `operador` antes de interpretar un cero.
 `sin_latido_s` suma tramos observables que exceden los 900 segundos de vigencia
 del tick. La última pasada de guardia es independiente. Si el archivo actual
-es incompatible, posterior o se podó, pueden faltar actuaciones e intentos.
+es incompatible, posterior o se podó, quedan los hechos atribuibles del
+ledger. Se distinguen el primer fallo con reintento y el segundo proceso
+del agente de los reenvíos de aviso. Una clave de retención redondeada al
+mismo segundo puede ser ambigua. El informe omite las atribuciones dudosas.
+Un aviso terminal de la guardia deja el juicio pendiente a cargo de la sesión.
 
 La consulta abre el ledger en modo de medición, sin candado de escritura,
 envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y

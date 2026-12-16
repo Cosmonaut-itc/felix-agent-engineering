@@ -28,12 +28,16 @@ def intervalo(args):
 
 def token(datos):
     bruto = json.dumps(datos, separators=(",", ":"), sort_keys=True).encode()
-    return base64.urlsafe_b64encode(hashlib.sha256(bruto).digest()[:16] + bruto).decode()
+    texto = base64.urlsafe_b64encode(hashlib.sha256(bruto).digest()[:16] + bruto).decode()
+    # argparse interpreta un guion inicial como opción. '+' representa los mismos seis bits.
+    return "+" + texto[1:] if texto.startswith("-") else texto
 
 
 def recuperar(texto):
     if len(texto) > 120000:
         raise ValueError
+    if texto.startswith("-"):  # Cursor anterior pasado con --opcion=valor.
+        texto = "+" + texto[1:]
     bruto = base64.b64decode(texto, altchars=b"-_", validate=True)
     datos = json_estricto(bruto[16:].decode())
     if not isinstance(datos, list) or token(datos) != texto:

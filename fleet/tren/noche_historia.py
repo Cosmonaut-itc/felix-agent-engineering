@@ -3,11 +3,17 @@ import json
 import math
 
 import guardia
-from dominio import (Admitido, Estado, Motivo, Pausa, Rechazado, Retenido, Terminal,
-                     clave, datos, desde_datos)
+from dominio import (Admitido, Estado, LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo,
+                     Pausa, Rechazado, Retenido, Terminal, clave, datos, desde_datos)
+from git_ops import sha
 from juicios import POLITICA, base_y_commit, politica, tren_pausado
 from latencia import RETENIDOS_SESION
 from ledger import firma_pausa
+from preaterrizaje import autorizaciones
+
+
+VENCIDA = "infraestructura:pre-aterrizaje:ventana-vencida"
+PERMISO = (Motivo.PILOTO, Motivo.MERGE_READY)
 
 
 def instante(t):
@@ -15,6 +21,8 @@ def instante(t):
 
 
 def codigo(pausa):
+    if pausa.motivo == "infraestructura" and pausa.detalle == "pre-aterrizaje:ventana-vencida":
+        return VENCIDA
     # De una regla de prefijo sólo se publica la parte fija, nunca la unidad.
     patrones = [d for m, d in POLITICA if m == pausa.motivo and
                 (d == pausa.detalle or d.endswith(":") and pausa.detalle.startswith(d))]
@@ -23,45 +31,82 @@ def codigo(pausa):
     return pausa.motivo if any(m == pausa.motivo for m, _ in POLITICA) else "otra-causa"
 
 
-def acreditar_relegacion(caso, estado, plan, eventos, t):
-    miembros = [e for e in estado.entradas if e.entrega.recibo in caso.recibos]
+def relegacion(plan, eventos, t, anteriores, trenes, entradas):
+    """El reductor aparta un lote por paso, incluso sin guardar una pausa."""
+    efectos = [e for e in plan.get("efectos", ()) if e["tipo"] == "lote-relegado"]
+    if not efectos and not eventos:
+        return None
+    efecto, = efectos
+    evento, = eventos
+    lote, bruto = efecto["datos"]
+    d = json.loads(bruto)
+    tren, anterior = trenes[lote], anteriores[lote]
+    base, commit = base_y_commit(anterior)
+    miembros = [entradas[r] for r in tren.recibos]
     vivos = [e for e in miembros if not isinstance(e.admision, Rechazado)]
-    if (not caso.base or not miembros or any(e.tren for e in miembros)
-            or any(e.relegada_en_base != caso.base for e in vivos)):
+    if (evento != (t, d) or d["tren"] != lote or not base or d["B"] != base
+            or d.get("C", commit) != commit or not isinstance(d["motivo"], str) or not d["motivo"]
+            or isinstance(anterior.fase, Terminal) or tren.fase != Terminal("RELEGADO")
+            or not miembros or tren.recibos != anterior.recibos or len(set(tren.recibos)) != len(miembros)
+            or any(e.tren for e in miembros) or any(e.relegada_en_base != base for e in vivos)
+            or not isinstance(d["prs"], list) or not all(map(pr_valido, d["prs"]))
+            or sorted(d["prs"]) != sorted(e.entrega.pr for e in vivos)):
+        raise ValueError
+    return d
+
+
+def vinculo_retencion(e, estado, trenes, entradas):
+    if e is None:
         return False
-    for efecto in plan.get("efectos", ()):
-        if efecto["tipo"] != "lote-relegado" or efecto["datos"][0] != caso.tren:
-            continue
-        d = json.loads(efecto["datos"][1])
-        if ((t, d) in eventos and d.get("tren") == caso.tren and d.get("B") == caso.base
-                and d.get("motivo") and d["motivo"] == caso.firma[0].detalle
-                and sorted(d["prs"]) == sorted(e.entrega.pr for e in vivos)):
-            return True
-    return False
+    if not e.tren:
+        return True
+    tren = trenes.get(e.tren)
+    if tren and e.entrega.recibo in tren.recibos:
+        return True
+    # juicios.resolver devuelve el head nuevo en el último lote relegado del PR.
+    caso = dict(tren=None, recibos={e.entrega.recibo: e.entrega.pr})
+    if not guardia.vinculos_completos(caso, estado):
+        return False
+    return next((t.id for t in reversed(estado.trenes) if t.fase == Terminal("RELEGADO")
+                 and any(r in entradas and entradas[r].entrega.pr == e.entrega.pr for r in t.recibos)),
+                None) == e.tren
 
 
 class Caso:
-    def __init__(self, fila, estado, entrada=None):
+    def __init__(self, fila, estado, entrada=None, apartado=None):
         self.repo = estado.repo
         self.origen = fila["seq"]
         self.inicio = self.ultimo = fila["instante"]
+        self.origen_guardia, self.desde_guardia = self.origen, self.inicio
         self.liberado = self.resuelto = self.retorno = self.avance = None
         self.actuacion = self.aviso = self.decision = self.id_decision = None
         self.proxima = self.detectado = None
         self.intentos = dict(agente=None, juicio=None)
+        self.lanzamientos = 0
+        self.permiso = self.vence = None
         self.cronologia = []
         self.anotar(fila, "inicio")
         self.incompleto = False
         self.tren = self.base = self.firma = None
-        if entrada:
+        if apartado:
+            self.tipo = "seguimiento"
+            self.tren = apartado.id
+            self.causa = "lote-relegado"
+            self.guardia = None
+            self.id = clave(self.tipo, self.repo, self.tren, self.origen)[:24]
+            self.recibos = {e.entrega.recibo: e.entrega.pr for e in estado.entradas
+                            if e.entrega.recibo in apartado.recibos}
+            self.liberar(fila, True)
+        elif entrada:
             self.tipo = "retencion"
             recibo = entrada.entrega.recibo
             self.recibos = {recibo: entrada.entrega.pr}
             self.causa = entrada.admision.motivo.value
             self.llave = "retencion:" + self.causa
-            self.guardia = f"retencion:{recibo}:{int(self.inicio)}"
+            self.guardia = None
             self.id = clave(self.tipo, self.repo, recibo, self.causa, self.origen)[:24]
             self.recurrente = guardia.retenida(entrada, estado)
+            self.ambigua = False
         else:
             self.tipo = "pausa"
             self.firma = firma_pausa(estado)
@@ -86,9 +131,47 @@ class Caso:
         if avance:
             self.avance = t
 
+    def liberar(self, fila, relegado):
+        if relegado:
+            self.retorno = dict(tren=self.tren, pendientes=list(self.recibos), regresos={}, terminales={})
+        self.liberado = fila["instante"]
+        self.proxima = None
+        self.anotar(fila, "liberado", True)
+
+    def autorizar(self, fila, d):
+        if self.causa not in (*PERMISO, VENCIDA) or self.liberado is not None:
+            return
+        pr, head = d.get("pr"), d.get("head")
+        if (not pr_valido(pr) or not sha(head) or len(self.recibos) != 1
+                or self.recibos.get(clave("entrega", self.repo, pr, head)) != pr):
+            return
+        t = fila["instante"]
+        if fila["tipo"] == "ventana-dada":
+            if type(d["apto_doble"]) is not bool or not sha(d["main"]):
+                raise ValueError
+            entrada = dict(head=head, ventana=dict(inicio=d["inicio"], fin=d["fin"]))
+            ventana = autorizaciones({"heads_autorizados": [entrada]})[head]
+            if ventana.inicio != math.floor(t):
+                raise ValueError
+            self.vence = ventana.fin
+        else:
+            if type(d.get("con_ventana")) is not bool or not isinstance(d.get("apto"), str) or not d["apto"]:
+                raise ValueError
+            if d["con_ventana"]:
+                # El fin sólo consta en la ventana-dada de la misma escritura.
+                self.permiso = "sin-fechas"
+                return
+            self.vence = None
+        self.permiso = "registrada"
+        self.anotar(fila, "autorizacion-registrada", True)
+
     def actuar(self, fila, d):
         tipo = fila["tipo"]
-        if tipo == "juicio-registrado":
+        if d.get("repo", self.repo) != self.repo:
+            return
+        if tipo in ("ventana-dada", "autorizado-apto-doble"):
+            self.autorizar(fila, d)
+        elif tipo == "juicio-registrado":
             if self.liberado is not None or d.get("repo") != self.repo or not d.get("id"):
                 return
             if self.firma:
@@ -105,23 +188,52 @@ class Caso:
             if d.get("resultado") in ("aplicada", "rechazada"):
                 self.decision = d["resultado"]
                 self.anotar(fila, self.decision, self.decision == "aplicada")
-        elif (d.get("clave") == self.guardia and d.get("causa") == self.llave
-              and (self.firma or d.get("origen") == self.origen)):
-            if d.get("aviso") in guardia.AVISO_TERMINAL + ("fallido",):
-                self.aviso = "incierto" if d["aviso"] == "reservado" else d["aviso"]
-                self.anotar(fila, "aviso-" + self.aviso)
-            elif tipo == "guardia-actuo" and d.get("resultado") in ("juicio-ejecutado", "juicio-aplicado"):
-                self.actuacion = d["resultado"]
-                self.anotar(fila, self.actuacion)
+        elif tipo in ("guardia-escalo", "guardia-actuo"):
+            self.evento_guardia(fila, d)
 
-    def contrastar(self, fila, estado, plan, eventos, entradas, trenes):
+    def evento_guardia(self, fila, d):
+        resultado = d.get("resultado")
+        if (not self.guardia or d.get("clave") != self.guardia or d.get("causa") != self.llave
+                or resultado == "tope-diario"):
+            return
+        if "origen" in d and (type(d["origen"]) is not int or d["origen"] != self.origen_guardia):
+            return
+        if not self.firma and (not self.recurrente or self.ambigua and "origen" not in d):
+            raise ValueError
+        detectado = d.get("detectado")
+        if detectado is not None:
+            if not instante(detectado) or not self.inicio <= detectado <= fila["instante"]:
+                raise ValueError
+            self.detectado = detectado
+        if fila["tipo"] == "guardia-actuo":
+            if resultado in ("juicio-ejecutado", "juicio-aplicado"):
+                self.actuacion = resultado
+                self.anotar(fila, resultado)
+            return
+        # Sólo el primer fallo tiene reintento. Los avisos posteriores
+        # reutilizan el registro del último proceso, incluido su código.
+        aviso = d.get("aviso") in guardia.AVISO_TERMINAL + ("fallido",)
+        fallo = (d.get("fase") == "proceso" and type(d.get("codigo")) is int
+                 and (resultado == "salida-agente" and d["codigo"] != 0 or
+                      resultado == "respuesta-invalida" and d["codigo"] == 0))
+        if fallo and (d.get("reintento") is True and not self.lanzamientos and not aviso
+                      or aviso and self.lanzamientos == 1 and "reintento" not in d):
+            self.lanzamientos += 1
+            self.intentos["agente"] = max(self.lanzamientos, self.intentos["agente"] or 0)
+            self.anotar(fila, "intento-agente")
+        if aviso:
+            self.aviso = "incierto" if d["aviso"] == "reservado" else d["aviso"]
+            self.anotar(fila, "aviso-" + self.aviso)
+
+    def contrastar(self, fila, estado, apartado, entradas, trenes):
         t = fila["instante"]
-        if (estado.pausa and estado.pausa.motivo in ("manual", "etapa-1")
+        if (self.firma and not self.retorno and estado.pausa and estado.pausa.motivo in ("manual", "etapa-1")
                 and self.causa not in ("manual", "etapa-1")):
             return
-        if not self.firma:
+        self.incompleto = False
+        if self.tipo == "retencion":
             e = entradas.get(next(iter(self.recibos)))
-            if e is None or e.tren and (e.tren not in trenes or e.entrega.recibo not in trenes[e.tren].recibos):
+            if not vinculo_retencion(e, estado, trenes, entradas):
                 self.incompleto = True
                 return
             if not e.terminal and e.caducada is None and isinstance(e.admision, Retenido):
@@ -131,6 +243,8 @@ class Caso:
                 if e.admision.motivo.value == self.causa:
                     self.ultimo = t
                     self.recurrente = guardia.retenida(e, estado)
+                    if self.permiso and (self.avance is None or t > self.avance):
+                        self.permiso = self.vence = None
                     return
         elif not guardia.vinculos_completos(dict(tren=self.tren, recibos=self.recibos), estado):
             self.incompleto = True
@@ -141,15 +255,12 @@ class Caso:
                 if estado.pausa.motivo == "manual":
                     self.proxima = estado.pausa.hasta
                 return
-            if self.tren and trenes[self.tren].fase == Terminal("RELEGADO"):
-                if not acreditar_relegacion(self, estado, plan, eventos, t):
-                    self.incompleto = True
-                    return
-                self.retorno = dict(tren=self.tren, pendientes=list(self.recibos),
-                                    regresos={}, terminales={})
-            self.liberado = t
-            self.proxima = None
-            self.anotar(fila, "liberado", True)
+            relegado = self.tren and trenes[self.tren].fase == Terminal("RELEGADO")
+            if relegado and (not apartado or apartado["tren"] != self.tren or apartado["B"] != self.base
+                             or apartado["motivo"] != self.firma[0].detalle):
+                self.incompleto = True
+                return
+            self.liberar(fila, relegado)
         self.ultimo = t
         if self.retorno:
             if guardia.comprobar_regresos(self.retorno, estado, fila):
@@ -163,19 +274,29 @@ class Caso:
         self.resuelto = t
         self.anotar(fila, "resuelto", True)
 
-    def orientar(self):
+    def orientar(self, hasta):
         if self.resuelto is not None:
             return "resuelto", None, None, None
-        if self.incompleto:
-            estado = "autorizacion" if self.causa in (Motivo.PILOTO, Motivo.MERGE_READY) else "retenido"
+        if self.incompleto or self.permiso == "sin-fechas":
+            estado = "autorizacion" if self.causa in PERMISO else "retenido"
             return estado, "operador", "verificar-evidencia", "foto-completa"
         if self.retorno:
             return "retenido", "operador", "seguir-recibos", "nuevo-tren-o-terminal"
         if self.decision in ("registrada", "aplicada"):
             return "retenido", "operador", "confirmar-decision", "siguiente-tick"
-        if self.actuacion and self.decision is None:
+        atendido = self.aviso in guardia.AVISO_TERMINAL
+        if self.actuacion and self.decision is None and not atendido:
             return "retenido", "guardia", "verificar-juicio", "registro-de-decision"
-        if self.causa in (Motivo.PILOTO, Motivo.MERGE_READY):
+        vencida = self.vence is not None and self.vence <= hasta
+        if self.causa == VENCIDA:
+            if self.permiso and not vencida:
+                return "retenido", "operador", "reanudar", "reanudacion"
+            return "autorizacion", "operador", "renovar-autorizacion-head-y-reanudar", "ventana-vigente"
+        if self.causa in PERMISO:
+            if vencida:
+                return "autorizacion", "responsable-del-repo", "renovar-autorizacion-head", "ventana-vigente"
+            if self.permiso:
+                return "retenido", "operador", "confirmar-admision", "siguiente-tick"
             return "autorizacion", "responsable-del-repo", "autorizar-head", "autorizacion-del-head"
         if self.causa == "etapa-1":
             return "autorizacion", "responsable-del-repo", "revisar-pausa", "reanudacion"
@@ -185,24 +306,25 @@ class Caso:
             if self.automatica:
                 return "retenido", "operador", "comprobar-relegacion", "siguiente-tick"
             if politica(self.firma[0]):
-                responsable = "guardia" if guardia.permitidas(self.llave) else "sesion"
+                responsable = "guardia" if not atendido and guardia.permitidas(self.llave) else "sesion"
                 return "retenido", responsable, "revisar-juicio", "decision-admisible"
         if self.causa in RETENIDOS_SESION:
             return "retenido", "sesion", "revisar-pr", "nueva-admision"
         if not self.firma and self.recurrente:
-            return "retenido", "guardia", "revisar-reincidencia", "juicio-de-retencion"
+            return "retenido", "sesion" if atendido else "guardia", "revisar-reincidencia", "juicio-de-retencion"
         return "retenido", "operador", "verificar-estado", "siguiente-tick"
 
     def publicar(self, desde, hasta):
-        estado, responsable, accion, condicion = self.orientar()
+        estado, responsable, accion, condicion = self.orientar(hasta)
         fin = self.resuelto if self.resuelto is not None else hasta
         c = dict(id=self.id, repo=self.repo, tipo=self.tipo, prs=self.prs, causa=self.causa,
                  inicio=self.inicio, edad_s=fin-self.inicio, avance=self.avance, observado=self.ultimo,
                  estado=estado, intentos=self.intentos, aviso=self.aviso, decision=self.decision,
                  responsable=responsable, accion=accion, condicion=condicion, detectado=self.detectado,
-                 proxima=self.proxima if accion else None, resuelto=self.resuelto,
-                 incompleto=self.incompleto, actuacion=self.actuacion)
-        if self.firma:
+                 proxima=self.proxima if accion and self.aviso not in guardia.AVISO_TERMINAL else None,
+                 resuelto=self.resuelto,
+                 incompleto=self.incompleto or self.permiso == "sin-fechas", actuacion=self.actuacion)
+        if self.tipo != "retencion":
             c.update(liberado=self.liberado, lote=clave("lote", self.tren)[:16] if self.tren else None)
         else:
             c.update(retencion_s=fin-max(desde, self.inicio))
@@ -229,6 +351,9 @@ def foto(plan, repo):
     entradas = {e.entrega.recibo: e for e in estado.entradas}
     trenes = {t.id: t for t in estado.trenes}
     if len(entradas) != len(estado.entradas) or len(trenes) != len(estado.trenes):
+        raise ValueError
+    if any(not pr_valido(pr) or type(n) is not int or n < 0
+           for pr, n in estado.relegaciones_sin_atribucion):
         raise ValueError
     for e in estado.entradas:
         if (e.entrega.repo != repo or not pr_valido(e.entrega.pr)
@@ -262,8 +387,9 @@ def enriquecer(caso, ep, pasada, seq, t):
     if not isinstance(ep, dict) or ep.get("observacion") != dict(seq=seq, instante=t):
         return
     inicio = caso.inicio
-    if (ep.get("tipo") != caso.tipo or ep.get("causa") != caso.llave or ep.get("desde") != inicio
-            or ep.get("origen") != caso.origen or ep.get("recibos") != caso.recibos
+    if (ep.get("tipo") != caso.tipo or ep.get("causa") != caso.llave
+            or ep.get("desde") != caso.desde_guardia or ep.get("origen") != caso.origen_guardia
+            or ep.get("recibos") != caso.recibos
             or ep.get("tren") != caso.tren or not instante(ep.get("detectado"))
             or not instante(ep.get("visto")) or not inicio <= ep["detectado"] <= ep["visto"] <= pasada
             or t > pasada or any(not instante(ep[k]) or not ep["detectado"] <= ep[k] <= pasada
@@ -281,11 +407,32 @@ def enriquecer(caso, ep, pasada, seq, t):
     for tipo, d in (("agente", ep), ("juicio", ep.get("juicio"))):
         n = d.get("intentos") if isinstance(d, dict) else None
         if type(n) is int and 0 < n <= 100:
-            caso.intentos[tipo] = n
-    if ep.get("aviso") in guardia.AVISO_TERMINAL + ("fallido", "omitido"):
+            caso.intentos[tipo] = max(n, caso.intentos[tipo] or 0)
+    if caso.aviso is None and ep.get("aviso") in guardia.AVISO_TERMINAL + ("fallido", "omitido"):
         caso.aviso = "incierto" if ep["aviso"] == "reservado" else ep["aviso"]
     if instante(ep.get("proxima")) and ep["proxima"] >= ep["detectado"]:
         caso.proxima = ep["proxima"]
+
+
+def vincular_guardia(abiertos, fila, estado, rachas, claves):
+    # Guardia fecha la racha por PR. Un recibo nuevo puede empezar más tarde.
+    t = fila["instante"]
+    rachas = {pr: rachas.get(pr, (fila["seq"], t)) for pr, n in estado.relegaciones_sin_atribucion
+              if n >= LIMITE_RELEGACIONES_SIN_ATRIBUCION}
+    # Sólo se puede repetir la clave durante la racha o en el mismo segundo.
+    segundos = {int(inicio) for _, inicio in rachas.values()}
+    segundos.add(int(t))
+    claves = {k: v for k, v in claves.items() if v[1] in segundos}
+    for caso in abiertos:
+        if caso.tipo != "retencion" or not caso.recurrente or caso.prs[0] not in rachas:
+            continue
+        racha = rachas[caso.prs[0]]
+        caso.origen_guardia, caso.desde_guardia = racha
+        segundo = int(caso.desde_guardia)
+        caso.guardia = f"retencion:{next(iter(caso.recibos))}:{segundo}"
+        origen, _ = claves.setdefault(caso.guardia, (caso.origen, segundo))
+        caso.ambigua = origen != caso.origen
+    return rachas, claves
 
 
 def proyectar(filas, repo, desde, hasta):
@@ -294,6 +441,8 @@ def proyectar(filas, repo, desde, hasta):
     parcial = False
     sin_latido = 0
     abiertos, cerrados, eventos = [], [], []
+    anteriores, rachas, claves = {}, {}, {}
+    incierto = False
     for fila in filas:
         t, tipo = fila["instante"], fila["tipo"]
         if not instante(t):
@@ -302,7 +451,7 @@ def proyectar(filas, repo, desde, hasta):
         if t >= hasta:
             continue
         if tipo not in ("operativo", "lote-relegado", "juicio-registrado", "juicio-resuelto",
-                        "guardia-actuo", "guardia-escalo"):
+                        "guardia-actuo", "guardia-escalo", "ventana-dada", "autorizado-apto-doble"):
             continue
         try:
             plan = json.loads(fila["payload"])
@@ -323,36 +472,52 @@ def proyectar(filas, repo, desde, hasta):
             parcial = True
             if tipo == "operativo":
                 eventos.clear()
+                anteriores = {}
             continue
         if ultimo is None:
             primero = t
         else:
             sin_latido += max(0, t - max(desde, ultimo + guardia.TICK_PARADO_S))
+        parcial |= incierto and t > desde
         ultimo = t
+        incierto = False
+        try:
+            apartado = relegacion(plan, eventos, t, anteriores, trenes, entradas)
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            apartado = None
+            parcial = True
+        if not apartado and any(tren.fase == Terminal("RELEGADO") and lote in anteriores
+                                and not isinstance(anteriores[lote].fase, Terminal)
+                                for lote, tren in trenes.items()):
+            parcial = True
+        anteriores = trenes
+        if apartado and not any(c.tren == apartado["tren"] for c in abiertos):
+            abiertos.append(Caso(fila, estado, apartado=trenes[apartado["tren"]]))
         vigentes = []
         for caso in abiertos:
-            if caso.guardia in episodios:
-                enriquecer(caso, episodios[caso.guardia], pasada, fila["seq"], t)
-            caso.contrastar(fila, estado, plan, eventos, entradas, trenes)
-            parcial |= caso.incompleto
+            caso.contrastar(fila, estado, apartado, entradas, trenes)
+            parcial |= caso.incompleto and t >= desde
             if caso.resuelto is None:
                 vigentes.append(caso)
             elif caso.resuelto >= desde:
                 cerrados.append(caso)
         abiertos = vigentes
         eventos.clear()
-        previos = len(abiertos)
         if estado.pausa and not any(c.firma == firma_pausa(estado) and not c.retorno for c in abiertos):
             abiertos.append(Caso(fila, estado))
-        retenidos = {(next(iter(c.recibos)), c.causa) for c in abiertos if not c.firma}
+        retenidos = {(next(iter(c.recibos)), c.causa) for c in abiertos if c.tipo == "retencion"}
         for r, e in entradas.items():
+            if not e.terminal and e.caducada is None and e.admision == Retenido(Motivo.INCIERTO):
+                incierto = True
             if (isinstance(e.admision, Retenido) and not e.terminal and e.caducada is None
                     and e.admision.motivo not in (Motivo.CUSTODIA, Motivo.INCIERTO)
                     and (r, e.admision.motivo.value) not in retenidos):
                 abiertos.append(Caso(fila, estado, e))
-        for caso in abiertos[previos:]:
+        rachas, claves = vincular_guardia(abiertos, fila, estado, rachas, claves)
+        for caso in abiertos:
             if caso.guardia in episodios:
                 enriquecer(caso, episodios[caso.guardia], pasada, fila["seq"], t)
+    parcial |= incierto or bool(eventos) or any(c.incompleto or c.permiso == "sin-fechas" for c in abiertos)
     operador = "desconocido"
     if ultimo is not None:
         operador = "vencido" if hasta-ultimo > guardia.TICK_PARADO_S else "vigente"

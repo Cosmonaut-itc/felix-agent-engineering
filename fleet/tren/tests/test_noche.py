@@ -5,10 +5,12 @@ import json
 import os
 from unittest.mock import patch
 
-from test_tren import Aislado, BASE, REPO, cli, entrega
-from dominio import (Admitido, Candidato, Corriendo, Decision, Entrada, Estado, Motivo,
-                     Pausa, Retenido, Terminal, Tren, relegar)
+from test_tren import Aislado, BASE, HEAD, REPO, cli, entrega, vista
+from dominio import (Admitido, BloqueoPrevia, Candidato, Certificado, Corriendo,
+                     Decision, Entrada, EsperandoCI, Estado, Motivo, Observacion,
+                     Pausa, Promoviendo, Retenido, Terminal, Tren, paso, recibo_ci, relegar)
 import guardia
+import ventanas
 from ledger import EventosHistoria, directorio_estado
 
 H = 3600
@@ -27,7 +29,7 @@ def lote(pausa=JUICIO):
     return Estado(REPO, entradas, (tren,), pausa)
 
 
-class NocheTests(Aislado):
+class Lectura(Aislado):
     def setUp(self):
         super().setUp()
         os.environ["XDG_CONFIG_HOME"] = str(self.home / "config")
@@ -51,6 +53,8 @@ class NocheTests(Aislado):
         self.assertNotIn("PRIVADO", salida.stdout + salida.stderr)
         self.assertIn("error", json.loads(salida.stdout))
 
+
+class NocheTests(Lectura):
     def test_noche_vigente_y_sin_escrituras(self):
         for i in range(48):
             self.paso(i / 6)
@@ -288,3 +292,259 @@ class NocheTests(Aislado):
         self.db.guardar_paso(estado, (), T + 8 * H)
         self.assertTrue(self.db.db.execute("SELECT 1 FROM archivo_fotos").fetchone())
         self.assertEqual(self.leer()["carril_s"], 8 * H)
+
+
+class SeguimientoTests(Lectura):
+    def guardar(self, estado, segundos, efectos=()):
+        self.db.guardar_paso(estado, efectos, T + segundos)
+
+    def corte(self, segundos, *args):
+        return self.leer("--desde", ventanas.utc(T), "--hasta", ventanas.utc(T + segundos), *args)
+
+    def cambios(self, informe):
+        return self.leer("--cambios-desde", informe["cursor"])["casos"]
+
+    def hechos(self, informe):
+        caso, = informe["casos"]
+        return self.leer("--lectura", informe["cursor"], "--evidencia", caso["id"])["cronologia"]
+
+    def test_relegacion_en_el_mismo_paso(self):
+        inicial = lote(None)
+        candidato = Candidato(BASE, tuple((i, HEAD, "c"*40) for i in (1, 2)), "c"*40, "d"*40)
+        tren = replace(inicial.trenes[0], fase=EsperandoCI(candidato, T), fase_desde=T)
+        s = replace(inicial, trenes=(tren,))
+        for t in range(0, H, 600):
+            self.guardar(s, t)
+        antes = self.corte(4200)
+        s, fx = paso(s, Observacion(T + H, BASE, (vista(), vista(2)), tren_id=tren.id,
+                                    ci_recibo=recibo_ci(tren), ci_candidato="pendiente"))
+        self.assertIsNone(s.pausa)
+        self.assertEqual(s.trenes[0].fase, Terminal("RELEGADO"))
+        self.guardar(s, H, fx)
+        informe = self.corte(4200)
+        self.assertEqual(len(informe["casos"]), 1)
+        caso, = informe["casos"]
+        self.assertEqual((caso["pendientes"], caso["seguimiento_s"]), ([1, 2], 600))
+        self.assertEqual((informe["carril_s"], informe["reloj_s"]), (0, 0))
+        self.assertEqual(self.cambios(antes), [dict(caso, cambio="alta")])
+        self.assertEqual(self.corte(4200, "--repo", REPO, "--pr", "2")["casos"], [caso])
+        self.assertEqual(self.hechos(informe)[-1]["hecho"], "liberado")
+        self.db.close()
+        self.db = self.ledger()
+        self.guardar(s, 4200)
+        self.assertEqual(self.cambios(informe), [])
+        tarde = self.leer("--desde", ventanas.utc(T+3900), "--hasta", ventanas.utc(T+4500))
+        self.assertEqual(tarde["casos"][0]["seguimiento_s"], 600)
+        uno, dos = s.entradas
+        nuevo = replace(tren, id="nuevo", recibos=(uno.entrega.recibo,))
+        vuelve = replace(uno, tren=nuevo.id, relegada_en_base="")
+        s = replace(s, entradas=(vuelve, dos), trenes=s.trenes + (nuevo,))
+        self.guardar(s, 4500)
+        self.assertEqual(self.corte(4800)["casos"][0]["pendientes"], [2])
+        s = replace(s, entradas=(vuelve, replace(dos, terminal=Terminal("DEVUELTO"))))
+        self.guardar(s, 4800)
+        self.db.db.execute("UPDATE outbox SET estado='completo'")
+        self.guardar(s, 30*H)
+        self.assertTrue(self.db.db.execute("SELECT 1 FROM archivo_fotos").fetchone())
+        cerrado, = self.corte(31*H)["casos"]
+        self.assertEqual((cerrado["regresos"], cerrado["terminales"], cerrado["resuelto"]),
+                         ([1], [2], T+4800))
+
+    def test_relegacion_duplicada_no_acredita(self):
+        s = lote(Pausa("infraestructura", detalle="lanzador-rechazo"))
+        self.guardar(s, 0)
+        nuevo, fx = relegar(s, s.trenes[0], s.pausa.detalle)
+        with self.db.transaccion():
+            self.db.evento(REPO, "lote-relegado", T+60, json.loads(fx[-1].datos[1]))
+        self.guardar(nuevo, 60, fx)
+        caso, = self.corte(600)["casos"]
+        self.assertTrue(caso["incompleto"])
+        self.assertIsNone(caso["liberado"])
+
+    def test_admision_bajo_pausa(self):
+        s = Estado(REPO, (Entrada(entrega(), T),), pausa=replace(MANUAL, hasta=T+1800))
+        for t, v in [(0, vista(ci="pendiente")), (120, vista(sensible=True)),
+                     (240, vista(sensible=True, autorizado=True))]:
+            s, fx = paso(s, Observacion(T+t, BASE, (v,)))
+            self.guardar(s, t, fx)
+        self.assertCountEqual([(c["causa"], c["resuelto"]) for c in self.corte(600)["casos"]],
+                              [("manual", None), ("ci-no-verde", T+120), ("merge-ready", T+240)])
+
+    def test_etapa_no_cierra_una_pausa_oculta(self):
+        s = lote()
+        self.guardar(s, 0)
+        entrada = Entrada(entrega(3), T, Retenido(Motivo.CI))
+        etapa = replace(s, pausa=Pausa("etapa-1"), entradas=s.entradas + (entrada,))
+        self.guardar(etapa, 60)
+        self.guardar(replace(etapa, entradas=s.entradas + (replace(entrada, admision=Admitido()),)), 90)
+        self.assertCountEqual([(c["causa"], c["resuelto"]) for c in self.corte(600)["casos"]],
+                              [("necesita-juicio:confirmacion-candidato", None), ("etapa-1", None),
+                               ("ci-no-verde", T+90)])
+
+    def test_expulsion_del_head_nuevo(self):
+        vieja = Entrada(entrega(), T-120, Retenido(Motivo.INFRAESTRUCTURA))
+        tren = Tren("anterior", (vieja.entrega.recibo,), Terminal("RELEGADO"))
+        self.guardar(Estado(REPO, (vieja,), (tren,), relegaciones_sin_atribucion=((1, 2),)), -60)
+        nueva = entrega(head="d"*40)
+        self.db.entregar(nueva, T)
+        obs = Observacion(T, BASE, (vista(head=nueva.head),))
+        s, fx = paso(self.db.estado(REPO, operativo=True), obs)
+        self.guardar(s, 0, fx)
+        antes = self.corte(600)
+        d = Decision("id", REPO, None, "expulsar", 1, PRIVADO, T+60, "", None)
+        self.db.registrar_decision(d)
+        s, fx = paso(s, replace(obs, ahora=T+60, decision=d, pausa_id=""))
+        self.guardar(s, 60, fx)
+        caso, = self.cambios(antes)
+        self.assertEqual((caso["cambio"], caso["resuelto"]), ("resolucion", T+60))
+        self.assertEqual(caso["decision"], "aplicada")
+
+    def test_incierto_inicial_y_recuperacion(self):
+        s = Estado(REPO, (Entrada(entrega(), T),))
+        for t in (0, 60, 120, 240):
+            s, fx = paso(s, Observacion(T+t, BASE, (vista(sensible=True, completa=t in (60, 240)),)))
+            self.guardar(s, t, fx)
+        with self.subTest("inicial"):
+            inicial = self.corte(60)
+            self.assertEqual(inicial["casos"], [])
+            self.assertTrue(inicial["repos"][REPO]["parcial"])
+        self.assertEqual(self.corte(240)["casos"][0]["accion"], "verificar-evidencia")
+        informe = self.corte(600)
+        caso, = informe["casos"]
+        self.assertTrue(informe["repos"][REPO]["parcial"])
+        self.assertEqual(caso["inicio"], T+60)
+        self.assertEqual((caso["accion"], caso["responsable"]), ("autorizar-head", "responsable-del-repo"))
+        posterior = self.leer("--desde", ventanas.utc(T+240), "--hasta", ventanas.utc(T+600))
+        self.assertFalse(posterior["repos"][REPO]["parcial"])
+
+    def test_ventana_vencida_y_renovada(self):
+        tren = Tren("lote", (entrega().recibo,), Promoviendo(Certificado("c"*40, "d"*40, "suite", "verde", BASE)))
+        s = Estado(REPO, (Entrada(entrega(), T, Admitido(), T, tren=tren.id),), (tren,))
+        self.guardar(s, 0)
+        s, fx = paso(s, Observacion(T+120, BASE, (vista(),), tren_id=tren.id, intento_promocion=1,
+                                    main=BloqueoPrevia(BASE, "c"*40, "ventana-vencida")))
+        self.guardar(s, 120, fx)
+        caso, = self.corte(600)["casos"]
+        self.assertTrue(caso["causa"].endswith("ventana-vencida"))
+        self.assertEqual(caso["accion"], "renovar-autorizacion-head-y-reanudar")
+        self.ventana(180, 480)
+        self.assertEqual(self.corte(300)["casos"][0]["accion"], "reanudar")
+        self.assertEqual(self.corte(600)["casos"][0]["accion"], caso["accion"])
+
+    def ventana(self, inicio, fin, doble=False):
+        datos = dict(pr=1, head=HEAD, inicio=ventanas.utc(T+inicio), fin=ventanas.utc(T+fin),
+                     main=BASE, apto_doble=doble)
+        ventanas.registrar(REPO, [("ventana-dada", datos)], T+inicio)
+
+    def test_autorizacion_entre_ticks(self):
+        e = Entrada(entrega(), T, Retenido(Motivo.MERGE_READY))
+        permiso = dict(pr=1, head=HEAD, apto=PRIVADO, con_ventana=False)
+        tipo = "autorizado-apto-doble"
+        ventanas.registrar(REPO, [(tipo, permiso)], T)
+        self.guardar(Estado(REPO, (e,)), 0)
+        antes = self.corte(600)
+        for repo, d in [(OTRO, permiso), (REPO, dict(permiso, pr=2)), (REPO, dict(permiso, head=BASE)),
+                        (REPO, dict(pr=1, head=HEAD))]:
+            ventanas.registrar(repo, [(tipo, d)], T+60)
+        self.assertEqual(self.cambios(antes), [])
+        ventanas.registrar(REPO, [(tipo, permiso)], T+180)
+        self.assertEqual(self.corte(180)["casos"][0]["accion"], "autorizar-head")
+        delta = self.cambios(antes)
+        self.assertEqual(len(delta), 1)
+        self.assertEqual((delta[0]["cambio"], delta[0]["accion"]), ("actualizacion", "confirmar-admision"))
+        self.assertEqual(delta[0]["avance"], T+180)
+        self.assertIsNone(delta[0]["resuelto"])
+        self.assertEqual(self.hechos(self.corte(600))[-1]["hecho"], "autorizacion-registrada")
+        self.guardar(Estado(REPO, (replace(e, admision=Admitido()),)), 240)
+        self.guardar(Estado(REPO, (e,)), 300)
+        self.assertEqual(self.corte(600)["casos"][-1]["accion"], "autorizar-head")
+        ventanas.registrar(REPO, [(tipo, dict(permiso, con_ventana=True))], T+360)
+        self.ventana(360, 480, True)
+        self.assertEqual(self.corte(420)["casos"][-1]["accion"], "confirmar-admision")
+        self.assertEqual(self.corte(600)["casos"][-1]["accion"], "renovar-autorizacion-head")
+        self.ventana(490, 720)
+        self.assertEqual(self.corte(600)["casos"][-1]["accion"], "confirmar-admision")
+
+    def guardia_agotada(self, s):
+        for t in (0, 600, 1200, 1440):
+            self.guardar(s, t)
+        ruta = guardia.ruta_estado(REPO)
+        ruta.parent.mkdir(exist_ok=True)
+        g = guardia.cargar(ruta)
+        config = {"guardia": {"agente": ["simulado"]}}
+        cfg = guardia.ajustes(config)
+        for t in (T+1500, T+1620):
+            efectos = guardia.Efectos(notificar=lambda msg: None, lanzar=lambda *a: (1, ""),
+                                       juicio=self.fail, reloj=lambda: t)
+            lectura = guardia.leer(REPO, t, g["rachas"])
+            caso, = lectura["casos"]
+            guardia.observar(g, caso, lectura, t)
+            rep = guardia.atender(REPO, config, cfg, caso, g, ruta, t, efectos, False)
+            self.assertEqual(rep["accion"], "lanzar")
+            g["ultima_pasada"] = t
+            guardia.guardar(ruta, g, t)
+        ep = g["episodios"][caso["clave"]]
+        self.assertEqual(guardia.decidir(caso, ep, {}, cfg, T+1799, False), "atendido")
+        antes = self.corte(1800)
+        g["ultima_pasada"] = T+1900
+        guardia.guardar(ruta, g, T+1900)
+        despues = self.corte(1800)
+        for estado, informe in [("vivo", antes), ("posterior", despues)]:
+            with self.subTest(estado):
+                c, = informe["casos"]
+                self.assertEqual(c["intentos"], dict(agente=2, juicio=None))
+                self.assertEqual(c["aviso"], "entregado")
+                self.assertIsNone(c["resuelto"])
+                self.assertEqual(c["responsable"], "sesion")
+        self.assertEqual(sum(h["hecho"] == "intento-agente" for h in self.hechos(antes)), 2)
+        self.assertEqual(self.cambios(antes), [])
+
+    def test_guardia_retencion(self):
+        e = Entrada(entrega(), T, Retenido(Motivo.INFRAESTRUCTURA))
+        self.guardia_agotada(Estado(REPO, (e,), relegaciones_sin_atribucion=((1, 2),)))
+
+    def test_guardia_pausa(self):
+        self.guardia_agotada(lote())
+
+    def test_colision_de_retenciones_sin_origen(self):
+        e = Entrada(entrega(), T, Retenido(Motivo.INFRAESTRUCTURA))
+        s = Estado(REPO, (e,), relegaciones_sin_atribucion=((1, 2),))
+        self.guardar(s, 0)
+        self.guardar(Estado(REPO, (replace(e, admision=Admitido()),)), .1)
+        self.guardar(s, .2)
+        d = dict(clave=f"retencion:{e.entrega.recibo}:{int(T)}", causa="retencion:infraestructura-reincidente",
+                 aviso="entregado", resultado="salida-agente", fase="proceso", codigo=1)
+        ventanas.registrar(REPO, [("guardia-escalo", d)], T+50)
+        informe = self.corte(600)
+        self.assertTrue(informe["repos"][REPO]["parcial"])
+        a, b = informe["casos"]
+        for c in (a, b):
+            self.assertIsNone(c["aviso"])
+            self.assertIsNone(c["intentos"]["agente"])
+
+    def test_repetir_aviso_no_repite_agente(self):
+        self.guardar(lote(), 0)
+        d = dict(clave=self.db.pausa_id(REPO), causa=guardia.llave_pausa(JUICIO),
+                 fase="proceso", codigo=1, resultado="salida-agente")
+        for i, extra in enumerate([dict(resultado="tope-diario", aviso="entregado"),
+                                   dict(reintento=True), dict(aviso="fallido"), dict(aviso="agotado")]):
+            ventanas.registrar(REPO, [("guardia-escalo", dict(d, **extra))], T+60*i)
+        self.assertIsNone(self.corte(60)["casos"][0]["aviso"])
+        self.assertEqual(self.corte(180)["casos"][0]["responsable"], "guardia")
+        caso, = self.corte(300)["casos"]
+        self.assertEqual((caso["aviso"], caso["intentos"]["agente"]), ("agotado", 2))
+        self.assertEqual(caso["responsable"], "sesion")
+
+    def test_cursor_separado_en_otro_proceso(self):
+        self.paso(0, MANUAL)
+        args = cli.parser().parse_args(["noche", *NOCHE])
+        for i in range(256):
+            rc, informe = cli.ejecutar(args, ahora=T+30000+i)
+            self.assertEqual(rc, 0)
+            cursor = informe["cursor"]
+            self.assertFalse(cursor.startswith("-"))
+        identidad = informe["casos"][0]["id"]
+        self.assertEqual(self.leer("--cambios-desde", cursor)["casos"], [])
+        self.assertEqual(self.leer("--cambios-desde="+cursor)["casos"], [])
+        self.assertEqual(self.leer("--lectura", cursor, "--evidencia", identidad),
+                         self.leer("--lectura="+cursor, "--evidencia", identidad))
