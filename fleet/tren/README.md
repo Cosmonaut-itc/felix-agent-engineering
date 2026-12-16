@@ -262,6 +262,12 @@ El primer carácter del cursor usa `+` si la codificación anterior producía
 `-`. Para leer uno antiguo que empiece por guion usa `--cambios-desde="$cursor"`
 o `--lectura="$cursor"` junto con `--evidencia "$id"`.
 
+Cada aviso registrado cuenta como novedad aunque vuelva a fallar en el mismo
+instante. Si hay varios entre lecturas, se devuelve un solo caso. La cronología
+los distingue por secuencia. La verificación de un juicio o su aviso puede
+llegar tras la admisión. Si ya viste la resolución, recibes una actualización
+del mismo expediente y se conserva la hora de cierre.
+
 `carril_s` suma las uniones de pausas de cada repo. `reloj_s` cuenta sólo una
 vez el solapamiento entre repos. Las retenciones individuales y el seguimiento
 de recibos tras una relegación se miden aparte. Una extensión manual conserva
@@ -291,8 +297,10 @@ Comprueba `parcial`, `ultimo_tick` y `operador` antes de interpretar un cero.
 del tick. La última pasada de guardia es independiente. Si el archivo actual
 es incompatible, posterior o se podó, quedan los hechos atribuibles del
 ledger. Se distinguen el primer fallo con reintento y el segundo proceso
-del agente de los reenvíos de aviso. Una clave de retención redondeada al
-mismo segundo puede ser ambigua. El informe omite las atribuciones dudosas.
+del agente de los reenvíos de aviso. Un proceso que agota su plazo cuenta
+como lanzamiento. Un error al iniciarlo no lo acredita. Una clave de retención
+redondeada al mismo segundo puede ser ambigua. El informe omite las
+atribuciones dudosas.
 Un aviso terminal de la guardia deja el juicio pendiente a cargo de la sesión.
 
 Una respuesta válida acredita un lanzamiento incluso si se rechaza el juicio
@@ -304,6 +312,14 @@ El cursor separa la huella del ledger de la de esos datos adicionales.
 Perder la copia o adelantar la pasada fuera del corte no genera un cambio.
 La consulta inicial muestra lo aún observable. Un aviso nuevo o un cambio
 del contador de juicio en una copia compatible sí puede generar una actualización.
+
+Si falla la escritura del aviso en el ledger, una copia compatible puede
+acreditar un reenvío posterior al fallo. La cronología sigue mostrando sólo
+el registro durable. Sin la copia se pierde el detalle exclusivo de esa pasada.
+La lectura reconoce la firma única de los cursores antiguos cuando la vista
+coincide. Si falta la copia necesaria para reproducirla o la firma anterior
+no distingue los fallos que sólo constan en ella, puede aparecer una
+actualización al cambiar de versión.
 
 La consulta abre el ledger en modo de medición, sin candado de escritura,
 envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y

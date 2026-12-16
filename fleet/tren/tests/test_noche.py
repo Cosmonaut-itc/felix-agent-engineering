@@ -660,3 +660,251 @@ class SeguimientoTests(Lectura):
         self.assertEqual(self.leer("--cambios-desde="+cursor)["casos"], [])
         self.assertEqual(self.leer("--lectura", cursor, "--evidencia", identidad),
                          self.leer("--lectura="+cursor, "--evidencia", identidad))
+
+    def recurrente(self):
+        entrada = Entrada(entrega(), T, Retenido(Motivo.INFRAESTRUCTURA))
+        return Estado(REPO, (entrada,), relegaciones_sin_atribucion=((1, 2),))
+
+    def preparar_guardia(self, estado):
+        for t in (0, 600, 1200, 1440):
+            self.guardar(estado, t)
+        caso, = guardia.leer(REPO, T+1500, {})["casos"]
+        return dict(clave=caso["clave"], causa=caso["causa"])
+
+    def ronda(self, t, lanzar=None, notificar=None, juicio=None):
+        reloj = lambda: T+t
+        efectos = guardia.Efectos(notificar or self.fail, lanzar or self.fail, juicio or self.fail, reloj)
+        guardia.pasada_repo(REPO, {"guardia": {"agente": ["simulado"]}}, efectos, False, reloj, reloj())
+
+    def aviso(self, t, d, **datos):
+        ventanas.registrar(REPO, [("guardia-escalo", dict(d, **datos))], T+t)
+
+    def actualizar(self, anterior):
+        actual = self.leer("--cambios-desde", anterior["cursor"])
+        self.assertEqual([c["cambio"] for c in actual["casos"]], ["actualizacion"])
+        self.assertEqual(self.cambios(actual), [])
+        return actual
+
+    def plazo(self, segundo):
+        self.preparar_guardia(self.recurrente())
+        if segundo:
+            self.ronda(1500, lambda *a: (1, ""))
+        avisos = []
+        self.ronda(1620 if segundo else 1500, lambda *a: guardia.ResultadoAgente("plazo", None),
+                   avisos.append)
+        self.assertEqual(len(avisos), 1)
+        antes = self.corte(1800)
+        self.ronda(1900)
+        for copia in ("posterior", "ausente"):
+            if copia == "ausente":
+                ruta = guardia.ruta_estado(REPO)
+                ruta.rename(ruta.with_suffix(".apartado"))
+            with self.subTest(copia=copia):
+                actual = self.corte(1800, "--repo", REPO, "--pr", "1")
+                c, = actual["casos"]
+                self.assertEqual(c["id"], antes["casos"][0]["id"])
+                self.assertEqual(c["intentos"], dict(agente=1+segundo, juicio=None))
+                self.assertEqual((c["aviso"], c["responsable"]), ("entregado", "sesion"))
+                self.assertEqual([h["hecho"] for h in self.hechos(actual)],
+                                 ["inicio"] + ["intento-agente"] * (1+segundo) + ["aviso-entregado"])
+                self.assertEqual(self.hechos(actual), self.hechos(antes))
+                self.assertEqual(self.cambios(antes), [])
+
+    def test_aviso_plazo(self):
+        self.plazo(False)
+
+    def test_aviso_plazo_tras_fallo(self):
+        self.plazo(True)
+
+    def test_aviso_plazo_incompleto_y_reenvio(self):
+        d = dict(self.preparar_guardia(lote()), resultado="plazo-agente", fase="plazo", aviso="fallido")
+        for extra in ({}, dict(codigo=1), dict(codigo=None, causa="otra"),
+                      dict(codigo=None, fase="lanzamiento", resultado="lanzamiento-agente")):
+            self.aviso(1500, d, **extra)
+        self.assertIsNone(self.corte(1800)["casos"][0]["intentos"]["agente"])
+        self.aviso(1600, d, codigo=None)
+        self.aviso(1650, d, codigo=None, aviso="entregado")
+        self.assertEqual(self.corte(1800)["casos"][0]["intentos"]["agente"], 1)
+
+    def test_aviso_entregado_solo_en_copia(self):
+        d = self.preparar_guardia(self.recurrente())
+        def fallar(msg):
+            raise OSError()
+        self.ronda(1500, lambda *a: (None, ""), fallar)
+        antes = self.corte(1800)
+        self.assertEqual(antes["casos"][0]["aviso"], "fallido")
+        with self.db.transaccion():
+            self.ronda(1650, notificar=lambda msg: None)
+        actual = self.actualizar(antes)
+        c, = self.corte(1800, "--repo", REPO, "--pr", "1")["casos"]
+        self.assertEqual(actual["casos"], [dict(c, cambio="actualizacion")])
+        self.assertEqual((c["aviso"], c["responsable"], c["resuelto"]), ("entregado", "sesion", None))
+        self.assertEqual(c["intentos"], dict(agente=1, juicio=None))
+        self.assertEqual(self.hechos(actual), self.hechos(antes))
+        ruta = guardia.ruta_estado(REPO)
+        g = guardia.cargar(ruta)
+        ep = g["episodios"][d["clave"]]
+        ep["origen"] += 1
+        guardia.guardar(ruta, g, T+1650)
+        self.assertEqual(self.corte(1800)["casos"][0]["aviso"], "fallido")
+        ep["origen"] -= 1
+        ep.update(aviso="reservado", avisado_en=None)
+        guardia.guardar(ruta, g, T+1650)
+        self.assertEqual(self.corte(1800)["casos"][0]["aviso"], "incierto")
+        self.aviso(1700, d, aviso="entregado")
+        self.assertEqual(self.corte(1800)["casos"][0]["aviso"], "entregado")
+
+    def tardio(self, cierre, aplicado):
+        s = self.recurrente()
+        d = self.preparar_guardia(s)
+        if aplicado:
+            with self.db.transaccion():
+                self.db.evento(REPO, "guardia-actuo", T+1500, dict(
+                    d, resultado="juicio-ejecutado", fase="respuesta", codigo=0))
+        else:
+            d.update(resultado="juicio-rechazado", fase="respuesta", codigo=0)
+            self.aviso(1500, d, aviso="fallido")
+        decision = Decision("id", REPO, None, "reanudar", 1, PRIVADO, T+1540, "", None)
+        self.db.registrar_decision(decision)
+        s, fx = paso(s, Observacion(T+1560, BASE, (vista(),), decision=decision, pausa_id=""))
+        self.guardar(s, 1560, fx)
+        if cierre:
+            s, fx = paso(s, Observacion(T+1620, BASE, (vista(),)))
+            self.guardar(s, 1620, fx)
+        antes = self.corte(1800, "--repo", REPO, "--pr", "1")
+        if aplicado:
+            with self.db.transaccion():
+                self.db.evento(REPO, "guardia-actuo", T+1650, dict(
+                    d, resultado="juicio-aplicado", fase="respuesta", codigo=0))
+        else:
+            self.aviso(1650, d, aviso="entregado")
+        self.assertEqual(self.hechos(self.corte(1650)), self.hechos(antes))
+        actual = self.actualizar(antes)
+        c, = actual["casos"]
+        self.assertEqual(c["id"], antes["casos"][0]["id"])
+        self.assertEqual(c["resuelto"], T+1620 if cierre else None)
+        self.assertEqual(c["intentos"]["agente"], 1)
+        self.assertFalse(actual["repos"][REPO]["parcial"])
+        hechos = self.hechos(actual)
+        self.assertEqual(hechos[:-1], self.hechos(antes))
+        self.assertEqual(hechos[-1]["hecho"], "juicio-aplicado" if aplicado else "aviso-entregado")
+        self.assertEqual(sum(h["hecho"] == "resuelto" for h in hechos), int(cierre))
+
+    def test_aviso_en_transicion(self):
+        self.tardio(False, False)
+
+    def test_aviso_tras_admision(self):
+        self.tardio(True, False)
+
+    def test_aviso_juicio_aplicado_tras_admision(self):
+        self.tardio(True, True)
+
+    def test_aviso_reaparicion_con_origen(self):
+        s = self.recurrente()
+        self.guardar(s, 0)
+        caso, = guardia.leer(REPO, T+1, {})["casos"]
+        self.guardar(Estado(REPO, (replace(s.entradas[0], admision=Admitido()),)), .1)
+        self.guardar(s, .2)
+        otro, = guardia.leer(REPO, T+1, {})["casos"]
+        self.assertEqual(caso["clave"], otro["clave"])
+        self.assertNotEqual(caso["origen"], otro["origen"])
+        antes = self.corte(600)
+        for i, origen in enumerate((caso, otro)):
+            self.aviso(100+i, dict(clave=origen["clave"], causa=origen["causa"],
+                                    origen=origen["origen"], aviso="entregado", resultado="juicio-rechazado"))
+            actual = self.actualizar(antes)
+            self.assertEqual(actual["casos"][0]["id"], antes["casos"][i]["id"])
+            antes = self.corte(600)
+
+    def test_aviso_cursor_anterior_enriquecido(self):
+        import noche
+        self.guardar(self.recurrente(), 0)
+        self.ronda(60)
+        for cerrado in (False, True):
+            if cerrado:
+                self.guardar(Estado(REPO, (Entrada(entrega(), T, Admitido()),)), 120)
+            actual = self.corte(600)
+            datos = noche.recuperar(actual["cursor"])
+            c, = actual["casos"]
+            datos[-1][c["id"]] = noche.firma(c)
+            anterior = dict(cursor=noche.token(["n1", *datos]))
+            with self.subTest(cerrado=cerrado):
+                self.assertEqual(self.cambios(anterior), [])
+            if not cerrado:
+                abierto = anterior
+        self.assertEqual(self.cambios(abierto)[0]["cambio"], "resolucion")
+
+    def reenvios(self, s, final):
+        d = dict(self.preparar_guardia(s), fase="proceso", codigo=1, resultado="salida-agente")
+        self.aviso(1510, d, reintento=True)
+        fijo = self.corte(1800, "--repo", REPO, "--pr", "1")
+        movil = self.leer("--desde", ventanas.utc(T))
+        for i in range(5):
+            self.aviso(1550+40*i, d, aviso=final if i == 4 else "fallido")
+            actual = self.leer("--cambios-desde", fijo["cursor"])
+            with self.subTest(intento=i+1):
+                self.assertEqual([c["cambio"] for c in actual["casos"]], ["actualizacion"])
+                c, = actual["casos"]
+                self.assertEqual(c["intentos"], dict(agente=2, juicio=None))
+                self.assertIsNone(c["resuelto"])
+                self.assertEqual(c["responsable"], "sesion" if i == 4 else "guardia")
+                self.assertEqual(len(self.hechos(actual)), 4+i)
+                self.assertEqual(self.cambios(actual), [])
+            fijo = actual
+            if i == 0:
+                movil = self.actualizar(movil)
+            if i == 3:
+                with self.subTest(agrupados=True):
+                    self.assertEqual(len(self.hechos(self.actualizar(movil))), 7)
+        self.aviso(1800, d, aviso="fallido")
+        self.assertEqual(self.cambios(fijo), [])
+
+    def test_aviso_reenvios_pausa(self):
+        self.reenvios(lote(), "agotado")
+
+    def test_aviso_reenvios_retencion(self):
+        self.reenvios(self.recurrente(), "entregado")
+
+    def test_aviso_mismo_instante_y_otro_pr(self):
+        s = self.recurrente()
+        e = Entrada(entrega(2), T, Retenido(Motivo.INFRAESTRUCTURA))
+        s = replace(s, entradas=s.entradas+(e,), relegaciones_sin_atribucion=((1, 2), (2, 2)))
+        self.guardar(s, 0)
+        a, b = sorted(guardia.leer(REPO, T+60, {})["casos"], key=lambda x: x["pr"])
+        def fallo(caso):
+            self.aviso(60, dict(clave=caso["clave"], causa=caso["causa"], aviso="fallido"))
+        fallo(a)
+        anterior = self.corte(600, "--repo", REPO, "--pr", "1")
+        fallo(b)
+        self.guardar(s, 60)
+        self.assertEqual(self.cambios(anterior), [])
+        fallo(a)
+        hechos = self.hechos(self.actualizar(anterior))
+        self.assertNotEqual(hechos[-1]["seq"], hechos[-2]["seq"])
+
+    def test_aviso_sin_arrancar_no_acredita_proceso(self):
+        self.preparar_guardia(self.recurrente())
+        self.ronda(1500, lambda *a: guardia.ResultadoAgente("lanzamiento", None))
+        with self.subTest("sin proceso"):
+            self.assertIsNone(self.corte(1800)["casos"][0]["intentos"]["agente"])
+        self.ronda(1620, lambda *a: (None, ""), lambda msg: None)
+        actual = self.corte(1800)
+        self.assertEqual(actual["casos"][0]["intentos"]["agente"], 1)
+        self.assertEqual(sum(h["hecho"] == "intento-agente" for h in self.hechos(actual)), 1)
+
+    def test_aviso_reenvios_solo_en_copia(self):
+        self.preparar_guardia(self.recurrente())
+
+        def fallar(msg):
+            raise OSError()
+
+        self.ronda(1500, lambda *a: (None, ""), fallar)
+        anterior = self.corte(1800)
+        with patch.object(guardia, "anotar", return_value=False):
+            for t in (1560, 1560, 1620):
+                self.ronda(t, notificar=fallar)
+                actual = self.actualizar(anterior)
+                self.assertEqual(self.hechos(actual), self.hechos(anterior))
+                anterior = actual
+        self.ronda(1650, notificar=lambda msg: None)
+        self.assertEqual(self.actualizar(anterior)["casos"][0]["aviso"], "entregado")

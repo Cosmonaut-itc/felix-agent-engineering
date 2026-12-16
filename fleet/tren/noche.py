@@ -98,6 +98,23 @@ def firma(c):
                   if k not in ("observado", "edad_s", "seguimiento_s", "retencion_s")})[:24]
 
 
+def cambio(caso, previa, actual, techo, visto):
+    if not previa:
+        return "alta"
+    # El prefijo puede incluir hechos aún fuera del corte de una ventana móvil.
+    # A la inversa, un aviso tardío puede tener la misma hora que el anterior.
+    nuevo = False
+    for h in caso.cronologia:
+        if h["seq"] > techo or h["instante"] >= visto:
+            if h["hecho"] == "resuelto":
+                return "resolucion"
+            nuevo = True
+    # Los primeros cursores n1 sólo guardaban la firma de la vista publicada.
+    if nuevo or previa not in (actual, actual[-24:]):
+        return "actualizacion"
+    return None
+
+
 def informe(args, ahora):
     evidencia = args.evidencia is not None
     if evidencia != (args.lectura is not None) or evidencia and (
@@ -163,19 +180,22 @@ def informe(args, ahora):
             previa = previas.get(caso.id, "")
             actual = firma(c)
             if caso.episodio:
-                enriquecer(caso)
+                fallos = enriquecer(caso)
                 c = caso.publicar(desde, hasta)
                 vista = firma(c)
+                if fallos is not None:
+                    vista = clave(vista, fallos)[:24]
                 if vista != actual:
                     actual += vista
             elif previa[:24] == actual:
                 actual = previa
             firmas[caso.id] = actual
-            if previa != actual:
-                if cursor is not None:
-                    c["cambio"] = ("alta" if caso.id not in previas else
-                                   "resolucion" if caso.resuelto is not None else "actualizacion")
+            if cursor is None:
                 casos.append(c)
+            elif not evidencia:
+                novedad = cambio(caso, previa, actual, anterior[repo][0], visto)
+                if novedad:
+                    casos.append(dict(c, cambio=novedad))
         intervalos.extend(tramos)
         repos[repo].update(salud, carril_s=union(tramos))
     if evidencia:
