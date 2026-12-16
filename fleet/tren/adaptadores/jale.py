@@ -15,7 +15,7 @@ import time
 
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_iniciada,
                                        clave_registro, guardar, identidad_boat as identidad_publicada,
-                                       publicacion, recuperacion)
+                                       pie, publicacion, recuperacion)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
 from adaptadores.salud_desk import GRUPOS_DESK, sondear
 from atribucion import id_reproduccion, identidad
@@ -72,7 +72,11 @@ def leer_log_corrida(log, *, errores):
     try:
         with Path(log).open(encoding='utf-8', errors=errores) as archivo:
             mtime = os.fstat(archivo.fileno()).st_mtime_ns
-            return archivo.read().splitlines(), mtime
+            contenido = archivo.read()
+            lineas = contenido.splitlines()
+            if contenido and not contenido.endswith('\n') and lineas[-1].startswith('PUEUE_'):
+                lineas.append('pie-incompleto')
+            return lineas, mtime
     except FileNotFoundError:
         return [], None
 
@@ -104,15 +108,32 @@ def es_fallback_desk(lineas):
 
 
 def fin_75_pueue(lineas):
-    if not publicacion(lineas):
+    tarea = publicacion(lineas)
+    if not tarea or pie(lineas) != 75:
         return False
-    if [l for l in lineas if l.startswith('PUEUE_EXIT=')] != ['PUEUE_EXIT=75']:
+    anuncio = 'Pueue: tarea ' + tarea[0] + ' estado=Done'
+    finales = ('Pueue: tarea ' + tarea[0] + ' fallida',
+               'Pueue: tarea ' + tarea[0] + ' pendiente de infraestructura')
+    i = len(lineas) - 9
+    if i < 3:
         return False
-    # El sondeo de Jale agrega el estado y la salida de Pueue al final de la carga.
-    for i in range(len(lineas) - 1, -1, -1):
-        if lineas[i].startswith('PUEUE_STATE='):
-            return lineas[i:i + 2] == ['PUEUE_STATE=Done', 'PUEUE_EXIT=75']
-    return False
+    if lineas[i] == 'PUEUE_RECEIPT=1':
+        i -= 1
+    if lineas[i].startswith('PUEUE_EXECUTION='):
+        i -= 1
+    return (lineas[i] in finales and anuncio in lineas[:i]
+            and not any(l.startswith(('PUEUE_EXIT=', 'PUEUE_STATE=', 'PUEUE_INTERRUPTED='))
+                        for l in lineas[:-8]))
+
+
+def interrumpida(lineas):
+    tarea = publicacion(lineas)
+    if not tarea or lineas[-1] != 'PUEUE_INTERRUPTED=1':
+        return False
+    prefijo = 'Pueue: tarea ' + tarea[0]
+    return (prefijo + ' estado=Interrupted' in lineas[:-2] and lineas[-2] in (
+        prefijo + ': interrupción no recuperada tras 10 min; relanzar es una corrida nueva',
+        prefijo + ': el host reinició Pueue; la corrida no volverá sola; relánzala ya como corrida nueva'))
 
 
 def identidad_boat(registro):
@@ -195,8 +216,13 @@ def producto_75(lineas, commit, modo, filtros):
     campos = objeto(c.partition('=')[::2] for c in resultados[0].split()[1:])
     esperado = dict(mode=modo, requested=commit, executed=commit, filters=','.join(filtros),
                     scope='partial' if filtros else 'full', exit='75')
+    parciales = [l for l in lineas if l.startswith('PARTIAL:')]
+    delegada = (parciales == ['PARTIAL: boat types-skipped=tren'] and
+                any(l.startswith('HOST=boat fallback=none ') for l in lineas))
     exigir(all(campos.get(k) == v for k, v in esperado.items())
-           and campos.get('coverage', 'full') == 'full' and sin_campos_duplicados(campos),
+           and (not parciales or delegada)
+           and campos.get('coverage', 'full') == ('partial' if delegada else 'full')
+           and sin_campos_duplicados(campos),
            'salida-no-corresponde')
     return True
 
@@ -222,7 +248,7 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
                 return FIN_PUEUE_75
             return None
         coordinador = str(Path(log).with_name('coordinador.log'))
-        if codigo == 125 and publicacion(lineas) and 'PUEUE_INTERRUPTED=1' in lineas:
+        if codigo == 125 and interrumpida(lineas):
             return RechazoLanzador(coordinador, 'corrida-interrumpida')
         return RechazoLanzador(coordinador, 'salida-sin-recibo')
     exigir(len(recibos) == 1, 'salida-sin-recibo')
@@ -287,6 +313,9 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(codigo != 2 and (codigo in (0, 75) or fallas or not completo), 'salida-sin-fallo')
     if codigo == 75:
         if producto_75(lineas, commit, modo, filtros) and fallas:
+            exigir(completo, 'cobertura-parcial-boat')
+            if es_fallback_desk(lineas) or host in ('desktop', 'auto'):
+                exigir(fin_75_pueue(lineas), 'salida-no-corresponde')
             return r
         return FIN_PUEUE_75 if fin_75_pueue(lineas) and not fallas else None
     return r
@@ -305,11 +334,20 @@ def leer_salida_con_pendiente(registro, log, codigo, commit, modo, filtros):
     solicitud = leer_json(registro / 'solicitud.json')
     host = solicitud[2]
     resultado = leer_recibo(log, estado, commit, modo, filtros, host=host, lineas=lineas)
-    if host == 'boat' and estado == 75 and (isinstance(resultado, dict) or resultado is FIN_PUEUE_75):
+    if host == 'boat' and estado in (75, 125) and (isinstance(resultado, dict) or resultado is FIN_PUEUE_75
+            or isinstance(resultado, RechazoLanzador) and resultado.detalle == 'corrida-interrumpida'):
         entorno = leer_json(registro / 'entorno.json')
         exigir(identidad_boat(registro) and entorno.get('SEN_RUN_OWNER') == 'pao-tren'
                and not entorno.get('SEN_E2E_FRAGMENTO'), 'entorno-invalido')
+        exigir(solicitud[4:] == [modo, commit, *filtros] and entorno.get('TURBO_FORCE') == 'true',
+               'recibo-no-corresponde')
+        intencion = leer_json(registro / 'destino.json')
+        exigir(intencion['args'] == solicitud[2:] and intencion['clave'] == entorno['SEN_RUN_ID']
+               and intencion['entorno'] == {k: v for k, v in entorno.items() if k != 'SEN_BOAT_ESPERAR'},
+               'recibo-no-corresponde')
         _, corrida = identidad_publicada(solicitud, entorno)
+        if lineas is None:
+            lineas, _ = leer_log_corrida(log, errores='replace')
         encabezados = [l for l in lineas if l.startswith(('HOST=boat ', 'HOST=desktop fallback='))]
         exigir(len(encabezados) == 1 and encabezados[0].endswith(' run_id=' + corrida),
                'recibo-no-corresponde')
@@ -789,9 +827,9 @@ class Jale:
                     if renovar:
                         if not permitir_lanzar:
                             return False
-                        if recuperacion(registro) not in ('consulta', 'sin-despacho'):
+                        if recuperacion(registro) not in ('consulta', 'sin-despacho', 'desk'):
                             guardar(registro / 'espera.json',
-                                    'No reenviar. Acreditar alta por clave o cierre del intento')
+                                    'Esperar un terminal del mismo intento y destino, sin volver a enviar')
                             return
                         if identidad_boat_pendiente(registro):
                             variables = leer_json(entorno)

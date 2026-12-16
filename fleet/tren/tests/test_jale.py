@@ -40,7 +40,17 @@ from pathlib import Path
 import sys
 import time
 raiz = Path(sys.argv[1])
-host, log, modo, sha, *filtros = sys.argv[2:]
+consulta = sys.argv[2] == '--consulta'
+if consulta:
+    if (raiz / 'rechazo-sondeo').exists():
+        sys.exit(64)
+    assert sys.argv[-2] == os.environ['DESKTOP']
+    _, _, accion, tarea, ref = sys.stdin.readline().split()
+    assert accion == '--pueue-poll' and ref == 'job-abcdefgh' and tarea.isdecimal()
+    assert sys.stdin.read() == '# doble del sondeo\n'
+    host, log, modo, sha, *filtros = json.loads((raiz / ('tarea-' + tarea)).read_text())
+else:
+    host, log, modo, sha, *filtros = sys.argv[2:]
 contador = raiz / 'lanzamientos.jsonl'
 invocaciones = raiz / 'invocaciones.jsonl'
 with (raiz / 'candado-productor').open('a') as candado:
@@ -51,7 +61,7 @@ with (raiz / 'candado-productor').open('a') as candado:
     clave = boat['SEN_RUN_ID'] if host == 'boat' else boat['REMOTE_RUN_CLAVE'] or ''
     with invocaciones.open('a') as archivo:
         archivo.write(json.dumps(dict(clave=clave, log=log, pgid=os.getpgrp(), modo=modo,
-                                      host=host, boat=boat)) + '\n')
+                                      host=host, boat=boat, consulta=consulta)) + '\n')
     registros = raiz / 'por-clave'
     registros.mkdir(exist_ok=True)
     identidad = clave or 'sin-clave-' + str(len(previas))
@@ -60,9 +70,11 @@ with (raiz / 'candado-productor').open('a') as candado:
         identidad = json.dumps([clave, modo, sha, filtros])
     registro = registros / (hashlib.sha256(identidad.encode()).hexdigest() + '.json')
     conocido = registro.exists()
+    if consulta and not conocido:
+        sys.exit(75)
     if conocido:
         trabajo = json.loads(registro.read_text())
-        print('PUEUE_REENGANCHE=' + str(trabajo['id']), flush=True)
+        print('PUEUE_REENGANCHE=' + str(trabajo['id']), flush=True, file=sys.stderr)
     else:
         previos = contador.read_text().splitlines() if contador.exists() else []
         plan = json.loads((raiz / 'plan.json').read_text())
@@ -71,6 +83,8 @@ with (raiz / 'candado-productor').open('a') as candado:
             indice = sum(json.loads(fila)[2] == modo for fila in previos)
             plan = plan.get(modo, [{}])
         trabajo = dict(id=len(previos), conexiones=0, plan=plan[min(indice, len(plan) - 1)])
+        assert not consulta
+        (raiz / ('tarea-' + str(trabajo['id']))).write_text(json.dumps(sys.argv[2:]))
         with contador.open('a') as archivo:
             archivo.write(json.dumps([host, log, modo, sha, *filtros]) + '\n')
     trabajo['conexiones'] += 1
@@ -84,21 +98,30 @@ if f.get('sin_publicar'):
     registro.unlink()
     sys.exit(f['sin_publicar'])
 sidecar = log.with_name(log.name + '.boat-pendiente')
-publicacion = 'PUEUE_ID=' + str(trabajo['id']) + '\nPUEUE_REF=job-abcdefgh\n'
+numero = str(trabajo['id'])
+publicacion = f'ref={sha} sha={sha} script=demo\nPUEUE_ID=' + str(trabajo['id']) + '\nPUEUE_REF=job-abcdefgh\n'
 if host == 'boat':
     identidad = dict(owner=boat['SEN_RUN_OWNER'], mode=modo, sha=sha, filters=filtros, repetition=clave)
     texto = json.dumps(identidad, sort_keys=True, separators=(',', ':'))
     run_id = 'jale-' + hashlib.sha256(texto.encode()).hexdigest()[:40]
     carpeta = Path.home() / '.local/state/jale/boat/runs' / run_id
     carpeta.mkdir(parents=True, exist_ok=True)
-    (carpeta / 'request.json').write_text(json.dumps(identidad))
-    (carpeta / 'vm.json').write_text('{"nombre":"demo"}')
+    peticion = dict(identidad, environment={'TURBO_FORCE':'true'}, runner_revision='f'*40)
+    (carpeta / 'request.json').write_text(json.dumps(peticion))
+    (carpeta / 'vm.json').write_text('{"nombre":"demo","id":"bx_abcdefgh"}')
     previo = 'pendiente' in f and trabajo['conexiones'] <= f.get('pendientes', 1)
     fase = 'desk' if f.get('fallback') and not previo else f.get('fase', 'dispatched')
     (carpeta / 'state.json').write_text(json.dumps(dict(phase=fase, cause='prueba', en=1)))
+    if fase == 'new':
+        (carpeta / 'vm.json').unlink()
+    if f.get('implicito'):
+        (carpeta / 'state.json').unlink()
+        (carpeta / 'vm.json').unlink(missing_ok=True)
     if f.get('interrupcion_acreditada'):
-        (carpeta / 'receipt.json').write_text('{"phase":"interrupted","dispatched":true}')
-else:
+        digest = hashlib.sha256(json.dumps(peticion, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        (carpeta / 'receipt.json').write_text(json.dumps(dict(phase='interrupted', dispatched=True,
+                                                              run_id=run_id, digest=digest)))
+elif not consulta:
     log.write_text(publicacion)
 if trabajo['conexiones'] <= f.get('transportes', 0):
     codigo = f.get('codigo_transporte', 255)
@@ -106,7 +129,7 @@ if trabajo['conexiones'] <= f.get('transportes', 0):
         if not conocido:
             print('PUEUE_ID=' + str(trabajo['id']), flush=True)
         print('Wsl/Service/WSAETIMEDOUT', file=sys.stderr, flush=True)
-    if host == 'boat' and f.get('fallback'):
+    if host == 'boat' and f.get('fallback') and not consulta:
         log.write_text(f'HOST=desktop fallback=sin-lugar run_id={run_id}\n' + publicacion)
     sys.exit(codigo)
 if trabajo['conexiones'] <= f.get('transportes', 0) + f.get('consultas_75', 0):
@@ -170,7 +193,9 @@ if f.get('duplicar_recibo'):
 if f.get('sin_linea'):
     linea = ''
 if f.get('interrumpida'):
-    linea += 'PUEUE_INTERRUPTED=1\n'
+    linea += (f'Pueue: tarea {numero} estado=Interrupted\n'
+              f'Pueue: tarea {numero}: interrupción no recuperada tras 10 min; relanzar es una corrida nueva\n'
+              'PUEUE_INTERRUPTED=1\n')
 if host != 'boat' or f.get('fallback'):
     linea = publicacion + linea
 if host == 'boat':
@@ -187,14 +212,33 @@ if f.get('canonico'):
     alcance = 'partial' if filtros else 'full'
     linea += (f'RESULT mode={modo} ref={sha} requested={sha} executed={sha} '
               f'filters={",".join(filtros)} scope={alcance} logs=demo exit={codigo}\nEXIT={codigo}\n')
-linea += f.get('salida_pueue', '')
+if f.get('delegados'):
+    linea = linea.replace('RECIBO ', 'PARTIAL: boat types-skipped=tren\nRECIBO ')
+    linea = linea.replace('\nEXIT=', ' coverage=partial\nEXIT=')
+pie = ('PUEUE_CORTE=\nPUEUE_LIMITE_S=\nPUEUE_GRUPO=\nPUEUE_CANCEL_ORIGIN=\n'
+       'PUEUE_CANCEL_ACCEPTED_AT=\nPUEUE_CANCEL_METADATA_ERROR=\n')
+salida_pueue = f.get('salida_pueue', '')
+if consulta or salida_pueue == 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n' or (
+        f.get('canonico') and not salida_pueue and (host != 'boat' or f.get('fallback'))):
+    if consulta:
+        linea = linea.split(publicacion, 1)[-1]
+    else:
+        linea = linea.replace(publicacion, publicacion + f'Pueue: tarea {numero} estado=Done\n')
+    if codigo:
+        linea += f'Pueue: tarea {numero} fallida\n'
+    linea += f'PUEUE_RECEIPT=1\nPUEUE_STATE=Done\nPUEUE_EXIT={codigo}\n' + pie
+else:
+    linea += salida_pueue
 salida = linea.encode()
 if f.get('aviso'):
     salida = b'Aviso del lanzador\n' + salida
 if f.get('log_no_utf8'):
-    salida += b'salida: \xff\n'
+    salida = b'salida: \xff\n' + salida
 if f.get('recibo_no_utf8'):
     salida = salida.replace(b'RECIBO jale-recibo@1 ', b'RECIBO jale-recibo@1 \xff', 1)
+if consulta:
+    sys.stdout.buffer.write(salida)
+    sys.exit(0)
 log.write_bytes(salida)
 sys.exit(codigo)
 '''
@@ -213,6 +257,18 @@ def esperar_resultado(llamar, *args, **kwargs):
         time.sleep(.025)
 
 
+def instalar_sondeo(caso):
+    raiz = caso.raiz
+    (raiz / 'run-suite.sh').write_text('# doble del sondeo\n')
+    ssh = raiz / 'ssh-doble'
+    ssh.write_text('#!/bin/bash\nexec ' + shlex.join([
+        sys.executable, str(raiz / 'productor.py'), str(raiz), '--consulta']) + ' "$@"\n')
+    ssh.chmod(0o700)
+    entorno = patch.dict(os.environ, SSH=str(ssh), DESKTOP='desk.example')
+    entorno.start()
+    caso.addCleanup(entorno.stop)
+
+
 class JaleTests(Aislado):
     def setUp(self):
         super().setUp()
@@ -227,6 +283,7 @@ class JaleTests(Aislado):
         self.lanzador = self.raiz / 'run-remote.sh'
         self.lanzador.write_text('#!/bin/bash\nexec ' + shlex.join(
             [sys.executable, str(self.productor), str(self.raiz)]) + ' "$@"\n')
+        instalar_sondeo(self)
         self.plan([{}])
         self.adaptador = self.Jale(self.lanzador)
 
@@ -356,6 +413,105 @@ class JaleTests(Aislado):
         self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
         primera, segunda = [i for i in self.invocaciones() if i['modo'] == 'e2e']
         self.assertEqual((segunda['log'], segunda['clave']), (primera['log'], primera['clave']))
+
+    def test_frontera_delegados(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        self.plan([{'codigo': 75, 'estados': ['falla'], 'canonico': True, 'delegados': True}])
+        for intento in (0, 1):
+            _, rojo = self.suite(intento=intento)
+            self.assertEqual(rojo.fallos[0].firma, FIRMA)
+        self.assertEqual(len(self.invocaciones()), 1)
+
+    def test_frontera_pie_incompleto(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        self.plan([{'codigo': 75, 'sin_linea': True, 'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\ntexto\n'}, {}])
+        self.suite()
+        self.suite(intento=1)
+        self.assertEqual(len(self.lanzamientos()), 1)
+        self.assertTrue(all(i['consulta'] for i in self.invocaciones()[1:]))
+
+    def test_frontera_capacidad_implicita(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        self.plan([{'pendiente': 'capacidad-agotada: sin_lugar', 'implicito': True}])
+        raiz, _ = self.suite()
+        self.assertIsInstance(self.suite(intento=1, reanudar=raiz)[1], Completo)
+        self.assertEqual(len(self.lanzamientos()), 1)
+
+    def test_frontera_relevo_y_destino(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        for n, marca in enumerate(('', 'REMOTE_RUN_RELEVO: tope de rapidas\n', 'PUEUE_CORTE=tope\n')):
+            with self.subTest(marca=marca):
+                self.plan([{'consultas_75': 1, 'salida_consulta': marca}])
+                tren = 'relevo-' + str(n)
+                raiz, _ = self.suite(tren)
+                antes = self.invocaciones()
+                with patch.dict(os.environ, DESKTOP='otro.example' if not marca else 'desk.example'):
+                    _, r = self.suite(tren, intento=1, reanudar=raiz)
+                self.assertIsInstance(r, Incompleto)
+                self.assertEqual(self.invocaciones(), antes)
+                self.assertEqual(len(self.lanzamientos()), n+1)
+
+    def test_frontera_clave_ausente(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        self.plan([{'consultas_75': 1}])
+        raiz, _ = self.suite()
+        archivo, = (self.raiz / 'por-clave').glob('*.json')
+        archivo.rename(self.raiz / 'anterior')
+        self.assertIsInstance(self.suite(intento=1, reanudar=raiz)[1], Incompleto)
+        self.assertEqual(len(self.lanzamientos()), 1)
+        self.assertEqual([i['consulta'] for i in self.invocaciones()], [False, True])
+
+    def test_frontera_no_corrida_y_omision(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        for n, campos in enumerate((dict(estados=['falla', 'no-corrida']),
+                                   dict(cobertura='PARTIAL: boat omitted=1\n'),
+                                   dict(cambiar={'huella_entorno': {}}))):
+            respuesta = dict(codigo=75, canonico=True, delegados=True, estados=['falla'])
+            respuesta.update(campos)
+            self.plan([respuesta])
+            try:
+                _, resultado = self.suite('parcial-' + str(n))
+            except ResultadoInvalido:
+                continue
+            self.assertIsInstance(resultado, RechazoLanzador)
+        self.assertFalse(list(self.adaptador.estado.rglob('completo.json')))
+
+    def test_frontera_otra_tarea(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        self.plan([{'codigo': 125, 'sin_linea': True, 'salida_pueue':
+                   'Pueue: tarea 999 estado=Interrupted\nPueue: tarea 999: interrupción no recuperada tras 10 min; relanzar es una corrida nueva\nPUEUE_INTERRUPTED=1\n'}])
+        _, resultado = self.suite()
+        self.assertEqual(resultado.detalle, 'salida-sin-recibo')
+
+    def test_frontera_identidad_y_cuerpo(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        for n, cambiar in enumerate(('run_id', 'filters', 'requested', 'firma')):
+            self.plan([dict(codigo=75, canonico=True, delegados=True, estados=['falla'])])
+            tren = 'identidad-' + str(n)
+            _, resultado = self.suite(tren)
+            self.assertEqual(resultado.fallos[0].firma, FIRMA)
+            log = Path(self.invocaciones()[-1]['log'])
+            texto = log.read_text()
+            if cambiar == 'firma':
+                import base64
+                payload = texto.split('RECIBO jale-recibo@1 ')[1].splitlines()[0]
+                modificado = base64.b64decode(payload).replace(FIRMA.encode(), b'invalida')
+                texto = texto.replace(payload, base64.b64encode(modificado).decode())
+            else:
+                texto = texto.replace(cambiar + '=', cambiar + '=otro')
+            log.write_text(texto)
+            with self.assertRaises(ResultadoInvalido):
+                self.suite(tren)
+        self.assertEqual(len(self.invocaciones()), 4)
+
+    def test_frontera_delegados_en_repeticion(self):
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))
+        origen = self.origen()
+        self.plan([dict(codigo=75, canonico=True, delegados=True, estados=['falla'])])
+        resultado = self.repetir(origen, 'B')
+        self.assertEqual([i.firma for i in resultado.unidades[0].intentos], [FIRMA, FIRMA])
+        self.assertEqual(self.repetir(origen, 'B').unidades, resultado.unidades)
+        self.assertEqual(len(self.invocaciones()), 3)
 
     def test_frontera_producto_75_persiste(self):
         self.plan({'contract': [{'codigo': 75, 'estados': ['falla'], 'canonico': True}, {}]})
@@ -1260,10 +1416,13 @@ class JaleTests(Aislado):
         registro = Path(rechazo.evidencia).parent
         clave = json.loads((registro / 'iniciado.json').read_text())['clave']
         operador.lanzador.return_value = str(rechaza)
+        # El lanzador no vuelve a invocarse. El 64 llega del sondeo por referencia.
+        (self.raiz / 'rechazo-sondeo').touch()
         _, segundo = self.suite(reenganche=(1, rechazo.evidencia))
         self.assertEqual(segundo.detalle, 'salida-sin-recibo')
         self.assertEqual(json.loads((registro / 'codigo.json').read_text()), 64)
         operador.lanzador.return_value = str(bueno)
+        (self.raiz / 'rechazo-sondeo').unlink()
         _, resultado = self.suite(reenganche=(2, rechazo.evidencia))
         self.assertEqual(resultado, Completo('verde', costo_s=4))
         self.assertEqual(json.loads((registro / 'codigo-reenganche-2.json').read_text()), 64)
@@ -2192,7 +2351,7 @@ class JaleTests(Aislado):
         self.assertEqual([Path(i['log']).parent.name for i in (primera, segunda)], ['0', '1'])
         self.assertNotEqual(primera['clave'], segunda['clave'])
         self.assertRegex(Path(primera['log']).read_text(),
-                         r'^PUEUE_ID=\d+\nPUEUE_REF=job-abcdefgh\nRESULT mode=e2e exit=1\nEXIT=1\n$')
+                         r'^ref=[a-f0-9]{40} sha=[a-f0-9]{40} script=demo\nPUEUE_ID=\d+\nPUEUE_REF=job-abcdefgh\nRESULT mode=e2e exit=1\nEXIT=1\n$')
         self.assertCountEqual([i['modo'] for i in self.invocaciones()], ['contract', 'e2e', 'e2e'])
 
     def test_boat_rechaza_un_recibo_con_bytes_no_utf8(self):

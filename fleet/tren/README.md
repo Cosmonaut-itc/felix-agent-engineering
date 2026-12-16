@@ -1668,8 +1668,9 @@ Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
 clave si Pueue no confirmó el fin y Boat no indicó una causa sin resultado
 recuperable. Para el desk, incluso si llegó por fallback de Boat,
-`PUEUE_STATE=Done` seguido de `PUEUE_EXIT=75` confirma el fin de la corrida
-y la siguiente reanudación abre otro registro y clave. Un 75 tras perder el
+el aviso de fin para esa tarea y el pie completo del supervisor con
+`PUEUE_STATE=Done`, `PUEUE_EXIT=75`, corte y cancelación acreditan el fin.
+Una reanudación de infraestructura puede entonces abrir otro registro y clave. Un 75 tras perder el
 contacto con el desk conserva su clave para recuperar el mismo trabajo.
 Si el fallback deja `corrida.log.boat-pendiente`, el fin confirmado sólo
 prevalece cuando `corrida.log` tiene una fecha de modificación estrictamente
@@ -1678,7 +1679,7 @@ la reanudación conserva la clave.
 En un reenganche de la suite, el modo señalado por la pausa recupera su
 registro y clave. Los demás aplican la regla a su propia corrida y abren
 otro registro y clave si su fin está confirmado y hace falta volver a correrla.
-Los recibos válidos con código distinto de 75 se reutilizan desde la caché.
+La caché reutiliza los recibos válidos, incluido un 75 de producto acreditado.
 La regla se aplica a los reenganches automáticos y a las decisiones de la
 tabla, incluso al reanudar una pausa histórica.
 
@@ -2792,17 +2793,23 @@ el resultado tras una caída del tick. Cada registro guarda su clave en
 `SEN_RUN_ID` desde `entorno.json`. Los demás hosts la reciben como
 `REMOTE_RUN_CLAVE`. Antes de transmitir se fija la intención en `destino.json`.
 El coordinador puede morir entre el alta de Pueue y la publicación de la
-clave. La recuperación exige el par de ID y referencia que el lanzador emite
-tras publicar la clave, o evidencia local del dueño de la carga en Boat.
-Requiere que el host mantenga ese registro durable y la misma raíz. Si se
-pierde también ese registro, el tren por sí solo no puede garantizar la
-deduplicación de extremo a extremo. Conserva `espera.json` cuando falta
-prueba. Recupera el registro original o acredita su cierre antes de absolver.
-El coordinador permite hasta tres invocaciones ante 255 o 127 sólo si acredita
-la consulta. Usa la misma clave y guarda la última salida. Guarda el 125 sin
+clave. Ante un corte, conserva el registro y consulta la tarea de Desk con
+`run-suite.sh --pueue-poll` por ID y referencia. Requiere `DESKTOP` explícito,
+el mismo transporte, el mismo guion, SHA y una sola publicación sin relevo.
+La consulta usa el mismo destino SSH y sólo admite el pie completo del
+supervisor. Sin esas pruebas, o si el alta siguiente de una rápida pudo
+quedar a medias, espera. Recupera el terminal en el host original y verifica
+la identidad antes de absolver. Repetir el lanzador de Desk podría encolar
+otra carga aunque la clave coincida.
+Boat permite seguir el estado `dispatched` bajo la solicitud guardada, y
+volver a pedir capacidad desde `new` incluso si aún falta `state.json`
+cuando consta el pendiente inicial y no hay reserva ni envío. La raíz y
+el destino deben continuar vinculados. Ante 255 o 127 hay hasta tres
+invocaciones sólo si se acredita la consulta. Guarda el 125 sin
 reintentar. Un 75 sigue la política de reanudación del tren. Un 64 cierra
 el efecto como `lanzador-rechazo` y relega cuando el rechazo es relanzable. Si Jale
-guarda un 125 con `PUEUE_INTERRUPTED=1` en `corrida.log` y sin recibo, el
+guarda un 125 con interrupción final de la tarea publicada,
+su diagnóstico y `PUEUE_INTERRUPTED=1` sin recibo, el
 detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
 llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
 `lanzador-rechazo`, `corrida-interrumpida` y `salida-sin-recibo` conservan la ruta de
@@ -2820,7 +2827,10 @@ válido se recupera de la caché.
 `abortar` libera las entregas sin rojo.
 Un 75 con un recibo de producto validado, fallos y RESULT y EXIT canónicos
 concordantes conserva el rojo en suite, repetición y caché. El recibo aislado
-es insuficiente. Una tarea de infraestructura terminada en Pueue puede abrir
+es insuficiente. Se acepta `coverage=partial` de Boat cuando la única
+marca es `PARTIAL: boat types-skipped=tren` y todas las unidades se ejecutaron.
+Las omisiones reales o una unidad pendiente impiden certificar el resultado.
+Una tarea de infraestructura terminada en Pueue puede abrir
 otra clave. Cada hermano incierto conserva su registro, entorno y destino,
 también en serie y al cambiar la configuración. Una cancelación o falta de VM
 requiere consultar la misma carga o esperar. Un recibo de interrupción del

@@ -908,8 +908,6 @@ class Pool:
     def send_power(self, vm, action, *, restart=False, before_resume=None):
         if action == 'resume':
             self.authority.expansion()
-        else:
-            self.authority.before_stop()
         self.validate(vm)
         previous = self.power_operation(vm)
         now = self.now()
@@ -928,6 +926,12 @@ class Pool:
                 before_resume(resume_deadline(operation))
         if action == 'stop' and previous and (previous['accion'] == 'resume' or previous.get('credenciales')):
             operation['credenciales'] = True
+        if action == 'stop':
+            if (previous and previous['accion'] == 'stop' and previous.get('enviado')):
+                raise Denied('apagado pendiente de cierre')
+            if self.authority.root.exists():
+                operation['enviado'] = True
+            self.authority.before_stop(vm, operation)
         atomic_json(vm.path / 'operacion.json', operation)
         remove(vm.path / 'auto-stop.json')
         self.boat.power(vm, action, ttl=vm.auto_stop_ttl)
@@ -1116,7 +1120,9 @@ class Pool:
             return [], []
         capacity = []
         for vm in self.candidates(repo=repo):
-            leases = vm.lease_snapshot(now)
+            current = {l['arriendo']: l for l in vm.lease_snapshot(now)}
+            current.update(self.authority.occupancy(vm))
+            leases = list(current.values())
             if vm.apt and vm.sick() is None:
                 capacity.append((vm, leases))
             for lease in leases:
@@ -1363,7 +1369,7 @@ class Pool:
                                     probe = self.probes.get(args.repo) if args.clase != 'preparar' else None
                                     args.funding = self.authority.reserve(
                                         vm, info, 'pedir:' + self.authority.request(args).key,
-                                        args.ttl + (probe.timeout if probe else 0))
+                                        args.ttl + (probe.timeout if probe else 0), self.authority.request(args))
                                 if (not can_grant and vm.name not in blocked
                                         and (pending_until is not None or vm.id in followed)
                                         and vm.fits(leases, turn['clase'])):
@@ -1533,9 +1539,15 @@ class Pool:
         if not TOKEN.fullmatch(token):
             return 0 if ttl is None else 69
         for vm in self.candidates():
-            if not (vm.path / 'arriendos' / (token + '.json')).exists() and not (
-                vm.path / 'arriendo-pendiente.json'
-            ).exists() and not (vm.path / 'concesiones' / (token + '.json')).exists():
+            try:
+                confirmed = self.authority.occupancy(vm)
+            except Denied:
+                if ttl is not None:
+                    return 69
+                confirmed = {}
+            if (token not in confirmed and not (vm.path / 'arriendos' / (token + '.json')).exists()
+                    and not (vm.path / 'arriendo-pendiente.json').exists()
+                    and not (vm.path / 'concesiones' / (token + '.json')).exists()):
                 continue
             with lock(vm.path / 'lock'):
                 self.validate(vm)
@@ -1543,6 +1555,11 @@ class Pool:
                 path = vm.lease_path(token)
                 leases = {token: read_json(path)} if path.exists() else {}
                 vm.include_grant(leases)
+                try:
+                    leases.update(self.authority.occupancy(vm))
+                except Denied:
+                    if ttl is not None:
+                        return 69
                 if token not in leases:
                     continue
                 lease = leases[token]
@@ -1575,10 +1592,13 @@ class Pool:
                 if ttl is not None and vm.idle is not None:
                     self.try_renew_vm(vm)
                 return 0
+        if ttl is None:
+            self.authority.release_unknown(token)
         return 0 if ttl is None else 69
 
     def power_vm(self, vm, command, *, before_resume=None):
         try:
+            self.authority.repair_shadows(vm)
             leases = vm.leases(self.now(), expire=True)
             if command == 'apagar' and leases:
                 raise Unavailable('sin_lugar', 'VM con arriendos vivos')
@@ -1660,6 +1680,12 @@ class Pool:
                    'arriendos': [], 'lugares_libres': 0}
             if vm.name in candidates:
                 with lock(vm.path / 'lock'):
+                    try:
+                        self.authority.repair_shadows(vm)
+                    except Denied:
+                        row['estado'] = 'ocupación sin confirmar'
+                        rows.append(row)
+                        continue
                     row.update(apta=vm.apt, estado='desconocido', arriendos=vm.leases(self.now()))
                     try:
                         self.check_identity(vm)
@@ -1748,6 +1774,7 @@ class Pool:
                 queue = self.turns()
                 if not locks.enter_context(lock(vm.path / 'lock', wait=False)):
                     return
+                self.authority.repair_shadows(vm)
                 busy = bool(vm.leases(self.now(), expire=True))
                 waiting = any(vm.accepts(turn) for turn in queue)
             self.check_identity(vm)

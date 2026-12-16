@@ -81,7 +81,7 @@ def proof(config, generation):
         data['sesiones'][key] = dict(generacion='g1', nombre=vm['nombre'], repo=vm['repo'],
                                     creada=pool.stamp(NOW), tipo='large', inicio=NOW, fin=NOW + 9100,
                                     servicio_hasta=NOW + 9000, cola_s=100, factor=2,
-                                    sin_pendientes=True, prueba='fin-externo')
+                                    fuente='incluidos', sin_pendientes=True, prueba='fin-externo')
     return data
 
 
@@ -141,6 +141,10 @@ class Ledger(unittest.TestCase):
                           PATH=str(self.stubs) + ':' + os.environ['PATH'])
         self.install()
         self.data = proof(h.config, pool.read_json(self.root / 'active.json'))
+        for identifier in self.data['sesiones']:
+            h.api.sandbox(identifier, type='large', billingMultiplier=2)
+        self.second = self.data['sesiones'].pop('bx_abcdefgh')
+        h.api.sandbox('bx_abcdefgh', state='archived')
         self.save()
         location = patch.object(authority, '__file__', str(self.command.resolve().parent / 'authority.py'))
         location.start()
@@ -181,6 +185,74 @@ class Ledger(unittest.TestCase):
     def activate(self):
         self.cli('conciliar', '--inicio')
 
+    def pair(self, raw):
+        self.h.api.sandbox('bx_abcdefgh', state='ready')
+        self.data['sesiones']['bx_abcdefgh'] = self.second
+        self.data['limites'].update(subscriptionRemainingSeconds=raw, planIncluded=dict(vmHoursRemaining=raw//3600))
+        self.save()
+
+    def test_union_desde_el_corte(self):
+        self.pair(193200)
+        self.cli('conciliar', '--inicio', expected=75)
+        self.cli(*self.args, expected=75)
+        self.pair(211400)
+        self.activate()
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
+        self.assertEqual(len(self.book()['sessions']), 2)
+
+    def test_fuente_y_factor(self):
+        row = self.data['sesiones'][VM]
+        for value in (None, 'monedero', 'factura'):
+            with self.subTest(source=value):
+                row['fuente'] = value
+                self.save()
+                self.cli('conciliar', '--inicio', expected=75)
+        row['fuente'] = 'incluidos'
+        self.h.api.sandbox(VM, billingMultiplier=3)
+        self.save()
+        self.cli('conciliar', '--inicio', expected=75)
+
+    def test_inventario_incompleto(self):
+        self.h.api.sandbox('bx_abcdefgh', state='ready')
+        self.cli('conciliar', '--inicio', expected=75)
+
+    def test_proyeccion_ausente(self):
+        self.activate()
+        grant = self.cli(*self.args)
+        token = grant['arriendo']
+        (self.h.state / 'vms' / NAME / 'arriendos' / (token + '.json')).rename(self.home / 'offline')
+        self.h.assert_unavailable('sin_lugar', *self.h.args('otra', 'preparar', '--vm', NAME))
+        self.assertEqual(self.cli(*self.args), grant)
+        self.cli('latido', token)
+        self.cli('soltar', token)
+        self.cli(*self.h.args('otra', 'preparar', '--vm', NAME))
+
+    def test_reserva_antes_de_conceder(self):
+        self.activate()
+        with patch.object(authority.Authority, 'grant', side_effect=OSError):
+            self.assertEqual(self.h.run_cli(*self.args)[0], 75)
+        self.cli(*self.h.args(kind='e2e'), expected=75)
+        self.cli(*self.args)
+        self.assertEqual(len(self.book()['operations']), 1)
+
+    def test_stop_incierto(self):
+        self.activate()
+        self.h.api.stop_fails = True
+        self.assertEqual(self.h.run_cli('apagar', NAME)[0], 75)
+        self.h.api.now += 91
+        self.assertEqual(self.h.run_cli(*self.args)[0], 75)
+        self.h.run_cli('vigilar')
+        self.h.run_cli('apagar', NAME)
+        self.assertEqual(len(self.h.writes()), 1)
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW+100))
+        self.advance(100)
+        self.data['sesiones'].pop(VM)
+        self.data['liquidaciones'][0]['closed'] = True
+        self.save()
+        self.cli('conciliar')
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [19200])
+        self.assertEqual(next(iter(self.book()['effects'].values()))['state'], 'cerrado')
+
     def test_entrada_instalada_y_reintento(self):
         self.activate()
         grant = self.cli(*self.args)
@@ -199,6 +271,8 @@ class Ledger(unittest.TestCase):
         self.assertEqual(len(self.book()['sessions']), 1)
 
     def test_ultimo_margen_y_dos_repos(self):
+        # Ambas ya están financiadas. El trabajo no crea una tercera sesión.
+        self.pair(211400)
         self.activate()
         procs = [self.start('pedir', '--repo', repo, '--corrida', 'id', '--clase', 'contract', barrier=str(i))
                  for i, repo in enumerate((fixture.REPO, 'ejemplo/dos'))]
@@ -206,9 +280,111 @@ class Ledger(unittest.TestCase):
             fixture.wait_for_marker(self.home / ('ready-' + str(i)))
         (self.home / 'go').touch()
         outputs = [p.communicate(timeout=15) for p in procs]
-        self.assertEqual(sorted(p.returncode for p in procs), [0, 75], outputs)
-        self.assertEqual(len(self.book()['operations']), 1)
+        self.assertEqual(sorted(p.returncode for p in procs), [0, 0], outputs)
+        self.assertEqual(len(self.book()['operations']), 2)
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
+
+    def advance(self, elapsed=200, raw=193200):
+        rows = []
+        for key, s in self.book()['sessions'].items():
+            rows.append(dict(id='usage-' + key, session=key, through=NOW + elapsed,
+                             seconds=elapsed * 2, closed=False, proof='usage'))
+        self.data.update(corte=NOW + elapsed, vigente_hasta=NOW + elapsed + 900,
+                         revision=self.book()['revision'], liquidaciones=rows)
+        raw -= len(rows) * elapsed * 2
+        self.data['limites'].update(subscriptionRemainingSeconds=raw, planIncluded=dict(vmHoursRemaining=raw//3600))
+        self.save()
+
+    def test_corte_concurrente(self):
+        self.activate()
+        # El lector toma el comprobante antes del GET. La concesión intercalada cambia la revisión.
+        proc = self.start('conciliar', barrier='cut')
+        fixture.wait_for_marker(self.home / 'ready-cut')
+        token = self.cli(*self.args)['arriendo']
+        (self.home / 'go').touch()
+        _, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 75, err)
+        self.assertIn('revisión', err)
+        self.advance()
+        self.cli('conciliar')
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
+        self.assertEqual(self.cli(*self.args)['arriendo'], token)
+
+    def test_traspaso_externo(self):
+        self.pair(211400)
+        key = rules.digest(['bx_abcdefgh', 'g1'])
+        external = self.data['externos']['legado']
+        row = dict(session=key, desde=NOW, hasta=NOW+9100, segundos=18200)
+        external.update(incluidos=18200, incluye=[row])
+        self.save()
+        self.activate()
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
+        self.advance(raw=211400)
+        row.update(desde=NOW+200, segundos=17800)
+        external.update(incluidos=17800)
+        self.save()
+        self.cli('conciliar')
+        self.cli('pedir', '--repo', 'ejemplo/dos', '--corrida', 'dos', '--clase', 'contract')
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
+        self.assertEqual(sum(x[0]['seconds'] for x in self.book()['projection']['allocations'].values()), 35600)
+
+    def test_omision_y_generacion(self):
+        self.activate()
+        grant = self.cli(*self.args)
+        self.advance()
+        row = self.data['sesiones'].pop(VM)
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.data['sesiones'][VM] = dict(row, generacion='g2', inicio=NOW+200)
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.cli(*self.args, expected=75)
+        self.cli('latido', grant['arriendo'], expected=69)
+        self.data['liquidaciones'][0]['closed'] = True
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.assertEqual(self.book()['settled'], {})
+
+    def test_soltar_sin_libro(self):
+        self.activate()
+        token = self.cli(*self.args)['arriendo']
+        backup = self.home / 'offline'
+        backup_path = self.root / 'book.json'
+        backup_path.rename(backup)
+        self.cli('soltar', token)
+        backup.rename(backup_path)
+        self.advance()
+        self.cli('conciliar')
+        self.cli(*self.args, expected=75)
+        self.cli('latido', token, expected=69)
+        self.cli(*self.h.args('otra', 'preparar', '--vm', NAME))
+        self.assertEqual(sorted(op['state'] for op in self.book()['operations'].values()), ['granted', 'released'])
+
+    def test_latido_durable_antes_de_proyectar(self):
+        self.activate()
+        token = self.cli(*self.args)['arriendo']
+        atomic = pool.atomic_json
+
+        def crash(path, value):
+            if path.parent.name == 'arriendos':
+                raise OSError()
+            atomic(path, value)
+
+        with patch.object(pool, 'atomic_json', crash):
+            self.assertEqual(self.h.run_cli('latido', token, '--ttl', '3600')[0], 75)
+        (self.home / 'clock').write_text(str(NOW+920))
+        self.cli('latido', token, '--ttl', '3600')
+        self.assertEqual(len(self.book()['operations']), 1)
+
+    def test_vigia_sin_proyeccion_ni_libro(self):
+        self.activate()
+        token = self.cli(*self.args, '--ttl', '3600')['arriendo']
+        (self.h.state / 'vms' / NAME / 'arriendos' / (token + '.json')).rename(self.home / 'offline')
+        (self.root / 'book.json').rename(self.home / 'backup')
+        self.h.api.now += 1900
+        self.h.run_cli('vigilar')
+        self.h.run_cli('apagar', NAME)
+        self.assertFalse(self.h.writes())
 
     def test_corte_y_prefijo(self):
         self.activate()
@@ -226,6 +402,8 @@ class Ledger(unittest.TestCase):
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
         self.data.update(corte=NOW + 2001, revision=self.book()['revision'])
         self.data['liquidaciones'][0].update(id='cierre', closed=True)
+        self.h.api.sandbox(VM, state='archived')
+        self.data['sesiones'].pop(VM)
         self.save()
         self.cli('conciliar')
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [15400])
@@ -276,6 +454,36 @@ class Ledger(unittest.TestCase):
                 self.assertLessEqual(len(self.book()['sessions']), 1)
         self.cli(*self.args)
         self.assertEqual(len(self.book()['operations']), 1)
+
+    def test_publicacion_bloquea_escritor_anterior(self):
+        self.activate()
+        # El proceso antiguo tiene su muestra y paquete cargados antes de instalar.
+        proc = self.start(*self.args, barrier='old')
+        fixture.wait_for_marker(self.home / 'ready-old')
+        self.install()
+        (self.home / 'go').touch()
+        out, _ = proc.communicate(timeout=12)
+        self.assertEqual((proc.returncode, out), (75, ''))
+        self.assertEqual(self.book()['revision'], 1)
+        self.assertFalse(self.book()['operations'])
+
+    def test_renovacion_y_cargos(self):
+        end = '2026-11-25T00:00:00Z'
+        self.data['limites']['subscriptionCurrentPeriodEnd'] = end
+        self.data['movimientos'][0]['hasta'] = end
+        self.data['movimientos'][2]['usd'] = '36.80'
+        self.save()
+        self.cli('conciliar', '--inicio', expected=75)
+        self.data['renovacion'] = 'next'
+        self.data['futuros'] = [movement('next', 'plan', 100, 'pendiente', int(pool.epoch(end)))]
+        self.save()
+        self.activate()
+        self.assertEqual(self.book()['projection']['months'], {'2026-11': 190000})
+        self.advance()
+        self.data['movimientos'][-1]['estado'] = 'pagado'
+        self.save()
+        self.cli('conciliar')
+        self.assertEqual(self.book()['projection']['months'], {'2026-11': 190000})
 
     def test_otra_raiz_mezcla_rollback_perdida(self):
         self.activate()
@@ -370,6 +578,62 @@ class Ledger(unittest.TestCase):
         self.assertEqual(self.book()['effects'], {})
 
 
+class Persistence(unittest.TestCase):
+    def test_inyeccion_de_cortes(self):
+        class Crash(BaseException):
+            pass
+
+        # Corte en los reemplazos durables de cada transición, no sólo en
+        # la reserva previa. Cada subcaso instala en una raíz distinta.
+        for phase in ('inicio', 'grant', 'latido', 'soltar'):
+            files = ['intent.json', 'book.json', 'head.json']
+            if phase == 'inicio':
+                files.append('activated.json')
+            for name, after in itertools.product(files, (False, True)):
+                with self.subTest(phase=phase, name=name, after=after):
+                    case = Ledger()
+                    case.setUp()
+                    try:
+                        h = case.h
+                        if phase != 'inicio':
+                            case.activate()
+                        if phase in ('latido', 'soltar'):
+                            token = h.get_lease()
+                            args = (phase, token, '--ttl', '3600') if phase == 'latido' else (phase, token)
+                        else:
+                            args = ('conciliar', '--inicio') if phase == 'inicio' else case.args
+                        original = authority.atomic_json
+
+                        def interrupt(path, value):
+                            # En grant ya se completó la reserva, revisión 2.
+                            hit = path.name == name and (phase != 'grant' or
+                                (case.book()['revision'] >= 2 and
+                                 (name != 'head.json' or value[0] == 3)))
+                            if not hit or after:
+                                original(path, value)
+                            if hit:
+                                raise Crash()
+
+                        with patch.object(authority, 'atomic_json', interrupt), self.assertRaises(Crash):
+                            h.run_cli(*args)
+                        if phase == 'inicio':
+                            case.activate()
+                            self.assertEqual(case.book()['revision'], 1)
+                        elif phase == 'grant':
+                            self.assertEqual(h.get_lease(), h.get_lease())
+                            self.assertEqual(len(case.book()['operations']), 1)
+                        elif phase == 'latido':
+                            self.assertEqual(h.run_cli(*args)[0], 0)
+                            h.api.now += 920
+                            self.assertEqual(h.run_cli(*args)[0], 0)
+                        else:
+                            self.assertEqual(h.run_cli(*case.args)[0], 75)
+                            self.assertEqual(h.run_cli('latido', token)[0], 69)
+                            self.assertEqual(h.run_cli(*args)[0], 0)
+                    finally:
+                        case.doCleanups()
+
+
 class Pricing(unittest.TestCase):
     def test_ciclo_y_mes_independientes(self):
         start = int(pool.epoch('2026-12-31T23:50:00Z'))
@@ -385,6 +649,14 @@ class Pricing(unittest.TestCase):
             slots = {t // quantum for t in range(max(duration, minimum))}
             self.assertEqual(session.seconds(), sum(2 * quantum for _ in slots))
 
+    def test_oraculo_cambios_de_tamano(self):
+        s = rules.Session(VM, 'one', 0, 10200, 2, quantum=61, minimum=9000)
+        ends = ((300, 4), (1500, 1), (9000, 2))
+        rates = [2]*300 + [4]*1200 + [1]*7500 + [2]*1200
+        rates += [2] * (-len(rates) % 61)
+        self.assertEqual(s.seconds(ends), sum(rates))
+        self.assertGreaterEqual(s.extend(10200, 4).seconds(), sum(rates))
+
     def test_movimiento_y_pago(self):
         pending = movement('x', 'otro', 3, 'pendiente')
         before = rules.obligations({}, [pending], NOW)
@@ -396,7 +668,7 @@ class Pricing(unittest.TestCase):
 
     def test_ultimo_margen_independiente_por_fuente(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, HOME=tmp):
-            for scenario in ('factura', 'incluidos', 'monedero', 'arranques'):
+            for scenario in ('factura', 'incluidos', 'monedero', 'arranques', 'enero', 'credito', 'permiso'):
                 with self.subTest(scenario=scenario):
                     folder = Path(tmp) / scenario
                     folder.mkdir()
@@ -409,6 +681,15 @@ class Pricing(unittest.TestCase):
                             fixture.wait_for_marker(folder / key)
                         (folder / 'go').touch()
                         self.assertEqual(sorted(p.wait(timeout=15) for p in procs), [0, 75])
+                        book = pool.read_json(folder / '.local/state/boat-authority/book.json')
+                        self.assertEqual((len(book['effects']), len(book['sessions'])), (1, 1))
+                        out = book['projection']
+                        if scenario == 'enero':
+                            self.assertEqual(out['months']['2027-01'], 6000)
+                        if scenario == 'credito':
+                            self.assertEqual(list(out['cycles'].values()), [200, 200])
+                        if scenario == 'permiso':
+                            self.assertEqual(out['wallet'], 3964000)
                     finally:
                         for p in procs:
                             if p.poll() is None:
@@ -435,10 +716,31 @@ def compete(folder, key):
     auth = authority.Authority(None, {'org': 'demo'})
     pool.private_dir(auth.root)
     scenario = folder.name
-    source = 'incluidos' if scenario == 'arranques' else scenario
+    source = {'arranques': 'incluidos', 'enero': 'factura', 'credito': 'incluidos',
+              'permiso': 'monedero'}.get(scenario, scenario)
     factor = 201 if source == 'monedero' else 2
     duration = 1000 if source == 'monedero' else 9100
     vm = rules.Session(key, 'g', NOW, NOW + duration, factor, source, int(scenario == 'arranques'))
+    options = dict(
+        cycles=[dict(desde=NOW, hasta=NOW + 86400, saldo=193200, piso=172800, externo=1000)
+                if scenario == 'incluidos' else
+                dict(desde=NOW, hasta=NOW + 86400, saldo=500000, piso=0, externo=0)],
+        bills={'2026-11': 249810000 if source == 'factura' else 100000000},
+        wallet=14000000, floor=10000000, authorized=5000000, starts=1, rate=100000)
+    if scenario in ('enero', 'credito', 'permiso'):
+        start = int(pool.epoch('2026-12-31T23:50:00Z'))
+        vm = rules.Session(key, 'g', start, start + 1800, 2, source)
+        # El pago del mismo pendiente no suma dos veces. Renovación en enero a las 00:05.
+        items = [movement('cuota', 'plan', 100, when=start),
+                 movement('renovacion', 'plan', 100, 'pendiente', start+900),
+                 movement('compartido', 'otro', '149.97', 'pendiente', start+600)]
+        charges = rules.obligations({}, items, start)
+        costs = {month: sum(c['micro'] for c in charges.values() if rules.month(c['date']) == month)
+                 for month in ('2026-12', '2027-01')}
+        options.update(bills=costs if scenario == 'enero' else {m: 100000000 for m in costs},
+                       authorized=40000, cycles=[
+                           dict(desde=x, hasta=x+900, saldo=2000, piso=0, externo=0)
+                           for x in (start, start+900)])
     (folder / key).touch()
     fixture.wait_for_marker(folder / 'go')
     try:
@@ -447,12 +749,7 @@ def compete(folder, key):
                                                                operations={}, effects={}, sessions={})
             book['sessions'][vm.key] = authority.asdict(vm)
             sessions = {k: rules.Session(**v) for k, v in book['sessions'].items()}
-            book['projection'] = rules.project(
-                cycles=[dict(desde=NOW, hasta=NOW + 86400, saldo=193200, piso=172800,
-                             externo=1000) if scenario == 'incluidos' else
-                        dict(desde=NOW, hasta=NOW + 86400, saldo=500000, piso=0, externo=0)],
-                bills={'2026-11': 249810000}, wallet=14000000, floor=10000000, authorized=4000000,
-                starts=1, rate=100000, sessions=sessions, settled={})
+            book['projection'] = rules.project(**options, sessions=sessions, settled={})
             book['effects'][key] = authority.asdict(authority.Effect(vm.key, 'resume', vm.end,
                                                                      'incierto', 'proveedor-acotado'))
             auth.commit(book)

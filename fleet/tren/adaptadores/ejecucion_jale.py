@@ -43,13 +43,73 @@ def guardar(ruta, valor):
 
 
 def publicacion(lineas):
-    """El productor emite el par sólo después del fsync del registro por clave."""
-    ids = [i for i, linea in enumerate(lineas) if linea.startswith('PUEUE_ID=')]
-    if len(ids) != 1:
-        return False
-    i = ids[0]
-    return (i + 1 < len(lineas) and bool(re.fullmatch(r'PUEUE_ID=[0-9]+', lineas[i]))
-            and bool(re.fullmatch(r'PUEUE_REF=job-[A-Za-z0-9]{8}', lineas[i + 1])))
+    """Sólo una tarea. Un relevo puede tener otra alta todavía sin referencia."""
+    ids = [l[9:] for l in lineas if l.startswith('PUEUE_ID=')]
+    refs = [l[10:] for l in lineas if l.startswith('PUEUE_REF=')]
+    if (len(ids) != 1 or len(refs) != 1 or not re.fullmatch('[0-9]+', ids[0])
+            or not re.fullmatch('job-[A-Za-z0-9]{8}', refs[0])
+            or any(l.startswith(('REMOTE_RUN_RELEVO:', 'PUEUE_CORTE=tope')) for l in lineas)):
+        return None
+    i = lineas.index('PUEUE_ID=' + ids[0])
+    if lineas[i+1:i+2] == ['PUEUE_REF=' + refs[0]]:
+        return ids[0], refs[0]
+
+
+def pie(lineas):
+    """Campos finales obligatorios de pueue_poll para Done sin corte ni cancelación."""
+    if lineas[-6:] != ['PUEUE_CORTE=', 'PUEUE_LIMITE_S=', 'PUEUE_GRUPO=', 'PUEUE_CANCEL_ORIGIN=',
+                       'PUEUE_CANCEL_ACCEPTED_AT=', 'PUEUE_CANCEL_METADATA_ERROR=']:
+        return None
+    if lineas[-8:-7] != ['PUEUE_STATE=Done'] or not re.fullmatch('PUEUE_EXIT=[0-9]{1,3}', lineas[-7]):
+        return None
+    return int(lineas[-7].split('=')[1])
+
+
+def consulta_desk(argv, intencion):
+    if not intencion['desktop'] or not intencion['runner']:
+        return None
+    lineas = Path(argv[3]).read_text(errors='replace').splitlines()
+    par = publicacion(lineas)
+    if not par:
+        return None
+    i = lineas.index('PUEUE_ID=' + par[0])
+    refs = [l for l in lineas[:i] if l.startswith('ref=')]
+    if len(refs) == 1 and (' sha=' + argv[5] + ' script=') in refs[0]:
+        return par, lineas[:i+2]
+    return None
+
+
+def consultar(registro, argv, intencion, entorno, salida):
+    """Consulta interna de run-suite.sh. Nunca invocar run-remote para recuperar Desk."""
+    vinculada = consulta_desk(argv, intencion)
+    if not vinculada or destino(argv, json.loads((registro / 'entorno.json').read_text()),
+                                intencion['clave']) != intencion:
+        return 75
+    tarea, cabecera = vinculada
+    runner = Path(argv[1]).with_name('run-suite.sh').read_bytes()
+    if hashlib.sha256(runner).hexdigest() != intencion['runner']:
+        return 75
+    orden = 'set -- --pueue-poll %s %s\n' % tarea
+    respuesta = subprocess.run([intencion['ssh'], '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+                                '--', intencion['desktop'], 'wsl -d Ubuntu -- timeout 30s bash -s'],
+                               input=orden.encode() + runner, stdout=subprocess.PIPE, stderr=salida,
+                               env=entorno, timeout=50)
+    if respuesta.returncode:
+        return respuesta.returncode if respuesta.returncode in SALIDAS_TRANSPORTE | {64} else 75
+    lineas = respuesta.stdout.decode(errors='replace').splitlines()
+    codigo = pie(lineas)
+    if codigo is None or codigo > 255 or not respuesta.stdout.endswith(b'\n'):
+        return 75
+    # Conserva el encabezado que liga el resultado al intento, nunca el log incompleto.
+    cabecera.append('Pueue: tarea ' + tarea[0] + ' estado=Done')
+    log = Path(argv[3])
+    temporal = registro / 'consulta.tmp'
+    with temporal.open('wb') as f:
+        f.write(('\n'.join(cabecera) + '\n').encode() + respuesta.stdout)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporal, log)
+    return codigo
 
 
 def identidad_boat(argv, variables):
@@ -67,15 +127,16 @@ def estado_boat(registro, argv, variables, raiz):
     if (variables['SEN_RUN_OWNER'] != identidad['owner'] or variables.get('SEN_E2E_FRAGMENTO')
             or any(peticion[k] != v for k, v in identidad.items()) or 'fragmento' in peticion):
         return None
-    estado = json.loads((carpeta / 'state.json').read_text())
+    if peticion['environment'] != {'TURBO_FORCE': 'true'} or not peticion['runner_revision']:
+        return None
+    documento = carpeta / 'state.json'
+    estado = json.loads(documento.read_text()) if documento.exists() else {'phase': 'new'}
     fase = estado['phase']
-    if (carpeta / 'result.json').is_file():
-        return 'consulta'
     if fase == 'desk':
         lineas = Path(argv[3]).read_text(errors='replace').splitlines()
-        if publicacion(lineas) and any(l.startswith('HOST=desktop fallback=') and
-                                       l.endswith(' run_id=' + corrida) for l in lineas):
-            return 'consulta'
+        if any(l.startswith('HOST=desktop fallback=') and
+               l.endswith(' run_id=' + corrida) for l in lineas):
+            return 'desk'
         return None
     pendiente = registro / 'corrida.log.boat-pendiente'
     if pendiente.exists():
@@ -84,22 +145,31 @@ def estado_boat(registro, argv, variables, raiz):
             return None
         if fase == 'desconocida' and estado.get('cause') and estado.get('en'):
             return 'terminal'
-        if fase == 'new' and valor['cause'].startswith('capacidad-agotada: '):
+        if (fase == 'new' and valor['cause'].startswith('capacidad-agotada: ')
+                and not any((carpeta / f).exists() for f in ('vm.json', 'arriendo.json', 'receipt.json',
+                                                            'result.json', 'desktop.log'))):
             return 'sin-despacho'
     if fase == 'dispatched':
         recibo = carpeta / 'receipt.json'
         if recibo.is_file():
             prueba = json.loads(recibo.read_text())
+            huella = hashlib.sha256(json.dumps(peticion, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if prueba.get('run_id') != corrida or prueba.get('digest') != huella:
+                return None
             if prueba.get('phase') == 'interrupted' and prueba.get('dispatched') is True:
                 return 'terminal'
-        if (carpeta / 'vm.json').is_file():
+        if (carpeta / 'vm.json').is_file() and json.loads((carpeta / 'vm.json').read_text()).get('id'):
             return 'consulta'
     return None
 
 
 def destino(argv, variables, clave):
     raiz = os.environ.get('SEN_BOAT_STATE', str(Path.home() / '.local/state/jale/boat'))
+    runner = Path(argv[1]).with_name('run-suite.sh')
     return dict(args=argv[2:], clave=clave, raiz=str(Path(raiz).resolve()),
+                desktop=os.environ.get('DESKTOP'), ssh=os.environ.get('SSH') or 'ssh',
+                runner=hashlib.sha256(runner.read_bytes()).hexdigest() if runner.is_file() else None,
+                launcher=hashlib.sha256(Path(argv[1]).read_bytes()).hexdigest() if argv[2] == 'boat' else None,
                 entorno={k: v for k, v in variables.items() if k != 'SEN_BOAT_ESPERAR'})
 
 
@@ -112,16 +182,19 @@ def recuperacion(registro):
         if not clave or destino(argv, variables, clave) != intencion:
             return None
         if argv[2] == 'boat':
-            return estado_boat(registro, argv, variables, intencion['raiz'])
-        if argv[2] in ('desktop', 'auto') and publicacion(
-                Path(argv[3]).read_text(errors='replace').splitlines()):
-            return 'consulta'
+            estado = estado_boat(registro, argv, variables, intencion['raiz'])
+            if estado != 'desk':
+                return estado
+        elif argv[2] not in ('desktop', 'auto'):
+            return None
+        if consulta_desk(argv, intencion):
+            return 'desk'
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         return None
 
 
 def esperar_prueba(registro):
-    guardar(registro / 'espera.json', 'Conservar identidad hasta acreditar alta por clave o cierre')
+    guardar(registro / 'espera.json', 'Esperar un terminal del mismo intento y destino, sin volver a enviar')
     guardar(registro / 'codigo.json', 75)
 
 
@@ -159,9 +232,11 @@ def coordinar(registro, descriptor=None):
         variables = json.loads(entorno_guardado.read_text()) if entorno_guardado.exists() else {}
         iniciado = registro / 'iniciado.json'
         argv = json.loads((registro / 'solicitud.json').read_text())
+        modo = None
         if iniciado.exists():
             clave = clave_iniciada(json.loads(iniciado.read_text()))
-            if recuperacion(registro) not in ('consulta', 'sin-despacho'):
+            modo = recuperacion(registro)
+            if modo not in ('consulta', 'sin-despacho', 'desk'):
                 esperar_prueba(registro)
                 return
         else:
@@ -177,14 +252,19 @@ def coordinar(registro, descriptor=None):
         try:
             with (registro / 'coordinador.log').open('a') as salida:
                 for _ in range(INTENTOS_TRANSPORTE):
-                    codigo = ejecutar(registro, argv, entorno, salida)
+                    if modo == 'desk':
+                        intencion = json.loads((registro / 'destino.json').read_text())
+                        codigo = consultar(registro, argv, intencion, entorno, salida)
+                    else:
+                        codigo = ejecutar(registro, argv, entorno, salida)
                     if codigo not in SALIDAS_TRANSPORTE or (registro / CANCELAR).exists():
                         break
-                    if recuperacion(registro) != 'consulta':
-                        guardar(registro / 'espera.json', 'Falta acreditar alta por clave o cierre')
+                    modo = recuperacion(registro)
+                    if modo not in ('consulta', 'desk'):
+                        guardar(registro / 'espera.json', 'Esperar un terminal del mismo intento y destino, sin volver a enviar')
                         break
-        except (OSError, subprocess.SubprocessError):
-            codigo = None
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            codigo = 75 if modo == 'desk' else None
         guardar(registro / 'codigo.json', codigo)
 
 

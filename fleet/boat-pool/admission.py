@@ -88,9 +88,17 @@ class Session:
         require(amount(factor) > 0 and amount(end) > self.start)
         return replace(self, end=max(self.end, amount(end)), factor=max(self.factor, amount(factor)))
 
-    def seconds(self):
+    def seconds(self, changes=()):
+        # En el modelo, los cambios acreditados fijan el precio desde el
+        # instante de transición. El redondeo sólo se aplica al final físico.
         duration = max(self.end - self.start, self.minimum)
-        return ((duration + self.quantum - 1) // self.quantum) * self.quantum * self.factor
+        end = self.start + ((duration + self.quantum - 1) // self.quantum) * self.quantum
+        cursor, factor, total = self.start, self.factor, 0
+        for at, size in changes:
+            require(cursor < amount(at) < self.end and 0 < amount(size) <= 86400)
+            total += (at - cursor) * factor
+            cursor, factor = at, size
+        return total + (end - cursor) * factor
 
     def split(self, cycles):
         cursor = self.start
@@ -183,6 +191,7 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
             elif s.source == 'monedero':
                 cash -= charge
                 debit -= charge
+                free[m] -= charge
             else:
                 free[m] -= charge
             parts.append(dict(month=m, cycle=cycle, source=s.source, seconds=seconds, micro=charge))
@@ -194,13 +203,62 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
                 wallet=cash, starts=remaining, allocations=allocations)
 
 
+def physical_inventory(data, observed):
+    """Una fila por VM viva, antes de elegir un destino. Sólo incluidos."""
+    sessions = {}
+    for vm in observed:
+        if vm['state'] in ('archived', 'stopped'):
+            continue
+        require(vm['state'] in ('ready', 'idle', 'running'), 'estado físico sin acreditar')
+        key = vm['id']
+        require(key in data['sesiones'], 'falta sesión viva')
+        row = data['sesiones'][key]
+        budget.identifier(row['prueba'])
+        budget.identifier(row['repo'])
+        budget.identifier(row['tipo'])
+        budget.identifier(row['nombre'])
+        require(row.get('fuente') == 'incluidos', 'fuente física incompatible')
+        s = Session(key, row['generacion'], row['inicio'], row['fin'], row['factor'], row['fuente'])
+        deadline = amount(row['servicio_hasta'])
+        require(row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
+                and budget.instant(vm['createdAt']).timestamp() <= s.start <= data['corte'] < deadline
+                and budget.instant(vm['archiveAfter']).timestamp() == deadline
+                and deadline + amount(row['cola_s']) <= s.end
+                and row['tipo'] == vm.get('type', row['tipo'])
+                and amount(vm.get('billingMultiplier', s.factor)) == s.factor
+                and row['sin_pendientes'] is True, 'inventario físico incompatible')
+        require(s.key not in sessions, 'sesión duplicada')
+        sessions[s.key] = s
+    require(len(sessions) == len(data['sesiones']), 'sesiones sin correspondencia física')
+    return sessions
+
+
+def separate_external(data, live, current):
+    """El máximo externo es disjunto salvo tramos identificados exactamente."""
+    assigned = {}
+    for owner, bound in data['externos'].items():
+        total = 0
+        for row in bound.get('incluye', []):
+            key = row['session']
+            require(key in live and key not in assigned, 'asignación externa ambigua')
+            session = live[key]
+            seconds = (session.end - data['corte']) * session.factor
+            require(amount(row['desde']) == data['corte'] and amount(row['hasta']) == session.end
+                    and amount(row['segundos']) == seconds, 'tramo externo incompatible')
+            assigned[key] = dict(owner=owner, seconds=seconds, proof=bound['prueba'])
+            total += seconds
+        require(total <= bound['incluidos'], 'cota externa insuficiente')
+        current['externo'] -= total
+    return assigned
+
+
 def check_cut(data, org, limits, thresholds, now, previous):
     require(data['version'] == 1 and type(data['version']) is int and data['org'] == org)
     require(canonical(data['politica']) == canonical(POLICY), 'tarifa no admitida')
     cutoff = amount(data['corte'])
     valid = amount(data['vigente_hasta'])
     require(cutoff <= now < valid <= cutoff + budget.FRESHNESS.total_seconds(), 'corte vencido')
-    require(month(cutoff) == month(int(now)) and data['moneda'] == 'USD')
+    require(utc(cutoff).date() == utc(int(now)).date() and data['moneda'] == 'USD')
     require(data['completa'] is True and data['drenado'] is True)
     for name in ('facturacion', 'garantia', 'derechos', 'drenaje'):
         budget.identifier(data['fuentes'][name])
@@ -229,6 +287,8 @@ def check_cut(data, org, limits, thresholds, now, previous):
     for bound in external.values():
         budget.identifier(bound['prueba'])
         require(amount(bound['desde']) <= cutoff and amount(bound['hasta']) >= max(end, next_month(cutoff)))
+        # Un débito autorizado también debe caber en la factura externa.
+        require(amount(bound['debito']) <= amount(bound['factura']), 'débito sin factura')
         total += amount(bound['factura'])
         seconds += amount(bound['incluidos'])
         debits += amount(bound['debito'])
@@ -238,7 +298,7 @@ def check_cut(data, org, limits, thresholds, now, previous):
     require(debits <= amount(data['autorizado']))
     require(debits <= usd(cycle['monedero_usd']))
     rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], piso=int(floor), externo=seconds)]
-    available = amount(limits['starts']['day']['remaining']) - thresholds['reserva_arranques'] - starts
+    available = amount(limits['starts']['day']['remaining']) - amount(thresholds['reserva_arranques']) - starts
     require(available >= 0, 'reserva de arranques')
     return charges, dict(cycles=rights, bills={month(cutoff): total},
                          wallet=usd(cycle['monedero_usd']) - debits, floor=usd(thresholds['monedero_usd']),

@@ -40,7 +40,13 @@ reserva capacidad. Cada VM necesita cobertura propia para mantenerse activa.
    incluida una actualización, usa `boat-pool conciliar`. Si cambió la
    revisión vuelve a preparar el cruce. La salida informa el saldo posterior.
    `presupuesto` sigue siendo una consulta independiente.
-4. Si falta el libro, su cabecera o una proyección, conserva las copias,
+4. Repite una inicialización interrumpida con el comprobante original vigente.
+   La marca provisional sólo permite completar el primer libro. Con una
+   revisión publicada y un comprobante vencido, recupera la revisión íntegra
+   bajo custodia del emisor antes de reabrir. Si falta únicamente la proyección
+   de un arriendo, el libro mantiene ocupada la plaza y permite reconstruirla.
+   Una liberación deja una marca independiente incluso si falta el libro.
+   Si falta el libro o su cabecera, conserva las copias,
    detén las admisiones y reconcilia contra los productores antes de restaurar
    la última revisión íntegra. Nunca borres las marcas para reinicializar ni
    vuelvas a una versión que ignore el libro. El protocolo recupera escrituras
@@ -81,18 +87,36 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   independientes de `factura` y `debito` en microUSD, `incluidos` ponderados y
   `arranques` diarios. `autorizado` limita los débitos externos y el piso del
   monedero es al menos USD 10. No se compra ni recarga.
-- Por ID en `sesiones` acredita generación, identidad, tipo, inicio más
+- El inventario de la organización debe coincidir con todas las sesiones vivas
+  del comprobante, aunque nadie haya pedido una plaza. Las máquinas archivadas
+  o detenidas salen del inventario vivo. Salir no liquida la generación.
+  Por ID en `sesiones` acredita `fuente=incluidos`, generación, identidad, tipo, inicio más
   temprano, factor y `servicio_hasta` absoluto coincidente con `archiveAfter`.
   `fin` cubre además `cola_s` hasta el cese de facturación. La prueba
   independiente debe excluir aplicaciones tardías y cubrir preparación,
   transferencia, espera, ejecución, recolección, cancelación y cierre incluso
   si el emisor se suspende. Un TTL observado por sí solo es insuficiente.
+- Se consideran disjuntas las cotas exteriores y las sesiones. Para declarar
+  una parte común usa `incluye` en la cota del productor. Cada fila lleva
+  `session` (huella del par ID y generación), `desde` igual al corte, `hasta`
+  igual al fin y `segundos` ponderados de ese intervalo. La cota debe cubrir
+  esa suma y sólo puede incluir cada sesión una vez. Un importe agregado
+  sigue restando íntegro. Un débito exterior también debe estar cubierto
+  por la cota de factura del mismo productor.
 - `liquidaciones` conserva por sesión la última fila acumulada con ID propio,
   clave de sesión del libro, fin de prefijo `through`, consumo ponderado
   `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
   hasta el corte o el cierre físico definitivo sin emisor pendiente. Repetir
   la fila conserva la liquidación. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
+
+Una orden de parada queda pendiente en el libro antes del envío. Tras un
+corte o una respuesta perdida, ni el paso del tiempo ni observar READY
+permiten repetirla o cargar esa VM. Acredita el cese sin aplicaciones
+pendientes, liquida el prefijo y publica la generación siguiente. El emisor
+debe incluir la inactividad anterior al primer pedido. Dos sesiones de
+18 200 segundos requieren 36 400 desde el corte inicial. Con 37 600 libres
+quedan 1 200 también tras imputar 400 segundos a cada una.
 
 Ante `puerta` (75), espera la conciliación o usa el destino compatible que
 determine el lanzador antes del despacho. Repite con la misma corrida y
