@@ -711,14 +711,22 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             siguiente = next(t for t in nuevo.trenes if t.id == activo.id)
             sustituye = (isinstance(siguiente.fase, EsperandoCI)
                          and recibo_ci(siguiente) != rojo["solicitud"])
-            # Abortar una publicación ocupada con miembros ya caducados
-            # no los readmite. El resto conserva sus marcas para la nueva ref.
-            aborta_publicacion = (decision.decision == "abortar" and estado.pausa and
-                                  estado.pausa.motivo == "rama-tren-ocupada" and
-                                  any(isinstance(e.admision, Rechazado) for e in estado.entradas
-                                      if e.entrega.recibo in activo.recibos))
-            if (sustituye and rojo["orden"] != decision.id or
-                    isinstance(siguiente.fase, Terminal) and not recuperados and not aborta_publicacion):
+            caducados = {e.entrega.recibo for e in estado.entradas
+                         if e.entrega.recibo in activo.recibos and isinstance(e.admision, Rechazado)}
+            caducados.update(set(activo.recibos).intersection(observacion.rechazados))
+            if (decision.decision == "abortar" and estado.pausa and
+                    estado.pausa.motivo == "rama-tren-ocupada" and caducados):
+                # El juicio cierra la publicación. U16 decide sobre el lote original,
+                # incluso si la única marca previa pertenece a un recibo caducado.
+                vivos = set(activo.recibos) - caducados
+                if vivos:
+                    fila, _ = cerrar_por_ci_rojo(nuevo, activo,
+                        rojo["B"], rojo["C"], tuple(rojo["nombres"]))
+                    por_recibo = {e.entrega.recibo: e for e in fila.entradas if e.entrega.recibo in vivos}
+                    nuevo = replace(nuevo, entradas=tuple(
+                        por_recibo.get(e.entrega.recibo, e) for e in nuevo.entradas))
+            elif (sustituye and rojo["orden"] != decision.id or
+                  isinstance(siguiente.fase, Terminal) and not recuperados):
                 nuevo, recuperados = cerrar_por_ci_rojo(replace(estado, pausa=None), activo,
                     rojo["B"], rojo["C"], tuple(rojo["nombres"]))
                 efectos = (replace(efectos[0], datos=(decision.id, "rechazada", "ci-rojo-vigente")),)

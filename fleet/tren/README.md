@@ -1933,7 +1933,10 @@ reinicio. Cerrar por ese rojo deja sin consumir el resultado de producto.
 Si la rama de CI está ocupada, la pausa conserva las marcas del lote
 aunque caduque un miembro. En ese caso `abortar` cierra la publicación
 como `ABORTADO`, conserva los rechazos y exige una nueva referencia
-para los miembros que vuelvan a la fila.
+para los miembros que vuelvan a la fila. Si ya había un rojo propio,
+esos miembros conservan el turno y reciben la marca del primer rojo o
+la partición que corresponda al lote original, incluso cuando sólo el
+miembro rechazado estaba marcado. El aborto no atribuye el fallo a nadie.
 
 - **Verde:** mantiene el camino existente de suite y promoción de C.
 - **Primer rojo, con uno o más miembros:** si ninguna entrega del lote tiene
