@@ -31,6 +31,58 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   Si la rama base del PR es la rama de otro PR abierto, el PR es una capa
   de una pila: antes de sincronizarla o de pedirle una ronda, sigue
   [Pilas](merge.md#pilas-la-base-aterriza-primero).
+- **Decisión antes del despacho.** Tras el pre-vuelo y antes de abrir una
+  ronda, también al renovar APTO o entregar al tren, corre desde el checkout
+  `scripts/decidir-revision < historial.json` de esta skill. Guarda entrada
+  y salida con la evidencia y muestra por puesto la acción, el motivo, el
+  head de partida, el de entrega y la evidencia. Despacha sólo los puestos
+  indicados. Si faltan datos, hay contradicciones o el comando falla,
+  acláralos antes de seguir. La salida planifica, nunca otorga APTO.
+  Ejemplo de entrada para una corrección normal (sustituye los SHA y las
+  referencias por los reales):
+
+  ```json
+  {
+    "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "nivel": "normal", "doble": false, "destino": null,
+    "rondas": "continuar", "evidencia": "riesgo, veto y diff A..B",
+    "GPT": {
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "nivel": "normal",
+      "tipo": "completa", "veredicto": "NO APTO",
+      "alcance": "acotado", "evidencia": "acta de la ronda 1"
+    },
+    "Claude": null
+  }
+  ```
+
+  - Toma `nivel` de **Riesgo** y `doble` del paso 2 de **Entrega al tren**.
+    Pon `continuar` sólo tras aplicar **Rondas**, incluidas sus pausas.
+    En `evidencia` cita las salidas y el registro que justifican esos datos.
+    Para renovar, da en `destino` el SHA de la rama destino actualizada.
+    La ayuda llama a `apto-vigente` y conserva su salida. Fuera de esa
+    comprobación usa `null`.
+  - Por puesto copia de **Constancia** el último dictamen literal y su
+    evidencia, con tipo `completa`, `delta` o `sincronización`. Usa `null`
+    sólo si nunca revisó. Desde el head que juzgó ese puesto, indica
+    `enfoque`, `comportamiento` o `producción` si aplica la excepción
+    correspondiente de **Ronda delta**, y `acotado` en otro caso.
+    Un intento sin dictamen sigue **Normal** dentro del despacho original.
+    No avanza el historial ni abre otra ronda.
+  - Para solicitar **Cierre por comando** añade `cierre` con `desde` y
+    `sobre` (SHA revisado y corregido), `critical` (si la ronda trajo
+    alguno), `abiertos` (lista completa de ids tras el veto),
+    `dirigida_verde` (referencia al recibo sobre el corregido) y
+    `comandos` (objeto por id con `comando`, `rojo`, `esperada` y `después`
+    como textos). Verifica tú que las salidas demuestran **Prueba** antes
+    de aportarlas. Para renovar un cierre ya registrado, presenta ese
+    mismo objeto como `constancia_cierre`. El puesto conserva su NO APTO.
+  - El ejemplo pide una delta GPT desde A. Si sube a alto, la completa
+    lleva gpt-6.3-astra y opus-5.5 en `high`, independientes y con contexto
+    nuevo. Si ambos aprueban A y una delta GPT aprueba B, en **APTO doble**
+    falta sólo opus-5.5 en `high` desde A sobre B si el delta es acotado.
+    Deben quedar los dos APTO literales sobre B. Si B sólo sincronizó A
+    con APTO vigente, sin doble se evitan ambos despachos y con doble
+    ambos revisan B. El respaldo de **Normal** ocupa el puesto GPT.
 - **Normal.** Toda review de cambios la hace un revisor independiente
   gpt-6.3-astra en `high`, con contexto nuevo y evidencia primaria. Si
   gpt-6.3-astra no está disponible, o su corrida termina o se corta sin
