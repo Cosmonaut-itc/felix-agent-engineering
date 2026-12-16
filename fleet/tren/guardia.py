@@ -522,15 +522,28 @@ class ResultadoAgente:
     stderr_truncado: bool = False
 
 
-def diagnostico(stderr):
+def diagnostico(datos, desconocido="no clasificado"):
     # Sólo frases constantes, nunca argumentos, rutas ni fragmentos contiguos.
-    texto = stderr.lower()
+    texto = datos.lower()
     for frase in (b"permission denied", b"unknown option", b"invalid api key", b"not logged in",
                   b"authentication failed", b"rate limit", b"connection refused", b"timed out",
                   b"no such file or directory", b"command not found"):
         if frase in texto:
             return frase.decode()
-    return "no clasificado" if texto else ""
+    return desconocido if texto else ""
+
+
+def error_cli(salida):
+    try:
+        envoltorio = json.loads(salida)
+    except (ValueError, RecursionError):
+        return ""
+    if not isinstance(envoltorio, dict) or envoltorio.get("is_error") is not True:
+        return ""
+    mensaje = envoltorio.get("result")
+    if not isinstance(mensaje, str):
+        return ""
+    return diagnostico(mensaje.encode("utf-8", "replace")[:MAX_STDERR], desconocido="")
 
 
 def lanzar_agente(argv, plazo_s, cwd):
@@ -661,7 +674,10 @@ def proponer(respuesta, caso, repo, minutos, modelo):
     if valores is None:
         return "fuera-de-lista", "comando que no es un pao-tren juicio bien formado", None
     decision = valores["--decision"]
-    pr = int(valores["--pr"]) if "--pr" in valores else None
+    try:
+        pr = int(valores["--pr"]) if "--pr" in valores else None
+    except ValueError:
+        return "fuera-de-lista", "referencia de PR inválida", None
     if valores["--repo"] != repo or valores.get("--tren", caso["tren"]) != caso["tren"]:
         return "fuera-de-lista", "el comando no corresponde al caso", None
     if decision not in caso["permitidas"] or (decision, pr) not in caso["admitidas"]:
@@ -691,7 +707,7 @@ def registrar(repo, tipo, payload, ahora):
 
     El detalle y el diagnóstico depurado sólo van al JSONL local.
     """
-    privados = ("detalle", "stderr", "stderr_truncado", "stdout_truncado")
+    privados = ("detalle", "stderr", "error_cli", "stderr_truncado", "stdout_truncado")
     en_ledger = anotar(repo, tipo, {k: v for k, v in payload.items() if k not in privados}, ahora)
     linea = json.dumps(dict(payload, tipo=tipo, instante=ahora, en_ledger=en_ledger),
                        sort_keys=True, ensure_ascii=False)
@@ -877,7 +893,8 @@ def aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos):
     if juicio["decision"] == "absolver" and candidato:
         estado_g["absoluciones"].append({"instante": ahora, "c": candidato["c"],
                                          "prs": candidato["prs"]})
-    return "juicio-ejecutado", juicio["resumen"]
+    # El resumen antiguo incluía el motivo libre. Usa el argv validado sin --motivo.
+    return "juicio-ejecutado", " ".join(juicio["argv"][:-2])
 
 
 def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos):
@@ -910,6 +927,10 @@ def lanzar_caso(repo, config, cfg, caso, episodio, estado_g, ruta_g, ahora, efec
     if agente.codigo is None:
         return "plazo-agente", f"pasó del plazo de {cfg['plazo_agente_s']} s, revisa el episodio", duracion
     if agente.codigo != 0:
+        if agente.codigo == 1 and not agente.stderr:
+            categoria = error_cli(agente.salida)
+            if categoria:
+                episodio["agente"]["error_cli"] = categoria
         return "salida-agente", f"el agente salió con {agente.codigo}, revisa el JSONL local", duracion
     try:
         respuesta = leer_respuesta(agente.salida)

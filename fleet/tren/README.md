@@ -766,6 +766,10 @@ y la fase observada (lanzamiento, proceso, plazo o respuesta). La duración no
 indica si el proceso llegó a deliberar. Sólo el estado y el JSONL locales
 guardan los indicadores de recorte y una frase de una lista fija reconocida en
 los primeros 8 KiB de stderr, o `no clasificado` si el texto es desconocido.
+Si el proceso sale con código 1 y stderr vacío, la guardia busca esa misma
+lista en los primeros 8 KiB de `result` sólo si stdout es un objeto JSON con
+`is_error: true`. Guarda la categoría reconocida en `error_cli` en la evidencia
+local. Ese dato tampoco acredita que se haya contactado al proveedor.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
 
