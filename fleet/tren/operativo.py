@@ -589,6 +589,10 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 observada = replace(obs, **{k: desde_datos(v) for k, v in recibida.items()})
                 return observada, guardada["clave"]
         if isinstance(fase, EsperandoCI):
+            # La suite acredita el producto, no puede revocar el rojo vigente
+            # con el verde de arranque ni obtener un ACK al cerrar por CI.
+            if lectura_ci(tren, obs) == "rojo":
+                return obs, None
             efecto = Efecto(clave("suite", tren.id), "iniciar-suite", (tren.id,))
         elif isinstance(fase, Corriendo) and fase.esperar_hasta is None:
             efecto = efecto_reanudar_suite(tren, fase)
@@ -707,8 +711,14 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             siguiente = next(t for t in nuevo.trenes if t.id == activo.id)
             sustituye = (isinstance(siguiente.fase, EsperandoCI)
                          and recibo_ci(siguiente) != rojo["solicitud"])
+            # Abortar una publicación ocupada con miembros ya caducados
+            # no los readmite. El resto conserva sus marcas para la nueva ref.
+            aborta_publicacion = (decision.decision == "abortar" and estado.pausa and
+                                  estado.pausa.motivo == "rama-tren-ocupada" and
+                                  any(isinstance(e.admision, Rechazado) for e in estado.entradas
+                                      if e.entrega.recibo in activo.recibos))
             if (sustituye and rojo["orden"] != decision.id or
-                    isinstance(siguiente.fase, Terminal) and not recuperados):
+                    isinstance(siguiente.fase, Terminal) and not recuperados and not aborta_publicacion):
                 nuevo, recuperados = cerrar_por_ci_rojo(replace(estado, pausa=None), activo,
                     rojo["B"], rojo["C"], tuple(rojo["nombres"]))
                 efectos = (replace(efectos[0], datos=(decision.id, "rechazada", "ci-rojo-vigente")),)

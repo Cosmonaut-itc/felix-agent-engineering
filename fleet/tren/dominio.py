@@ -1732,11 +1732,11 @@ def reducir(estado, observacion):
     entradas = tuple(replace(e, solo=e.partida or e.solo_por_atasco or solo_vistas[e.entrega.recibo])
                      if e.entrega.recibo in solo_vistas else e for e in estado.entradas)
     estado = replace(estado, entradas=entradas)
+    # La readmisión no cambia la generación del rojo pendiente, incluso
+    # cuando en este mismo paso se descubre que la rama está ocupada.
+    if activos and lectura_ci(activos[0], observacion) == "rojo":
+        estado = conservar_marcas(anterior, estado, activos[0])
     if estado.pausa:
-        # Una caducidad puede resolverse en pausa, sin perder la marca
-        # de reincidencia de un rojo que aún espera su juicio.
-        if activos and lectura_ci(activos[0], observacion) == "rojo":
-            estado = conservar_marcas(anterior, estado, activos[0])
         return estado, tuple(efectos)
     activos = [t for t in estado.trenes if not isinstance(t.fase, Terminal)]
     if activos:
@@ -1758,8 +1758,7 @@ def reducir(estado, observacion):
         # cobertura. El juicio usa las marcas anteriores a la readmisión.
         if lectura_ci(tren, observacion) == "rojo":
             candidato = certificado_de(fase) or fase.candidato
-            original = conservar_marcas(anterior, estado, tren)
-            nuevo, avisos = cerrar_por_ci_rojo(original, tren, candidato.B, candidato.C,
+            nuevo, avisos = cerrar_por_ci_rojo(estado, tren, candidato.B, candidato.C,
                                                observacion.ci_rojos)
             return nuevo, tuple(efectos) + avisos
         # Una promoción ya pasó por reconciliación antes de esta puerta.

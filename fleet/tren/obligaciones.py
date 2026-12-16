@@ -68,6 +68,9 @@ def llegada_vinculada(db, repo, tren, recibo, valor):
 
 def consumir(ledger, estado, ahora, efectos):
     """Dentro del COMMIT de la foto y del ACK. Un éxito sólo explica sus miembros."""
+    if estado.pausa:
+        # La pausa puede vencer antes de que el siguiente proceso concilie.
+        invalidar(ledger.db, estado.repo)
     hechos = pendientes(ledger.db, estado.repo)
     if not hechos:
         return
@@ -123,11 +126,11 @@ def exigir_cancelacion(db, registro, error="cancelacion-sin-confirmar"):
     return True
 
 
-def invalidar(db, repo, tren):
+def invalidar(db, repo, tren=None):
     for fila, in db.execute("SELECT payload FROM pre_aterrizajes WHERE repo=? AND pendiente=1",
                             (repo,)).fetchall():
         registro = json.loads(fila)
-        if registro["solicitud"]["tren"] == tren and not registro.get("cancelacion_requerida"):
+        if (tren is None or registro["solicitud"]["tren"] == tren) and not registro.get("cancelacion_requerida"):
             exigir_cancelacion(db, registro)
 
 

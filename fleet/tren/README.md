@@ -1927,6 +1927,14 @@ La sombra y `tick --seco` mantienen su lectura histórica: únicamente
 
 La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
 
+El rojo acreditado de la solicitud vigente prevalece sobre el verde con
+que se inició la suite, también al recogerla fuera de plazo o tras un
+reinicio. Cerrar por ese rojo deja sin consumir el resultado de producto.
+Si la rama de CI está ocupada, la pausa conserva las marcas del lote
+aunque caduque un miembro. En ese caso `abortar` cierra la publicación
+como `ABORTADO`, conserva los rechazos y exige una nueva referencia
+para los miembros que vuelvan a la fila.
+
 - **Verde:** mantiene el camino existente de suite y promoción de C.
 - **Primer rojo, con uno o más miembros:** si ninguna entrega del lote tiene
   `rearme_ci`, cierra el tren `REARMAR` y devuelve
@@ -2236,6 +2244,11 @@ cambiar B, cambiar o retirar el gancho, ante un fallo del gancho o un CAS
 rechazado. `esperar` conserva la operación mientras el lote y su admisión,
 base, ventana y configuración sigan vigentes. La cancelación utiliza el
 comando y plazo guardados, aunque ya no estén en la configuración.
+
+El paso que confirma una pausa guarda en la misma transacción el deber
+de cancelar cada apertura pendiente del repositorio. La conciliación y
+la llamada al gancho ocurren fuera de esa transacción. Ni levantar la
+pausa ni dejarla vencer permite reutilizar la apertura.
 
 Antes de cancelar se reconcilia: sólo se cancela con no aterrizaje acreditado;
 si main es ajeno se trae y comprueba que no contiene C. Si lo contiene, se
