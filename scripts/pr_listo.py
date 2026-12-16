@@ -1,6 +1,7 @@
 """Diario local de PR. Una petición JSON por invocación, sin transporte."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -10,8 +11,11 @@ import sys
 import time
 import uuid
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from fleet.tren.dominio import Entrega
+
 FOTO = {"repo", "origen", "rama", "head", "base", "destino", "ancestro"}
-HITOS = ("inicio commit dirigida preparar cerrar revision apto crear respuesta abierto "
+HITOS = ("inicio commit dirigida preparar cerrar revisar revision apto crear respuesta abierto "
          "listo entregar custodia admision merge github_solicitud github_respuesta").split()
 GPT = ("gpt-6.3-astra", "gpt-6.2-sol")
 NIVELES = ("normal", "alto")
@@ -20,6 +24,12 @@ NIVELES = ("normal", "alto")
 def exigir(condicion):
     if not condicion:
         raise ValueError("dato o transición inválida")
+
+
+def sin_duplicados(pares):
+    datos = dict(pares)
+    exigir(len(datos) == len(pares))
+    return datos
 
 
 def canon(valor):
@@ -40,10 +50,15 @@ def sha(s):
 
 def validar_foto(f):
     exigir(set(f) == FOTO and f["repo"] == f["origen"])
-    exigir(re.fullmatch(r"[a-z0-9_-][a-z0-9_.-]*/[a-z0-9_-][a-z0-9_.-]*", f["repo"]))
+    exigir(re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/[A-Za-z0-9_][A-Za-z0-9_.-]*", f["repo"])
+           and not f["repo"].lower().endswith((".", ".git")))
     for k in ("rama", "base"):
-        exigir(re.fullmatch(r"[\w][\w./-]*", f[k]) and ".." not in f[k]
-               and not f[k].endswith(("/", ".", ".lock")) and "//" not in f[k])
+        ref = f[k]
+        exigir(re.fullmatch(r"[\w][\w./-]*", ref) and ".." not in ref
+               and not ref.startswith(("refs/", "heads/", "tags/", "remotes/", "origin/", "home/", "Users/", "tmp/"))
+               and ref != "HEAD" and not re.search("[0-9a-fA-F]{32}", ref)
+               and all(part and not part.startswith(".") and not part.endswith((".", ".lock"))
+                       for part in ref.split("/")))
     exigir(f["rama"] != f["base"] and all(sha(f[k]) for k in ("head", "destino", "ancestro")))
 
 
@@ -51,26 +66,33 @@ def publico(p, repo):
     exigir(set(p) == {"titulo", "descripcion", "cambios", "enlaces"})
     for k in ("titulo", "descripcion", "cambios"):
         exigir(re.fullmatch(r"[\w ,.:;()¡!¿?+-]{1,500}", p[k]) and p[k].strip()
-               and not re.search("[0-9a-fA-F]{64}", p[k]))
+               and not re.search(r"[0-9a-fA-F]{32}|Revisión:|\.\.", p[k], re.I))
     exigir(type(p["enlaces"]) is list)
     for url in p["enlaces"]:
-        exigir(re.fullmatch("https://github.com/" + re.escape(repo)
+        exigir(re.fullmatch(r"https://github\.com/" + re.escape(repo)
                             + r"/(?:actions/runs|issues|pull)/[1-9][0-9]*", url))
 
 
 def modelos(d):
-    exigir(set(d) == {"nivel", "sensible", "doble", "pendiente", "gpt", "ronda"})
+    exigir(set(d) == {"nivel", "sensible", "doble", "pendiente", "gpt", "ronda", "perfil", "verificado"})
     exigir(d["nivel"] in NIVELES and d["gpt"] in GPT and entero(d["ronda"]))
-    exigir(all(type(d[k]) is bool for k in ("sensible", "doble", "pendiente")))
-    doble = d["doble"] or d["sensible"] or d["nivel"] == "alto"
+    exigir(all(type(d[k]) is bool for k in ("sensible", "doble", "pendiente", "verificado")))
+    exigir(d["perfil"] in ("general", "evidencia"))
+    alto = d["nivel"] == "alto"
+    if d["perfil"] == "evidencia" and (alto or d["sensible"]):
+        exigir(d["doble"])
+    exigir(not (alto or d["perfil"] == "evidencia" and d["doble"]) or d["verificado"])
+    doble = d["doble"] or alto
     return [d["gpt"], "opus-5.5"] if doble else [d["gpt"]]
 
 
 def validar_revision(a, d, head):
     exigir(a["head"] == head and a["veredicto"] in ("APTO", "NO APTO", "SIN DICTAMEN"))
     exigir(type(a["hallazgos_abiertos"]) is int and a["hallazgos_abiertos"] >= 0)
+    exigir(type(a["revisores"]) is list)
     exigir(sorted(r["modelo"] for r in a["revisores"]) == sorted(modelos(d)))
     for r in a["revisores"]:
+        exigir(set(r) == {"modelo", "head", "esfuerzo", "veredicto"})
         exigir(r["head"] == head and r["esfuerzo"] == "high"
                and r["veredicto"] in ("APTO", "NO APTO", "SIN DICTAMEN"))
     if a["veredicto"] == "APTO":
@@ -111,17 +133,23 @@ def coincidencia(s, pr):
 
 
 def confirmar(s, listado, ahora):
-    filas = listado["lecturas"]
-    exigir(type(filas) is list)
-    if filas:
+    filas, ids = listado.get("lecturas"), listado.get("candidatos")
+    if filas or ids:
         s.pop("sin_efecto", None)
-    if listado["completa"] is not True or listado["estados"] != "all":
+    if (listado.get("completa") is not True or listado.get("estados") != "all"
+            or listado.get("truncated") is not False or listado.get("nextCursor", True) is not None
+            or type(filas) is not list or not all(isinstance(pr, dict) for pr in filas)
+            or type(ids) is not list or not all(entero(n) for n in ids)
+            or ids != [pr.get("numero") for pr in filas]):
         return "incompleto"
     if not filas:
         return "libre" if s.get("sin_efecto") or s["estado"] == "libre" else "incierto"
     if len(filas) != 1:
         return "ambiguo"
-    pr = filas[0]
+    return registrar_pr(s, filas[0], ahora)
+
+
+def registrar_pr(s, pr, ahora):
     resultado = coincidencia(s, pr)
     if resultado in ("listo", "borrador"):
         s["numero"] = pr["numero"]
@@ -131,26 +159,63 @@ def confirmar(s, listado, ahora):
     return resultado
 
 
+def evaluar(s, q, clave):
+    e = q[clave]
+    exigir(e["evaluacion"] == dict(foto=s["foto"], generacion=s["generacion"]))
+    return e["datos"]
+
+
+def archivo(ruta, datos=None):
+    p = Path(ruta)
+    exigir(p.is_absolute() and p.is_file() and str(p.resolve()) == ruta)
+    contenido = p.read_bytes()
+    if datos is not None:
+        exigir(canon(json.loads(contenido.decode(), object_pairs_hook=sin_duplicados)) == canon(datos))
+    return [ruta, hashlib.sha256(contenido).hexdigest()]
+
+
+def vigente(s, q):
+    exigir(q["limpio"] is True and canon(evaluar(s, q, "decision")) == canon(s["decision"]))
+    for clave, referencia in s["archivos"].items():
+        datos = evaluar(s, q, clave)
+        exigir(isinstance(datos, dict) and archivo(q[clave]["ruta"], datos) == referencia)
+        if clave == "apto":
+            exigir(q["independiente"] is True)
+
+
 def entrega(s, q):
-    f = s["foto"]
+    f, d = s["foto"], s["decision"]
     exigir(s["estado"] == "listo" and f["base"] == "main"
-           and coincidencia(s, q["pr"]) == "listo")
+           and coincidencia(s, q["pr"]) == "listo" and not s["hitos"]["custodia"])
     exigir(q["ci"] == "verde" and q["autorizacion"] is True and q["watch"] is True)
-    exigir("revision" in s and canon(q["decision"]) == canon(s["decision"])
-           and canon(q["dirigida"]) == canon(s["dirigida"])
-           and canon(q["apto"]) == canon(s["revision"]))
-    a = q["apto"]
-    exigir(a["veredicto"] == "APTO")
-    if len(modelos(s["decision"])) > 1:
-        exigir(a.get("verificado") == "Verificado")
-    refs = q["referencias"]
-    exigir(set(refs) == {"apto", "dirigida"} and refs["apto"] != refs["dirigida"]
-           and all(Path(r).is_absolute() and ".." not in Path(r).parts for r in refs.values()))
-    # Mismo contrato que dominio.Entrega.recibo, sin cargar el cliente.
-    recibo = huella(["entrega", f["repo"], s["numero"], f["head"]])
-    sello = huella([refs, a, q["dirigida"]])
-    exigir(s["entregas"].setdefault(recibo, sello) == sello)
+    exigir(s.get("revision", {}).get("veredicto") == "APTO")
+    if d["verificado"]:
+        exigir(s["revision"].get("verificado") == "Verificado")
+    if d["perfil"] == "general" and (d["sensible"] or d["nivel"] == "alto"):
+        exigir(q.get("autorizado_head") == f["head"])
+    refs = {k: v[0] for k, v in s["archivos"].items()}
+    recibo = Entrega(f["repo"], s["numero"], f["head"], **refs).recibo
+    exigir(s["entregas"].setdefault(recibo, s["archivos"]) == s["archivos"])
     s["recibo"] = recibo
+
+
+TREN = ("custodia", "admision", "merge")
+
+
+def observar(s, q):
+    op, f, h = q["accion"], q["foto"], s["hitos"]
+    exigir(h["entregar"] and q["recibo"] == s["recibo"] and entero(q["numero"])
+           and q["numero"] == s["numero"] and q["estado"] == op
+           and q["intento_entrega"] == s["intento_entrega"])
+    exigir(all(f[k] == s["foto"][k] for k in FOTO - {"destino", "ancestro"}))
+    exigir(q["modo"] == "activo" and not h[op])
+    if op != "custodia":
+        exigir(h["custodia"] and re.fullmatch(r"[a-zA-Z0-9_-]+", q["lote"]))
+        if op == "admision":
+            s["lote"] = q["lote"]
+        else:
+            exigir(h["admision"] and q["lote"] == s["lote"] and q["promovido"] == f["destino"]
+                   and f["destino"] != s["foto"]["destino"] and f["ancestro"] == f["head"])
 
 
 def aplicar(s, q, ahora):
@@ -158,13 +223,29 @@ def aplicar(s, q, ahora):
     h = s["hitos"]
     out = {}
     exigir(not h["merge"])
+    if "sesion" in q:
+        exigir(isinstance(q["sesion"], str) and q["sesion"])
+    for k, par in q.get("tiempos", {}).items():
+        exigir(q["sesion"] and type(par) is list and len(par) == 2
+               and all(entero(n) for n in par) and par[0] <= par[1])
+        exigir((k == "cliente" and op in ("respuesta", "timeout", "sin_efecto"))
+               or (k in ("espera", "preparacion") and op == "cerrar"))
+    if op in ("crear", "entregar", "confirmar", "conciliar"):
+        exigir(h["cerrar"])
+        vigente(s, q)
     if op == "inicio":
         exigir(not h["inicio"])
     elif op == "renovar":
         anterior = s
         s = nuevo(f, s["trabajo"], s["entregas"])
         s["hitos"].update(inicio=h["inicio"], commit=h["commit"])
-        if anterior["estado"] != "libre":
+        reintento = (anterior["estado"] == "sin_efecto_confirmado"
+                     and f == anterior["foto"] and not anterior.get("invalidada"))
+        if reintento or anterior.get("reintento"):
+            s["reintento"] = True
+            if f != anterior["foto"] or anterior.get("invalidada"):
+                s["estado"] = "incierto"
+        if anterior["estado"] != "libre" and not reintento:
             s["estado"] = "incierto"
         if "numero" in anterior:
             s["numero"] = anterior["numero"]
@@ -178,19 +259,29 @@ def aplicar(s, q, ahora):
         s.update(publico=q["publico"], nivel=q["nivel"])
     elif op == "cerrar":
         exigir(h["preparar"] and not h["cerrar"])
-        exigir(q["dirigida"]["head"] == f["head"] and q["dirigida"]["resultado"] == "limpio")
-        modelos(q["decision"])
+        r, d = evaluar(s, q, "dirigida"), evaluar(s, q, "decision")
+        exigir(q["limpio"] is True and r["head"] == f["head"] and r["resultado"] == "limpio")
+        modelos(d)
+        exigir(s["nivel"] == d["nivel"])
+        s["archivos"] = dict(dirigida=archivo(q["dirigida"]["ruta"], r))
         s["publico"]["enlaces"] = q["enlaces"]
         publico(s["publico"], f["repo"])
-        s.update(decision=q["decision"], dirigida=q["dirigida"], nivel=q["decision"]["nivel"])
+        s["decision"] = d
+    elif op == "revisar":
+        exigir(h["cerrar"] and not h["revision"] and not h["revisar"])
     elif op == "revision":
-        exigir(h["cerrar"] and not h["entregar"])
-        validar_revision(q["apto"], s["decision"], f["head"])
-        s["revision"] = q["apto"]
-        if q["apto"]["veredicto"] == "APTO":
+        exigir(h["cerrar"] and not h["entregar"] and q["independiente"] is True)
+        ruta = s["archivos"]["dirigida"][0]
+        exigir(archivo(ruta) == s["archivos"]["dirigida"])
+        a = evaluar(s, q, "apto")
+        validar_revision(a, s["decision"], f["head"])
+        exigir(q["apto"]["ruta"] != ruta)
+        s["archivos"]["apto"] = archivo(q["apto"]["ruta"], a)
+        s["revision"] = a
+        if a["veredicto"] == "APTO":
             marcar(s, "apto", ahora)
     elif op == "crear":
-        exigir(h["cerrar"] and s["estado"] == "libre" and q["autorizado"] is True)
+        exigir(s["estado"] == "libre" and q["autorizado"] is True)
         exigir(s.get("revision", {}).get("veredicto") == "APTO"
                or s["decision"]["pendiente"] and "revision" not in s)
         s["estado"] = confirmar(s, q["listado"], ahora)
@@ -203,30 +294,26 @@ def aplicar(s, q, ahora):
     elif op in ("timeout", "sin_efecto", "respuesta"):
         exigir(s["estado"] == "intencion" and q["intento"] == s["intento"])
         if op == "respuesta":
-            exigir(entero(q["numero"]) and q["repository"] == f["repo"]
-                   and q["headBranch"] == f["rama"])
-            s["numero"] = q["numero"]
+            r = q["respuesta"]
+            exigir(entero(r["number"]) and r["repository"] == f["repo"]
+                   and r["headBranch"] == f["rama"] and type(r["created"]) is bool)
+            s.update(numero=r["number"], created=r["created"])
         elif op == "sin_efecto":
             exigir(q["push"] is False and q["creacion"] is False)
             s["sin_efecto"] = True
         s["estado"] = op
     elif op == "confirmar":
-        exigir("numero" in s)
-        exigir(coincidencia(s, q["pr"]) in ("listo", "borrador"))
-        s["estado"] = confirmar(s, dict(completa=True, estados="all", lecturas=[q["pr"]]), ahora)
+        exigir(s["estado"] in ("respuesta", "borrador", "listo"))
+        s["estado"] = registrar_pr(s, q["pr"], ahora)
     elif op == "conciliar":
-        exigir(h["cerrar"])
         s["estado"] = confirmar(s, q["listado"], ahora)
+        if s.get("sin_efecto") and s["estado"] == "libre":
+            s["estado"] = "sin_efecto_confirmado"
     elif op == "entregar":
         entrega(s, q)
         s["intento_entrega"] = uuid.uuid4().hex
-    elif op in ("custodia", "admision", "merge"):
-        exigir(h["entregar"] and q["recibo"] == s["recibo"] and entero(q["numero"])
-               and q["numero"] == s["numero"])
-        if op == "custodia" and q["modo"] == "sombra":
-            return s, dict(simulacion=True)
-        exigir(q["modo"] == "activo")
-        exigir(op == "custodia" or h["custodia"] and (op == "admision" or h["admision"]))
+    elif op in TREN:
+        observar(s, q)
     else:
         raise ValueError
     if op in h and op != "crear":
@@ -241,13 +328,71 @@ def nuevo(f, trabajo, entregas):
                 hitos=dict.fromkeys(HITOS), entregas=entregas)
 
 
+TRAMOS = dict(trabajo=("inicio", "commit"), dirigida=("dirigida", "cerrar"),
+              creacion=("cerrar", "crear"), revision=("revisar", "revision"),
+              apto=("revisar", "apto"), respuesta=("crear", "respuesta"),
+              apertura=("crear", "abierto"), listo=("abierto", "listo"),
+              hasta_listo=("inicio", "listo"), entrega=("listo", "entregar"),
+              custodia=("entregar", "custodia"), admision=("custodia", "admision"),
+              merge=("admision", "merge"))
+
+
+def intervalo(hitos, inicio, fin):
+    if inicio not in hitos:
+        return None
+    if fin not in hitos:
+        return -1
+    a, b = hitos[inicio], hitos[fin]
+    if a[:2] == b[:2] and a[1] and b[2] >= a[2]:
+        return b[2] - a[2]
+
+
+def resumir(valores):
+    muestra = sorted(v for v in valores if v is not None and v >= 0)
+    n = len(muestra)
+    return dict(n=n, faltantes=valores.count(None), censura=valores.count(-1),
+                p50=muestra[math.ceil(.5*n)-1] if n else None,
+                p90=muestra[math.ceil(.9*n)-1] if n else None)
+
+
+def historial(db):
+    grupos = {}
+    for utc, mono, host, entrada, estado in db.execute(
+            "SELECT utc,mono,host,entrada,estado FROM diario ORDER BY version"):
+        s, q = json.loads(estado), json.loads(entrada)
+        g = grupos.setdefault(s["generacion"], dict(marcas={}, entregas=[]))
+        for k in ("generacion", "intento", "created", "numero", "estado", "hitos"):
+            if k in s:
+                g[k] = s[k]
+        for k, t in s["hitos"].items():
+            if t == utc:
+                g["marcas"].setdefault(k, (host, q.get("sesion"), mono))
+        if s.get("invalidada") and q["accion"] not in TREN:
+            continue
+        if q["accion"] == "entregar":
+            g["entregas"].append(dict(intento=s["intento_entrega"], utc=utc))
+            g["marcas"]["entregar"] = (host, q.get("sesion"), mono)
+        for k, par in q.get("tiempos", {}).items():
+            g[k] = par[1] - par[0]
+    for g in grupos.values():
+        marcas = g.pop("marcas")
+        ns = {k: intervalo(marcas, *par) for k, par in TRAMOS.items()}
+        ns.update(cliente=g.get("cliente"), espera=g.get("espera"),
+                  preparacion=g.get("preparacion"), github=None)
+        g["duracion_ns"] = ns
+    return dict(historial=list(grupos.values()), resumen_ns={
+        k: resumir([g["duracion_ns"][k] for g in grupos.values()]) for k in next(iter(grupos.values()))["duracion_ns"]})
+
+
 def registrar(q, raiz):
     f = q["foto"]
     validar_foto(f)
     carpeta = raiz / "pao-pr-listo"
     carpeta.mkdir(mode=0o700, parents=True, exist_ok=True)
     exigir(not carpeta.is_symlink() and not carpeta.stat().st_mode & 0o077)
-    db = sqlite3.connect(carpeta / (huella([f["repo"], f["rama"]]) + ".sqlite"))
+    diario = carpeta / (huella([f["repo"].lower(), f["rama"]]) + ".sqlite")
+    exigir(not diario.is_symlink())
+    db = sqlite3.connect(diario)
     try:
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
@@ -256,15 +401,16 @@ def registrar(q, raiz):
         row = db.execute("SELECT version,estado FROM diario ORDER BY version DESC LIMIT 1").fetchone()
         version, s = (row[0], json.loads(row[1])) if row else (0, nuevo(f, uuid.uuid4().hex, {}))
         out = {}
+        exigir(f["repo"] == s["foto"]["repo"])
         if q["accion"] != "estado":
             exigir(type(q["version"]) is int and version == q["version"])
             exigir((version == 0) == (q["accion"] == "inicio"))
             ahora = time.time_ns()
-            deriva = f != s["foto"] and q["accion"] != "renovar"
+            deriva = f != s["foto"] and q["accion"] not in (*TREN, "renovar")
             if deriva:
                 s["invalidada"] = True
             else:
-                exigir(not s.get("invalidada") or q["accion"] == "renovar")
+                exigir(not s.get("invalidada") or q["accion"] in (*TREN, "renovar"))
                 s, out = aplicar(s, q, ahora)
             version += 1
             db.execute("INSERT INTO diario VALUES(?,?,?,?,?,?)",
@@ -273,10 +419,11 @@ def registrar(q, raiz):
             exigir(not deriva)
         else:
             exigir(version)
-            if f != s["foto"]:
+            out.update(historial(db))
+            if f != s["foto"] and not s["hitos"]["entregar"]:
                 out["invalidada"] = True
         for k in ("trabajo", "generacion", "estado", "hitos", "intento", "numero",
-                  "intento_entrega", "invalidada"):
+                  "intento_entrega", "invalidada", "created"):
             if k in s:
                 out[k] = s[k]
         return dict(out, version=version)
@@ -288,7 +435,8 @@ if __name__ == "__main__":
     try:
         raiz = Path(os.getenv("XDG_STATE_HOME") or Path.home()/".local/state")
         exigir(raiz.is_absolute())
-        print(json.dumps(registrar(json.loads(input()), raiz), ensure_ascii=False))
-    except (KeyError, TypeError, ValueError, AttributeError, EOFError, OSError, sqlite3.Error):
+        solicitud = json.loads(input(), object_pairs_hook=sin_duplicados)
+        print(json.dumps(registrar(solicitud, raiz), ensure_ascii=False))
+    except (KeyError, TypeError, ValueError, AttributeError, EOFError, RecursionError, OSError, sqlite3.Error):
         print('{"error":"entrada, estado o diario inválido"}')
         sys.exit(2)
