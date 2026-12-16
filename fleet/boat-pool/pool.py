@@ -1497,6 +1497,8 @@ class Pool:
         else:
             remove(vm.path / 'aviso-sonda.json')
         if verdict.kind == 'enferma' and config.mode == 'activa':
+            if args.funding:
+                self.authority.discard_probe(args)
             self.mark_sick(vm, verdict, args)
             raise Unavailable('enferma', f'{vm.name}: {verdict.cause}')
         probed_until[vm.id] = self.now() + PROBE_REUSE
@@ -1794,7 +1796,8 @@ class Pool:
             protect = vm.idle is None or waiting or covered
             if protect and not busy:
                 try:
-                    self.authority.reserve(vm, info, 'vigilar')
+                    if self.authority.reserve(vm, info, 'vigilar') is False:
+                        return
                 except Denied as error:
                     notices['ttl:' + vm.name] = str(error)
                     protect = False

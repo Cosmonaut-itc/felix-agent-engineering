@@ -2795,7 +2795,11 @@ el resultado tras una caída del tick. Cada registro guarda su clave en
 El coordinador puede morir entre el alta de Pueue y la publicación de la
 clave. Ante un corte, conserva el registro y consulta la tarea de Desk con
 `run-suite.sh --pueue-poll` por ID y referencia. Requiere `DESKTOP` explícito,
-el mismo transporte, el mismo guion, SHA y una sola publicación sin relevo.
+el mismo transporte, el mismo guion y SHA. Si la rápida terminó con 124
+por el tope de 600 segundos, el relevo debe enlazar el mismo SHA y guion
+con una segunda publicación de ID y referencia distintos. Sólo se consulta
+esa segunda tarea. El 143 que puede imprimir la carga interrumpida antes
+del pie 124 pertenece a la rápida.
 La consulta usa el mismo destino SSH y sólo admite el pie completo del
 supervisor. Sin esas pruebas, o si el alta siguiente de una rápida pudo
 quedar a medias, espera. Recupera el terminal en el host original y verifica
@@ -2829,6 +2833,11 @@ Un 75 con un recibo de producto validado, fallos y RESULT y EXIT canónicos
 concordantes conserva el rojo en suite, repetición y caché. El recibo aislado
 es insuficiente. Se acepta `coverage=partial` de Boat cuando la única
 marca es `PARTIAL: boat types-skipped=tren` y todas las unidades se ejecutaron.
+En una repetición filtrada, el aviso de archivos seleccionados de Desk
+debe coincidir con el número y las rutas de la selección del recibo.
+El resultado cubre sólo esas unidades. Si la infraestructura terminó antes
+de ejecutarlas, el pie confirmado permite continuar sin guardar un resultado
+de producto en caché.
 Las omisiones reales o una unidad pendiente impiden certificar el resultado.
 Una tarea de infraestructura terminada en Pueue puede abrir
 otra clave. Cada hermano incierto conserva su registro, entorno y destino,

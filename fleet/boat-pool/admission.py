@@ -28,6 +28,10 @@ class Denied(RuntimeError):
         super().__init__(reason + '. Reintentar tras conciliar cobertura y cierre')
 
 
+class Deficit(Denied):
+    """Inventario conciliado que supera el margen de la autorización."""
+
+
 def canonical(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
@@ -195,10 +199,13 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
             else:
                 free[m] -= charge
             parts.append(dict(month=m, cycle=cycle, source=s.source, seconds=seconds, micro=charge))
-    require(credit and min(credit.values()) >= 0, 'crédito insuficiente')
-    require(free and min(free.values()) >= 0, 'tope mensual')
-    require(min(cash, debit) >= 0, 'monedero sin margen autorizado')
-    require(remaining >= 0, 'reserva de arranques')
+    require(credit and free)
+    for balance, reason in ((min(credit.values()), 'crédito insuficiente'),
+                            (min(free.values()), 'tope mensual'),
+                            (min(cash, debit), 'monedero sin margen autorizado'),
+                            (remaining, 'reserva de arranques')):
+        if balance < 0:
+            raise Deficit(reason)
     return dict(months=free, cycles={str(k): v for k, v in credit.items()},
                 wallet=cash, starts=remaining, allocations=allocations)
 
@@ -297,7 +304,8 @@ def check_cut(data, org, limits, thresholds, now, previous):
     require(int(floor) == floor and int(floor) % 3600 == 0)
     require(debits <= amount(data['autorizado']))
     require(debits <= usd(cycle['monedero_usd']))
-    rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], piso=int(floor), externo=seconds)]
+    rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], usados=cycle['usados_s'],
+                   piso=int(floor), externo=seconds)]
     available = amount(limits['starts']['day']['remaining']) - amount(thresholds['reserva_arranques']) - starts
     require(available >= 0, 'reserva de arranques')
     return charges, dict(cycles=rights, bills={month(cutoff): total},

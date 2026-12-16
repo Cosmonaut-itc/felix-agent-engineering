@@ -41,9 +41,13 @@ reserva capacidad. Cada VM necesita cobertura propia para mantenerse activa.
    revisión vuelve a preparar el cruce. La salida informa el saldo posterior.
    `presupuesto` sigue siendo una consulta independiente.
 4. Repite una inicialización interrumpida con el comprobante original vigente.
-   La marca provisional sólo permite completar el primer libro. Con una
-   revisión publicada y un comprobante vencido, recupera la revisión íntegra
-   bajo custodia del emisor antes de reabrir. Si falta únicamente la proyección
+   Si vence después de asentar la revisión 1, conserva el libro, su cabecera
+   y la marca provisional. Publica un comprobante fresco contra la revisión 1
+   con un corte posterior y todos los prefijos. Ejecuta `boat-pool conciliar`
+   sin `--inicio`. Sólo esta conciliación puede completar la marca pendiente
+   con una prueba nueva. Bajo el candado se valida el cruce, se completa la
+   marca y se asienta la revisión 2. Si se interrumpe, vuelve a consultar la
+   revisión antes de repetir. Si falta únicamente la proyección
    de un arriendo, el libro mantiene ocupada la plaza y permite reconstruirla.
    Una liberación deja una marca independiente incluso si falta el libro.
    Si falta el libro o su cabecera, conserva las copias,
@@ -107,7 +111,10 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   clave de sesión del libro, fin de prefijo `through`, consumo ponderado
   `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
   hasta el corte o el cierre físico definitivo sin emisor pendiente. Repetir
-  la fila conserva la liquidación. Con 19 400 s disponibles y 18 200 s
+  la fila conserva la liquidación. Desde el primer corte la suma de los
+  prefijos de todas las sesiones dentro del ciclo debe caber en la cuota
+  menos el saldo restante, en segundos ponderados. Al renovar se cuentan
+  sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un
@@ -118,10 +125,24 @@ debe incluir la inactividad anterior al primer pedido. Dos sesiones de
 18 200 segundos requieren 36 400 desde el corte inicial. Con 37 600 libres
 quedan 1 200 también tras imputar 400 segundos a cada una.
 
+Si el inventario de un libro activo es coherente pero rebasa el margen,
+`conciliar` devuelve 75 y asienta la deuda en una revisión bloqueada.
+Prepara el siguiente corte sobre esa revisión. Tanto en déficit como tras
+reinstalar, la entrada activa puede apagar una VM sin arriendos cuando
+coinciden registro, sesión, proveedor y comprobante asentado. Conserva
+ese comprobante hasta confirmar la parada o completar otro cruce. Si falta
+ocupación fiable o cambió la generación, restaura la evidencia antes de
+apagar. El vigía conserva la deuda de las archivadas sin renovar su plazo
+ni despertarlas por un lote.
+
 Ante `puerta` (75), espera la conciliación o usa el destino compatible que
 determine el lanzador antes del despacho. Repite con la misma corrida y
 cuerpo para recuperar el arriendo vivo. Tras soltar o vencer, el propietario
 debe confirmar el cierre del trabajo anterior y asignar otra identidad.
+Una repetición idéntica tras soltar recibe `sin_lugar` (75). El trabajo
+queda en espera de capacidad incluso si se soltó antes del despacho.
+Un veredicto activo de sonda enferma permite probar otra VM cubierta
+antes de conceder. El cuerpo queda fijado desde la primera reserva.
 
 ## Instalación en la MacBook
 

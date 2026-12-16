@@ -42,17 +42,84 @@ def guardar(ruta, valor):
         os.close(descriptor)
 
 
-def publicacion(lineas):
-    """Sólo una tarea. Un relevo puede tener otra alta todavía sin referencia."""
+def par_unico(lineas):
     ids = [l[9:] for l in lineas if l.startswith('PUEUE_ID=')]
     refs = [l[10:] for l in lineas if l.startswith('PUEUE_REF=')]
     if (len(ids) != 1 or len(refs) != 1 or not re.fullmatch('[0-9]+', ids[0])
-            or not re.fullmatch('job-[A-Za-z0-9]{8}', refs[0])
-            or any(l.startswith(('REMOTE_RUN_RELEVO:', 'PUEUE_CORTE=tope')) for l in lineas)):
+            or not re.fullmatch('job-[A-Za-z0-9]{8}', refs[0])):
         return None
     i = lineas.index('PUEUE_ID=' + ids[0])
     if lineas[i+1:i+2] == ['PUEUE_REF=' + refs[0]]:
         return ids[0], refs[0]
+
+
+def tope_confirmado(rapida, primera, sha, modo, filtros):
+    if (rapida[-9:-5] != ['PUEUE_RECEIPT=1', 'PUEUE_STATE=Done', 'PUEUE_EXIT=124', 'PUEUE_CORTE=tope']
+            or rapida[-5] not in ('PUEUE_LIMITE_S=600', 'PUEUE_LIMITE_S=600.0')
+            or rapida[-4:] != ['PUEUE_GRUPO=rapidas', 'PUEUE_CANCEL_ORIGIN=',
+                               'PUEUE_CANCEL_ACCEPTED_AT=', 'PUEUE_CANCEL_METADATA_ERROR=']):
+        return False
+    cuerpo = rapida[:-9]
+    if cuerpo and cuerpo[-1].startswith('PUEUE_EXECUTION='):
+        cuerpo.pop()
+    anuncio = 'Pueue: tarea ' + primera[0]
+    inicio = rapida.index('PUEUE_REF=' + primera[1]) + 1
+    if (cuerpo[-1:] != [anuncio + ' fallida'] or anuncio + ' estado=Done' not in cuerpo[inicio:-1]
+            or any(l.startswith(('PUEUE_', 'RECIBO')) and
+                   not l.startswith(('PUEUE_ID=', 'PUEUE_REF=', 'PUEUE_REENGANCHE=')) for l in cuerpo)):
+        return False
+    # Al recibir TERM la carga puede imprimir su propio 143 antes del 124
+    # del supervisor. Sólo ese cierre sin recibo pertenece al tramo cortado.
+    resumen = [l for l in cuerpo if l.startswith(('RESULT ', 'EXIT='))]
+    if not resumen:
+        return True
+    if len(resumen) != 2 or resumen[1] != 'EXIT=143' or cuerpo.index(resumen[0])+1 != cuerpo.index(resumen[1]):
+        return False
+    campos = resumen[0].split()[1:]
+    datos = dict(c.partition('=')[::2] for c in campos)
+    return (len(datos) == len(campos) and datos.get('exit') == '143'
+            and datos.get('requested') == datos.get('ref') == sha and datos.get('executed') in (sha, '-')
+            and (modo is None or datos.get('mode') == modo)
+            and (filtros is None or datos.get('filters') == ','.join(filtros)))
+
+
+def tramo_final(lineas, commit=None, modo=None, filtros=None):
+    """Aísla la normal sólo tras un tope confirmado y una segunda publicación vinculada."""
+    marcas = [i for i, l in enumerate(lineas) if l.startswith('REMOTE_RUN_RELEVO:')]
+    if not marcas:
+        return None if any(l.startswith(('PUEUE_CORTE=tope', 'CARRIL_RAPIDO_EXCEDIDO:')) for l in lineas) else lineas
+    if len(marcas) != 1:
+        return None
+    i = marcas[0]
+    enlace = re.fullmatch(r'REMOTE_RUN_RELEVO: tope de rapidas \(10 min\); reencolo en normal sobre ([0-9a-f]{40})',
+                          lineas[i])
+    if not enlace or commit is not None and enlace[1] != commit:
+        return None
+    rapida, normal = lineas[:i], lineas[i+1:]
+    primera, segunda = par_unico(rapida), par_unico(normal)
+    if not primera or not segunda or primera[0] == segunda[0] or primera[1] == segunda[1]:
+        return None
+    sha = enlace[1]
+    cabeceras = []
+    for tramo, (tarea, _), carril in ((rapida, primera, 'rapido'), (normal, segunda, 'normal')):
+        alta = tramo.index('PUEUE_ID=' + tarea)
+        refs = [l for l in tramo if l.startswith('ref=')]
+        if (len(refs) != 1 or refs[0] not in tramo[:alta] or
+                not re.fullmatch(f'ref={sha} sha={sha} script=[0-9a-f]{{12}}', refs[0]) or
+                any(l.startswith('PUEUE_REENGANCHE=') and l != 'PUEUE_REENGANCHE=' + tarea for l in tramo) or
+                any(l.startswith('carril=') and l != 'carril=' + carril for l in tramo) or
+                any(l.startswith('Pueue: tarea ') and not l.startswith('Pueue: tarea ' + tarea + ' ')
+                    for l in tramo if ' estado=Done' in l or l.endswith(' fallida'))):
+            return None
+        cabeceras.append(refs[0])
+    if cabeceras[0] != cabeceras[1] or any(l.startswith('PUEUE_CORTE=tope') for l in normal):
+        return None
+    if tope_confirmado(rapida, primera, sha, modo, filtros):
+        return normal
+
+
+def publicacion(lineas):
+    return par_unico(tramo_final(lineas) or [])
 
 
 def pie(lineas):
@@ -68,12 +135,16 @@ def pie(lineas):
 def consulta_desk(argv, intencion):
     if not intencion['desktop'] or not intencion['runner']:
         return None
-    lineas = Path(argv[3]).read_text(errors='replace').splitlines()
-    par = publicacion(lineas)
+    texto = Path(argv[3]).read_text(errors='replace')
+    lineas = texto.splitlines()
+    if not texto.endswith('\n') and lineas and lineas[-1].startswith('PUEUE_REF='):
+        return None
+    tramo = tramo_final(lineas, argv[5], argv[4], argv[6:])
+    par = par_unico(tramo or [])
     if not par:
         return None
     i = lineas.index('PUEUE_ID=' + par[0])
-    refs = [l for l in lineas[:i] if l.startswith('ref=')]
+    refs = [l for l in tramo[:tramo.index('PUEUE_ID=' + par[0])] if l.startswith('ref=')]
     if len(refs) == 1 and (' sha=' + argv[5] + ' script=') in refs[0]:
         return par, lineas[:i+2]
     return None

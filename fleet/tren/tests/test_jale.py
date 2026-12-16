@@ -100,6 +100,22 @@ if f.get('sin_publicar'):
 sidecar = log.with_name(log.name + '.boat-pendiente')
 numero = str(trabajo['id'])
 publicacion = f'ref={sha} sha={sha} script=demo\nPUEUE_ID=' + str(trabajo['id']) + '\nPUEUE_REF=job-abcdefgh\n'
+if f.get('relevo'):
+    ref = f'ref={sha} sha={sha} script=ffffffffffff\n'
+    cierre = ''
+    if f.get('term'):
+        cierre = (f'PARTIAL: {len(filtros)} file(s) selected; not valid as a final PR gate.\n'
+                  f'RESULT mode={modo} ref={sha} requested={sha} executed={sha} '
+                  f'filters={",".join(filtros)} scope=partial logs=demo exit=143\nEXIT=143\n')
+    rapida = (ref + 'PUEUE_ID=900\nPUEUE_REF=job-12345678\ncarril=rapido\nPueue: tarea 900 estado=Done\n'
+              + cierre +
+              'CARRIL_RAPIDO_EXCEDIDO: reencola sin --carril rapido\n'
+              'Pueue: tarea 900 fallida\nPUEUE_EXECUTION=YQ==\nPUEUE_RECEIPT=1\n'
+              'PUEUE_STATE=Done\nPUEUE_EXIT=124\nPUEUE_CORTE=tope\nPUEUE_LIMITE_S=600.0\n'
+              'PUEUE_GRUPO=rapidas\nPUEUE_CANCEL_ORIGIN=\nPUEUE_CANCEL_ACCEPTED_AT=\n'
+              'PUEUE_CANCEL_METADATA_ERROR=\n'
+              f'REMOTE_RUN_RELEVO: tope de rapidas (10 min); reencolo en normal sobre {sha}\n')
+    publicacion = rapida + publicacion.replace('script=demo', 'script=ffffffffffff') + 'carril=normal\n'
 if host == 'boat':
     identidad = dict(owner=boat['SEN_RUN_OWNER'], mode=modo, sha=sha, filters=filtros, repetition=clave)
     texto = json.dumps(identidad, sort_keys=True, separators=(',', ':'))
@@ -186,6 +202,8 @@ if f.get('campo_duplicado'):
     campo = json.dumps(f['campo_duplicado']) + ': '
     contenido = contenido.replace(campo, campo + 'null, ' + campo, 1)
 linea = 'RECIBO jale-recibo@1 ' + base64.b64encode(contenido.encode()).decode() + '\n'
+if f.get('seleccion'):
+    linea = f'PARTIAL: {len(rutas)} file(s) selected; not valid as a final PR gate.\n' + linea
 if f.get('malformado'):
     linea = 'RECIBO jale-recibo@1 xxx\n'
 if f.get('duplicar_recibo'):
@@ -413,6 +431,103 @@ class JaleTests(Aislado):
         self.assertCountEqual([a[2] for a in self.lanzamientos()], ['contract', 'e2e'])
         primera, segunda = [i for i in self.invocaciones() if i['modo'] == 'e2e']
         self.assertEqual((segunda['log'], segunda['clave']), (primera['log'], primera['clave']))
+
+    def filtered(self, host, mode, **options):
+        self.adaptador = self.Jale(self.lanzador, host=host, modos=(mode,))
+        self.plan([dict(estados=['falla'])])
+        origin, result = self.suite()
+        request = Reproduccion('filtrada', result.fallos[0], 'B')
+        self.plan([dict(codigo=75, canonico=True, estados=['falla'], fallback=host == 'boat', **options)])
+        def repeat(train):
+            return esperar_resultado(self.adaptador.repetir, CANDIDATO, origin, request, B, train)
+        red = repeat('original')
+        self.assertEqual([i.firma for i in red.unidades[0].intentos], [FIRMA, FIRMA])
+        self.adaptador = self.Jale(self.lanzador, host=host, modos=(mode,))
+        for train in ('original', 'otro'):
+            self.assertEqual(repeat(train).unidades, red.unidades)
+        self.assertEqual(len(self.invocaciones()), 3)
+        return Path(self.lanzamientos()[1][1])
+
+    def test_seleccion_desviada(self):
+        self.filtered('boat', 'contract', seleccion=True)
+
+    def test_seleccion_directa(self):
+        self.filtered('desktop', 'e2e', seleccion=True)
+
+    def test_relevo_en_cache(self):
+        self.filtered('desktop', 'contract', relevo=True)
+
+    def test_relevo_y_seleccion(self):
+        self.filtered('desktop', 'contract', seleccion=True, relevo=True, term=True)
+
+    def test_relevo_consulta_segunda_tarea(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        origin = self.origen()
+        self.plan([dict(codigo=75, canonico=True, estados=['falla'], consultas_75=1,
+                        relevo=True, seleccion=True)])
+        self.assertIsInstance(self.repetir(origin, 'B'), Incompleto)
+        self.assertIsInstance(self.repetir(origin, 'B', intento=1), Incompleto)
+        red = self.repetir(origin, 'B', intento=2)
+        self.assertIsInstance(red, Repeticion)
+        self.assertEqual([i.firma for i in red.unidades[0].intentos], [FIRMA, FIRMA])
+        self.assertEqual([i['consulta'] for i in self.invocaciones()], [False, False, True, False, True])
+        self.assertEqual(len(self.lanzamientos()), 3)
+
+    def test_relevo_incompatible(self):
+        from adaptadores.ejecucion_jale import publicacion
+        from adaptadores.jale import leer_recibo
+        log = self.filtered('desktop', 'contract', relevo=True)
+        raw = log.read_text()
+        self.assertEqual(publicacion(raw.splitlines()), ('1', 'job-abcdefgh'))
+        for before, after in (('EXIT=124', 'EXIT=75'), ('600.0', '599'), ('CORTE=tope', 'CORTE='),
+                              ('GRUPO=rapidas', 'GRUPO=otro'), ('tarea 900 fallida', 'tarea 7 fallida'),
+                              ('carril=normal', 'carril=rapido'), ('carril=rapido', 'carril=normal'),
+                              ('PUEUE_RECEIPT=1', 'PUEUE_RECEIPT=0'), ('job-12345678', 'job-abcdefgh'),
+                              ('PUEUE_ID=900', 'PUEUE_ID=1'), ('sobre '+B, 'sobre '+C),
+                              ('sha='+B, 'sha='+C), ('script=ff', 'script=aa'),
+                              ('PUEUE_STATE=Done', 'PUEUE_EXIT=0\nPUEUE_STATE=Done')):
+            with self.subTest(before=before):
+                lines = raw.replace(before, after, 1).splitlines()
+                self.assertIsNone(publicacion(lines))
+                with self.assertRaises(ResultadoInvalido):
+                    leer_recibo(log, 75, B, 'contract', [UNIDAD], host='desktop', lineas=lines)
+        for lines in (raw.splitlines()[:-1], raw.replace('tarea 1 fallida', 'tarea 7 fallida').splitlines()):
+            with self.assertRaises(ResultadoInvalido):
+                leer_recibo(log, 75, B, 'contract', [UNIDAD], host='desktop', lineas=lines)
+        self.assertIsNone(publicacion(raw.split('PUEUE_ID=1\n')[0].splitlines()))
+
+    def test_seleccion_y_omision(self):
+        from adaptadores.jale import leer_recibo
+        log = self.filtered('desktop', 'contract', seleccion=True)
+        raw = log.read_text()
+        for bad in (raw.replace('1 file', '2 file'), raw.replace('1 file', 'otro'),
+                    raw.replace('RECIBO ', 'PARTIAL: contract attempted=1 total=2 failed_files=1 not_run=1\nRECIBO '),
+                    raw.replace('scope=partial', 'scope=partial coverage=partial'),
+                    raw.replace('filters='+UNIDAD, 'filters='+OTRA)):
+            with self.assertRaises(ResultadoInvalido):
+                leer_recibo(log, 75, B, 'contract', [UNIDAD], host='desktop', lineas=bad.splitlines())
+
+    def test_seleccion_sin_ejecucion(self):
+        from adaptadores.jale import FIN_PUEUE_75, leer_recibo
+        self.adaptador = self.Jale(self.lanzador, host='boat', modos=('e2e',))
+        self.plan([dict(estados=['falla'])])
+        origin, result = self.suite()
+        request = Reproduccion('filtrada', result.fallos[0], 'B')
+        self.plan([dict(codigo=75, canonico=True, seleccion=True, fallback=True, estados=['no-corrida'])])
+        esperar_resultado(self.adaptador.repetir, CANDIDATO, origin, request, B, 'original')
+        log = Path(self.lanzamientos()[1][1])
+        self.assertIs(leer_recibo(log, 75, B, 'e2e', [result.fallos[0].unidad], host='boat'), FIN_PUEUE_75)
+        self.assertFalse(self.adaptador.cache_de_base(CANDIDATO, B, result.fallos[0]).exists())
+
+    def test_recibo_cortado_reapertura_y_orden(self):
+        self.adaptador = self.Jale(self.lanzador, host='desktop', modos=('contract',))
+        self.plan([dict(codigo=75, malformado=True), {}])
+        for _ in range(2):
+            _, result = self.suite()
+            self.assertEqual(result.detalle, 'recibo-malformado')
+            self.assertEqual(len(self.invocaciones()), 1)
+        self.assertIsInstance(self.suite(intento=1)[1], Completo)
+        self.assertEqual(len(self.lanzamientos()), 2)
 
     def test_frontera_delegados(self):
         self.adaptador = self.Jale(self.lanzador, host='boat', modos=('contract',))

@@ -15,7 +15,7 @@ import time
 
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_iniciada,
                                        clave_registro, guardar, identidad_boat as identidad_publicada,
-                                       pie, publicacion, recuperacion)
+                                       pie, publicacion, recuperacion, tramo_final)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
 from adaptadores.salud_desk import GRUPOS_DESK, sondear
 from atribucion import id_reproduccion, identidad
@@ -108,6 +108,7 @@ def es_fallback_desk(lineas):
 
 
 def fin_75_pueue(lineas):
+    lineas = tramo_final(lineas) or []
     tarea = publicacion(lineas)
     if not tarea or pie(lineas) != 75:
         return False
@@ -121,9 +122,11 @@ def fin_75_pueue(lineas):
         i -= 1
     if lineas[i].startswith('PUEUE_EXECUTION='):
         i -= 1
-    return (lineas[i] in finales and anuncio in lineas[:i]
-            and not any(l.startswith(('PUEUE_EXIT=', 'PUEUE_STATE=', 'PUEUE_INTERRUPTED='))
-                        for l in lineas[:-8]))
+    inicio = lineas.index('PUEUE_REF=' + tarea[1]) + 1
+    return (lineas[i] in finales and anuncio in lineas[inicio:i]
+            and not any(l.startswith(('PUEUE_EXIT=', 'PUEUE_STATE=', 'PUEUE_INTERRUPTED=', 'PUEUE_CORTE=',
+                                      'PUEUE_CANCEL', 'PUEUE_RECEIPT=', 'PUEUE_LIMITE_S=', 'PUEUE_GRUPO='))
+                        for l in lineas[:i]))
 
 
 def interrumpida(lineas):
@@ -214,13 +217,18 @@ def producto_75(lineas, commit, modo, filtros):
            all(l == 'PUEUE_EXIT=75' for l in lineas if l.startswith('PUEUE_EXIT=')),
            'salida-no-corresponde')
     campos = objeto(c.partition('=')[::2] for c in resultados[0].split()[1:])
-    esperado = dict(mode=modo, requested=commit, executed=commit, filters=','.join(filtros),
+    esperado = dict(mode=modo, ref=commit, requested=commit, executed=commit, filters=','.join(filtros),
                     scope='partial' if filtros else 'full', exit='75')
     parciales = [l for l in lineas if l.startswith('PARTIAL:')]
     delegada = (parciales == ['PARTIAL: boat types-skipped=tren'] and
                 any(l.startswith('HOST=boat fallback=none ') for l in lineas))
+    seleccion = (filtros and
+                 parciales == [f'PARTIAL: {len(filtros)} file(s) selected; not valid as a final PR gate.'] and
+                 not any(l.startswith('HOST=boat ') for l in lineas) and
+                 any(l.startswith('RECIBO ') for l in
+                     lineas[lineas.index(parciales[0])+1:lineas.index(resultados[0])]))
     exigir(all(campos.get(k) == v for k, v in esperado.items())
-           and (not parciales or delegada)
+           and (not parciales or delegada or seleccion)
            and campos.get('coverage', 'full') == ('partial' if delegada else 'full')
            and sin_campos_duplicados(campos),
            'salida-no-corresponde')
@@ -238,6 +246,13 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
             lineas, _ = leer_log_corrida(log, errores=errores)
         except UnicodeError:
             return RechazoLanzador(str(log), 'recibo-malformado')
+    if codigo == 75 and any(l.startswith('REMOTE_RUN_RELEVO:') for l in lineas):
+        tramo = tramo_final(lineas, commit, modo, filtros)
+        if tramo is None:
+            exigir(not any(l.startswith('RECIBO') for l in lineas), 'salida-no-corresponde')
+            return None
+        exigir(host in ('desktop', 'auto'), 'salida-no-corresponde')
+        lineas = tramo
     if any(re.fullmatch(r'PARTIAL: boat omitted=0*[1-9][0-9]*', linea) for linea in lineas):
         return RechazoLanzador(str(log), 'cobertura-parcial-boat')
     recibos = [linea for linea in lineas if linea.startswith('RECIBO')]
