@@ -86,16 +86,22 @@ for caso in ("normal", "perdida", "bloqueo"):
         datos = dict(E, intento_entrega=entrega["intento_entrega"])
         paso("custodia", estado="custodia", **datos)
         miembros = [E["recibo"]]
-        lote = clave("tren", G["repo"], foto["destino"], miembros)
-        paso("admision", estado="admision", lote=lote, **datos)
+        base = foto["destino"]
+        lote = clave("tren", G["repo"], base, miembros)
+        actual = dict(G, destino="e"*40, ancestro=G["head"])
+        if caso == "normal":
+            foto = actual  # Primera observación después del push.
+        paso("admision", estado="admision", lote=lote, base_lote=base,
+             recibos=miembros, generacion_lote=0, **datos)
         if caso == "perdida":
-            foto = dict(G, destino="d"*40)
+            foto = actual
+            base = "d"*40
             anterior = lote
-            lote = clave("tren", G["repo"], foto["destino"], miembros)
+            lote = clave("tren", G["repo"], base, miembros)
             paso("admision", estado="admision", lote=lote, relevo=anterior,
-                 retirado=True, recibos=miembros, generacion_lote=0, **datos)
-        foto = dict(G, destino="e"*40, ancestro=G["head"])
-        paso("merge", estado="merge", lote=lote, promovido=foto["destino"], **datos)
+                 retirado=True, base_lote=base, recibos=miembros, generacion_lote=0, **datos)
+        paso("merge", estado="merge", lote=lote, promovido=foto["destino"],
+             aterrizado=True, **datos)
         final = paso("estado")
         assert final["estado"] == "merged" and final["historial"][-1]["hitos"]["merge"]
 PY
@@ -108,7 +114,12 @@ PY
    guarda un diario SQLite por repositorio y rama con transacción inmediata y
    sincronización completa. No hay exclusión entre hosts o directorios.
    `inicio` lleva versión 0. Cada escritura lleva la última versión devuelta.
-   Tras un corte recupera versión e intento con `estado`. No adaptes una
+   Tras un corte recupera versión e intento con `estado`. La consulta abre
+   en sólo lectura. Si SQLite necesita revertir un commit interrumpido,
+   reintenta la lectura con permiso de escritura sobre el diario existente
+   para que SQLite lo recupere bajo bloqueo. No registra transiciones.
+   Si falla, conserva los archivos juntos y comprueba acceso y bloqueo.
+   No borres el journal ni repitas una creación incierta. No adaptes una
    petición antigua cambiándole la versión ni reutilices una rama para otro
    trabajo.
 2. Aporta en cada paso la `foto` actual. Conserva la grafía inscrita
@@ -211,19 +222,32 @@ PY
   Contrasta con la entrada activa de `pao-tren estado` por repo, PR y head,
   verifica admisión y pertenencia al lote, y conserva su identificador en
   `lote`. Si aún no hay lote, espera para anotar esa observación. Excluye
-  sombra, simulaciones y ticks secos. Si se rearma, verifica la retirada
-  del lote anterior y la entrada activa del mismo recibo en el nuevo.
-  Repite `admision` sin reentregar, con `relevo` igual al lote anterior,
-  `retirado:true`, el nuevo `lote`, su base congelada en `foto.destino`,
-  sus `recibos` ordenados y `generacion_lote` entera desde cero. Contrasta
+  sombra, simulaciones y ticks secos. En cada `admision` aporta la base
+  congelada B en `base_lote`, los `recibos` en orden del lote y
+  `generacion_lote` entera desde cero. Conserva el destino vigente en
+  `foto.destino`, incluso si ya es C durante Promoviendo. B puede diferir
+  tanto de C como del destino al entregar. Se fecha la observación, sin
+  reconstruir el inicio real. Si se rearma, verifica la retirada anterior
+  y la entrada activa del mismo recibo. Repite `admision` sin reentregar,
+  con el nuevo lote y sus datos, `relevo` igual al anterior y
+  `retirado:true`. Contrasta
   la generación con el historial del tren. La clave omite el cero y añade
   la generación al reutilizar base y miembros. Se conservan `lotes` en orden
   y la primera admisión. Sólo el último lote puede acreditar el merge.
-  Para `merge` comprueba promoción de
-  ese lote, PR fusionado y destino actualizado al candidato `promovido` con
+  Para `merge` espera ATERRIZADO del mismo lote e intento de promoción,
+  verifica el certificado B, C y árbol, y declara `aterrizado:true`.
+  Comprueba PR fusionado y destino actualizado al candidato `promovido` con
   el head como ancestro común. El mero avance de main no acredita merge.
   Si main ya avanzó de nuevo, verifica por el procedimiento habitual. La
   utilidad contrasta declaraciones del orquestador, no consulta las fuentes.
+
+  Por compatibilidad, sin `base_lote` la primera admisión sólo admite el
+  destino de entrega y el relevo contrasta su clave con el destino vigente.
+  En esos recorridos antiguos `promovido` ya declara el aterrizaje. Un
+  diario anterior puede haber guardado C como B. Para completar ese
+  `merge` aporta también `base_lote`, `recibos` y `generacion_lote`
+  verificados contra el lote registrado, junto con `aterrizado:true`.
+  Sin esa evidencia conserva los hitos y deja el merge pendiente.
 
 ## Tiempos
 

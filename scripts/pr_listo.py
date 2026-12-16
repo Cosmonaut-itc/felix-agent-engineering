@@ -203,22 +203,32 @@ def entrega(s, q):
 TREN = ("custodia", "admision", "merge")
 
 
+def comprobar_lote(s, q, base):
+    recibos, gen = q.get("recibos"), q.get("generacion_lote")
+    exigir(sha(base) and type(gen) is int and gen >= 0 and type(recibos) is list
+           and all(re.fullmatch("[a-f0-9]{64}", r) for r in recibos)
+           and len(set(recibos)) == len(recibos) and s["recibo"] in recibos)
+    exigir(q["lote"] == clave("tren", s["foto"]["repo"], base,
+                              recibos, *([gen] if gen else [])))
+
+
 def admitir(s, q):
     lote = q["lote"]
+    destino = q["foto"]["destino"]
+    base = q.get("base_lote", destino)
     lotes = s.setdefault("lotes", [])
     if s["hitos"]["admision"]:
         if not lotes:
             lotes.append(s["lote"])
         exigir(q.get("relevo") == s["lote"] and q.get("retirado") is True and lote not in lotes)
-        recibos, gen = q["recibos"], q["generacion_lote"]
-        exigir(type(gen) is int and gen >= 0 and type(recibos) is list
-               and all(re.fullmatch("[a-f0-9]{64}", r) for r in recibos)
-               and len(set(recibos)) == len(recibos) and s["recibo"] in recibos)
-        exigir(lote == clave("tren", s["foto"]["repo"], q["foto"]["destino"],
-                             recibos, *([gen] if gen else [])))
+    elif destino != s["foto"]["destino"]:
+        exigir("base_lote" in q)
+    if lotes or {"base_lote", "recibos", "generacion_lote"} & q.keys():
+        comprobar_lote(s, q, base)
     lotes.append(lote)
     s["lote"] = lote
-    s["base_lote"] = q["foto"]["destino"]
+    s["base_lote"] = base
+    s["base_explicita"] = "base_lote" in q
 
 
 def observar(s, q):
@@ -234,8 +244,18 @@ def observar(s, q):
             admitir(s, q)
         else:
             exigir(h["admision"] and q["lote"] == s["lote"] and q["promovido"] == f["destino"]
-                   and f["destino"] != s.get("base_lote", s["foto"]["destino"])
                    and f["ancestro"] == f["head"])
+            if "base_lote" in q:
+                comprobar_lote(s, q, q["base_lote"])
+                exigir(not s.get("base_explicita") or s["base_lote"] == q["base_lote"])
+                s.update(base_lote=q["base_lote"], base_explicita=True)
+            base = s.get("base_lote", s["foto"]["destino"])
+            if "base_explicita" not in s and len(s.get("lotes", [])) == 1:
+                # Una primera observación antigua pudo guardar C en lugar de B.
+                exigir(base == s["foto"]["destino"])
+            if s.get("base_explicita") or "aterrizado" in q:
+                exigir(q.get("aterrizado") is True)
+            exigir(f["destino"] != base)
             s["estado"] = "merged"
 
 
@@ -454,16 +474,30 @@ def registrar(q, raiz):
     diario = carpeta / (huella([f["repo"].lower(), f["rama"]]) + ".sqlite")
     exigir(not diario.is_symlink())
     exigir(not consulta or diario.is_file())
-    db = sqlite3.connect(diario.absolute().as_uri() + "?mode=ro", uri=True) if consulta else sqlite3.connect(diario)
+    uri = diario.absolute().as_uri()
+    db = sqlite3.connect(uri + "?mode=ro", uri=True) if consulta else sqlite3.connect(diario)
     try:
+        ultimo = "SELECT version,estado FROM diario ORDER BY version DESC LIMIT 1"
         if consulta:
             db.execute("BEGIN")
+            try:
+                row = db.execute(ultimo).fetchone()
+            except sqlite3.OperationalError as error:
+                # Python anterior a 3.11 no expone el código extendido de SQLite.
+                nombre = getattr(error, "sqlite_errorname", None)
+                if nombre != "SQLITE_READONLY_ROLLBACK" and not (
+                        nombre is None and str(error) == "attempt to write a readonly database"):
+                    raise
+                db.close()
+                db = sqlite3.connect(uri + "?mode=rw", uri=True)
+                db.execute("BEGIN")
+                row = db.execute(ultimo).fetchone()
         else:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             db.execute("CREATE TABLE IF NOT EXISTS diario(version INTEGER PRIMARY KEY, "
                        "utc INTEGER, mono INTEGER, host TEXT, entrada TEXT, estado TEXT)")
-        row = db.execute("SELECT version,estado FROM diario ORDER BY version DESC LIMIT 1").fetchone()
+            row = db.execute(ultimo).fetchone()
         version, s = (row[0], json.loads(row[1])) if row else (0, nuevo(f, uuid.uuid4().hex, {}))
         out = {}
         exigir(f["repo"] == s["foto"]["repo"])

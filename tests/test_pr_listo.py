@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+import signal
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "fleet/tren")]
@@ -672,6 +674,146 @@ class Flujo(unittest.TestCase):
                 g = self.run_step("estado")["historial"][-1]
                 self.assertEqual([anterior, nuevo], g["lotes"])
                 self.assertEqual(1, len(g["entregas"]))
+
+    def test_admision_tardia(self):
+        for gen in (0, 1):
+            with self.subTest(generacion=gen):
+                self.setUp()
+                if gen:
+                    anterior = self.admitido()
+                    relevo = dict(relevo=anterior, retirado=True)
+                    base = G["destino"]
+                else:
+                    self.confirmed()
+                    self.run_step("entregar", **T)
+                    self.run_step("custodia", **E)
+                    relevo = {}
+                    base = "d"*40
+                primero = self.ultimo["hitos"]
+                lote = clave("tren", G["repo"], base, [REC], *([gen] if gen else []))
+                self.g = dict(G, destino="e"*40, ancestro=G["head"])
+                datos = dict(E, lote=lote, base_lote=base, recibos=[REC],
+                             generacion_lote=gen, **relevo)
+                ingreso = self.run_step("admision", **datos)["hitos"]["admision"]
+                self.assertTrue(ingreso)
+                if gen:
+                    self.assertEqual(primero["admision"], ingreso)
+                merge = dict(E, lote=lote, promovido=self.g["destino"], aterrizado=True)
+                self.assertEqual("merged", self.run_step("merge", **merge)["estado"])
+                final = self.run_step("estado")
+                self.assertEqual("merged", final["estado"])
+                self.assertEqual(primero["listo"], final["hitos"]["listo"])
+                self.assertEqual(ingreso, final["hitos"]["admision"])
+                self.assertEqual(1, final["resumen_ns"]["merge"]["n"])
+                self.assertEqual(1, len(final["historial"][-1]["entregas"]))
+
+    def test_prueba_lote(self):
+        self.confirmed()
+        self.run_step("entregar", **T)
+        self.run_step("custodia", **E)
+        base = "d"*40
+        lote = clave("tren", G["repo"], base, [REC])
+        datos = dict(E, lote=lote, base_lote=base, recibos=[REC], generacion_lote=0)
+        self.g = dict(G, destino="e"*40, ancestro=G["head"])
+        for cambio in (dict(lote="otro"), dict(base_lote=G["destino"]), dict(recibos=[]),
+                       dict(generacion_lote=1), dict(recibo="f"*64), dict(modo="sombra")):
+            self.blocked("admision", **dict(datos, **cambio))
+        self.blocked("admision", lote=lote, **E)
+        self.run_step("admision", **datos)
+        self.blocked("merge", **E, lote=lote, promovido=self.g["destino"])
+        self.blocked("merge", **E, lote=lote, promovido=self.g["destino"], aterrizado=False)
+        self.g = dict(self.g, destino=base)
+        self.blocked("merge", **E, lote=lote, promovido=base, aterrizado=True)
+        self.assertIsNone(self.run_step("estado")["hitos"]["merge"])
+
+    def test_admision_historica(self):
+        lote = self.admitido()
+        self.g = dict(G, destino="e"*40, ancestro=G["head"])
+        with sqlite3.connect(next(self.path.rglob("*.sqlite"))) as db:
+            entrada, estado = db.execute("SELECT entrada,estado FROM diario WHERE version=?",
+                                         (self.version,)).fetchone()
+            s = json.loads(estado)
+            s.pop("base_explicita", None)
+            s["base_lote"] = self.g["destino"]
+            db.execute("UPDATE diario SET entrada=?, estado=? WHERE version=?",
+                       (json.dumps(dict(json.loads(entrada), foto=self.g)), json.dumps(s), self.version))
+        primero = self.run_step("estado")["hitos"]["admision"]
+        datos = dict(E, lote=lote, promovido=self.g["destino"], aterrizado=True)
+        self.blocked("merge", **datos)
+        self.blocked("merge", **datos, base_lote="d"*40, recibos=[REC], generacion_lote=0)
+        self.run_step("merge", **datos, base_lote=G["destino"], recibos=[REC], generacion_lote=0)
+        self.assertEqual(primero, self.run_step("estado")["hitos"]["admision"])
+
+    def test_estado_privado(self):
+        db = next(self.path.rglob("*.sqlite"))
+        db.chmod(0o400)
+        self.assertEqual(1, self.run_step("estado")["version"])
+        for raiz in (self.path/"ausente", self.path/"corrupto"):
+            carpeta = raiz/db.parent.name
+            carpeta.mkdir(mode=0o700, parents=True)
+            archivo = carpeta/db.name
+            if raiz.name == "corrupto":
+                archivo.write_bytes(b"diario invalido")
+            p = subprocess.run([sys.executable, "-IB", str(ROOT/"scripts/pr_listo.py")],
+                               input=json.dumps(self.request("estado"))+"\n", capture_output=True,
+                               text=True, env=dict(os.environ, XDG_STATE_HOME=str(raiz)))
+            self.assertEqual(2, p.returncode)
+            self.assertNotIn(str(raiz), p.stdout)
+            self.assertFalse(p.stderr)
+            self.assertEqual(raiz.name == "corrupto", archivo.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "corte con SIGXFSZ en Linux")
+    def test_rollback_cli(self):
+        script = str(ROOT/"scripts/pr_listo.py")
+        corte = """
+import resource, runpy, signal, sys
+limite = int(sys.argv[2])
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+resource.setrlimit(resource.RLIMIT_FSIZE, (limite, limite))
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+        for respuesta in (True, False):
+            with self.subTest(respuesta=respuesta):
+                self.setUp()
+                self.ready()
+                self.create()
+                if respuesta:
+                    self.run_step("respuesta")
+                previo = self.run_step("estado")
+                self.assertEqual(7 if respuesta else 6, previo["version"])
+                db = next(self.path.rglob("*.sqlite"))
+                env = dict(os.environ, XDG_STATE_HOME=str(self.path))
+                q = (self.request("confirmar", pr=dict(PR, borrador=True)) if respuesta
+                     else self.request("respuesta"))
+                q["sesion"] = "s" * (2 * db.stat().st_size)
+                p = subprocess.run([sys.executable, "-IB", "-c", corte, script, str(db.stat().st_size)],
+                                   cwd=self.path, env=env, input=json.dumps(q)+"\n",
+                                   capture_output=True, text=True)
+                self.assertEqual(-signal.SIGXFSZ, p.returncode, p.stderr)
+                journal = Path(str(db)+"-journal")
+                self.assertEqual("d9d505f920a163d7", journal.read_bytes()[:8].hex())
+
+                def consultar():
+                    p = subprocess.run([sys.executable, "-IB", script], env=env,
+                                       input=json.dumps(self.request("estado"))+"\n",
+                                       capture_output=True, text=True)
+                    self.assertEqual(0, p.returncode, p.stdout)
+                    self.assertEqual(previo, json.loads(p.stdout))
+                    self.assertNotIn("argumentos", previo)
+
+                if respuesta:
+                    consultar()
+                else:
+                    with ThreadPoolExecutor(2) as pool:
+                        lectores = [pool.submit(consultar) for _ in range(2)]
+                        for lector in lectores:
+                            lector.result()
+                consultar()
+                self.blocked("crear", listado=LIST, autorizado=True)
+                if not respuesta:
+                    self.run_step("respuesta")
+                self.assertEqual("listo", self.run_step("confirmar", pr=PR)["estado"])
 
     def test_disponibilidad(self):
         lote = self.admitido()
