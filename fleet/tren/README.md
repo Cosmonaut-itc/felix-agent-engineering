@@ -766,12 +766,74 @@ y la fase observada (lanzamiento, proceso, plazo o respuesta). La duración no
 indica si el proceso llegó a deliberar. Sólo el estado y el JSONL locales
 guardan los indicadores de recorte y una frase de una lista fija reconocida en
 los primeros 8 KiB de stderr, o `no clasificado` si el texto es desconocido.
-Si el proceso sale con código 1 y stderr vacío, la guardia busca esa misma
-lista en los primeros 8 KiB de `result` sólo si stdout es un objeto JSON con
-`is_error: true`. Guarda la categoría reconocida en `error_cli` en la evidencia
-local. Ese dato tampoco acredita que se haya contactado al proveedor.
+Si stdout es un objeto JSON con `is_error: true`, la guardia clasifica
+`result` por separado. Si supera 8 KiB en UTF-8, registra `result_truncado`
+en privado y deja el diagnóstico indeterminado. Guarda la categoría en
+`error_cli` aunque haya ruido en stderr. El campo local `diagnostico_cli`
+distingue ausencia del ejecutable, fallo de lanzamiento, plazo del supervisor,
+salida 1 sin explicación e indicios de cuota, tasa o presupuesto. Señales
+contradictorias o canales recortados dejan el diagnóstico de la salida
+indeterminado. Las frases son indicios. Para atribuir un fallo al proveedor
+hace falta evidencia independiente de la respuesta y de su significado.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
+
+**Salud de la consulta.** Para probar el contrato con dobles en el host de
+pruebas, usar `python3 -I -m unittest discover -s fleet/tren/tests -p 'test*guardia.py' -v`.
+La sonda crea dos fotos en memoria de un PR retenido tras dos relegaciones y
+una entrega correctiva posterior a la última relegación. La racha pertenece
+al PR y puede ser anterior al recibo. Antes de consultar comprueba el tick,
+los vínculos, la cronología y la autorización de reanudar ese PR. Una pausa,
+decisión pendiente o evidencia incompleta bloquean la consulta.
+La sonda exige una única propuesta JSON final, admite narrativa previa y
+bloques Markdown y descarta el comando y el resumen. Rechaza propuestas
+múltiples, claves duplicadas y texto posterior. También rechaza números no
+finitos y sustitutos Unicode aislados en cualquier clave o valor del
+envoltorio o la propuesta. Cada JSON admite hasta 128 niveles de objetos y
+listas, incluida la raíz. El servicio conserva la búsqueda de la última
+línea que empieza con `{`. El éxito exige que la segunda
+foto confirme la decisión. Un head nuevo con el recibo antiguo rechazado
+demuestra cambio de episodio. Si falta ese recibo, la evidencia es insuficiente.
+La sonda también comprueba secuencia y origen como defensa ante datos
+incoherentes. Estas comprobaciones adicionales no cambian la política del servicio.
+
+Una **consulta real** requiere autorización y aislamiento externo previo.
+Ejecutar `python3 -I -B /sonda/salud_guardia.py --comprobar` desde un directorio
+desechable dentro de ese entorno. Montar sólo la sonda, sus módulos y el CLI
+verificado con sus dependencias. Usar un PATH controlado, directorios de usuario
+y estado desechables, sin checkouts, ledger, comandos operativos, notificaciones,
+sockets de control ni acceso a archivos reales. Las políticas y los hooks
+administrados pueden seguir activos en modo seguro. Omitir la consulta si no
+puede garantizarse la separación.
+
+La sonda selecciona la primera entrada presente del PATH de confianza una
+sola vez. Si carece de permiso de ejecución o falta su intérprete, informa
+`lanzamiento` sin probar otra ruta. Sólo informa `ausente` si no encuentra
+ninguna entrada. Con código cero, dos indicios distintos en stderr o el
+recorte de ese canal dejan el resultado `indeterminado` aunque la versión
+o la propuesta sean válidas. En la fase de versión esto evita la consulta.
+El ruido sin clasificar y una frase aislada no invalidan el positivo ni
+acreditan una causa como el agotamiento de cuota. Cada
+invocación usa un directorio de trabajo vacío y otro de estado independiente.
+Sólo recibe HOME y TMPDIR desechables y PATH limitado a `/usr/bin:/bin`.
+El positivo requiere que el entorno aislado ya proporcione una identidad
+autorizada compatible con esas restricciones. La guardia operativa conserva
+su entorno y sus herramientas.
+
+Primero comprobar sin identidad ni red. Registrar la salida observada sin
+presuponer el código. Para el positivo permitir sólo la conexión necesaria al
+proveedor y una identidad ya autorizada. La sonda verifica la versión en 10 s
+y hace como máximo una consulta con los valores predeterminados de la guardia
+(900 s, 1,50 USD), entrada cerrada y `--tools ""`. Emite sólo indicadores,
+versión y duración. Sale con 0 sólo para `vigente`, con 1 ante fallo o
+escalada y con 2 ante argumentos incorrectos.
+
+El resultado acredita únicamente el contexto ensayado. Para confirmar la
+recuperación del servicio hay que observar la misma versión, identidad,
+configuración y perfil operativo con Bash bajo aislamiento equivalente,
+con archivos sintéticos de lectura y sin facultad de actuar. Esa comparación
+queda fuera de la sonda. Un fallo actual tampoco explica por sí solo salidas
+históricas sin evidencia de los canales.
 
 **Seguimiento.** En el JSON de versión 1, `cerrado` marca el fin de la actuación.
 El bloqueo conserva su propio `seguimiento` (abierto, relegado o resuelto),
