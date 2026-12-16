@@ -385,8 +385,13 @@ autoriza gasto.
   inventario queda sin atribuir y no se calcula un residual por diferencia.
   Si vence la evidencia o cambia el mes o el ciclo durante la consulta,
   ambos márgenes quedan desconocidos.
-  Se comparan el mes y las últimas 24 h por inclusión de intervalos.
-  Los segundos incluidos usados son un mínimo del consumo del ciclo.
+  El corte no puede preceder al inicio del mes. Con cortes iguales, el
+  mínimo de segundos incluidos usados debe caber en cada ventana que
+  contiene el ciclo (mes y últimas 24 h), descontando los usos acreditados
+  que terminan antes de la renovación o justo en ella. Los usos que cruzan
+  una frontera conservan su intervalo sin suponer cómo se repartieron.
+  Si las ventanas se contradicen, se informa la incertidumbre y se omiten
+  las atribuciones, el residual y ambos márgenes.
   Los identificadores deben venir sin espacios en los extremos.
 - Cada movimiento lleva ID estable, fecha, cargo externo `usd` y variación
   firmada de saldo `monedero`. Para un movimiento interno usa tipo

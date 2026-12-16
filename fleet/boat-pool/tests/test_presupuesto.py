@@ -171,6 +171,90 @@ class Presupuesto(unittest.TestCase):
         self.data['total']['segundos'] = 0
         self.assertIsNone(self.run_cli()['margen_usd'])
 
+    def renew(self, start, day, used):
+        self.data['inicio_ciclo'] = start
+        self.data['movimientos'][0].update(desde=start, fecha=start)
+        self.limits.update(subscriptionCurrentPeriodStart=start, last24hUsageSeconds=day,
+                           subscriptionRemainingSeconds=10500000 - used)
+
+    def assert_unreconciled(self, report):
+        self.assertTrue(report['incertidumbre'])
+        self.assertIsNone(report['margen_usd'])
+        self.assertIsNone(report['contabilidad_al_corte'])
+        self.assertEqual(report['total']['segundos'], 250000)
+        inventory = report['inventario']
+        self.assertEqual(inventory['por_origen_s'], {VM: 200000, 'eliminadas': 50000})
+        self.assertEqual(inventory['desconocido_s'], 250000)
+        self.assertIsNone(inventory['proyectos'])
+        self.assertNotIn('usos', inventory)
+        self.assertNotIn('residual_s', inventory)
+
+    def test_acreditado_antes_de_renovar_fuera_de_24h(self):
+        start = '2026-12-14T00:00:00Z'
+        for end in ('2026-12-13T23:59:59Z', start):
+            for row in self.data['usos']:
+                row['hasta'] = end
+            with self.subTest(end=end):
+                self.renew(start, 10000, 37817)
+                self.assert_unreconciled(self.run_cli())
+                self.renew(start, 10000, 20000)
+                self.assertEqual(self.run_cli()['margen_usd'], '136.97')
+
+    def test_renovacion_y_tramos_adyacentes(self):
+        start = '2026-12-02T00:00:00Z'
+        before, after = self.data['usos']
+        before.update(hasta=start, segundos=600)
+        after.update(origen=VM, desde=start, hasta='2026-12-03T00:00:00Z')
+        self.renew(start, 0, 250000)
+        self.assert_unreconciled(self.run_cli())
+        self.renew(start, 0, 249400)
+        self.assertEqual(self.run_cli()['margen_usd'], '136.97')
+
+    def test_renovacion_dentro_de_24h(self):
+        day = '2026-12-15T00:00:00Z'
+        start = '2026-12-15T12:00:00Z'
+        before, crossing = self.data['usos']
+        before.update(desde=day, hasta=start, segundos=30000)
+        crossing.update(desde=day)
+        self.renew(start, 70000, 40001)
+        self.assert_unreconciled(self.run_cli())
+        self.renew(start, 70000, 40000)
+        self.assertEqual(self.run_cli()['margen_usd'], '136.97')
+        # Al cruzar el inicio de las 24 h, sólo caben 180000 antes de esa ventana.
+        before.update(desde=MONTH, segundos=200000)
+        self.renew(start, 70000, 50001)
+        self.assert_unreconciled(self.run_cli())
+        self.renew(start, 70000, 50000)
+        self.assertEqual(self.run_cli()['margen_usd'], '136.97')
+
+    def test_uso_que_cruza_ambas_fronteras(self):
+        for start in ('2026-12-14T12:00:00Z', '2026-12-15T00:00:00Z', '2026-12-15T12:00:00Z'):
+            with self.subTest(start=start):
+                self.renew(start, 70000, 70000)
+                self.assertEqual(self.run_cli()['margen_usd'], '136.97')
+
+    def test_sin_residual_si_fallan_las_ventanas(self):
+        for change in (dict(subscriptionRemainingSeconds=0), dict(last24hUsageSeconds=250001)):
+            with self.subTest(change=change), patch.dict(self.limits, change):
+                self.assert_unreconciled(self.run_cli())
+
+    def test_corte_al_cambiar_de_mes(self):
+        self.renew('2026-11-17T00:00:00Z', 10000, 37817)
+        self.data.update(movimientos=self.data['movimientos'][:1], usos=[])
+        self.page.update(sandboxes=[], deletedCost=cost(0))
+        self.data['total']['segundos'] = 0
+        for cutoff in ('2026-11-30T23:59:00Z', '2026-11-30T23:59:59Z', MONTH):
+            with self.subTest(cutoff=cutoff):
+                self.data['hasta'] = self.data['total']['hasta'] = cutoff
+                r = self.run_cli(clock=lambda: pool.epoch(MONTH) + 60)
+                self.assertIsNone(r['margen_usd'])
+                self.assertTrue(r['incertidumbre'])
+                if cutoff == MONTH:
+                    self.assertEqual(r['contabilidad_al_corte']['hasta'], MONTH)
+                    self.assertEqual(r['contabilidad_al_corte']['margen_contable_usd'], '250')
+                else:
+                    self.assertIsNone(r['contabilidad_al_corte'])
+
     def test_corte_reciente_pero_distinto(self):
         def delayed():
             return pool.epoch(NOW) + 1

@@ -88,26 +88,35 @@ def monthly_total(row, month, cutoff):
                 hasta=cutoff, segundos=seconds(row['segundos']))
 
 
-def check_windows(total, window, cycle):
+def check_windows(total, window, cycle, allocations):
     month, amount = total['desde'], total['segundos']
+    day, daily = window['desde'], window['uso_s']
+    renewal, included = cycle['desde'], cycle['usados_s']
     if month == total['hasta']:
         require(amount == 0)
-    if cycle['desde'] >= window['desde']:
-        require(cycle['usados_s'] <= window['uso_s'])
     if total['hasta'] != window['hasta']:
+        if renewal >= day:
+            require(included <= daily)
         return
-    if month <= window['desde']:
-        require(amount >= window['uso_s'])
-    if month >= window['desde']:
-        require(amount <= window['uso_s'])
-    # Solo el consumo incluido del ciclo está medido, no todo su consumo.
-    if cycle['desde'] >= month:
-        require(cycle['usados_s'] <= amount)
-    if cycle['desde'] == total['hasta']:
-        require(cycle['usados_s'] == 0)
+
+    def credited(start, end):
+        return sum(u['segundos'] for u in allocations if start <= u['desde'] and u['hasta'] <= end)
+
+    if month <= day:
+        require(credited(month, day) <= amount - daily)
+        require(credited(day, total['hasta']) <= daily)
+    if month >= day:
+        require(amount <= daily)
+    # En cada ventana que contiene el ciclo, sólo los usos íntegramente
+    # anteriores a la renovación son disjuntos del mínimo incluido.
+    for start, capacity in ((month, amount), (day, daily)):
+        if start <= renewal:
+            require(credited(start, renewal) + included <= capacity)
+    if renewal == total['hasta']:
+        require(included == 0)
 
 
-def attribute(rows, buckets, month, cutoff, total, window):
+def attribute(rows, buckets, month, cutoff, total):
     require(isinstance(rows, list))
     seen = set()
     ranges = {}
@@ -131,12 +140,6 @@ def attribute(rows, buckets, month, cutoff, total, window):
         allocation[key] = dict(origen=source, proyecto=name, tipo=kind, desde=start, hasta=end, segundos=amount)
         project = projects.setdefault(name, {})
         project[kind] = project.get(kind, 0) + amount
-    if window and window['hasta'] == cutoff:
-        inside = sum(u['segundos'] for u in allocation.values() if u['desde'] >= window['desde'])
-        outside = sum(u['segundos'] for u in allocation.values() if u['hasta'] <= window['desde'])
-        require(inside <= window['uso_s'])
-        if month <= window['desde']:
-            require(outside <= total - window['uso_s'])
     for intervals in ranges.values():
         previous = month
         for start, end in sorted(intervals):
@@ -201,7 +204,7 @@ def read_private(path, org, month, now):
     data = json.loads(raw, parse_float=Decimal, object_pairs_hook=unique_fields)
     require(data['org'] == org and data['moneda'] == 'USD' and instant(data['desde']) == month)
     cutoff = instant(data['hasta'])
-    require(data['completa'] is True and now - FRESHNESS <= cutoff <= now)
+    require(data['completa'] is True and max(month, now - FRESHNESS) <= cutoff <= now)
     return data, cutoff
 
 
@@ -235,28 +238,37 @@ def snapshot(org, boat, path, clock):
         aligned = cutoff == now
         if not aligned:
             issues.append('cortes distintos de comprobantes y lectura, sin conciliación actual ni atribución')
+        cycle_confirmed = False
         if cycle:
             try:
                 start = instant(data['inicio_ciclo'])
                 require(start <= cutoff and cycle['hasta'] - start <= timedelta(days=31))
                 require(cycle['desde'] in (None, start))
                 cycle['desde'] = start
+                cycle_confirmed = True
                 result['cargos'] = charges(data, month, cutoff, cycle)
             except INVALID:
                 issues.append('ciclo, cargos o monedero sin conciliar')
+        attribution = None
         try:
             result['total'] = monthly_total(data['total'], month, cutoff)
-            if cycle and cycle['desde']:
-                check_windows(result['total'], result['ventana_24h'], cycle)
-                windows_valid = True
         except INVALID:
-            issues.append('total mensual o ventanas de consumo sin conciliar')
+            issues.append('total mensual sin confirmar')
         if aligned and usage and result['total']:
             try:
-                usage.update(attribute(data['usos'], usage['por_origen_s'], month, cutoff,
-                                       result['total']['segundos'], result['ventana_24h']))
+                attribution = attribute(data['usos'], usage['por_origen_s'], month, cutoff,
+                                        result['total']['segundos'])
             except INVALID:
                 issues.append('atribución privada incompleta o contradictoria')
+        if result['total'] and cycle_confirmed:
+            try:
+                allocations = attribution['usos'].values() if attribution else ()
+                check_windows(result['total'], result['ventana_24h'], cycle, allocations)
+                windows_valid = True
+                if attribution:
+                    usage.update(attribution)
+            except INVALID:
+                issues.append('total mensual o ventanas de consumo sin conciliar')
     finish = datetime.fromtimestamp(clock(), timezone.utc)
     if (finish.month != now.month or not now <= finish <= (result['comprobantes_hasta'] or now) + FRESHNESS
             or (cycle and finish >= cycle['hasta'])):
