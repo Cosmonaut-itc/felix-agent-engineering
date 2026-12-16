@@ -73,6 +73,12 @@ ante ciclos, identidades ausentes, evidencia incompleta o límites de lectura
 (64 dependencias por declaración, 64 niveles y 4096 commits por historia).
 La declaración tiene la misma fuente de confianza que el APTO.
 
+La falta de independencia acreditada retiene una entrega. Si la vista ya
+acredita otro head, el cierre del PR o un destino distinto de `main`, el
+recibo caduca aunque falte la declaración. Volver a apuntar a `main` o
+restaurar el APTO no rehabilita ese recibo. Si una promoción pudo cerrar el
+PR, primero se reconcilia la escritura.
+
 Quien emite el APTO debe revisar las relaciones semánticas y las entregas
 vigentes para el head y la base concretos. Si no puede enumerar todas las
 dependencias, omite la declaración o indica `completa: false`. Git sólo
@@ -1118,8 +1124,10 @@ el candado tomado, sin red); si falló antes de lanzar, como cuando `disponer`
 no transfiere C, el tren se rearma. Sin esa consulta, como en Hasito, un `fallido`
 sigue contando. Cuando cuenta, el tren sigue por la suite y la promoción, que pausa
 `escritor-externo`. Un tren en `Corriendo` o `Diagnosticando` tampoco se
-rearma por este camino. La misma regla rige al ejecutar la outbox: al
-recuperar tras una muerte, al levantar una pausa o al resolver un juicio,
+rearma por este camino. Sin apartados, el rearme por B obsoleta prevalece
+sobre la ocupación de la rama de CI anterior y deja intacta la ref ajena.
+Con custodia vigente se conserva la pausa por ocupación, incluso al apagar
+la opción. Al recuperar tras una muerte, al levantar una pausa o al resolver un juicio,
 `solicitar-ci` e `iniciar-suite` de un tren con la B atrás de main esperan
 sin publicar ni lanzar, y el paso siguiente rearma el tren.
 
@@ -1767,6 +1775,17 @@ seguir. Si el CI deja de estar verde en esa lectura, el efecto espera otro
 tick sin empujar ni gastar un intento CAS. Si había una preparación del
 gancho, registra su cancelación y abre un plazo nuevo para el gancho cuando
 el CI vuelva a verde y se confirme la cancelación.
+
+La lectura final prevalece sobre el verde preliminar también al recuperar
+el efecto. El reloj de pendiente y su suspensión por ilegibilidad se guardan
+antes de publicar el resultado. Si el ejecutor muere después de registrar un
+rojo en `EsperaPrevia`, el siguiente tick contrasta la clave del intento,
+tren, B, C y recibo con el certificado y el diario. Reconcilia `main` antes
+de aplicar el rojo. Si sigue en B, el cierre, los avisos y la cancelación de
+esa clave se guardan juntos. Una lectura incierta conserva la obligación.
+Una fila `ejecutando` puede tener el resultado de un IO anterior y exige la
+reconciliación ordinaria. En los registros anteriores, el certificado del
+intento identifica la solicitud y el evento de fallo fecha la lectura.
 
 `GitHubGit.ci` devuelve `ResultadoCI(estado, rojos)`: tres valores y los
 nombres de checks/statuses rojos, ordenados y sin duplicados. La admisión

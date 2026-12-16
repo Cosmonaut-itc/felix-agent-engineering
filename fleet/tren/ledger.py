@@ -432,6 +432,28 @@ class Ledger:
             "JOIN outbox o ON o.clave=e.clave LEFT JOIN effect_results r ON r.clave=e.clave "
             "WHERE e.repo=? AND o.estado NOT IN ('completo', 'cancelado') ORDER BY e.rowid", (repo,))]
 
+    def ultimo_fallo(self, repo, efecto):
+        """Fecha el resultado de la fila vigente, nunca el de un IO posterior sin ACK."""
+        fila = self.db.execute(
+            "SELECT r.payload FROM effects e JOIN outbox o USING(clave) "
+            "JOIN effect_results r USING(clave) WHERE e.repo=? AND e.clave=? "
+            "AND e.payload=? AND o.estado='fallido'",
+            (repo, efecto.clave, codificar(efecto))).fetchone()
+        if not fila:
+            return None
+        evento = self.db.execute(
+            "SELECT seq, instante, tipo, payload FROM events WHERE repo=? AND tipo IN "
+            "('efecto-iniciado','efecto-resultado','efecto-fallido') "
+            "AND json_extract(payload,'$.clave')=? ORDER BY seq DESC LIMIT 1",
+            (repo, efecto.clave)).fetchone()
+        resultado = json.loads(fila[0])
+        if (evento and evento["tipo"] == "efecto-fallido"
+                and json.loads(evento["payload"])["resultado"] == resultado):
+            posterior = self.db.execute(
+                "SELECT 1 FROM events WHERE repo=? AND tipo='operativo' AND seq>? LIMIT 1",
+                (repo, evento["seq"])).fetchone()
+            return resultado, evento["instante"], bool(posterior)
+
     def pausa_id(self, repo, estado=None):
         """Identidad de la aparición de una pausa, aun si se repite su texto."""
         return self.origen_pausa(repo, estado)[0]

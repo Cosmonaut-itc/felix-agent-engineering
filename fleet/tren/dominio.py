@@ -573,6 +573,8 @@ class Efecto:
 def admision(vista, observacion):
     if not vista.abierto:
         return Rechazado(Motivo.CERRADO)
+    if not isinstance(vista.base, str) or not vista.base.strip():
+        return Retenido(Motivo.INCIERTO)
     if vista.base != "main":
         return Rechazado(Motivo.BASE)
     if not vista.completa:
@@ -622,9 +624,10 @@ def admision_entrada(entrada, vistas, observacion):
         return Retenido(Motivo.INCIERTO)
     if vista.head != entrega.head:
         return Rechazado(Motivo.HEAD)
-    if vista.abierto and not observacion.independiente(entrega.recibo):
+    decision = admision(vista, observacion)
+    if not isinstance(decision, Rechazado) and not observacion.independiente(entrega.recibo):
         return Retenido(Motivo.INCIERTO)
-    return admision(vista, observacion)
+    return decision
 
 
 LIMITE_PROMOCION = 3
@@ -1663,8 +1666,11 @@ def reducir(estado, observacion):
         fase = tren.fase
         if observacion.tren_id and observacion.tren_id != tren.id:
             return estado, tuple(efectos)
+        # Sin custodia, una rama ocupada de la B anterior ya no se usará.
+        obsoleto = base_vieja(fase, observacion)
         ocupada = observacion.rama_ocupada
         if (isinstance(fase, (Armado, EsperandoCI)) and ocupada and
+                (observacion.custodia or not obsoleto) and
                 observacion.tren_id == tren.id and
                 ocupada.ref == "refs/heads/tren/" + rama_ci(tren) and
                 ocupada.esperado == fase.candidato.C):
@@ -1677,7 +1683,7 @@ def reducir(estado, observacion):
                     return conservar_fifo_relegado(anterior, nuevo), tuple(efectos) + avisos
                 return estado, tuple(efectos)
             return rearmar(estado, tren, temprano=True), tuple(efectos)
-        if tren.id == cert_vencido or base_vieja(fase, observacion):
+        if tren.id == cert_vencido or obsoleto:
             return rearmar(estado, tren, temprano=True), tuple(efectos)
         if isinstance(fase, Congelado) and observacion.conflicto_cadena:
             return aplazar_conflicto(estado, tren, observacion.conflicto_cadena, efectos)

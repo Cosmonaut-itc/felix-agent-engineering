@@ -14,7 +14,7 @@ import time
 
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
-                     datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
+                     datos, desde_datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      exigir_custodia, rama_ci, RamaOcupada, recibo_ci, sin_acreditacion, reiniciar_plazo_tras_pausa)
 from apartados import apartar, deteccion, ejecucion_diagnostico, integro
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
@@ -38,6 +38,35 @@ def resultado_observacion(efecto, observacion, *, conserva_ci=True):
         # Evidencia de CI con la que se emitió el efecto de suite.
         campos += ("ci_candidato", "ci_recibo")
     return {k: datos(getattr(observacion, k)) for k in campos}
+
+
+def barrera_pendiente(ledger, repo, tren, observacion):
+    """Una EsperaPrevia identifica el intento que se detuvo antes del CAS."""
+    fase = tren.fase
+    if not isinstance(fase, Promoviendo) or fase.reintento_pendiente:
+        return None
+    fallo = ledger.ultimo_fallo(repo, efecto_promover(tren.id, fase.intentos))
+    if not fallo:
+        return None
+    resultado, instante, reducido = fallo
+    recibida = resultado.get("observacion", {})
+    espera = desde_datos(recibida.get("main"))
+    cert = fase.certificado
+    # El formato anterior sólo ligaba la solicitud a la promoción a través
+    # del certificado del tren, inmutable durante ese intento.
+    recibo = recibo_ci(tren)
+    if (resultado.get("error") != "ejecucion-incompleta" or
+            recibida.get("tren_id") != tren.id or recibida.get("intento_promocion") != fase.intentos or
+            recibida.get("ci_recibo", recibo) != recibo or not isinstance(espera, EsperaPrevia) or
+            (espera.B, espera.C) != (cert.B, cert.C) or espera.ci is None):
+        return None
+    final = replace(observacion, ahora=instante, tren_id=tren.id, ci_recibo=recibo,
+                    ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
+    # El rojo sólo se consume al cerrar (y cancelar la clave). Para el reloj
+    # de una versión anterior, respetar cualquier paso ya reducido, incluido
+    # un juicio que reinició el plazo.
+    if lectura_ci(tren, final) == "rojo" or (not reducido and "ci_recibo" not in recibida):
+        return final
 
 
 def outbox_en_orden(ledger, repo, estado, completados):
@@ -399,7 +428,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     if isinstance(espera, (EsperaPrevia, BloqueoPrevia)) and espera.ci is not None:
                         ci_antes_del_cas = replace(observacion, tren_id=tren.id,
                             ci_recibo=recibo_ci(tren), ci_candidato=espera.ci.estado, ci_rojos=espera.ci.rojos)
-                        if not recuperacion and espera.ci.estado in ("verde", "pendiente", "ilegible", "infraestructura"):
+                        if espera.ci.estado in ("verde", "pendiente", "ilegible", "infraestructura"):
                             previo_al_verde = estado
                             if espera.ci.estado != "verde" and activo and activo.id == tren.id and decision is None:
                                 # La observación verde que acaba de autorizar el
@@ -415,6 +444,9 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                     ci_numerado = isinstance(tren.fase, EsperandoCI) and tren.fase.solicitud > 0
                     resultado = {"observacion": resultado_observacion(
                         efecto, ejecucion.observacion, conserva_ci=not ci_numerado)}
+                    if isinstance(espera, EsperaPrevia) and espera.ci is not None:
+                        # El reloj ya se guardó, también durante recuperación.
+                        resultado["observacion"]["ci_recibo"] = recibo_ci(tren)
                     completo = ejecucion.completo
                     if politica and completo and efecto.tipo in ("iniciar-suite", "reanudar-suite"):
                         marca = deteccion(ejecucion.observacion, reloj() if reloj else ahora, config,
@@ -544,6 +576,26 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         snapshots.limpiar(drenado, previo.pendientes(repo), ahora)
         return {"modo": "activo", "estado": datos(drenado), "efectos": datos(efectos),
                 "outbox": resumen_outbox(ledger, repo)}
+
+    # Ningún drenaje, ni siquiera el de un juicio, puede sustituir la lectura
+    # previa que quedó sin reducir al morir el ejecutor.
+    final = barrera_pendiente(ledger, repo, activo, observacion) if activo else None
+    if final is not None:
+        if lectura_ci(activo, final) == "rojo":
+            cert = activo.fase.certificado
+            heads = tuple(e.entrega.head for e in estado.entradas if e.entrega.recibo in activo.recibos)
+            lectura = git.reconciliar(cert.B, cert.C, cert.arbol, heads)
+            if isinstance(lectura, EnBase):
+                nuevo, avisos, _ = avanzar_ci_promocion(estado, activo, final)
+            else:
+                nuevo, avisos = aterrizaje(estado, activo, replace(
+                    observacion, main=lectura, tren_id=activo.id, intento_promocion=activo.fase.intentos))
+            intentados.add(efecto_promover(activo.id, activo.fase.intentos).clave)
+            guardar_paso(nuevo, avisos)
+            return terminar(nuevo, avisos)
+        estado, _, _ = avanzar_ci_promocion(estado, activo, final)
+        guardar_paso(estado, ())
+        activo = next(t for t in estado.trenes if t.id == activo.id)
 
     # Una muerte con el marcador durable puede haber producido IO sin ACK.
     # Recuperarlo antes del paso evita caducar PR cerrados por nuestro push.
