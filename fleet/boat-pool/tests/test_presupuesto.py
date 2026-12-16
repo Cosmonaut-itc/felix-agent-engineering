@@ -161,7 +161,9 @@ class Presupuesto(unittest.TestCase):
         with patch.dict(self.data['usos'][0], hasta='2026-12-14T00:00:00Z'):
             self.assertIsNone(self.run_cli()['margen_usd'])
         with patch.dict(self.limits, last24hUsageSeconds=250001):
-            self.assertIsNone(self.run_cli()['margen_usd'])
+            r = self.run_cli()
+            self.assertIsNone(r['margen_usd'])
+            self.assertIsNone(r['contabilidad_al_corte'])
         with patch.dict(self.limits, subscriptionRemainingSeconds=0):
             self.assertIsNone(self.run_cli()['margen_usd'])
         self.data['usos'] = []
@@ -170,9 +172,71 @@ class Presupuesto(unittest.TestCase):
         self.assertIsNone(self.run_cli()['margen_usd'])
 
     def test_corte_reciente_pero_distinto(self):
-        r = self.run_cli(clock=lambda: pool.epoch(NOW) + 1)
+        def delayed():
+            return pool.epoch(NOW) + 1
+
+        self.data['total']['segundos'] += 500
+        r = self.run_cli(clock=delayed)
         self.assertIsNone(r['margen_usd'])
         self.assertIsNotNone(r['cargos'])
+        self.assertEqual(r['cargos']['compromisos_usd'], '3')
+        history = r['contabilidad_al_corte']
+        self.assertEqual(history['hasta'], NOW)
+        self.assertEqual(history['margen_contable_usd'], '136.97')
+        self.assertIn('no autoriza gasto', history['alcance'])
+        self.assertIsNone(r['admision'])
+        self.assertIsNone(r['inventario']['proyectos'])
+        self.assertNotIn('residual_s', r['inventario'])
+        self.assertEqual(r['inventario']['desconocido_s'], 250000)
+        self.assertIn('cortes distintos', ' '.join(r['incertidumbre']))
+        output = self.run_cli(clock=delayed, human=True)
+        for line in ('margen_usd  desconocido', 'margen_contable_usd  136.97',
+                     'no autoriza gasto', 'cortes distintos', NOW):
+            self.assertIn(line, output)
+
+    def test_ejemplo_de_ayuda_con_un_minuto_de_desfase(self):
+        help_text = (Path(pool.__file__).parent / 'README.md').read_text()
+        example = help_text.split('### Comprobantes locales')[1].split('```json')[1].split('```')[0]
+        self.data = json.loads(example)
+        self.limits['subscriptionCurrentPeriodEnd'] = '2027-01-02T00:00:00Z'
+        self.page['deletedCost'] = cost(51000)
+        r = self.run_cli(clock=lambda: pool.epoch(NOW) + 60)
+        self.assertEqual(r['contabilidad_al_corte']['margen_contable_usd'], '137')
+        self.assertIsNone(r['margen_usd'])
+        self.assertNotIn('residual_s', r['inventario'])
+
+    def test_corte_sin_respaldo_financiero(self):
+        for change in [dict(completa=False), dict(movimientos=[]), dict(saldo_inicial='16'),
+                       dict(inicio_ciclo=NOW), dict(movimientos=self.data['movimientos'] +
+                            [movement('d', 'otro', '4', 'pendiente')])]:
+            with self.subTest(change=change), patch.dict(self.data, change):
+                r = self.run_cli(clock=lambda: pool.epoch(NOW) + 60)
+                self.assertIsNone(r['contabilidad_al_corte'])
+                self.assertIsNone(r['margen_usd'])
+
+    def test_caducidad_y_renovacion_durante_lectura(self):
+        for start, finish, end in [(901, 902, END), (899, 901, END),
+                                   (1, 60, '2026-12-16T00:01:00Z')]:
+            with self.subTest(start=start, finish=finish):
+                self.limits['subscriptionCurrentPeriodEnd'] = end
+                self.data['movimientos'][0]['hasta'] = end
+                times = iter([pool.epoch(NOW) + start, pool.epoch(NOW) + finish])
+                r = self.run_cli(clock=lambda: next(times))
+                self.assertIsNone(r['contabilidad_al_corte'])
+                self.assertIsNone(r['margen_usd'])
+
+    def test_cambio_de_mes_con_corte_vigente(self):
+        cutoff = '2026-12-31T23:59:00Z'
+        self.data['hasta'] = self.data['total']['hasta'] = cutoff
+        self.data['inicio_ciclo'] = '2026-12-02T00:00:00Z'
+        self.limits['subscriptionCurrentPeriodEnd'] = '2027-01-02T00:00:00Z'
+        self.data['movimientos'][0].update(desde=self.data['inicio_ciclo'],
+                                           hasta=self.limits['subscriptionCurrentPeriodEnd'])
+        times = iter([pool.epoch(cutoff) + 1, pool.epoch(cutoff) + 60])
+        r = self.run_cli(clock=lambda: next(times))
+        self.assertIsNotNone(r['cargos'])
+        self.assertIsNone(r['contabilidad_al_corte'])
+        self.assertIsNone(r['margen_usd'])
 
     def test_mes_contenido_en_ventana(self):
         cutoff = '2026-12-01T12:00:00Z'

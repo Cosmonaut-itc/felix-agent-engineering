@@ -90,9 +90,12 @@ def monthly_total(row, month, cutoff):
 
 def check_windows(total, window, cycle):
     month, amount = total['desde'], total['segundos']
-    require(total['hasta'] == window['hasta'])
     if month == total['hasta']:
         require(amount == 0)
+    if cycle['desde'] >= window['desde']:
+        require(cycle['usados_s'] <= window['uso_s'])
+    if total['hasta'] != window['hasta']:
+        return
     if month <= window['desde']:
         require(amount >= window['uso_s'])
     if month >= window['desde']:
@@ -100,8 +103,6 @@ def check_windows(total, window, cycle):
     # Solo el consumo incluido del ciclo está medido, no todo su consumo.
     if cycle['desde'] >= month:
         require(cycle['usados_s'] <= amount)
-    if cycle['desde'] >= window['desde']:
-        require(cycle['usados_s'] <= window['uso_s'])
     if cycle['desde'] == total['hasta']:
         require(cycle['usados_s'] == 0)
 
@@ -213,7 +214,7 @@ def snapshot(org, boat, path, clock):
                                cargos_y_proyectos='comprobantes privados'),
                   ciclo=None, ventana_24h=None, escenarios=None, inventario=None,
                   total=None, comprobantes_hasta=None, cargos=None, margen_usd=None, admision=None,
-                  incertidumbre=issues)
+                  contabilidad_al_corte=None, incertidumbre=issues)
     try:
         result['ciclo'], result['ventana_24h'], result['escenarios'] = limits(boat.limits(), now)
     except INVALID:
@@ -223,6 +224,7 @@ def snapshot(org, boat, path, clock):
     except INVALID:
         issues.append('inventario mensual sin confirmar')
     cycle, usage = result['ciclo'], result['inventario']
+    windows_valid = False
     try:
         require(path is not None)
         data, cutoff = read_private(path, org, month, now)
@@ -230,6 +232,9 @@ def snapshot(org, boat, path, clock):
     except INVALID:
         issues.append('comprobantes privados ausentes, incompletos, vencidos o inválidos')
     else:
+        aligned = cutoff == now
+        if not aligned:
+            issues.append('cortes distintos de comprobantes y lectura, sin conciliación actual ni atribución')
         if cycle:
             try:
                 start = instant(data['inicio_ciclo'])
@@ -243,9 +248,10 @@ def snapshot(org, boat, path, clock):
             result['total'] = monthly_total(data['total'], month, cutoff)
             if cycle and cycle['desde']:
                 check_windows(result['total'], result['ventana_24h'], cycle)
+                windows_valid = True
         except INVALID:
             issues.append('total mensual o ventanas de consumo sin conciliar')
-        if usage and result['total']:
+        if aligned and usage and result['total']:
             try:
                 usage.update(attribute(data['usos'], usage['por_origen_s'], month, cutoff,
                                        result['total']['segundos'], result['ventana_24h']))
@@ -255,9 +261,14 @@ def snapshot(org, boat, path, clock):
     if (finish.month != now.month or not now <= finish <= (result['comprobantes_hasta'] or now) + FRESHNESS
             or (cycle and finish >= cycle['hasta'])):
         issues.append('cambio de periodo o lectura vencida')
-    if not issues:
+    elif windows_valid and result['cargos'] and (not aligned or not issues):
         bill = result['cargos']
-        result['margen_usd'] = CAP - bill['pagado_usd'] - bill['compromisos_usd']
+        margin = CAP - bill['pagado_usd'] - bill['compromisos_usd']
+        result['contabilidad_al_corte'] = dict(
+            hasta=cutoff, margen_contable_usd=margin,
+            alcance='solo cargos y compromisos privados al corte, no autoriza gasto')
+        if not issues:
+            result['margen_usd'] = margin
     return result
 
 

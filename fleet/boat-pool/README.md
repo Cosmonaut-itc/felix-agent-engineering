@@ -340,8 +340,13 @@ arranques.
 
 Sin datos privados no se conoce el margen. Guarda fuera del repositorio
 un JSON de hasta 1 MiB, solo legible por su dueño. No se envía a Boat.
-Ejemplo sintético para una lectura el 16 de diciembre a medianoche UTC,
-con saldo actual de 15 USD y un cargo de plan en el mes.
+Ejemplo sintético con corte a medianoche UTC y lectura a las 00:01:00 UTC
+del 16 de diciembre de 2026. Si el plan y su periodo coinciden con los
+límites y el monedero conserva 15 USD, `contabilidad_al_corte` muestra
+`hasta` y un `margen_contable_usd` de 137 USD (250 − 100 − 10 − 3).
+Solo describe los comprobantes hasta medianoche. El minuto siguiente
+queda sin cubrir, por lo que `margen_usd` es `null`. Ningún margen
+autoriza gasto.
 
 ```json
 {
@@ -375,9 +380,11 @@ con saldo actual de 15 USD y un cargo de plan en el mes.
   En ese caso su cargo y variación de saldo quedan fuera del mes actual.
 - `total` acredita por una fuente independiente el consumo de toda la
   organización en segundos ponderados desde el inicio del mes hasta el
-  mismo corte que los comprobantes. Para certificar margen, el corte debe
-  coincidir con el inicio de lectura UTC al segundo. Un extracto reciente
-  de otro corte permite ver cargos pero deja el margen desconocido.
+  mismo corte que los comprobantes. Para conciliar `margen_usd`, el corte
+  debe coincidir con el inicio de lectura UTC al segundo. Si difiere, el
+  inventario queda sin atribuir y no se calcula un residual por diferencia.
+  Si vence la evidencia o cambia el mes o el ciclo durante la consulta,
+  ambos márgenes quedan desconocidos.
   Se comparan el mes y las últimas 24 h por inclusión de intervalos.
   Los segundos incluidos usados son un mínimo del consumo del ciclo.
   Los identificadores deben venir sin espacios en los extremos.
