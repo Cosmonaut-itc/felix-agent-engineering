@@ -2120,6 +2120,9 @@ def parser():
     commands.add_parser('despertar').add_argument('--repo', required=True)
     commands.add_parser('vigilar')
     commands.add_parser('reporte').add_argument('--dia', type=iso_day)
+    cmd = commands.add_parser('presupuesto', help='consultar el gasto mensual de la organización sin modificar el pool')
+    cmd.add_argument('--datos', type=Path, help='JSON privado de cargos y atribución mensual en UTC')
+    cmd.add_argument('--json', action='store_true', help='emitir JSON con null para datos desconocidos')
     return cli
 
 
@@ -2154,6 +2157,10 @@ def main(argv=None, **pool_options):
             if args.command == 'pedir':
                 raise Unavailable('apagado', 'falta pool.json') from None
             raise
+        if args.command == 'presupuesto':
+            from budget import report
+            return report(args, label(declaration['org']), label(declaration['llavero']),
+                          pool_options.get('boat_factory'), pool_options.get('now', time.time))
         pool = Pool(declaration, state, **pool_options)
     except InvalidUse as error:
         print(str(error), file=sys.stderr)

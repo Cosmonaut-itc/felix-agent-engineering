@@ -313,3 +313,96 @@ REMOTE_RUN_HOST=desk remote-run start --carril rapido --sha <HEAD40> \
   --name dirigida-sen-6820 --script fleet/boat-pool/tests/remoto.sh
 REMOTE_RUN_HOST=desk remote-run wait -q <id>
 ```
+
+## Presupuesto de la organización
+
+`boat-pool presupuesto [--datos archivo.json] [--json]` consulta únicamente
+los límites y el inventario de la organización de `pool.json`. Hace un GET
+de límites y lee hasta diez páginas de 200 máquinas. Si hay varias páginas,
+repite la lectura y exige los mismos ID, costes y agregado de eliminadas
+(máximo 21 GET, timeout de 10 s por petición). No lee diarios, completa arriendos ni evalúa la admisión.
+La salida 0 significa que se emitió el informe. Consulta `incertidumbre`
+y `margen_usd` antes de interpretarlo. Un valor desconocido sale como
+`null` en JSON. El dinero se entrega como texto decimal en USD.
+
+El tope mensual es 250 USD para toda la organización. El margen al corte
+resta cargos pagados y compromisos pendientes del mes UTC. Puede ser
+negativo. Un plan de 100 USD con 10 500 000 segundos a 100 000 s/USD
+incluye 105 USD de valor de uso. Solo el cargo del plan entra en el gasto.
+La renovación cambia la cuota del ciclo. El informe conserva por separado
+los saldos observados de paquetes y monedero, sin asumir que se suman
+o se reponen. La demanda futura hasta el fin del ciclo extrapola el uso
+de las últimas 24 horas a ritmo constante o doble, truncando a segundos
+enteros. El exceso sobre la cuota restante no predice compras ni autoriza
+arranques.
+
+### Comprobantes locales
+
+Sin datos privados no se conoce el margen. Guarda fuera del repositorio
+un JSON de hasta 1 MiB, solo legible por su dueño. No se envía a Boat.
+Ejemplo sintético con corte a medianoche UTC y lectura a las 00:01:00 UTC
+del 16 de diciembre de 2026. Si el plan y su periodo coinciden con los
+límites y el monedero conserva 15 USD, `contabilidad_al_corte` muestra
+`hasta` y un `margen_contable_usd` de 137 USD (250 − 100 − 10 − 3).
+Solo describe los comprobantes hasta medianoche. El minuto siguiente
+queda sin cubrir, por lo que `margen_usd` es `null`. Ningún margen
+autoriza gasto.
+
+```json
+{
+  "org": "demo", "moneda": "USD", "completa": true,
+  "desde": "2026-12-01T00:00:00Z", "hasta": "2026-12-16T00:00:00Z",
+  "inicio_ciclo": "2026-12-02T00:00:00Z", "saldo_inicial": "15",
+  "total": {"fuente":"extracto", "unidad":"segundos_ponderados", "segundos":250000,
+            "desde":"2026-12-01T00:00:00Z", "hasta":"2026-12-16T00:00:00Z"},
+  "movimientos": [
+    {"id":"a","tipo":"plan","estado":"pagado","fecha":"2026-12-02T00:00:00Z","usd":"100","monedero":"0",
+     "desde":"2026-12-02T00:00:00Z","hasta":"2027-01-02T00:00:00Z"},
+    {"id":"b","tipo":"paquete","estado":"pagado","fecha":"2026-12-03T00:00:00Z","usd":"10","monedero":"0"},
+    {"id":"c","tipo":"otro","estado":"pendiente","fecha":"2026-12-04T00:00:00Z","usd":"3","monedero":"0"}
+  ],
+  "usos": [
+    {"id":"u1","origen":"bx_abcdefgh","proyecto":"demo","tipo":"pool","segundos":600,
+     "desde":"2026-12-03T00:00:00Z","hasta":"2026-12-03T01:00:00Z"},
+    {"id":"u2","origen":"eliminadas","proyecto":"demo","tipo":"ci","segundos":120,
+     "desde":"2026-12-03T00:00:00Z","hasta":"2026-12-03T01:00:00Z"}
+  ]
+}
+```
+
+- `completa` declara la cobertura de cargos, compromisos, movimientos
+  y comprobantes de CI desde el inicio del mes hasta el corte, máximo
+  15 minutos atrás. Usa listas vacías solo para ausencias comprobadas.
+  Se requiere exactamente un pago del plan al precio vigente para
+  confirmar margen. Sus campos `desde` y `hasta` acreditan el ciclo vigente
+  y deben coincidir con los límites publicados, incluido el inicio si consta.
+  Incluye también el comprobante si fue anticipado en un mes anterior.
+  En ese caso su cargo y variación de saldo quedan fuera del mes actual.
+- `total` acredita por una fuente independiente el consumo de toda la
+  organización en segundos ponderados desde el inicio del mes hasta el
+  mismo corte que los comprobantes. Para conciliar `margen_usd`, el corte
+  debe coincidir con el inicio de lectura UTC al segundo. Si difiere, el
+  inventario queda sin atribuir y no se calcula un residual por diferencia.
+  Si vence la evidencia o cambia el mes o el ciclo durante la consulta,
+  ambos márgenes quedan desconocidos.
+  El corte no puede preceder al inicio del mes. Con cortes iguales, el
+  mínimo de segundos incluidos usados debe caber en cada ventana que
+  contiene el ciclo (mes y últimas 24 h), descontando los usos acreditados
+  que terminan antes de la renovación o justo en ella. Los usos que cruzan
+  una frontera conservan su intervalo sin suponer cómo se repartieron.
+  Si las ventanas se contradicen, se informa la incertidumbre y se omiten
+  las atribuciones, el residual y ambos márgenes.
+  Los identificadores deben venir sin espacios en los extremos.
+- Cada movimiento lleva ID estable, fecha, cargo externo `usd` y variación
+  firmada de saldo `monedero`. Para un movimiento interno usa tipo
+  `monedero` con cargo cero. Un pendiente tiene variación cero. Un pago
+  sustituye al pendiente del mismo ID, tipo e importe. Las copias idénticas
+  cuentan una vez. El saldo inicial más las variaciones debe cuadrar.
+- Cada uso aporta segundos ponderados de un intervalo semiabierto por ID
+  de VM o del único agregado `eliminadas`. Usa ID único e intervalos
+  disjuntos por origen, clasificando cada tramo como `ci`, `pool` u `otro`.
+  No dupliques una ejecución de CI como uso del pool. El informe distribuye
+  el inventario mensual (`inventario.total_s`) una sola vez. Para CI fuera
+  del inventario usa origen `externo`, limitado a la diferencia entre
+  `total.segundos` y el inventario. El saldo sin atribuir de todos los
+  orígenes queda en `desconocido_s`.

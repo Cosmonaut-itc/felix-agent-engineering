@@ -12,7 +12,7 @@ state="${XDG_STATE_HOME:-$HOME/.local/state}/boat-pool"
 config="${XDG_CONFIG_HOME:-$HOME/.config}/boat-pool"
 
 mkdir -p "$lib" "$bin" "${agent%/*}" "$state" "$config"
-cp "$source_dir/boat-pool" "$source_dir/boat_api.py" "$source_dir/pool.py" "$lib/"
+cp "$source_dir/boat-pool" "$source_dir/boat_api.py" "$source_dir/pool.py" "$source_dir/budget.py" "$lib/"
 ln -sfn "$lib/boat-pool" "$bin/boat-pool"
 cp "$source_dir/launchagents/local.pao.boat-pool.plist" "$agent"
 plutil -lint "$agent"
