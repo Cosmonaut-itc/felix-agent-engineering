@@ -780,12 +780,16 @@ comprobación y última `observacion` por secuencia e instante. La comprobación
 se programa a 300 segundos de la detección o del avance. Consultar sin cambios
 deja ese plazo intacto. La guardia recupera episodios antiguos con la racha
 guardada. Si falta una foto verificable, deja constancia en `sin_evidencia`.
-Para un tick antiguo sin racha exige una foto viva posterior tanto al segundo
-de la clave como a la última consulta. Al migrar busca la primera actuación
+Para un tick antiguo sin racha exige una foto viva posterior al segundo
+de la clave, a la última observación de la parada y al aviso confirmado.
+El tick guarda su hora de inicio. Leer una foto demorada no mueve ese límite.
+Al migrar busca la primera actuación
 acreditada y la entrega confirmada por repo, clave y causa en las últimas
 4096 secuencias desde el último evento del repo y el último MiB de su JSONL.
-Una fecha desconocida o ambigua queda sin determinar. La última consulta
-no inicia otro plazo.
+La verificación de un juicio podía entregar el aviso después de la última
+consulta del caso. Se admite esa entrega hasta la última pasada guardada,
+sin usarla como detección. Una fecha desconocida o ambigua queda sin
+determinar. La última consulta no inicia otro plazo.
 
 La guardia lee el reloj al reservar el aviso (`reservado_en`) y de nuevo al
 confirmar la entrega (`avisado_en`). Al liberar el carril descarta los avisos

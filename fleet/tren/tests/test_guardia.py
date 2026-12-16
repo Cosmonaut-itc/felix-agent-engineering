@@ -1940,6 +1940,72 @@ class SeguimientoTests(GuardiaBase):
         self.assertEqual(self.episodio()["seguimiento"], "resuelto")
         self.assertEqual(len(self.avisos), 1)
 
+    def test_tick_v1_largo_conserva_la_ultima_parada_tras_reiniciar(self):
+        for intermedia in (False, True):
+            with self.subTest(intermedia=intermedia):
+                self.setUp()
+                self.sembrar(T0, None)
+                inicio = T0 + 10860
+                with self.candado_del_tick():
+                    self.pasar(inicio)
+                    estado = self.estado_guardia()
+                    self.identidad, = estado["episodios"]
+                    estado["episodios"][self.identidad] = dict(
+                        tipo="tick", causa="tick-atorado", visto=inicio, avisado=True,
+                        cerrado=True, resultado="aviso-directo")
+                    guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+                    limite = inicio
+                    if intermedia:
+                        limite += 300
+                        self.pasar(limite)
+                for foto in sorted({inicio - 60, inicio, limite}):
+                    self.sembrar(foto, None)
+                    self.pasar(limite + 300)
+                    e = self.episodio()
+                    self.assertEqual((e["seguimiento"], e["detectado"]), ("abierto", inicio))
+                    self.assertNotIn("liberado_en", e)
+                self.sembrar(limite + 1, None)
+                self.pasar(limite + 360)
+                self.assertEqual(self.episodio()["liberado_en"], limite + 1)
+                self.assertEqual(len(self.avisos), 1)
+
+    def test_v1_verificacion_posterior_a_visto(self):
+        for resultado, demora in (("juicio-rechazado-por-tick", 300), ("juicio-sin-aplicar", 1200)):
+            for modo in ("normal", "solo-entrega", "ambiguo", "truncado", "ajenos"):
+                with self.subTest(resultado=resultado, modo=modo):
+                    self.setUp()
+                    inicio = self.iniciar()
+                    entrega = inicio + demora
+                    estado = self.estado_guardia()
+                    estado["ultima_pasada"] = entrega
+                    estado["episodios"][self.identidad] = dict(
+                        tipo="pausa", causa=CAUSA, visto=inicio, resultado=resultado,
+                        juicio={"en": inicio}, avisado=True, cerrado=True)
+                    ruta = guardia.ruta_estado(REPO)
+                    ruta.write_text(json.dumps(estado))
+                    with closing(Ledger()) as ledger, ledger.transaccion():
+                        ledger.db.execute("UPDATE event_rows SET repo=? WHERE tipo='guardia-escalo'", (REPO2,))
+                    accion = dict(clave=self.identidad, causa=CAUSA, tipo="guardia-actuo",
+                                  resultado="juicio-ejecutado", instante=inicio)
+                    aviso = dict(accion, tipo="guardia-escalo", resultado=resultado, avisado=True, instante=entrega)
+                    filas = [] if modo == "solo-entrega" else [accion]
+                    if modo != "ajenos":
+                        filas.append(aviso)
+                    if modo == "ambiguo":
+                        filas.append(dict(aviso, instante=entrega - 1))
+                    filas.extend([dict(aviso, repo=REPO2), dict(aviso, clave="otra"),
+                                  dict(aviso, causa="otra"), dict(aviso, resultado="otro"),
+                                  dict(aviso, instante=T0 - 1), dict(aviso, instante=entrega + 1)])
+                    ruta.with_suffix(".jsonl").write_text(
+                        '{"truncado":' if modo == "truncado" else "".join(json.dumps(f) + "\n" for f in filas))
+                    self.sembrar(entrega, CONFIRMACION)
+                    for ahora in (entrega + 300, entrega + 360):
+                        self.pasar(ahora)
+                        e = self.episodio()
+                        self.assertEqual(e.get("avisado_en"), entrega if modo in ("normal", "solo-entrega") else None)
+                        self.assertEqual(e["detectado"], inicio if modo in ("normal", "ajenos") else None)
+                        self.assertEqual((e["aviso"], len(self.avisos)), ("entregado", 1))
+
     def test_v1_recupera_fechas_sin_usar_la_ultima_consulta(self):
         for modo in ("ambos", "ledger", "local", "ausente", "ambiguo"):
             with self.subTest(modo=modo):

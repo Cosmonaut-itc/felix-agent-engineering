@@ -1212,7 +1212,7 @@ def registros_v1(repo):
         return
 
 
-def fechas_v1(repo, antiguos):
+def fechas_v1(repo, antiguos, ultima_pasada, ahora):
     detecciones = {}
     entregas = {}
     for registro in registros_v1(repo):
@@ -1220,11 +1220,24 @@ def fechas_v1(repo, antiguos):
         episodio = antiguos.get(identidad) if isinstance(identidad, str) else None
         instante = registro.get("instante")
         if (not episodio or not episodio.get("causa") or registro.get("causa") != episodio["causa"]
-                or not registro.get("resultado") or not isinstance(episodio.get("visto"), (int, float))
+                or registro.get("repo", repo) != repo or not registro.get("resultado")
+                or type(episodio.get("visto")) not in (int, float)
                 or registro.get("tipo") not in ("guardia-actuo", "guardia-escalo")
-                or type(instante) not in (int, float) or not 0 < instante <= episodio["visto"]):
+                or type(instante) not in (int, float) or not 0 < instante <= ahora
+                or instante < episodio.get("desde", 0)):
             continue
-        detecciones[identidad] = min(instante, detecciones.get(identidad, instante))
+        # En v1 la verificación podía avisar antes de leer los casos, sin renovar visto.
+        if registro["resultado"] in ("juicio-rechazado-por-tick", "juicio-sin-aplicar", "juicio-sin-registro"):
+            juicio = episodio.get("juicio") or {}
+            inicio = juicio.get("en", juicio.get("lanzado"))
+            if type(inicio) not in (int, float) or instante < inicio:
+                continue
+            if instante > episodio["visto"] and (ultima_pasada is None or instante > ultima_pasada):
+                continue
+        elif instante <= episodio["visto"]:
+            detecciones[identidad] = min(instante, detecciones.get(identidad, instante))
+        else:
+            continue
         if (registro["tipo"] == "guardia-escalo" and registro.get("avisado") is True
                 and registro.get("resultado") == episodio.get("resultado")):
             entregas.setdefault(identidad, set()).add(instante)
@@ -1235,7 +1248,7 @@ def fechas_v1(repo, antiguos):
             episodio["avisado_en"], = fechas
 
 
-def recuperar_v1(repo, estado_g):
+def recuperar_v1(repo, estado_g, ahora):
     """Usa sólo fotos identificadas por el caché anterior, antes de renovar las rachas."""
     antiguos = {k: e for k, e in estado_g["episodios"].items()
                 if "observacion" not in e and "sin_evidencia" not in e}
@@ -1243,7 +1256,7 @@ def recuperar_v1(repo, estado_g):
         episodio["sin_evidencia"] = "sin foto de origen"
     if not antiguos:
         return
-    fechas_v1(repo, antiguos)
+    recuperados = []
     fotos = {}
     for nombre, racha in estado_g["rachas"].items():
         seq = racha.get("seq")
@@ -1284,7 +1297,11 @@ def recuperar_v1(repo, estado_g):
         if (identidad in antiguos and antiguos[identidad].get("causa") == caso["causa"]
                 and vinculos_completos(caso, estado)):
             caso.update(clave=identidad, origen=racha["origen"], desde=desde)
-            observar(estado_g, caso, dict(seq=seq, ultimo_tick=instante), instante)
+            antiguos[identidad]["desde"] = desde
+            recuperados.append((caso, dict(seq=seq, ultimo_tick=instante)))
+    fechas_v1(repo, antiguos, estado_g.get("ultima_pasada"), ahora)
+    for caso, lectura in recuperados:
+        observar(estado_g, caso, lectura, lectura["ultimo_tick"])
 
 
 def retenida(entrada, estado):
@@ -1313,6 +1330,8 @@ def observar(estado_g, caso, lectura, ahora):
             and caso.get("recibos", {}) == episodio["recibos"]):
         episodio.pop("sin_evidencia", None)
         episodio.pop("cursor", None)
+        if caso["tipo"] == "tick":
+            ahora = max(ahora, episodio.get("visto", 0))
         episodio.update(visto=ahora, observacion=dict(seq=lectura["seq"], instante=lectura["ultimo_tick"]))
 
 
@@ -1392,6 +1411,12 @@ def vinculos_completos(caso, estado):
     return acreditados == recibos.keys()
 
 
+def tick_posterior(episodio, desde, momento):
+    # La foto lleva la hora de inicio del tick, aunque se guarde mucho después.
+    return momento > max(desde, episodio.get("visto", 0), episodio.get("detectado") or 0,
+                         episodio.get("avisado_en") or 0)
+
+
 def contrastar(repo, episodio, fila, estado):
     anterior = episodio.get("cursor", episodio["observacion"]["seq"])
     if fila["seq"] <= anterior or episodio["seguimiento"] == "resuelto":
@@ -1403,7 +1428,7 @@ def contrastar(repo, episodio, fila, estado):
         return
     if estado.pausa and estado.pausa.motivo in ("manual", "etapa-1"):
         return
-    if episodio["tipo"] == "tick" and momento <= episodio["desde"]:
+    if episodio["tipo"] == "tick" and not tick_posterior(episodio, episodio["desde"], momento):
         return
     if estado.repo != repo or not vinculos_completos(episodio, estado):
         episodio["sin_evidencia"] = "tren o recibos ausentes o incompletos"
@@ -1450,7 +1475,7 @@ def reconciliar(repo, estado_g, lectura, ahora):
             continue
         desde = int(segundos)
         momento = lectura["ultimo_tick"]
-        if int(momento) <= desde or momento <= episodio.get("visto", 0) or lectura["foto"].repo != repo:
+        if int(momento) <= desde or not tick_posterior(episodio, desde, momento) or lectura["foto"].repo != repo:
             continue
         caso = dict(clave=identidad, tipo="tick", causa=episodio["causa"], tren=None, origen=None, desde=desde)
         observar(estado_g, caso, lectura, ahora)
@@ -1493,7 +1518,7 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
     reposo = previa is not None and inicio - previa > REPOSO_S
     if not seco:
         if (directorio_estado() / "ledger.sqlite3").exists():
-            recuperar_v1(repo, estado_g)
+            recuperar_v1(repo, estado_g, ahora)
         verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo)
     lectura = leer(repo, ahora, estado_g["rachas"])
     ultimo = lectura["ultimo_tick"]
