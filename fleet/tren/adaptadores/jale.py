@@ -499,30 +499,115 @@ class Jale:
             for n in ('1', '2'):
                 yield self.estado / raiz / n / '0', modo
 
-    def sin_adelantos_pendientes(self, tren):
+    def recibo_terminal(self, raiz, seleccion, commit, modo, filtros, cache=None):
+        intento, ronda = seleccion
+        registro, _ = leer_seleccion_corrida(raiz, intento, ronda)
+        completo = raiz / 'completo.json'
+        if completo.exists():
+            elegido = raiz / str(leer_intento_completo(completo))
+            if (raiz / f'efecto-{intento}-{ronda}.json').exists() and elegido != registro:
+                return None
+            registro = elegido
+        if cache is not None and cache.exists():
+            destino = leer_json(cache)
+            if not isinstance(destino, str) or not re.fullmatch(
+                    r'[0-9a-f]{64}/' + raiz.name + r'/[0-9]+', destino):
+                return None
+            registro = self.estado / destino
+        for previo in raiz.glob('[0-9]*'):
+            if (con_candado(previo) or especulativa(previo) or (previo / CANCELAR).exists()
+                    or not (previo / 'codigo.json').is_file()
+                    or (previo != registro and corrida_puede_seguir_viva(previo, commit, modo, filtros))):
+                return None
+        if (not registro.is_dir() or con_candado(registro) or especulativa(registro)
+                or (registro / CANCELAR).exists()):
+            return None
+        for marca in ('prelanzada.json', 'confirmada.json'):
+            if (registro / marca).exists() and leer_json(registro / marca) is not True:
+                return None
+        argv = leer_json(registro / 'solicitud.json')
+        log = registro / 'corrida.log'
+        if (not isinstance(argv, list) or len(argv) < 6 or argv[0] != 'bash'
+                or not isinstance(argv[1], str) or not Path(argv[1]).is_absolute()
+                or argv[2] not in HOSTS or argv[3:] != [str(log), modo, commit, *filtros]):
+            return None
+        recibido = leer_salida(registro, log, registro / 'codigo.json', commit, modo, filtros)
+        if isinstance(recibido, dict) and recibido['codigo'] != 75:
+            return recibido
+
+    def sin_adelantos_pendientes(self, tren, intentos=None):
         if self.archivo_prelanzamiento_aplazado(tren.id).exists():
             return False
+        fase = tren.fase
+        candidato = fase.candidato
+        suite = self.estado / clave('suite', tren.id)
+        intentos = intentos or {}
+        if suite.exists() or 'suite' in intentos:
+            if Path(fase.suite) != suite / 'suite.json':
+                return False
+            recibos = leer_json(fase.suite)
+            if (not isinstance(recibos, list) or len(recibos) != len(self.modos) or
+                    {r['modo'] for r in recibos} != set(self.modos)):
+                return False
+            for r in recibos:
+                modo = r['modo']
+                if self.recibo_terminal(suite / modo, intentos.get('suite', (0, 0)),
+                                         candidato.C, modo, ()) != r:
+                    return False
+            if any((suite / m).exists() for m in set(MODOS) - set(self.modos)):
+                return False
+
+        pedidos = {clave('repetir', tren.id, e.solicitud.id): e for e in fase.evidencias}
+        bases = {clave('repetir', tren.id, id_reproduccion(f, 'B', ())): f
+                 for f in fase.fallos if f.parte == 'jale'}
         indice = self.indice_adelantos(tren.id)
         for archivo in indice.iterdir() if indice.exists() else ():
-            if (not re.fullmatch(r'[0-9a-f]{64}\.(contract|e2e)\.json', archivo.name)
-                    or leer_json(archivo) is not True):
+            nombre = re.fullmatch(r'([0-9a-f]{64})\.(contract|e2e)\.json', archivo.name)
+            if not nombre or leer_json(archivo) is not True:
                 return False
-        for registro, modo in self.registros_prelanzados(tren.id, tren.fase):
-            if not registro.exists():
-                continue
-            if especulativa(registro) or con_candado(registro) or (registro / CANCELAR).exists():
-                return False
-            for marca in ('prelanzada.json', 'confirmada.json'):
-                if (registro / marca).exists() and leer_json(registro / marca) is not True:
+            llave, modo = nombre.groups()
+            if llave in pedidos:
+                if pedidos[llave].solicitud.fallo.check != modo:
                     return False
-            argv = leer_json(registro / 'solicitud.json')
-            if (not isinstance(argv, list) or len(argv) < 6 or argv[4] != modo or not sha(argv[5])
-                    or argv[3] != str(registro / 'corrida.log') or argv[2] not in HOSTS):
+                continue
+            # El índice se escribe aun cuando ambos intentos ya estaban
+            # en caché y no se lanzó ningún trabajo para este tren.
+            fallo = bases.get(llave)
+            if not fallo or fallo.check != modo or (self.estado / llave).exists():
                 return False
-            recibido = leer_salida(registro, registro / 'corrida.log', registro / 'codigo.json',
-                                   argv[5], modo, tuple(argv[6:]))
-            if not isinstance(recibido, dict):
+            base = self.cache_de_base(candidato, candidato.B, fallo)
+            for n in ('1', '2'):
+                cache = base / n / 'registro.json'
+                if not self.recibo_terminal(self.estado / llave / n, (0, 0), candidato.B,
+                                             modo, (fallo.unidad,), cache):
+                    return False
+        for llave, _ in self.adelantos_anteriores(tren.id, fase):
+            if llave not in pedidos and (self.estado / llave).exists():
                 return False
+        for llave, evidencia in pedidos.items():
+            pedido = evidencia.solicitud
+            fallo = pedido.fallo
+            if fallo.parte != 'jale':
+                if intentos or (self.estado / llave).exists():
+                    return False
+                continue
+            commit = evidencia.resultado.sha
+            base = self.cache_de_base(candidato, commit, fallo)
+            if not evidencia.resultado.unidades[0].existe and not (self.estado / llave).exists():
+                continue
+            for n in ('1', '2'):
+                cache = base / n / 'registro.json' if base is not None else None
+                r = self.recibo_terminal(self.estado / llave / n, intentos.get(pedido.id, (0, 0)),
+                                         commit, fallo.check, (fallo.unidad,), cache)
+                if not r:
+                    return False
+                unidad = r['unidades'][0]
+                intento = evidencia.resultado.unidades[0].intentos[int(n) - 1]
+                veredicto = 'omitida' if unidad['resultado'] == 'no-corrida' else unidad['resultado']
+                if (intento.n != int(n) or intento.veredicto != veredicto
+                        or intento.firma != unidad['firma'] or intento.duracion_s != unidad['duracion_s']
+                        or intento.huella_entorno != json.dumps(r['huella_entorno'], sort_keys=True)):
+                    return False
         return True
 
     def prelanzadas_sin_leer(self, tren_id, fase):

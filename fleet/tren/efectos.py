@@ -260,7 +260,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                           else ResultadoCI("ilegible"))
                     return EsperaPrevia(cert.B, cert.C, ci)
                 if observacion.custodia:
-                    fresca = refrescar() if refrescar else None
+                    try:
+                        fresca = refrescar() if refrescar else None
+                    except (LimiteGitHub, FalloGit, OSError, ValueError, subprocess.SubprocessError):
+                        if requiere_previa:
+                            previo.resolver(estado, tren, None)
+                        raise
                     if (not fresca or fresca.base != cert.B or lectura_ci(tren, fresca) != "verde"
                             or not lote_admitido(estado, tren, fresca)):
                         if requiere_previa:
@@ -274,6 +279,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                                 BloqueoPrevia(cert.B, cert.C, ventana, candidato_ci[1]))
                 return None
 
+            if observacion.custodia and isinstance(lectura, Incierto):
+                return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), False)
             if lectura_ci(tren, observacion) != "verde":
                 if isinstance(lectura, EnBase):
                     if previo is not None:

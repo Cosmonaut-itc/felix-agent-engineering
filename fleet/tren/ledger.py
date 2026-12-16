@@ -150,6 +150,9 @@ class Ledger:
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
                                 "clave TEXT PRIMARY KEY REFERENCES effects(clave), "
                                 "payload TEXT NOT NULL)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS liberaciones ("
+                                "repo TEXT NOT NULL, tren TEXT NOT NULL, confirmada REAL, "
+                                "avance REAL, PRIMARY KEY(repo, tren))")
                 self.db.execute("CREATE TABLE IF NOT EXISTS decisions ("
                                 "id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, "
                                 "estado TEXT NOT NULL, resultado TEXT)")
@@ -250,6 +253,28 @@ class Ledger:
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
         return replace(estado, entradas=estado.entradas + nuevas)
 
+    def primer_avance(self, estado, ahora):
+        from dominio import apartados
+        for lote in apartados(estado):
+            exp = lote.fase.expediente
+            if exp and self.db.execute(
+                    "UPDATE liberaciones SET avance=? WHERE repo=? AND tren=? AND avance IS NULL",
+                    (ahora, estado.repo, lote.id)).rowcount:
+                self.evento(estado.repo, "avance-independiente", ahora, {
+                    "apartado": lote.id, "tren": estado.trenes[-1].id,
+                    "segundos": ahora - exp.detectado})
+
+    def confirmar_liberacion(self, repo, expediente, instante):
+        with self.transaccion():
+            cambio = self.db.execute("UPDATE liberaciones SET confirmada=? "
+                                     "WHERE repo=? AND tren=? AND confirmada IS NULL",
+                                     (instante, repo, expediente.tren.id))
+            if cambio.rowcount:
+                demora = instante - expediente.detectado
+                self.evento(repo, "liberacion-confirmada", instante, {
+                    "tren": expediente.tren.id, "segundos": demora,
+                    "en_plazo": 0 <= demora <= 300, "oferta": expediente.oferta})
+
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
@@ -304,16 +329,25 @@ class Ledger:
                                 (efecto.clave, estado.repo, codificar(efecto)))
                 self.db.execute("INSERT OR IGNORE INTO outbox VALUES (?, 'pendiente')",
                                 (efecto.clave,))
+            if expediente:
+                from apartados import diario
+                origen = diario(self.db, estado.repo, expediente.tren, consumido)
+                if (self.fd_candado is None or not consumido or not origen
+                        or origen["identidad"] != expediente.identidad_politica
+                        or origen["detectado"] != expediente.detectado):
+                    raise ValueError("apartamiento sin diario definitivo")
             if consumido is not None:
                 ack = self.db.execute("UPDATE outbox SET estado='completo' WHERE clave=? AND estado='resultado'",
                                       (consumido,))
                 if expediente:
                     if ack.rowcount != 1 or self.siguiente_decision(estado.repo):
                         raise ValueError("apartamiento sin ACK exclusivo")
-                    demora = expediente.liberado - expediente.detectado
-                    self.evento(estado.repo, "diagnostico-apartado", expediente.liberado, {
+                    self.db.execute("INSERT INTO liberaciones(repo, tren) VALUES (?, ?)",
+                                    (estado.repo, expediente.tren.id))
+                    self.evento(estado.repo, "diagnostico-apartado", expediente.inconcluso, {
                         "tren": expediente.tren.id, "detectado": expediente.detectado,
-                        "segundos": demora, "en_plazo": 0 <= demora <= 300,
+                        "inconcluso": expediente.inconcluso, "conjunto": expediente.conjunto,
+                        "oferta": expediente.oferta,
                         "politica": expediente.politica, "sha256": expediente.sha256})
             if fallo_operador is not None:
                 efecto, detalle = fallo_operador
@@ -321,18 +355,11 @@ class Ledger:
                     {"error": {"codigo": "checkout-operador", "detalle": detalle}})
             # Una nueva generación no puede consumir ni recuperar IO de la
             # anterior. El feedback conserva el orden y se drena igualmente.
-            from dominio import Armado, Terminal, apartados
+            from dominio import Armado, Terminal
             from feedback import FEEDBACK
-            if consumido and estado.trenes and isinstance(estado.trenes[-1].fase, Armado):
-                for lote in apartados(estado):
-                    exp = lote.fase.expediente
-                    if exp and not self.db.execute(
-                            "SELECT 1 FROM events WHERE repo=? AND tipo='avance-independiente' "
-                            "AND json_extract(payload, '$.apartado')=? LIMIT 1",
-                            (estado.repo, lote.id)).fetchone():
-                        self.evento(estado.repo, "avance-independiente", ahora, {
-                            "apartado": lote.id, "tren": estado.trenes[-1].id,
-                            "segundos": ahora - exp.detectado})
+            if (consumido and estado.trenes and isinstance(estado.trenes[-1].fase, Armado)
+                    and consumido == clave("armar", estado.trenes[-1].id)):
+                self.primer_avance(estado, ahora)
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
                           and t.fase.resultado != "APARTADO"}
             cancelados = []

@@ -1,4 +1,5 @@
 """Contrato de datos del tren. Sin reloj, IO ni ejecución de efectos."""
+from functools import cached_property
 from dataclasses import dataclass, replace
 from enum import Enum
 import hashlib
@@ -430,9 +431,11 @@ class Expediente:
     pausa: Pausa
     sha256: str
     detectado: float
-    liberado: float
+    inconcluso: float
     politica: str
     identidad_politica: str
+    conjunto: str = ""
+    oferta: str = "desconocida"
     reingreso: str = "resolver-todos-los-fallos-y-revalidar-en-base-vigente"
 
 
@@ -550,6 +553,14 @@ class Observacion:
     base_independencia: str = ""
     origen_sha256: str = ""
 
+    @cached_property
+    def acreditaciones(self):
+        return dict(self.independencia)
+
+    def independiente(self, recibo):
+        return not self.custodia or (self.base_independencia == self.base and
+                                     self.acreditaciones.get(recibo) is True)
+
 
 @dataclass(frozen=True)
 class Efecto:
@@ -606,14 +617,12 @@ def admision_entrada(entrada, vistas, observacion):
         return entrada.admision
     entrega = entrada.entrega
     vista = vistas.get(entrega.recibo, vistas.get(str(entrega.pr)))
-    if observacion.custodia and (
-            observacion.base_independencia != observacion.base or
-            dict(observacion.independencia).get(entrega.recibo) is not True):
-        return Retenido(Motivo.INCIERTO)
     if vista is None:
         return Retenido(Motivo.INCIERTO)
     if vista.head != entrega.head:
         return Rechazado(Motivo.HEAD)
+    if vista.abierto and not observacion.independiente(entrega.recibo):
+        return Retenido(Motivo.INCIERTO)
     return admision(vista, observacion)
 
 
@@ -1531,7 +1540,8 @@ def reducir(estado, observacion):
     if not estado.pausa and activos:
         tren = activos[0]
         if (isinstance(tren.fase, Certificado) and tren.fase.B and observacion.base and
-                observacion.base != tren.fase.B and lectura_ci(tren, observacion) != "verde"):
+                observacion.base != tren.fase.B and
+                (observacion.custodia or lectura_ci(tren, observacion) != "verde")):
             cert_vencido = tren.id
     if not estado.pausa and activos and isinstance(activos[0].fase, Promoviendo):
         tren = activos[0]
@@ -1636,6 +1646,12 @@ def reducir(estado, observacion):
         fase = tren.fase
         if observacion.tren_id and observacion.tren_id != tren.id:
             return estado, tuple(efectos)
+        # Tras reconciliar un posible push, descartar la generación sin
+        # incorporar resultados de una entrega que perdió independencia.
+        if observacion.custodia and any(not observacion.independiente(r) for r in tren.recibos):
+            if observacion.lectura_incierta:
+                return estado, tuple(efectos)
+            return rearmar(estado, tren, temprano=True), tuple(efectos)
         # Un merge por fuera deja a C sin poder aterrizar: no gastar CI ni suite.
         if tren.id == cert_vencido or base_vieja(fase, observacion):
             return rearmar(estado, tren, temprano=True), tuple(efectos)
@@ -1851,6 +1867,8 @@ def desde_datos(valor):
     if isinstance(valor, dict):
         tipo = _TIPOS[valor["_tipo"]]
         kwargs = {k: desde_datos(v) for k, v in valor.items() if k != "_tipo"}
+        if tipo is Expediente and "liberado" in kwargs:
+            kwargs["inconcluso"] = kwargs.pop("liberado")
         if tipo is EsperaPrevia:
             kwargs.pop("ancla_margen_ci", None)  # Resultado de promoción anterior en el outbox.
         if tipo in (Retenido, Rechazado):

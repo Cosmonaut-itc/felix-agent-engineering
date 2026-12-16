@@ -56,6 +56,8 @@ veredicto y los hallazgos.
 ```json
 {
   "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "veredicto": "APTO",
+  "hallazgos_abiertos": 0,
   "dependencias": {
     "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     "completa": true,
@@ -71,11 +73,46 @@ ante ciclos, identidades ausentes, evidencia incompleta o límites de lectura
 (64 dependencias por declaración, 64 niveles y 4096 commits por historia).
 La declaración tiene la misma fuente de confianza que el APTO.
 
-El evento `diagnostico-apartado` mide desde el registro del resultado rojo
-hasta el paso de liberación. El tick devuelve `liberacion_confirmada_s` tras
-el commit. La meta es de 300 segundos con trabajo elegible. El primer armado
-independiente aceptado genera `avance-independiente` desde el mismo origen.
-Sin trabajo acreditado ese segundo intervalo queda sin observación.
+Quien emite el APTO debe revisar las relaciones semánticas y las entregas
+vigentes para el head y la base concretos. Si no puede enumerar todas las
+dependencias, omite la declaración o indica `completa: false`. Git sólo
+comprueba ascendencia y conflictos. Las reglas de aprobación siguen vigentes.
+
+Para renovar sin cambiar el recibo, desde la primera entrega guarda el APTO
+en una ruta privada estable por repositorio, PR y head. Usa la misma ruta
+absoluta aunque cambie main.
+
+```sh
+pao-tren entregar --repo "$repo" --pr "$pr" --head "$head" \
+  --apto "$directorio/$head.json" --dirigida "$dirigida"
+```
+
+Al avanzar main vuelve a comprobar el dictamen y las aristas de cada head
+sobre la nueva base. Escribe el JSON completo en otro archivo del mismo
+directorio y reemplaza el original mediante rename atómico. El observador
+relee esa ruta. Cambiar la referencia del recibo está prohibido. Un APTO
+en línea permanece fijo y no se puede convertir en referencia para ese
+mismo recibo. Si falta cobertura, el afectado espera y su próxima generación
+debe volver a pasar las barreras. Una promoción iniciada se reconcilia antes
+de resolverla.
+
+La acreditación limita cada observación a 32 apartados, 256 vistas, 512
+consultas locales distintas, 16384 rutas protegidas y 4096 rutas propias por
+head. Una consulta puede ejecutar varios comandos Git. Al agotar un límite,
+la independencia que falte por demostrar queda desconocida. Las rutas
+mutables se verifican de nuevo y el control final comparte el presupuesto
+de transporte de la observación.
+
+El resultado rojo conserva `detectado`. El único evento
+`diagnostico-apartado` guarda el instante del diagnóstico inconcluso, junto
+con el ACK y el expediente en la transacción que libera el carril. Sólo
+después del commit se toma la cota superior de liberación y se registra
+`liberacion-confirmada` por tren. Si el ejecutor muere entre ambos commits,
+el plazo queda desconocido. No se repite el cierre. La oferta distingue
+`elegible`, `sin-elegibles` y `cobertura-insuficiente`. La meta de 300 s
+aplica con trabajo elegible. El primer armado independiente aceptado genera
+`avance-independiente` desde el mismo origen. Sin encadenar, tres intervalos
+de 120 s desde el rojo hasta consumir las repeticiones ya suman 360 s.
 
 ### Fotos del estado
 

@@ -15,7 +15,7 @@ import time
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto,
                      Pausa, Promoviendo, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      datos, desde_datos, efecto_diagnostico, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
-                     exigir_custodia, recibo_ci, reiniciar_plazo_tras_pausa)
+                     exigir_custodia, rama_ci, recibo_ci, reiniciar_plazo_tras_pausa)
 from apartados import apartar, deteccion, integro
 from efectos import EfectoFallido, ejecutar, prelanzar_ci, suite_autorizada
 from feedback import FEEDBACK, EscritorGitHub, pr_feedback
@@ -228,6 +228,23 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     previo.limpiar(estado)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     observacion = exigir_custodia(estado, observador.observar(estado, ahora))
+    refrescar = getattr(observador, "refrescar", observador.observar)
+    sin_cobertura = (activo is not None and not isinstance(activo.fase, Promoviendo)
+                     and any(not observacion.independiente(r) for r in activo.recibos))
+    if sin_cobertura and isinstance(activo.fase, EsperandoCI):
+        # Un proceso pudo publicar la rama antes de perder el ACK. Sólo
+        # consultar la referencia, nunca repetir la escritura sin admisión.
+        for fila in ledger.outbox(repo):
+            efecto = desde_datos(json.loads(fila["payload"]))
+            if (efecto.tipo == "solicitar-ci" and efecto.datos == (activo.id,)
+                    and fila["estado"] in ("ejecutando", "fallido")):
+                try:
+                    actual = git.leer_ref("refs/heads/tren/" + rama_ci(activo))
+                    incierta = actual not in ("", activo.fase.candidato.C)
+                except (FalloGit, OSError, subprocess.SubprocessError):
+                    incierta = True
+                if incierta:
+                    observacion = replace(observacion, lectura_incierta=True)
     consulta = getattr(adaptador, "suite_con_coordinador", None)
     try:
         suite_iniciada = activo is not None and ledger.efecto_iniciado(
@@ -262,7 +279,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         relegados = {t.id for t in nuevo.trenes if t.fase == Terminal("RELEGADO")}
         liberar = tuple((t.id, time.time()) for t in terminales if t.id in relegados or certificado_de(t.fase))
         if expediente:
-            instante = expediente.liberado
+            instante = expediente.inconcluso
         ledger.guardar_paso(nuevo, efectos, instante, consumido, fallo_operador=fallo,
                             expediente=expediente, cierres_sin_relevo=liberar,
                             prelanzadas=prelanzadas,
@@ -321,6 +338,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                          t.id == efecto.datos[0]), None)
             if not feedback and (estado.pausa or tren is None or isinstance(tren.fase, Terminal)):
                 continue
+            if not feedback and sin_cobertura:
+                continue
             if not feedback and plazo_progreso_vencido(estado, tren, observacion):
                 continue
             ci_ilegible = not feedback and lectura_ci(tren, observacion) == "ilegible"
@@ -362,7 +381,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
                 else:
                     ejecucion = ejecutar(efecto, estado, observacion, git, adaptador, previo,
                                          leer_ci=getattr(observador, "ci_candidato", None),
-                                         refrescar=(lambda: observador.observar(estado, ahora))
+                                         refrescar=(lambda: refrescar(estado, ahora))
                                          if observacion.custodia else None,
                                          solo_recibos=solo_recibos)
                     if ejecucion.aviso is not None:
@@ -549,13 +568,13 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         guardar_paso(nuevo, efectos, instante=aplicacion)
         frontera("paso-guardado", None)
         return terminar(actualizar_plazos(ledger, nuevo, aplicacion), efectos)
-    if activo and not estado.pausa and isinstance(activo.fase, Diagnosticando):
+    if activo and not estado.pausa and not sin_cobertura and isinstance(activo.fase, Diagnosticando):
         fase = activo.fase
         if fase.origen_sha256 and not integro(fase.suite, fase.origen_sha256):
             retenido = replace(estado, pausa=Pausa("necesita-juicio", detalle="origen-distinto"))
             guardar_paso(retenido, ())
             return terminar(retenido, ())
-    if activo and not estado.pausa and plazo_progreso_vencido(estado, activo, observacion):
+    if activo and not estado.pausa and not sin_cobertura and plazo_progreso_vencido(estado, activo, observacion):
         tren = activo
         antes_de_leer = estado
         consumido = None
@@ -605,7 +624,7 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
         # Tras reintentar la fila fallida, un recibo aún ilegible deja correr el plazo.
         observacion = replace(observacion, suite_de_ci_vigente=False)
     consumido = None
-    if not estado.pausa:
+    if not estado.pausa and not sin_cobertura:
         for fila in filas:
             if fila["estado"] == "resultado":
                 recibida = json.loads(fila["resultado"])["observacion"]
@@ -678,13 +697,16 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
             consumido = None
     nuevo = limpiar(nuevo)
     expediente = None
-    if (habilitado and nuevo.pausa and not efectos and not fallo
-            and not previo.fallo_snapshot and not previo.pendientes(repo)):
+    if (habilitado and nuevo.pausa and activo and not fallo
+            and all(e.tipo == "avisar-caducidad" and e.datos[0] not in activo.recibos for e in efectos)
+            and not previo.fallo_snapshot and not previo.cancelaciones and not previo.pendientes(repo)):
         nuevo, expediente = apartar(ledger, estado, nuevo, observacion, adaptador,
-                                     consumido, reloj or (lambda: ahora), config)
+                                     consumido, config, git)
     guardar_paso(nuevo, efectos, consumido, fallo, expediente=expediente)
-    confirmado = reloj() if expediente and reloj else ahora
     frontera("paso-guardado", None)
+    if expediente:
+        confirmado = reloj() if reloj else ahora
+        ledger.confirmar_liberacion(repo, expediente, confirmado)
     salida = terminar(nuevo, efectos)
     if expediente:
         salida["liberacion_confirmada_s"] = confirmado - expediente.detectado

@@ -271,7 +271,7 @@ class Hasito:
                 except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
                     continue
 
-    def sin_adelantos_pendientes(self, tren):
+    def sin_adelantos_pendientes(self, tren, intentos=None):
         from operador import lanzamiento_activo
         raiz = self.adelantos(tren.id)
         candidato = tren.fase.candidato
@@ -283,6 +283,37 @@ class Hasito:
                     or (registro / "cancelar.json").exists()
                     or any(lanzamiento_activo(registro / c)
                            for c in ("prelanzando", "cancelando", "candado"))):
+                return False
+            argv = solicitud.get("argv")
+            suite = self.estado / clave("suite", tren.id)
+            if (not isinstance(argv, list) or len(argv) < 10 or argv[0] != "bash"
+                    or not isinstance(argv[1], str) or not Path(argv[1]).is_absolute()
+                    or not isinstance(argv[9], str) or Path(argv[9]).name != candidato.C
+                    or "--adelantar" not in argv
+                    or tuple(argv[2:]) != self.argv_suite(candidato, argv[9], suite / "evidencia",
+                                                          "suite-" + tren.id, adelantar=True)[2:]):
+                return False
+            intento, _ = (intentos or {}).get("suite", (0, 0))
+            if any(not r.name[8:].isdecimal() or int(r.name[8:]) > intento
+                   for r in suite.glob("intento-*")):
+                return False
+            for paso in range(intento + 1):
+                carpeta = suite / f"intento-{paso}"
+                if lanzamiento_activo(carpeta / "candado"):
+                    return False
+                recibo = leer_json(carpeta / "recibo.json")
+                orden = leer_json(carpeta / "solicitud.json")
+                if (not isinstance(orden, list) or not all(isinstance(a, str) for a in orden)
+                        or not isinstance(recibo, dict) or recibo.get("argv") != orden
+                        or type(recibo.get("codigo")) is not int):
+                    return False
+                if paso == 0 and orden != argv:
+                    return False
+                if paso:
+                    self.reanudacion(shlex.join(orden), argv, argv)
+                if paso < intento and recibo["codigo"] != 75:
+                    return False
+            if recibo["codigo"] != 1 or recibo.get("ruta") != tren.fase.suite:
                 return False
         return True
 

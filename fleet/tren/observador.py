@@ -544,10 +544,14 @@ class GitHubGit:
             ci = ResultadoCI("infraestructura")
         return tren, ci
 
-    def observar(self, estado, ahora):
+    def refrescar(self, estado, ahora):
+        return self.observar(estado, ahora, conservar_transporte=True)
+
+    def observar(self, estado, ahora, *, conservar_transporte=False):
         # El bare se valida y el presupuesto de fetch corre una vez por
         # observación, no por PR: el tick siguiente reintenta desde cero.
-        self.reiniciar_transporte()
+        if not conservar_transporte:
+            self.reiniciar_transporte()
         repo = estado.repo
         rama = self.api("repos/{}/git/ref/heads/main".format(repo))
         base = rama["object"]["sha"]

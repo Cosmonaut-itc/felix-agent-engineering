@@ -1,16 +1,22 @@
 """Custodia de diagnósticos y acreditación de independencia en el bare del tren."""
 from dataclasses import replace
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
 
 from adaptadores.hasito import ResultadoInvalido
-from dominio import (Completo, Diagnosticando, Expediente, Terminal, clave,
-                     actualizar_tren, apartados, desde_datos)
+from atribucion import id_reproduccion
+from dominio import (Admitido, Completo, Diagnosticando, Expediente, Incompleto, Rechazado,
+                     RechazoLanzador, Repeticion, Terminal, actualizar_tren, admision_entrada,
+                     apartados, clave, desde_datos)
 from git_ops import FalloGit, sha
 
 
 POLITICA = "apartar-diagnosticos/v1"
+EFECTOS_DIAGNOSTICO = frozenset(("armar-candidato", "solicitar-ci", "iniciar-suite",
+                                "reanudar-suite", "repetir", "armar-subconjunto",
+                                "avisar-en-tren"))
 
 
 def huella(ruta):
@@ -39,24 +45,48 @@ def deteccion(resultado, instante, config):
             return None
 
 
+def intento_efectivo(efecto, obs):
+    if efecto.tipo == "iniciar-suite":
+        if efecto.clave == clave("suite", obs["tren_id"]) and obs["suite_intento"] == 0:
+            return 0, 0
+        raise ValueError("suite ajena")
+    n = 1 if efecto.tipo == "reanudar-suite" else 2
+    intento, *extra = efecto.datos[n:]
+    ronda = int(extra[0]) if extra else 0
+    partes = (efecto.tipo, *efecto.datos[:n], int(intento))
+    if (len(extra) not in (0, 2) or type(obs["suite_intento"]) is not int
+            or obs["suite_intento"] != int(intento) or int(intento) < 0
+            or (extra and (ronda <= 0 or not extra[1]))
+            or efecto.clave != clave(*(partes + ((ronda,) if extra else ())))):
+        raise ValueError("intento ajeno")
+    return int(intento), ronda
+
+
 def diario(db, repo, tren, consumido):
+    try:
+        return comprobar_diario(db, repo, tren, consumido)
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None
+
+
+def comprobar_diario(db, repo, tren, consumido):
     # Sólo en la transición. Incluir cancelados, completos y efectos sin outbox.
     if db.execute("SELECT 1 FROM pre_aterrizajes WHERE repo=? AND "
                   "(pendiente=1 OR json_extract(payload, '$.solicitud.tren')=?) LIMIT 1",
                   (repo, tren.id)).fetchone():
         return None
     filas = db.execute(
-        "SELECT e.payload, o.estado, r.payload FROM effects e "
+        "SELECT e.clave, e.payload, o.estado, r.payload FROM effects e "
         "LEFT JOIN outbox o USING(clave) LEFT JOIN effect_results r USING(clave) "
         "WHERE e.repo=? AND json_extract(e.payload, '$.datos[0]')=?", (repo, tren.id))
     fase = tren.fase
     origen = None
     ack = armado = ci = False
-    for payload, estado, resultado in filas:
+    repeticiones = {}
+    intentos = {}
+    for llave, payload, estado, resultado in filas:
         efecto = desde_datos(json.loads(payload))
-        if efecto.tipo not in ("armar-candidato", "solicitar-ci", "iniciar-suite",
-                                "reanudar-suite", "repetir", "armar-subconjunto",
-                                "avisar-en-tren") or not resultado:
+        if llave != efecto.clave or efecto.tipo not in EFECTOS_DIAGNOSTICO or not resultado:
             return None
         if efecto.clave == consumido and estado == "resultado":
             ack = efecto.tipo in ("repetir", "iniciar-suite", "reanudar-suite")
@@ -71,27 +101,64 @@ def diario(db, repo, tren, consumido):
         if obs["tren_id"] != tren.id:
             return None
         if efecto.tipo == "armar-candidato":
-            armado = desde_datos(obs["candidato"]) == fase.candidato
+            if armado or llave != clave("armar", tren.id) or desde_datos(obs["candidato"]) != fase.candidato:
+                return None
+            armado = True
         elif efecto.tipo == "solicitar-ci":
-            ci = not obs["rama_ocupada"]
-        elif efecto.tipo in ("iniciar-suite", "reanudar-suite") and obs["suite"] == fase.suite:
+            if ci or obs["rama_ocupada"] or llave not in (clave("ci", tren.id), clave("ci", tren.id, 1)):
+                return None
+            ci = True
+        elif efecto.tipo in ("repetir", "armar-subconjunto"):
+            solicitud = efecto.datos[1]
+            if obs["reproduccion_id"] != solicitud:
+                return None
+            if efecto.tipo == "armar-subconjunto":
+                if not obs["candidato"] or obs["conflicto_cadena"]:
+                    return None
+                continue
+            seleccion = intento_efectivo(efecto, obs)
+            repeticion = desde_datos(obs["repeticion"])
+            if isinstance(repeticion, Repeticion):
+                if solicitud in repeticiones:
+                    return None
+                repeticiones[solicitud] = repeticion
+                intentos[solicitud] = seleccion
+            elif not isinstance(repeticion, (Incompleto, RechazoLanzador)) or llave == consumido:
+                return None
+        else:
+            seleccion = intento_efectivo(efecto, obs)
             rojo = desde_datos(obs["resultado_suite"])
-            if (isinstance(rojo, Completo) and rojo.veredicto == "rojo"
-                    and rojo.fallos == fase.fallos and rojo.restantes == fase.restantes):
-                origen = registro.get("deteccion")
+            if isinstance(rojo, (Incompleto, RechazoLanzador)) and llave != consumido:
+                continue
+            if (origen or obs["suite"] != fase.suite or not isinstance(rojo, Completo)
+                    or rojo.veredicto != "rojo" or rojo.fallos != fase.fallos
+                    or rojo.restantes != fase.restantes):
+                return None
+            origen = registro["deteccion"]
+            intentos["suite"] = seleccion
     if not (armado and ci and ack and origen) or origen["politica"] != POLITICA:
         return None
     if fase.origen_sha256 != origen["sha256"] or not integro(fase.suite, fase.origen_sha256):
         return None
-    if any(e.resultado.origen_sha256 != origen["sha256"] for e in fase.evidencias):
+    for evidencia in fase.evidencias:
+        pedido = evidencia.solicitud
+        if (pedido.fallo not in fase.fallos
+                or pedido.id != id_reproduccion(pedido.fallo, pedido.objetivo, pedido.prs)
+                or evidencia.resultado.origen_sha256 != origen["sha256"]
+                or repeticiones.pop(pedido.id, None) != evidencia.resultado):
+            return None
+    # La inspección previa al paso todavía puede tener un resultado sin incorporar.
+    if fase.pendiente:
+        repeticiones.pop(fase.pendiente.id, None)
+    if repeticiones:
         return None
-    return origen
+    return dict(origen, intentos=intentos)
 
 
-def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, reloj, config):
+def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git):
     pausa = nuevo.pausa
     if (anterior.pausa or anterior.hueco or not pausa or pausa.motivo != "necesita-juicio"
-            or obs.lectura_incierta or obs.decision or not consumido
+            or obs.lectura_incierta or obs.recibo_invalido or obs.decision or not consumido
             or ledger.fd_candado is None or ledger.siguiente_decision(nuevo.repo)):
         return nuevo, None
     activos = [t for t in nuevo.trenes if not isinstance(t.fase, Terminal)]
@@ -109,19 +176,35 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, reloj, config):
             r not in vistas or not vistas[r].completa or vistas[r].ventana is not None
             or vistas[r].head != e.entrega.head for r, e in entradas.items()):
         return nuevo, None
-    if tuple((entradas[r].entrega.pr, entradas[r].entrega.head) for r in tren.recibos) != tuple(
-            (pr, head) for pr, head, _ in fase.candidato.eslabones):
+    identidad = tuple((entradas[r].entrega.pr, entradas[r].entrega.head) for r in tren.recibos)
+    if identidad != tuple((pr, head) for pr, head, _ in fase.candidato.eslabones):
         return nuevo, None
     try:
+        c = fase.candidato
+        git.verificar(c.B, c.C, c.arbol, tuple(h for _, h in identidad))
         origen = diario(ledger.db, nuevo.repo, tren, consumido)
         consulta = getattr(adaptador, "sin_adelantos_pendientes", None)
         if (not origen or origen["identidad"] != politica(config) or consulta is None
-                or consulta(tren) is not True):
+                or consulta(tren, origen["intentos"]) is not True):
             return nuevo, None
         exp = Expediente(tren, tuple(entradas[r] for r in tren.recibos), pausa,
-                         origen["sha256"], origen["detectado"], reloj(), POLITICA, origen["identidad"])
-    except (OSError, ValueError, KeyError, TypeError, IndexError, ResultadoInvalido):
+                         origen["sha256"], origen["detectado"], obs.ahora, POLITICA,
+                         origen["identidad"], conjunto=clave("conjunto", sorted(identidad)))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, ResultadoInvalido, FalloGit):
         return nuevo, None
+    otros = [e for e in nuevo.entradas if e.tren is None and not isinstance(e.admision, Rechazado)]
+    oferta = "sin-elegibles"
+    if otros:
+        provisional = replace(tren, fase=Terminal("APARTADO", exp))
+        lectura = acreditar(actualizar_tren(anterior, provisional), obs, git)
+        for entrada in otros:
+            if (isinstance(entrada.admision, Admitido)
+                    and isinstance(admision_entrada(entrada, vistas, lectura), Admitido)):
+                oferta = "elegible"
+                break
+            if lectura.acreditaciones.get(entrada.entrega.recibo) is None:
+                oferta = "cobertura-insuficiente"
+    exp = replace(exp, oferta=oferta)
     cierre = replace(tren, fase=Terminal("APARTADO", exp))
     nuevo = actualizar_tren(nuevo, cierre)
     return replace(nuevo, pausa=None, entradas=tuple(
@@ -151,11 +234,32 @@ def acreditar(estado, obs, git):
                   independencia=())
     if not obs.prs or git is None or any(t.fase.expediente is None for t in lotes):
         return obs
+    if len(lotes) > 32 or len(obs.prs) > 256:
+        return obs
     protegidos, rutas, commits = set(), set(), set()
+    directorios = set()
+    saldo = 512
+
+    @lru_cache(maxsize=None)
+    def consultar(funcion, *args):
+        nonlocal saldo
+        saldo -= 1
+        if saldo < 0:
+            raise ValueError("límite de comprobaciones")
+        return funcion(*args)
+
+    def fusion(c, head):
+        return git.git("merge-tree", "--write-tree", c, head,
+                       aislado=True, text=False).returncode == 0
+
+    def prefijos(ruta):
+        return (ruta[:i] for i, letra in enumerate(ruta) if letra == "/")
+
     candidatos = []
     try:
         if git.texto("rev-parse", "--is-shallow-repository") != "false":
             return obs
+        entradas = {e.entrega.recibo: e for e in estado.entradas}
         for t in lotes:
             exp = t.fase.expediente
             fase = exp.tren.fase
@@ -165,10 +269,20 @@ def acreditar(estado, obs, git):
                     or not integro(fase.suite, exp.sha256)):
                 return obs
             candidato = fase.candidato
+            identidad = tuple((e.entrega.pr, e.entrega.head) for e in exp.entradas)
+            if (tuple(entradas.get(r) for r in t.recibos) != exp.entradas
+                    or exp.conjunto != clave("conjunto", sorted(identidad))
+                    or identidad != tuple((pr, head) for pr, head, _ in candidato.eslabones)):
+                return obs
+            consultar(git.verificar, candidato.B, candidato.C, candidato.arbol,
+                      tuple(head for _, head in identidad))
             protegidos.update(e.entrega.pr for e in exp.entradas)
             candidatos.append(candidato.C)
-            rutas.update(git.archivos_lote(candidato))
-            commits.update(historia(git, candidato.B, candidato.C))
+            rutas.update(consultar(git.archivos_lote, candidato))
+            if len(rutas) > 16384:
+                return obs
+            commits.update(consultar(historia, git, candidato.B, candidato.C))
+        directorios.update(p for ruta in rutas for p in prefijos(ruta))
     except (OSError, FalloGit, ValueError):
         return obs
 
@@ -193,16 +307,16 @@ def acreditar(estado, obs, git):
                 cache[par] = veredicto
                 return veredicto
         try:
-            base = git.texto("merge-base", "--all", obs.base, v.head)
+            base = consultar(git.texto, "merge-base", "--all", obs.base, v.head)
             if not sha(base) or base == v.head:
                 return None
-            propias = git.archivos_entre(base, v.head)
-            cache[par] = (commits.isdisjoint(historia(git, obs.base, v.head))
-                          and not any(a == b or a.startswith(b + "/") or b.startswith(a + "/")
-                                      for a in propias for b in rutas)
-                          and all(git.git("merge-tree", "--write-tree", c, v.head,
-                                          aislado=True, text=False).returncode == 0
-                                  for c in candidatos))
+            propias = consultar(git.archivos_entre, base, v.head)
+            if len(propias) > 4096:
+                return None
+            cache[par] = (commits.isdisjoint(consultar(historia, git, obs.base, v.head))
+                          and not any(r in rutas or r in directorios or
+                                      any(p in rutas for p in prefijos(r)) for r in propias)
+                          and all(consultar(fusion, c, v.head) for c in candidatos))
         except (FalloGit, ValueError):
             return None
         return cache[par]
