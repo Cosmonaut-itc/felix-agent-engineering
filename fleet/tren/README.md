@@ -731,7 +731,7 @@ otro caso del mismo repo: el otro caso espera a la pasada siguiente, sin contar
 intento ni avisar. Lo mismo vale si el CLI responde `decision-pendiente`: el
 episodio sigue abierto, sin intento gastado, y se reintenta el mismo juicio.
 Antes de reintentarlo comprueba que nadie haya registrado otra decisión del repo
-después de la propuesta: si la hay, cierra el episodio sin ejecutar y avisa. No
+después de la propuesta: si la hay, descarta la propuesta y avisa. No
 cuentan como ajenas las decisiones de la propia guardia: se reconocen por el
 motivo exacto de sus juicios, que es una plantilla fija guardada en su estado, no
 por texto libre. Un episodio con juicio pendiente cuyo caso desaparece (la pausa o la retención ya no
@@ -741,7 +741,7 @@ una desaparición: mientras dura, los episodios pendientes quedan suspendidos, s
 cerrarse. Sólo una retención puede quedar así, porque el CLI no pausa un carril ya
 pausado. Al levantarla vuelve la retención con la misma clave. El reintento llega a
 la comprobación de decisión ajena (el `pausar` de Felix es posterior a la
-propuesta), cierra el episodio y avisa. Una pausa del tren que Felix resuelve antes
+propuesta), descarta la propuesta y avisa. Una pausa del tren que Felix resuelve antes
 de pausar cambia de clave: su episodio se cierra sin aviso, porque decidió él. Si la pausa de Felix
 aparece entre la lectura de la pasada y la revalidación, el juicio también espera.
 Un episodio es una pausa por
@@ -773,11 +773,56 @@ local. Ese dato tampoco acredita que se haya contactado al proveedor.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
 
+**Seguimiento.** En el JSON de versión 1, `cerrado` marca el fin de la actuación.
+El bloqueo conserva su propio `seguimiento` (abierto, relegado o resuelto),
+origen (`desde` y secuencia `origen`), detección, último `avance`, `proxima`
+comprobación y última `observacion` por secuencia e instante. La comprobación
+se programa a 300 segundos de la detección o del avance. Consultar sin cambios
+deja ese plazo intacto. La guardia recupera episodios antiguos con la racha
+guardada. Si falta una foto verificable, deja constancia en `sin_evidencia`.
+Para un tick antiguo sin racha exige una foto viva posterior al segundo
+de la clave, a la última observación de la parada y al aviso confirmado.
+El tick guarda su hora de inicio. Leer una foto demorada no mueve ese límite.
+Al migrar busca la primera actuación
+acreditada y la entrega confirmada por repo, clave y causa en las últimas
+4096 secuencias desde el último evento del repo y el último MiB de su JSONL.
+La verificación de un juicio podía confirmar el aviso antes de leer los casos.
+Si esa lectura fallaba, la última pasada completa y la última consulta quedaban
+atrás. Para aceptar una entrega posterior a ambas, el registro debe coincidir
+con el resultado y los minutos desde la ejecución del juicio (cero si sólo
+consta el lanzamiento), sin modelo ni tiempo de agente. Los vencimientos
+exigen además que haya transcurrido el plazo, incluido cualquier reinicio
+por reposo. La entrega debe estar entre el inicio del juicio y el reloj actual.
+Basta una fuente confirmada, incluso el JSONL si falló la escritura al ledger.
+Dos fechas plausibles distintas dejan el historial incierto. La verificación
+no acredita la detección y la última consulta no inicia otro plazo.
+
+La guardia lee el reloj al reservar el aviso (`reservado_en`) y de nuevo al
+confirmar la entrega (`avisado_en`). Al liberar el carril descarta los avisos
+de bloqueo pendientes. Los rechazos de juicio se comunican por separado.
+Un fallo de lanzamiento admite hasta cinco intentos, uno por pasada. Un plazo
+vencido o una reserva interrumpida dejan la entrega incierta e impiden repetir
+el envío, también al alcanzar el tope diario. La guardia guarda la propuesta
+antes de revalidarla. Si pierde la respuesta, marca el resultado incierto.
+
+Sólo una foto operativa posterior acredita la recuperación. Durante una pausa
+manual se verifican los juicios y se conserva el bloqueo. Al liberar el carril
+por relegación se contrastan efecto y evento `lote-relegado` del mismo paso,
+tren, base, causa, PR y recibos. Cada recibo sigue pendiente hasta su desenlace
+terminal o su regreso en otro tren. Puede regresar en la misma base cuando
+no queda otro trabajo disponible. Si todos fueron rechazados, el evento debe
+traer la lista vacía y la foto debe acreditar cada rechazo. Una expulsión
+terminal puede remitir al lote relegado de un head anterior del mismo PR.
+La reconciliación comparte hasta 100 fotos
+por repo y pasada, incluidas las compactas, y continúa desde el cursor guardado.
+Se conservan bloqueos abiertos y verificaciones pendientes. Los sondeos sin
+actuación no generan eventos.
+
 **Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
 episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
 de las últimas 48 h y un caché de las rachas de pausa y retención. Con ese caché
-una pasada sólo lee los snapshots nuevos del ledger y ninguna consulta recorre
-la tabla `events` entera. El ledger no está en WAL y el tick espera hasta 30 s
+la guardia sólo lee los snapshots nuevos para prolongar una racha vigente.
+El ledger no está en WAL y el tick espera hasta 30 s
 para escribir, así que la guardia nunca retiene una lectura tanto tiempo: lee la
 racha en tramos de 100 snapshots, cada uno en su transacción, hasta el origen
 real de la pausa (el mismo que `Ledger.origen_pausa`, sin tope), y interpreta el
