@@ -295,6 +295,16 @@ del agente de los reenvíos de aviso. Una clave de retención redondeada al
 mismo segundo puede ser ambigua. El informe omite las atribuciones dudosas.
 Un aviso terminal de la guardia deja el juicio pendiente a cargo de la sesión.
 
+Una respuesta válida acredita un lanzamiento incluso si se rechaza el juicio
+o el agente pide escalar. El contador del agente reconstruido del ledger es
+un mínimo si faltan eventos. Un juicio puede reintentarse con la misma
+propuesta. Sólo el archivo compatible acredita su contador, una reserva aún
+sin registrar y, en algunos casos, la detección y la próxima pasada.
+El cursor separa la huella del ledger de la de esos datos adicionales.
+Perder la copia o adelantar la pasada fuera del corte no genera un cambio.
+La consulta inicial muestra lo aún observable. Un aviso nuevo o un cambio
+del contador de juicio en una copia compatible sí puede generar una actualización.
+
 La consulta abre el ledger en modo de medición, sin candado de escritura,
 envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y
 la evidencia recorren por tramos el prefijo histórico de los repos elegidos.

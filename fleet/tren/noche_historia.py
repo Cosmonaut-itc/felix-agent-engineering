@@ -82,7 +82,8 @@ class Caso:
         self.actuacion = self.aviso = self.decision = self.id_decision = None
         self.proxima = self.detectado = None
         self.intentos = dict(agente=None, juicio=None)
-        self.lanzamientos = 0
+        self.episodio = None
+        self.reintento = False
         self.permiso = self.vence = None
         self.cronologia = []
         self.anotar(fila, "inicio")
@@ -205,25 +206,46 @@ class Caso:
             if not instante(detectado) or not self.inicio <= detectado <= fila["instante"]:
                 raise ValueError
             self.detectado = detectado
-        if fila["tipo"] == "guardia-actuo":
-            if resultado in ("juicio-ejecutado", "juicio-aplicado"):
-                self.actuacion = resultado
-                self.anotar(fila, resultado)
-            return
-        # Sólo el primer fallo tiene reintento. Los avisos posteriores
-        # reutilizan el registro del último proceso, incluido su código.
-        aviso = d.get("aviso") in guardia.AVISO_TERMINAL + ("fallido",)
-        fallo = (d.get("fase") == "proceso" and type(d.get("codigo")) is int
-                 and (resultado == "salida-agente" and d["codigo"] != 0 or
-                      resultado == "respuesta-invalida" and d["codigo"] == 0))
-        if fallo and (d.get("reintento") is True and not self.lanzamientos and not aviso
-                      or aviso and self.lanzamientos == 1 and "reintento" not in d):
-            self.lanzamientos += 1
-            self.intentos["agente"] = max(self.lanzamientos, self.intentos["agente"] or 0)
-            self.anotar(fila, "intento-agente")
+        actuacion = fila["tipo"] == "guardia-actuo"
+        aviso = not actuacion and d.get("aviso") in guardia.AVISO_TERMINAL + ("fallido",)
+        self.contar_agente(fila, d, actuacion, aviso)
+        if actuacion and resultado in ("juicio-ejecutado", "juicio-aplicado"):
+            self.actuacion = resultado
+            self.anotar(fila, resultado)
         if aviso:
             self.aviso = "incierto" if d["aviso"] == "reservado" else d["aviso"]
             self.anotar(fila, "aviso-" + self.aviso)
+
+    def contar_agente(self, fila, d, actuacion, aviso):
+        # Tras una respuesta se puede repetir el juicio o el aviso, nunca el agente.
+        if self.intentos["agente"] and not self.reintento:
+            return
+        resultado = d.get("resultado")
+        codigo = d.get("codigo")
+        if type(codigo) is not int:
+            return
+        fallo = (not actuacion and d.get("fase") == "proceso" and
+                 (resultado == "salida-agente" and codigo != 0 or
+                  resultado == "respuesta-invalida" and codigo == 0))
+        if "reintento" in d:
+            if not fallo or self.reintento or d["reintento"] is not True or "aviso" in d:
+                return
+        elif fallo:
+            if not aviso or not self.reintento:
+                return
+        elif d.get("fase") != "respuesta" or codigo != 0:
+            return
+        elif actuacion:
+            if resultado not in ("juicio-ejecutado", "juicio-aplicado"):
+                return
+        elif resultado != "episodio-cambio" and (not aviso or resultado not in (
+                "escalo", "fuera-de-lista", "juicio-rechazado", "juicio-sin-candado",
+                "juicio-rechazado-por-tick", "juicio-sin-registro", "juicio-sin-aplicar",
+                "tick-detenido", "episodio-no-vigente", "decision-ajena")):
+            return
+        self.intentos["agente"] = 2 if self.reintento else 1
+        self.reintento = "reintento" in d
+        self.anotar(fila, "intento-agente")
 
     def contrastar(self, fila, estado, apartado, entradas, trenes):
         t = fila["instante"]
@@ -382,7 +404,7 @@ def leer_guardia(repo, hasta):
     return None, {}
 
 
-def enriquecer(caso, ep, pasada, seq, t):
+def vincular_episodio(caso, ep, pasada, seq, t):
     # Una pasada posterior podría haber mutado los contadores sin cambiar la clave.
     if not isinstance(ep, dict) or ep.get("observacion") != dict(seq=seq, instante=t):
         return
@@ -403,6 +425,11 @@ def enriquecer(caso, ep, pasada, seq, t):
     if (ep.get("reservado_en") is not None and ep.get("avisado_en") is not None
             and ep["avisado_en"] < ep["reservado_en"]):
         return
+    caso.episodio = ep
+
+
+def enriquecer(caso):
+    ep = caso.episodio
     caso.detectado = ep["detectado"]
     for tipo, d in (("agente", ep), ("juicio", ep.get("juicio"))):
         n = d.get("intentos") if isinstance(d, dict) else None
@@ -516,7 +543,7 @@ def proyectar(filas, repo, desde, hasta):
         rachas, claves = vincular_guardia(abiertos, fila, estado, rachas, claves)
         for caso in abiertos:
             if caso.guardia in episodios:
-                enriquecer(caso, episodios[caso.guardia], pasada, fila["seq"], t)
+                vincular_episodio(caso, episodios[caso.guardia], pasada, fila["seq"], t)
     parcial |= incierto or bool(eventos) or any(c.incompleto or c.permiso == "sin-fechas" for c in abiertos)
     operador = "desconocido"
     if ultimo is not None:

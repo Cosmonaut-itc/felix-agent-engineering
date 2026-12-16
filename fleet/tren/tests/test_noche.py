@@ -503,6 +503,118 @@ class SeguimientoTests(Lectura):
         e = Entrada(entrega(), T, Retenido(Motivo.INFRAESTRUCTURA))
         self.guardia_agotada(Estado(REPO, (e,), relegaciones_sin_atribucion=((1, 2),)))
 
+    def propuesta(self, codigos, *, fallo=True, retencion=False, escalar=False):
+        if retencion:
+            e = Entrada(entrega(), T, Retenido(Motivo.INFRAESTRUCTURA))
+            estado = Estado(REPO, (e,), relegaciones_sin_atribucion=((1, 2),))
+        else:
+            e = Entrada(entrega(), T, Admitido(), T, tren="lote")
+            candidato = Candidato(BASE, ((1, HEAD, "c"*40),), "c"*40, "d"*40)
+            tren = Tren("lote", (e.entrega.recibo,), Corriendo(candidato, "suite"))
+            estado = Estado(REPO, (e,), (tren,), JUICIO)
+        for t in (0, 600, 1200, 1440):
+            self.guardar(estado, t)
+        ruta = guardia.ruta_estado(REPO)
+        ruta.parent.mkdir(exist_ok=True)
+        config = {"guardia": {"agente": ["simulado"]}}
+        llamadas, juicios, avisos = [], [], []
+
+        def lanzar(*args):
+            llamadas.append(t)
+            if fallo and len(llamadas) == 1:
+                return 1, ""
+            decision, pr = next(p for p in sorted(caso["admitidas"]) if p[0] in caso["permitidas"])
+            cmd = ["juicio", "--repo", REPO, "--decision", decision, "--motivo", PRIVADO]
+            if pr:
+                cmd.extend(["--pr", str(pr)])
+            accion = "escalar" if escalar else "juicio"
+            propuesta = dict(accion=accion, comando=cmd, motivo=PRIVADO)
+            return 0, json.dumps(dict(type="result", is_error=False, result=json.dumps(propuesta)))
+
+        def juzgar(argv):
+            juicios.append(t)
+            return codigos[len(juicios)-1], {"error": "tren-terminal"}
+
+        tiempos = ([1519] if fallo else []) + [1642 + i*35 for i in range(max(1, len(codigos)))]
+        anterior = self.corte(1800)
+        for segundo in tiempos:
+            t = T + segundo
+            g = guardia.cargar(ruta)
+            lectura = guardia.leer(REPO, t, g["rachas"])
+            caso, = lectura["casos"]
+            guardia.observar(g, caso, lectura, t)
+            efectos = guardia.Efectos(avisos.append, lanzar, juzgar, lambda: t)
+            guardia.atender(REPO, config, guardia.ajustes(config), caso, g, ruta, t, efectos, False)
+            g["ultima_pasada"] = t
+            guardia.guardar(ruta, g, t)
+            cambio, = self.cambios(anterior)
+            self.assertEqual(cambio["cambio"], "actualizacion")
+            anterior = self.corte(1800)
+            self.assertEqual(self.cambios(anterior), [])
+        n = 2 if fallo else 1
+        self.assertEqual((len(llamadas), len(juicios)), (n, len(codigos)))
+        self.assertEqual(len(avisos), int(escalar or codigos[-1] != 0))
+        vivo, = anterior["casos"]
+        self.assertEqual(vivo["intentos"], dict(agente=n, juicio=len(codigos) or None))
+        g["ultima_pasada"] = T + 1900
+        guardia.guardar(ruta, g, T + 1900)
+        for copia in ("posterior", "ausente"):
+            if copia == "ausente":
+                ruta.rename(ruta.with_suffix(".apartado"))
+            with self.subTest(copia=copia, campo="delta"):
+                self.assertEqual(self.cambios(anterior), [])
+            with self.subTest(copia=copia, campo="historia"):
+                filtrado = self.corte(1800, "--repo", REPO, "--pr", "1")
+                c, = filtrado["casos"]
+                self.assertEqual(c["id"], vivo["id"])
+                self.assertEqual(c["intentos"], dict(agente=n, juicio=None))
+                self.assertEqual(c["aviso"], "entregado" if avisos else None)
+                self.assertEqual(c["responsable"], "sesion" if avisos else "guardia")
+                self.assertEqual(self.hechos(anterior), self.hechos(filtrado))
+                self.assertEqual(sum(h["hecho"] == "intento-agente" for h in self.hechos(filtrado)), n)
+
+    def test_propuesta_rechazada_tras_fallo(self):
+        self.propuesta([1])
+
+    def test_propuesta_aceptada_tras_candado(self):
+        self.propuesta([75, 75, 0])
+
+    def test_propuesta_unica_en_retencion(self):
+        self.propuesta([75, 1], fallo=False, retencion=True)
+
+    def test_propuesta_escalar(self):
+        self.propuesta([], escalar=True)
+
+    def test_propuesta_sin_evento_y_aviso_tardio(self):
+        self.guardar(lote(), 0)
+        ruta = guardia.ruta_estado(REPO)
+        ruta.parent.mkdir(exist_ok=True)
+        g = guardia.cargar(ruta)
+        lectura = guardia.leer(REPO, T+60, {})
+        caso, = lectura["casos"]
+        guardia.observar(g, caso, lectura, T+60)
+        ep = g["episodios"][caso["clave"]]
+        ep.update(intentos=1, aviso="reservado", reservado_en=T+90)
+        g["ultima_pasada"] = T+90
+        guardia.guardar(ruta, g, T+90)
+        args = cli.parser().parse_args(["noche", "--desde", ventanas.utc(T)])
+        rc, vivo = cli.ejecutar(args, ahora=T+100)
+        self.assertEqual(rc, 0)
+        self.assertEqual(vivo["casos"][0]["aviso"], "incierto")
+        ruta.rename(ruta.with_suffix(".apartado"))
+        sin_copia = self.leer("--cambios-desde", vivo["cursor"])
+        self.assertEqual(sin_copia["casos"], [])
+        d = dict(clave=caso["clave"], causa=caso["causa"], resultado="escalo",
+                 fase="respuesta", codigo=0, aviso="fallido")
+        ventanas.registrar(REPO, [("guardia-escalo", dict(d, causa="otra"))], T+110)
+        self.assertEqual(self.cambios(sin_copia), [])
+        for i, aviso in enumerate(("fallido", "entregado")):
+            ventanas.registrar(REPO, [("guardia-escalo", dict(d, aviso=aviso))], T+120+i)
+            sin_copia = self.leer("--cambios-desde", sin_copia["cursor"])
+            c, = sin_copia["casos"]
+            self.assertEqual((c["aviso"], c["intentos"]["agente"]), (aviso, 1))
+            self.assertEqual(self.cambios(sin_copia), [])
+
     def test_guardia_pausa(self):
         self.guardia_agotada(lote())
 

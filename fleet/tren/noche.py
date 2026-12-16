@@ -12,7 +12,7 @@ from dominio import clave
 from guardia import json_estricto
 from inscripcion import inscritos
 from ledger import EventosHistoria, lectura_medicion
-from noche_historia import instante, pr_valido, proyectar
+from noche_historia import enriquecer, instante, pr_valido, proyectar
 
 
 def intervalo(args):
@@ -47,7 +47,8 @@ def recuperar(texto):
             or not isinstance(anclas, dict)
             or not isinstance(firmas, dict) or not isinstance(filtros, list)
             or any(not isinstance(r, str) for r in filtros)
-            or any(not re.fullmatch("[0-9a-f]{24}", h) for h in (*firmas, *firmas.values()))):
+            or any(not re.fullmatch("[0-9a-f]{24}", h) for h in firmas)
+            or any(not re.fullmatch("(?:[0-9a-f]{24}){1,2}", h) for h in firmas.values())):
         raise ValueError
     return desde, fin, visto, filtros, pr, anclas, firmas
 
@@ -90,6 +91,11 @@ def consultar(args, ahora):
         return 2, {"error": "consulta, evidencia o cursor inválido. Repite la lectura inicial"}
     except (OSError, sqlite3.Error):
         return 2, {"error": "registro o ledger no disponible"}
+
+
+def firma(c):
+    return clave({k: v for k, v in c.items()
+                  if k not in ("observado", "edad_s", "seguimiento_s", "retencion_s")})[:24]
 
 
 def informe(args, ahora):
@@ -152,11 +158,20 @@ def informe(args, ahora):
             if evidencia and caso.id == args.evidencia:
                 expediente = dict(id=caso.id, repo=repo, causa=caso.causa, prs=caso.prs,
                                   cronologia=caso.cronologia)
-            # Las observaciones idénticas y el tiempo transcurrido no son cambios.
-            firma = clave({k: v for k, v in c.items()
-                           if k not in ("observado", "edad_s", "seguimiento_s", "retencion_s")})[:24]
-            firmas[caso.id] = firma
-            if previas.get(caso.id) != firma:
+            # Compara siempre el ledger. Si falta la copia de guardia, conserva
+            # sólo la huella de la última vista compatible del mismo historial.
+            previa = previas.get(caso.id, "")
+            actual = firma(c)
+            if caso.episodio:
+                enriquecer(caso)
+                c = caso.publicar(desde, hasta)
+                vista = firma(c)
+                if vista != actual:
+                    actual += vista
+            elif previa[:24] == actual:
+                actual = previa
+            firmas[caso.id] = actual
+            if previa != actual:
                 if cursor is not None:
                     c["cambio"] = ("alta" if caso.id not in previas else
                                    "resolucion" if caso.resuelto is not None else "actualizacion")
