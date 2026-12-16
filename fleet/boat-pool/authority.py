@@ -244,7 +244,7 @@ class Authority:
             require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
             require(amount(data['corte']) > book['cutoff'], 'corte regresivo')
         else:
-            require(not book.get('blocked') and book['generation'] == generation
+            require(book['generation'] == generation
                     and book['proof'] == digest(data), 'conciliación pendiente')
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'])
         live = physical_inventory(data, observed)
@@ -257,18 +257,17 @@ class Authority:
     def publish(self, initial):
         sample = self.sample()
         with self.transaction(initial=initial, publishing=True) as book:
+            deficit = None
             if initial and book['revision']:
                 self.validate(book, sample)
             else:
                 try:
                     self.validate(book, sample, publish=True)
-                except Deficit:
-                    # Una sesión viva recién descubierta ya cuesta. Conservar
-                    # el cruce para poder detenerla, sin publicar saldo usable.
-                    if not initial and read(self.marker) == dict(org=self.org):
-                        book.update(blocked=True, projection=None)
-                        self.commit(book)
-                    raise
+                except Deficit as error:
+                    # También en el primer corte la sesión ya cuesta. Antes
+                    # de devolver 75, publicar la deuda con las mismas marcas.
+                    book.update(blocked=True, projection=None)
+                    deficit = error
                 if initial:
                     atomic_json(self.marker, dict(org=self.org, initializing=True))
                 elif read(self.marker).get('initializing'):
@@ -278,6 +277,10 @@ class Authority:
                 self.commit(book)
             if initial:
                 atomic_json(self.marker, dict(org=self.org))
+            if deficit:
+                raise deficit
+            # Repetir el inicio puede completar la marca, nunca abrir saldo.
+            require(not book['blocked'], 'conciliación pendiente')
             return dict(revision=book['revision'], **book['projection'])
 
     def released(self, op):
@@ -367,6 +370,7 @@ class Authority:
         sample = self.sample()
         with self.transaction() as book:
             try:
+                require(not book.get('blocked'), 'conciliación pendiente')
                 self.validate(book, sample)
                 data = sample[0]
                 if action == 'vigilar' and info['state'] in STOPPED:

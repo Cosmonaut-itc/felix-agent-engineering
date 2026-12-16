@@ -125,10 +125,18 @@ debe incluir la inactividad anterior al primer pedido. Dos sesiones de
 18 200 segundos requieren 36 400 desde el corte inicial. Con 37 600 libres
 quedan 1 200 también tras imputar 400 segundos a cada una.
 
-Si el inventario de un libro activo es coherente pero rebasa el margen,
-`conciliar` devuelve 75 y asienta la deuda en una revisión bloqueada.
-Prepara el siguiente corte sobre esa revisión. Tanto en déficit como tras
-reinstalar, la entrada activa puede apagar una VM sin arriendos cuando
+Si el cruce es coherente pero falta crédito, margen mensual, saldo sobre el
+piso, autorización de débito o arranques tras descontar la reserva diaria y
+las obligaciones externas, `conciliar` devuelve 75 y asienta la deuda sin
+saldo utilizable. Esto incluye `--inicio`, que deja la revisión 1 bloqueada.
+Repetir el inicio con la misma prueba vigente sólo completa una marca
+pendiente y sigue devolviendo 75. Prepara un corte posterior sobre la
+revisión asentada y usa `conciliar` sin `--inicio`. Si la prueba está vencida,
+incompleta o contradice el inventario o los consumos, el cruce se rechaza
+sin asentar esa revisión.
+
+Tanto en déficit como tras reinstalar, la entrada activa puede apagar
+una VM sin arriendos cuando
 coinciden registro, sesión, proveedor y comprobante asentado. Conserva
 ese comprobante hasta confirmar la parada o completar otro cruce. Si falta
 ocupación fiable o cambió la generación, restaura la evidencia antes de

@@ -207,10 +207,159 @@ class Ledger(unittest.TestCase):
         self.pair(193200)
         self.cli('conciliar', '--inicio', expected=75)
         self.cli(*self.args, expected=75)
+        self.check_deficit(1)
+        # El primer corte ya cuenta. No se puede sustituir por otro saldo
+        # sobre la revisión cero ni aumentar el crédito del mismo ciclo.
+        self.pair(211400)
+        self.cli('conciliar', '--inicio', expected=75)
+        self.cli('conciliar', expected=75)
+        self.assertEqual(self.book()['revision'], 1)
+        self.pair(193200)
+        self.cli('conciliar', '--inicio', expected=75)
+        self.cli('apagar', NAME)
+        self.check_deficit(2)
+        effect, = self.book()['effects'].values()
+        self.assertEqual((effect['action'], effect['state']), ('stop', 'incierto'))
+        self.h.api.sandbox(VM, state='ready', stoppedAt=None)
+        (self.home / 'clock').write_text(str(NOW+91))
+        self.cli('apagar', NAME, expected=75)
+        self.cli(*self.args, expected=75)
+        self.check_deficit(2)
+        self.assertFalse(self.book()['operations'])
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW+100))
+        self.advance(100, raw=211400)
+        self.data['sesiones'].pop(VM)
+        for row in self.data['liquidaciones']:
+            row['closed'] = row['session'] == effect['session']
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.assertEqual(self.book()['revision'], 2)
+        self.data['limites'].update(subscriptionRemainingSeconds=192800, planIncluded=dict(vmHoursRemaining=53))
+        self.save()
+        self.cli('conciliar')
+        self.assertEqual(self.book()['revision'], 3)
+        self.assertEqual(list(self.book()['projection']['cycles'].values()), [1000])
+        self.assertEqual(next(iter(self.book()['effects'].values()))['state'], 'cerrado')
+        self.cli('pedir', '--repo', 'ejemplo/dos', '--corrida', 'otra', '--clase', 'contract')
+        self.assertEqual((self.home / 'calls-').read_text().count('POST '), 1)
+
+    def check_deficit(self, revision):
+        self.assertTrue((self.root / 'book.json').is_file())
+        book = self.book()
+        self.assertEqual(book['revision'], revision)
+        self.assertTrue(book['blocked'])
+        self.assertIsNone(book['projection'])
+        self.assertEqual(book['proof'], rules.digest(self.data))
+        self.assertEqual(len(book['sessions']), 2)
+        self.assertEqual(book['inventory'].keys(), book['sessions'].keys())
+        self.assertEqual(len(book['charges']), 4)
+        self.assertEqual(pool.read_json(self.root / 'head.json'), [revision, rules.digest(book)])
+
+    def test_arranques_al_limite(self):
+        self.data['limites']['starts']['day']['remaining'] = 100
         self.pair(211400)
         self.activate()
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
         self.assertEqual(len(self.book()['sessions']), 2)
+        self.assertEqual(self.book()['projection']['starts'], 0)
+        self.advance(raw=211400)
+        self.cli('conciliar')
+        self.assertEqual(self.book()['projection']['starts'], 0)
+        self.cli(*self.args)
+
+    def test_deficit_arranques_concurrente(self):
+        self.pair(211400)
+        self.activate()
+        self.advance(raw=211400)
+        self.data['limites']['starts']['day']['remaining'] = 99
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.check_deficit(2)
+        self.assertEqual(sum(row['seconds'] for row in self.book()['settled'].values()), 800)
+        results = self.race(self.args, ('apagar', NAME), ('apagar', NAME))
+        self.assertEqual([rc for rc, _, _ in results], [75, 0, 0], results)
+        self.assertFalse(self.book()['operations'])
+        self.assertEqual((self.home / 'calls-').read_text().count('POST '), 1)
+        self.check_deficit(3)
+
+    def test_deficit_arranques_externos_con_arriendo(self):
+        self.pair(211400)
+        self.activate()
+        token = self.cli(*self.args)['arriendo']
+        (self.h.state / 'vms' / NAME / 'arriendos' / (token + '.json')).rename(self.home / 'offline')
+        self.advance(raw=211400)
+        self.data['externos']['ci']['arranques'] = 2
+        self.save()
+        self.cli('conciliar', expected=75)
+        self.check_deficit(4)
+        self.cli('apagar', NAME, expected=75, cause='sin_lugar')
+        self.assertNotRegex((self.home / 'calls-').read_text(), 'POST|PATCH')
+        self.cli('soltar', token)
+        self.cli('apagar', NAME)
+        self.assertEqual((self.home / 'calls-').read_text().count('POST '), 1)
+
+    def test_deficit_libro_perdido(self):
+        self.pair(193200)
+        self.cli('conciliar', '--inicio', expected=75)
+        self.check_deficit(1)
+        (self.root / 'book.json').rename(self.home / 'offline')
+        self.cli('conciliar', '--inicio', expected=75)
+        self.cli('apagar', NAME, expected=75)
+        self.assertFalse((self.root / 'book.json').exists())
+        self.assertNotRegex((self.home / 'calls-').read_text(), 'POST|PATCH')
+
+    def test_deficit_inicial_sin_prueba(self):
+        self.pair(193200)
+        self.data['externos']['otros']['incluye'] = []
+        for field, key, bad in (
+                (self.data, 'liquidaciones', {}), (self.data['externos']['otros'], 'incluye', ''),
+                (self.data, 'drenado', False), (self.data, 'fuentes', {}),
+                (self.data, 'externos', {}), (self.data, 'sesiones', {}),
+                (self.data['sesiones'][VM], 'sin_pendientes', False)):
+            with self.subTest(key=key):
+                original, field[key] = field[key], bad
+                self.save()
+                self.cli('conciliar', '--inicio', expected=75)
+                self.cli('apagar', NAME, expected=75)
+                self.assertFalse((self.root / 'book.json').exists())
+                self.assertFalse(self.file.with_name('activated.json').exists())
+                field[key] = original
+        self.assertNotRegex((self.home / 'calls-').read_text(), 'POST|PATCH')
+
+    def test_deficit_no_valida_datos_incompatibles(self):
+        self.pair(211400)
+        self.activate()
+        before = self.book()
+        self.advance(raw=211400)
+        self.data['limites']['starts']['day']['remaining'] = 99
+        for field, key, bad in (
+                (self.data, 'drenado', False), (self.data, 'config', 'otra'),
+                (self.data, 'instalacion', 'otra'), (self.data, 'revision', 0),
+                (self.data, 'vigente_hasta', NOW+200), (self.data, 'autorizado', -1),
+                (self.data['limites']['starts']['day'], 'remaining', -1),
+                (self.data['limites']['starts']['day'], 'remaining', '99'),
+                (self.data['externos']['otros'], 'debito', 10001),
+                (self.data['sesiones'][VM], 'generacion', 'otra'),
+                (self.data['sesiones'][VM], 'factor', 1),
+                (self.data['liquidaciones'][0], 'seconds', 399)):
+            with self.subTest(key=key, bad=bad):
+                original, field[key] = field[key], bad
+                self.save()
+                self.cli('conciliar', expected=75)
+                self.cli('apagar', NAME, expected=75)
+                self.assertEqual(self.book(), before)
+                field[key] = original
+        self.save()
+        proc = self.start('conciliar', barrier='cut')
+        fixture.wait_for_marker(self.home / 'ready-cut')
+        self.data['externos']['otros']['incluidos'] += 1
+        self.save()
+        (self.home / 'go').touch()
+        _, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 75, err)
+        self.assertIn('cambió el corte', err)
+        self.assertEqual(self.book(), before)
+        self.assertNotRegex((self.home / 'calls-').read_text(), 'POST|PATCH')
 
     def test_suma_inicial_de_prefijos(self):
         self.pair(211400)
@@ -801,6 +950,72 @@ class Ledger(unittest.TestCase):
 
 
 class Persistence(unittest.TestCase):
+    def test_deficit_inicial_por_fuente(self):
+        for source in ('arranques', 'factura', 'piso', 'autorizado', 'saldo'):
+            with self.subTest(source=source):
+                case = Ledger()
+                case.setUp()
+                try:
+                    data = case.data
+                    if source == 'arranques':
+                        data['limites']['starts']['day']['remaining'] = 99
+                    elif source == 'factura':
+                        data['externos']['otros']['factura'] = 200001
+                    elif source == 'autorizado':
+                        data['externos']['otros']['debito'] = 1
+                    else:
+                        data['saldo_inicial'] = data['limites']['wallet']['balanceDollars'] = 0
+                        if source == 'saldo':
+                            data['autorizado'] = data['externos']['otros']['debito'] = 1
+                    case.pair(211400)
+                    case.cli('conciliar', '--inicio', expected=75)
+                    case.check_deficit(1)
+                    case.cli(*case.args, expected=75)
+                    case.cli('apagar', NAME)
+                    self.assertEqual((case.home / 'calls-').read_text().count('POST '), 1)
+                finally:
+                    case.doCleanups()
+
+    def test_deficit_cortes_de_inicializacion(self):
+        writes = ('provisional', 'intent.json', 'book.json', 'head.json', 'activa')
+        for name, after in itertools.product(writes, (False, True)):
+            with self.subTest(name=name, after=after):
+                case = Ledger()
+                case.setUp()
+                try:
+                    case.data['limites']['starts']['day']['remaining'] = 99
+                    case.pair(211400)
+                    original = authority.atomic_json
+                    interrupted = []
+                    def interrupt(path, value):
+                        step = path.name
+                        if step == 'activated.json':
+                            step = 'provisional' if value.get('initializing') else 'activa'
+                        if step != name or after:
+                            original(path, value)
+                        if step == name:
+                            interrupted.append(step)
+                            raise OSError
+                    with patch.object(authority, 'atomic_json', interrupt):
+                        self.assertEqual(case.h.run_cli('conciliar', '--inicio')[0], 75)
+                    self.assertEqual(interrupted, [name])
+                    written = name in ('head.json', 'activa') or (name == 'book.json' and after)
+                    self.assertEqual((case.root / 'book.json').exists(), written)
+                    if written and after:
+                        (case.home / 'clock').write_text(str(NOW+901))
+                        case.cli('conciliar', '--inicio', expected=75)
+                        case.advance(901, raw=211400)
+                        case.cli('conciliar', expected=75)
+                        case.check_deficit(2)
+                    else:
+                        case.cli('conciliar', '--inicio', expected=75)
+                        case.check_deficit(1)
+                    self.assertFalse((case.root / 'intent.json').exists())
+                    case.cli('apagar', NAME)
+                    self.assertEqual((case.home / 'calls-').read_text().count('POST '), 1)
+                finally:
+                    case.doCleanups()
+
     def test_marca_antes_y_despues_de_cada_publicacion(self):
         for number, after in itertools.product((1, 2), (False, True)):
             with self.subTest(number=number, after=after):

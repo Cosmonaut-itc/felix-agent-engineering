@@ -159,7 +159,8 @@ def obligations(previous, rows, cutoff):
     return result
 
 
-def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, settled):
+def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, settled,
+            *, reserved_starts=0, external_debits=0):
     """Proyección completa, sin restar dos veces un prefijo ya incorporado."""
     credit = {}
     previous_end = 0
@@ -169,9 +170,9 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
         previous_end = c['hasta']
         credit[begin] = amount(c['saldo']) - amount(c['piso']) - amount(c['externo'])
     free = {m: CAP - amount(cost) for m, cost in bills.items()}
-    cash = amount(wallet) - max(10 * MICRO, amount(floor))
-    debit = amount(authorized)
-    remaining = amount(starts)
+    cash = amount(wallet) - max(10 * MICRO, amount(floor)) - amount(external_debits)
+    debit = amount(authorized) - external_debits
+    remaining = amount(starts) - amount(reserved_starts)
     require(amount(rate) > 0)
     allocations = {}
     require(set(settled) <= sessions.keys())
@@ -267,6 +268,7 @@ def check_cut(data, org, limits, thresholds, now, previous):
     require(cutoff <= now < valid <= cutoff + budget.FRESHNESS.total_seconds(), 'corte vencido')
     require(utc(cutoff).date() == utc(int(now)).date() and data['moneda'] == 'USD')
     require(data['completa'] is True and data['drenado'] is True)
+    require(isinstance(data['sesiones'], dict) and isinstance(data['liquidaciones'], list))
     for name in ('facturacion', 'garantia', 'derechos', 'drenaje'):
         budget.identifier(data['fuentes'][name])
     cycle, _, _ = budget.limits(limits, utc(cutoff))
@@ -293,6 +295,7 @@ def check_cut(data, org, limits, thresholds, now, previous):
     seconds = debits = starts = 0
     for bound in external.values():
         budget.identifier(bound['prueba'])
+        require(isinstance(bound.get('incluye', []), list))
         require(amount(bound['desde']) <= cutoff and amount(bound['hasta']) >= max(end, next_month(cutoff)))
         # Un débito autorizado también debe caber en la factura externa.
         require(amount(bound['debito']) <= amount(bound['factura']), 'débito sin factura')
@@ -302,12 +305,13 @@ def check_cut(data, org, limits, thresholds, now, previous):
         starts += amount(bound['arranques'])
     floor = budget.money(thresholds['horas_plan']) * 3600
     require(int(floor) == floor and int(floor) % 3600 == 0)
-    require(debits <= amount(data['autorizado']))
-    require(debits <= usd(cycle['monedero_usd']))
     rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], usados=cycle['usados_s'],
                    piso=int(floor), externo=seconds)]
-    available = amount(limits['starts']['day']['remaining']) - amount(thresholds['reserva_arranques']) - starts
-    require(available >= 0, 'reserva de arranques')
+    # Validar cantidades brutas aquí. Sólo la proyección del inventario
+    # conciliado puede distinguir un déficit de un corte incompatible.
     return charges, dict(cycles=rights, bills={month(cutoff): total},
-                         wallet=usd(cycle['monedero_usd']) - debits, floor=usd(thresholds['monedero_usd']),
-                         authorized=data['autorizado'] - debits, starts=available, rate=cycle['segundos_por_usd'])
+                         wallet=usd(cycle['monedero_usd']), floor=usd(thresholds['monedero_usd']),
+                         authorized=amount(data['autorizado']), external_debits=debits,
+                         starts=amount(limits['starts']['day']['remaining']),
+                         reserved_starts=amount(thresholds['reserva_arranques']) + starts,
+                         rate=cycle['segundos_por_usd'])
