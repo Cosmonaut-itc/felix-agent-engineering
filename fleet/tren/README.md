@@ -773,28 +773,35 @@ local. Ese dato tampoco acredita que se haya contactado al proveedor.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
 
-**Seguimiento.** El JSON de versión 1 conserva el origen del bloqueo (`desde`
-y secuencia `origen`), la detección, el último `avance`, la `proxima` comprobación
-y la última `observacion` por secuencia e instante. Cada pasada comprueba el
-estado aunque el plazo haya vencido. Consultar sin cambios deja el plazo
-intacto. El resultado del juicio y el estado del aviso son independientes
-del carril. La guardia reserva el aviso antes de enviarlo, anota `avisado_en`
-si se entrega y deja de intentar tras cinco fallos. Si encuentra la reserva
-al reiniciar, registra entrega incierta y evita repetirla. Recupera los
-episodios antiguos atendidos sin repetir la actuación.
+**Seguimiento.** En el JSON de versión 1, `cerrado` marca el fin de la actuación.
+El bloqueo conserva su propio `seguimiento` (abierto, relegado o resuelto),
+origen (`desde` y secuencia `origen`), detección, último `avance`, `proxima`
+comprobación y última `observacion` por secuencia e instante. La comprobación
+se programa a 300 segundos de la detección o del avance. Consultar sin cambios
+deja ese plazo intacto. La guardia recupera episodios antiguos con la racha
+guardada. Si falta una foto verificable, deja constancia en `sin_evidencia`.
 
-Sólo una foto operativa posterior acredita la recuperación. La guardia
-verifica juicios durante una pausa manual, pero conserva el bloqueo. Cuando
-el paso que libera el carril registra `lote-relegado`, enlaza tren, base, causa,
-PR y recibos. Sigue cada recibo hasta verlo en otro tren, incluso en la misma
-base si queda solo. Recorre hasta 100 fotos pendientes por episodio y pasada.
-Sólo poda episodios cerrados. Los sondeos sin actuación no generan eventos.
+El aviso se reserva antes de enviarlo. Una entrega confirmada deja `avisado_en`.
+Un fallo de lanzamiento admite hasta cinco intentos, uno por pasada. Un plazo
+vencido o una reserva interrumpida dejan la entrega incierta e impiden repetir
+el envío, también al alcanzar el tope diario. La guardia guarda la propuesta
+antes de revalidarla. Si pierde la respuesta, marca el resultado incierto.
+
+Sólo una foto operativa posterior acredita la recuperación. Durante una pausa
+manual se verifican los juicios y se conserva el bloqueo. Al liberar el carril
+por relegación se contrastan efecto y evento `lote-relegado` del mismo paso,
+tren, base, causa, PR y recibos. Cada recibo sigue pendiente hasta su desenlace
+terminal o su regreso en otro tren. Puede regresar en la misma base cuando
+no queda otro trabajo disponible. La reconciliación comparte hasta 100 fotos
+por repo y pasada, incluidas las compactas, y continúa desde el cursor guardado.
+Se conservan bloqueos abiertos y verificaciones pendientes. Los sondeos sin
+actuación no generan eventos.
 
 **Estado.** `pao-tren/guardia/<repo>.json` en el directorio de estado, con
 episodios (intentos, resultado, si se avisó), la cuenta diaria, las absoluciones
 de las últimas 48 h y un caché de las rachas de pausa y retención. Con ese caché
-una pasada sólo lee los snapshots nuevos del ledger y ninguna consulta recorre
-la tabla `events` entera. El ledger no está en WAL y el tick espera hasta 30 s
+la guardia sólo lee los snapshots nuevos para prolongar una racha vigente.
+El ledger no está en WAL y el tick espera hasta 30 s
 para escribir, así que la guardia nunca retiene una lectura tanto tiempo: lee la
 racha en tramos de 100 snapshots, cada uno en su transacción, hasta el origen
 real de la pausa (el mismo que `Ledger.origen_pausa`, sin tope), y interpreta el

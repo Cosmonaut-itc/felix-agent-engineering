@@ -424,8 +424,13 @@ class PropuestasTests(GuardiaBase):
         self.respuesta = guardia.ResultadoAgente("plazo", None, stderr="timed out",
                                                stdout_truncado=True, stderr_truncado=True)
         ahora = self.pausar(25)
-        with patch.object(self, "notificar", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            self.pasar(ahora)
+        self.tarda = 123
+        with patch.object(self, "notificar", side_effect=KeyboardInterrupt) as envio:
+            with self.assertRaises(KeyboardInterrupt):
+                self.pasar(ahora)
+        envio.assert_called_once()
+        self.assertIn("pasó del plazo", envio.call_args.args[0])
+        self.assertNotIn("timed out", envio.call_args.args[0])
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual(episodio["resultado"], "plazo-agente")
         self.sembrar(ahora + MIN, CONFIRMACION)
@@ -438,6 +443,8 @@ class PropuestasTests(GuardiaBase):
         self.assertNotIn("timed out", str((self.eventos(), self.avisos)))
         self.assertIn("pasó del plazo", linea["detalle"])
         self.assertEqual(linea["aviso"], "incierto")
+        self.assertEqual((linea["instante"], linea["modelo"], linea["minutos"], linea["duracion_s"]),
+                         (ahora, MODELO, 25, 123))
         self.assertEqual(self.avisos, [])
         self.assertEqual(self.juicios, [])
 
@@ -513,7 +520,8 @@ class PropuestasTests(GuardiaBase):
             self.pasar(ahora + vuelta * MIN + 30)
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual((episodio["aviso_intentos"], episodio["aviso"]), (5, "agotado"))
-        self.assertFalse(episodio.get("cerrado"))
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "abierto")
         self.aviso_falla = False
         self.pasar(ahora + 10 * MIN)
         self.assertEqual(self.avisos, [])
@@ -798,7 +806,9 @@ class VerificacionDelJuicioTests(GuardiaBase):
         self.pasar(ahora + 2 * MIN)
         self.assertEqual([e[1]["resultado"] for e in self.eventos()], ["juicio-ejecutado", "juicio-aplicado"])
         self.assertEqual(self.avisos, [])
-        self.assertFalse(list(self.estado_guardia()["episodios"].values())[0].get("cerrado"))
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "abierto")
 
     def test_juicio_rechazado_por_el_tick_avisa(self):
         ahora = self.lanzar_pendiente()
@@ -1234,6 +1244,36 @@ class RetencionTests(GuardiaBase):
         return 0, json.dumps({"accion": "juicio", "motivo": "m", "comando": [
             "pao-tren", "juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7", "--motivo", "m"]})
 
+    def test_retencion_sin_recibo_o_tren_verificable_no_se_libera(self):
+        ahora = self.preparar()
+        self.respuesta = self.escalada()
+        self.pasar(ahora)
+        entrada, = self.opciones["entradas"]
+        for i, entradas in enumerate(((), (replace(entrada, tren="ausente", admision=Admitido()),)), 1):
+            self.sembrar(ahora + i * MIN, None, entradas=entradas)
+            self.pasar(ahora + i * MIN)
+            episodio, = self.estado_guardia()["episodios"].values()
+            self.assertEqual(episodio["carril"], "bloqueado")
+            self.assertIn("sin_evidencia", episodio)
+
+    def test_v1_retencion_desaparecida_con_propuesta_pendiente(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.reanudar_7()
+        ahora = self.preparar()
+        self.pasar(ahora)
+        estado = self.estado_guardia()
+        episodio, = estado["episodios"].values()
+        for campo in list(episodio):
+            if campo not in ("tipo", "causa", "visto", "intentos", "juicio", "resultado", "detalle"):
+                del episodio[campo]
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        entrada, = self.opciones["entradas"]
+        self.sembrar(ahora + MIN, None, entradas=(replace(entrada, admision=Admitido()),))
+        self.pasar(ahora + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual((episodio["resultado"], episodio["seguimiento"]), ("episodio-cambio", "resuelto"))
+        self.assertEqual((len(self.juicios), len(self.lanzamientos), self.avisos), (1, 1, []))
+
     def test_pr_retenido_por_dos_relegaciones_pasa_al_agente_y_se_reanuda(self):
         self.respuesta = (0, json.dumps({"accion": "juicio", "motivo": "head nuevo con CI verde", "comando": [
             "pao-tren", "juicio", "--repo", REPO, "--decision", "reanudar", "--pr", "7",
@@ -1461,7 +1501,8 @@ class UnaDecisionPorPasadaTests(GuardiaBase):
         self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
         self.assertIn("después de la propuesta", self.avisos[0])
         episodio, = self.estado_guardia()["episodios"].values()
-        self.assertFalse(episodio.get("cerrado"))
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "abierto")
         self.sembrar(ahora + 3 * MIN, CONFIRMACION)
         self.pasar(ahora + 4 * MIN)
         self.assertEqual((len(self.juicios), len(self.lanzamientos), len(self.avisos)), (1, 1, 1))
@@ -1801,7 +1842,9 @@ class SeguimientoTests(GuardiaBase):
         antes = self.episodio()
         self.assertEqual(antes["avisado_en"], ahora)
         self.assertEqual(antes["desde"], T0)
-        self.assertFalse(antes.get("cerrado"))
+        self.assertTrue(antes["cerrado"])
+        self.assertEqual(antes["seguimiento"], "abierto")
+        self.assertEqual(antes["proxima"], ahora + 300)
         tarde = ahora + 14 * 3600
         self.sembrar(tarde, CONFIRMACION)
         self.pasar(tarde)
@@ -1813,7 +1856,7 @@ class SeguimientoTests(GuardiaBase):
         self.assertEqual((len(self.avisos), len(self.eventos()), len(self.lanzamientos)), (1, 1, 1))
         self.sembrar(tarde + 2 * MIN, None)
         self.pasar(tarde + 2 * MIN)
-        self.assertTrue(self.episodio()["cerrado"])
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
         self.assertEqual(self.episodio()["avance"], tarde + 2 * MIN)
         self.assertEqual(self.episodio()["avisado_en"], ahora)
 
@@ -1824,7 +1867,8 @@ class SeguimientoTests(GuardiaBase):
                                                    visto=ahora, cerrado=True, avisado=True, intentos=1)
         guardia.ruta_estado(REPO).write_text(json.dumps(estado))
         self.pasar(ahora + MIN)
-        self.assertFalse(self.episodio().get("cerrado"))
+        self.assertEqual(self.episodio()["seguimiento"], "abierto")
+        self.assertEqual(self.episodio()["aviso"], "entregado")
         self.assertEqual(self.episodio()["desde"], T0)
         self.assertEqual((len(self.avisos), len(self.lanzamientos)), (1, 1))
 
@@ -1840,7 +1884,8 @@ class SeguimientoTests(GuardiaBase):
         self.pasar(ahora + MIN)
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual(episodio["aviso"], "incierto")
-        self.assertFalse(episodio.get("cerrado"))
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "abierto")
         self.assertEqual(len(self.avisos), 1)
 
     def test_no_cierra_por_filtro_pausa_manual_reposo_o_tick_antiguo(self):
@@ -1849,21 +1894,21 @@ class SeguimientoTests(GuardiaBase):
         self.sembrar(ahora + MIN, CONFIRMACION)
         with patch.object(guardia, "leer", lambda *a, **k: dict(real(*a, **k), casos=[])):
             self.pasar(ahora + MIN)
-        self.assertFalse(self.episodio().get("cerrado"))
+        self.assertEqual(self.episodio()["seguimiento"], "abierto")
         tarde = ahora + 16 * 86400
         self.sembrar(tarde, Pausa("manual"))
         self.pasar(tarde)
         self.pasar(tarde + MIN)
         self.pasar(tarde + 20 * MIN)
         self.pasar(tarde + 21 * MIN)
-        self.assertFalse(self.episodio().get("cerrado"))
+        self.assertEqual(self.episodio()["seguimiento"], "abierto")
 
     def test_relegacion_y_reingreso_en_la_misma_base_por_recibo(self):
         entrada = Entrada(entrega(), T0, Admitido(), tren="lote-1")
         recibos = (entrada.entrega.recibo,)
         ahora = self.iniciar(entradas=(entrada,), recibos=recibos)
         base = CANDIDATO.B
-        detalle = dict(tren="lote-1", B=base, C=CANDIDATO.C, motivo="infraestructura", prs=[5])
+        detalle = dict(tren="lote-1", B=base, C=CANDIDATO.C, motivo=CONFIRMACION.detalle, prs=[5])
         efecto = Efecto("apartar", "lote-relegado", ("lote-1", json.dumps(detalle)))
         aparte = replace(entrada, tren=None, relegada_en_base=base)
         viejo = Tren("lote-1", recibos, Terminal("RELEGADO"))
@@ -1872,7 +1917,8 @@ class SeguimientoTests(GuardiaBase):
         self.pasar(ahora + MIN)
         episodio = self.episodio()
         self.assertEqual(episodio["carril"], "libre")
-        self.assertFalse(episodio.get("cerrado"))
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "relegado")
         self.assertEqual(episodio["retorno"]["pendientes"], list(recibos))
         self.assertIn("solo", episodio["retorno"]["condicion"])
         otra = replace(entrada, entrega=entrega(head="e" * 40), tren="otro")
@@ -1887,7 +1933,7 @@ class SeguimientoTests(GuardiaBase):
             ledger.guardar_paso(Estado(REPO, entradas=(replace(entrada, tren=nuevo.id),),
                                        trenes=(viejo, nuevo)), (), ahora + 2 * MIN)
         self.pasar(ahora + 2 * MIN)
-        self.assertTrue(self.episodio()["cerrado"])
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
         regreso = self.episodio()["retorno"]["regresos"][recibos[0]]
         self.assertEqual((regreso["tren"], regreso["B"]), (nuevo.id, base))
 
@@ -1901,7 +1947,7 @@ class SeguimientoTests(GuardiaBase):
         self.assertEqual(ruta.read_bytes(), antes)
         nuevo, = self.casos(self.pasar(ahora + 2 * MIN))
         self.assertNotEqual(nuevo["clave"], self.identidad)
-        self.assertTrue(self.episodio()["cerrado"])
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
         with closing(Ledger()) as ledger, ledger.transaccion():
             ledger.evento(REPO, "lote-relegado", ahora, dict(tren="lote-1", prs=[5], B=CANDIDATO.B))
         self.sembrar(ahora + 3 * MIN, CONFIRMACION)
@@ -1921,7 +1967,8 @@ class SeguimientoTests(GuardiaBase):
         self.pasar(ahora + MIN)
         episodio, = self.estado_guardia()["episodios"].values()
         self.assertEqual(episodio["resultado"], "juicio-aplicado")
-        self.assertFalse(episodio.get("cerrado"))
+        self.assertTrue(episodio["cerrado"])
+        self.assertEqual(episodio["seguimiento"], "abierto")
         self.assertEqual((len(self.juicios), len(self.lanzamientos)), (1, 1))
 
     def test_lectura_partida_por_tick_concurrente_no_acredita_desaparicion(self):
@@ -1936,9 +1983,265 @@ class SeguimientoTests(GuardiaBase):
         with patch.object(guardia, "origen_pausa", intercalar):
             reporte = self.pasar(ahora + MIN)
         self.assertEqual(reporte["guardia"][0]["omitido"], "lectura-incompleta")
-        self.assertFalse(self.episodio().get("cerrado"))
+        self.assertEqual(self.episodio()["seguimiento"], "abierto")
         self.pasar(ahora + 2 * MIN)
-        self.assertTrue(self.episodio()["cerrado"])
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
+
+    def timeout(self, mensaje):
+        self.avisos.append(mensaje)
+        raise subprocess.TimeoutExpired("notificar", 10)
+
+    def test_corte_del_tope_recupera_la_reserva_sin_reenvio(self):
+        self.configurar(max_diario=1)
+        ahora = self.iniciar()
+        self.sembrar(ahora + MIN, OTRA)
+        tarde = ahora + 22 * MIN
+        self.sembrar(tarde, OTRA)
+        with patch.object(self, "notificar", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.pasar(tarde)
+        self.pasar(tarde + MIN)
+        self.assertEqual(len(self.avisos), 1)
+        evento = self.registro_local()[-1]
+        self.assertEqual((evento["instante"], evento["resultado"], evento["aviso"]),
+                         (tarde, "tope-diario", "incierto"))
+
+    def test_corte_con_resultado_del_agente_desconocido_no_lo_repite(self):
+        ahora = self.pausar(25)
+        self.respuesta = self.propuesta()
+        with patch.object(guardia, "proponer", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.pasar(ahora)
+        self.pasar(ahora + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual(episodio["resultado"], "agente-incierto")
+        self.assertEqual((len(self.lanzamientos), len(self.avisos), self.juicios), (1, 1, []))
+
+    def test_timeout_despues_de_entrega_no_reenvia(self):
+        self.notificar = self.timeout
+        ahora = self.iniciar()
+        self.pasar(ahora + MIN)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertEqual(self.episodio()["aviso"], "incierto")
+
+    def test_tope_con_timeout_no_reenvia(self):
+        self.configurar(max_diario=1)
+        ahora = self.iniciar()
+        self.notificar = self.timeout
+        self.sembrar(ahora + MIN, OTRA)
+        self.sembrar(ahora + 22 * MIN, OTRA)
+        self.pasar(ahora + 22 * MIN)
+        self.pasar(ahora + 23 * MIN)
+        self.assertEqual(len(self.avisos), 2)
+        dia, = self.estado_guardia()["dias"].values()
+        self.assertEqual(dia["aviso"], "incierto")
+
+    def test_rechazo_reintenta_una_vez_por_pasada_aunque_desaparezca(self):
+        self.respuesta = self.propuesta()
+        self.estado_juicio = "pendiente"
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        self.resolver("j1", "rechazada", LIBRE)
+        with patch.object(self, "notificar", side_effect=OSError) as envio:
+            self.pasar(ahora + MIN)
+            envio.assert_called_once()
+        self.sembrar(ahora + 2 * MIN, None)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(len(self.avisos), 1)
+        self.assertNotIn(LIBRE, str((self.avisos, self.eventos(), envio.call_args)))
+
+    def test_corte_antes_de_revalidar_conserva_propuesta(self):
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        with patch.object(guardia, "revalidar", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.pasar(ahora)
+        self.pasar(ahora + MIN)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+
+    def test_filtro_y_tick_durante_revalidacion(self):
+        for filtro in (True, False):
+            with self.subTest(filtro=filtro):
+                self.setUp()
+                self.respuesta = self.propuesta()
+                ahora = self.pausar(25)
+                leer = guardia.leer
+                origen = guardia.origen_pausa
+
+                def intercalar(*args):
+                    dato = origen(*args)
+                    self.sembrar(ahora, CONFIRMACION)
+                    return dato
+
+                def lectura(*args, **kwargs):
+                    if kwargs.get("vigencia_tick", True):
+                        return leer(*args, **kwargs)
+                    if filtro:
+                        return dict(leer(*args, **kwargs), casos=[])
+                    with patch.object(guardia, "origen_pausa", intercalar):
+                        return leer(*args, **kwargs)
+
+                with patch.object(guardia, "leer", lectura):
+                    caso, = self.casos(self.pasar(ahora))
+                self.assertEqual(caso["resultado"], "juicio-pendiente")
+                self.assertEqual(self.juicios, [])
+                self.pasar(ahora + MIN)
+                self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+
+    def test_foto_atrasada_o_sin_tren_no_libera(self):
+        ahora = self.iniciar()
+        antes = self.episodio()["observacion"]
+        self.sembrar(ahora - 2 * MIN, None)
+        self.pasar(ahora)
+        self.assertEqual(self.episodio()["observacion"], antes)
+        self.sembrar(ahora + MIN, None, con_tren=False)
+        self.pasar(ahora + MIN)
+        self.assertEqual(self.episodio()["carril"], "bloqueado")
+        self.assertIn("sin_evidencia", self.episodio())
+        self.sembrar(ahora + 2 * MIN, None)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(self.episodio()["liberado_en"], ahora + 2 * MIN)
+
+    def test_v1_sin_racha_deja_constancia(self):
+        ahora = self.iniciar()
+        estado = self.estado_guardia()
+        estado["rachas"] = {}
+        estado["episodios"][self.identidad] = dict(causa=CAUSA, tipo="pausa", cerrado=True, avisado=True)
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        self.sembrar(ahora + MIN, None)
+        self.pasar(ahora + MIN)
+        self.assertIn("sin_evidencia", self.episodio())
+        self.assertEqual(self.episodio()["seguimiento"], "abierto")
+
+    def apartar(self, n=1, tardios=()):
+        entradas = tuple(replace(e, tren="lote-1", admision=Admitido()) for e in estado_tren(n).entradas)
+        recibos = tuple(e.entrega.recibo for e in entradas)
+        pausa = Pausa("infraestructura", detalle="lanzador-rechazo")
+        ahora = self.pausar(65, pausa, entradas=entradas, recibos=recibos)
+        caso, = self.casos(self.pasar(ahora))
+        self.identidad = caso["clave"]
+        with closing(Ledger()) as ledger:
+            estado = ledger.estado(REPO, operativo=True)
+            obs = replace(observacion(n, ahora + MIN), base=CANDIDATO.B)
+            aparte, efectos = paso(estado, obs)
+            self.assertEqual(aparte.trenes[0].fase, Terminal("RELEGADO"))
+            ledger.guardar_paso(aparte, efectos + tardios, ahora + MIN)
+        return ahora, aparte, obs
+
+    def test_paso_misma_base_solo_y_con_otro_disponible(self):
+        for otro in (True, False):
+            with self.subTest(otro=otro):
+                self.setUp()
+                ahora, aparte, obs = self.apartar()
+                if otro:
+                    aparte = replace(aparte, entradas=aparte.entradas + estado_tren(2).entradas[1:])
+                nuevo, efectos = paso(aparte, replace(observacion(2, ahora + 2 * MIN), base=obs.base))
+                with closing(Ledger()) as ledger:
+                    ledger.guardar_paso(nuevo, efectos, ahora + 2 * MIN)
+                self.pasar(ahora + 2 * MIN)
+                retorno = self.episodio()["retorno"]
+                recibo = aparte.entradas[0].entrega.recibo
+                self.assertEqual(recibo in retorno["pendientes"], otro)
+                self.assertEqual(recibo in nuevo.trenes[-1].recibos, not otro)
+                if not otro:
+                    self.assertEqual(retorno["regresos"][recibo]["B"], obs.base)
+
+    def test_regreso_entre_dos_relegaciones_antes_del_sondeo(self):
+        from dominio import relegar
+        ahora, aparte, obs = self.apartar()
+        nuevo, efectos = paso(aparte, replace(obs, ahora=ahora + 2 * MIN))
+        tren = nuevo.trenes[-1]
+        otra, segundos = relegar(nuevo, tren, "otra-causa")
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(nuevo, efectos, ahora + 2 * MIN)
+            ledger.guardar_paso(otra, segundos, ahora + 3 * MIN)
+        self.pasar(ahora + 3 * MIN)
+        retorno = self.episodio()["retorno"]
+        regreso = retorno["regresos"][aparte.entradas[0].entrega.recibo]
+        self.assertEqual((retorno["causa"], regreso["tren"], regreso["instante"]),
+                         ("lanzador-rechazo", tren.id, ahora + 2 * MIN))
+
+    def test_no_atribuye_evento_fuera_del_paso(self):
+        ahora, aparte, _ = self.apartar()
+        with closing(Ledger()) as ledger:
+            with ledger.transaccion():
+                ledger.db.execute("UPDATE event_rows SET instante=instante-1 WHERE tipo='lote-relegado'")
+            ledger.guardar_paso(aparte, (), ahora + 2 * MIN)
+        self.pasar(ahora + 2 * MIN)
+        self.assertEqual(self.episodio()["carril"], "bloqueado")
+        self.assertIn("sin_evidencia", self.episodio())
+
+    def test_terminal_por_recibo_no_es_regreso(self):
+        ahora, aparte, _ = self.apartar(2)
+        uno, dos = aparte.entradas
+        final = replace(aparte, entradas=(replace(uno, tren="lote-1", terminal=Terminal("DEVUELTO")),
+                                          replace(dos, admision=Rechazado(Motivo.HEAD))))
+        with closing(Ledger()) as ledger:
+            ledger.guardar_paso(final, (), ahora + 2 * MIN)
+        self.pasar(ahora + 2 * MIN)
+        retorno = self.episodio()["retorno"]
+        self.assertEqual((retorno["pendientes"], retorno["regresos"]), ([], {}))
+        self.assertEqual({v["resultado"] for v in retorno["terminales"].values()}, {"DEVUELTO", "head-cambiado"})
+
+    def test_evento_tardio_parcial_o_de_otra_causa(self):
+        tardios = tuple(Efecto(motivo, "lote-relegado", ("lote-1", json.dumps(dict(
+            tren="lote-1", B=CANDIDATO.B, C=CANDIDATO.C, prs=prs, motivo=motivo))))
+            for prs, motivo in (([1], "lanzador-rechazo"), ([1, 2], "anterior")))
+        ahora, _, _ = self.apartar(2, tardios)
+        self.pasar(ahora + MIN)
+        self.assertEqual(self.episodio()["retorno"]["causa"], "lanzador-rechazo")
+
+    def test_terminal_archivado_en_foto_compacta(self):
+        ahora, aparte, _ = self.apartar()
+        self.pasar(ahora + MIN)
+        final = replace(aparte, entradas=(replace(aparte.entradas[0], terminal=Terminal("DEVUELTO")),))
+        tarde = ahora + 2 * 86400
+        with closing(Ledger()) as ledger:
+            with ledger.transaccion():
+                ledger.db.execute("UPDATE outbox SET estado='completo'")
+            ledger.guardar_paso(final, (), ahora + 120)
+            ledger.guardar_paso(final, (), tarde)
+            fila = ledger.db.execute("SELECT seq, payload FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+            self.assertTrue(json.loads(fila[1])["foto_compacta"])
+        estado = self.estado_guardia()
+        estado["episodios"][self.identidad]["cursor"] = fila[0] - 1
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        self.pasar(tarde)
+        self.pasar(tarde + MIN)
+        self.assertEqual(self.episodio()["seguimiento"], "resuelto")
+
+    def test_juicio_sin_registro_y_poda_no_acreditan_resolucion(self):
+        self.respuesta = self.propuesta()
+        self.sembrar(T0, CONFIRMACION)
+        self.pasar(T0)
+        ahora = T0 + 25 * MIN
+        self.sembrar(ahora, CONFIRMACION)
+        with patch.object(self, "juicio", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.pasar(ahora)
+        tarde = ahora + 20 * 86400
+        self.sembrar(tarde, None)
+        self.pasar(tarde)
+        self.pasar(tarde + MIN)
+        episodio, = self.estado_guardia()["episodios"].values()
+        self.assertEqual((episodio["resultado"], episodio["carril"]), ("juicio-lanzado", "bloqueado"))
+
+    def test_presupuesto_compartido_y_cursor_tras_cien_fotos(self):
+        ahora, aparte, _ = self.apartar()
+        self.pasar(ahora + MIN)
+        estado = self.estado_guardia()
+        for i in range(9):
+            estado["episodios"][str(i)] = self.episodio()
+        guardia.ruta_estado(REPO).write_text(json.dumps(estado))
+        with closing(Ledger()) as ledger:
+            for i in range(105):
+                ledger.guardar_paso(aparte, (), ahora + 61 + i)
+            final = replace(aparte, entradas=(replace(aparte.entradas[0], terminal=Terminal("DEVUELTO")),))
+            ledger.guardar_paso(final, (), ahora + 170)
+        with patch.object(guardia, "eventos_completos", wraps=guardia.eventos_completos) as tramos:
+            self.pasar(ahora + 170)
+            tramos.assert_called_once()
+            (filas, _), = tramos.call_args.args[0]
+            self.assertEqual(len(filas), 100)
+        self.assertEqual(self.episodio()["observacion"]["instante"], ahora + 160)
+        self.pasar(ahora + 171)
+        self.assertTrue(all(e["seguimiento"] == "resuelto" for e in self.estado_guardia()["episodios"].values()))
 
 
 if __name__ == "__main__":
