@@ -230,6 +230,59 @@ Por causa informa episodios, minutos y quién resolvió cada uno:
 - `tick`: la pausa se fue sola.
 - `abierta`: sigue vigente; sus minutos llegan hasta `--hasta`.
 
+### Consultar una noche
+
+```sh
+pao-tren noche --noche 2025-12-15
+pao-tren noche --desde 2025-12-15T23:00:00-06:00 --hasta 2025-12-16T07:00:00-06:00
+pao-tren noche --desde 2025-12-16T05:00:00Z --repo example/project --pr 42
+pao-tren noche --cambios-desde "$cursor"
+pao-tren noche --lectura "$cursor" --evidencia "$id"
+```
+
+La fecha local abre a las 23 y cierra a las 07 del día siguiente en
+`America/Mexico_City`. Los extremos explícitos requieren zona. Se incluye
+`desde` y se excluye `hasta`, limitado al instante de lectura. Los instantes
+del JSON son segundos Unix. Se puede repetir `--repo` con nombres del registro.
+`--pr` requiere un único repo y conserva el contexto del lote compartido.
+Sólo los inscritos activos aportan tiempos y casos. Sombra y ambigüedad
+aparecen por separado en `repos`.
+
+Conserva el `cursor` de la respuesta y el `id` de cada caso para abrir su
+cronología del ledger en otro proceso. El cursor fija filtros y ventana.
+Sin `--hasta`, cada lectura avanza hasta ahora. Una noche o intervalo con fin
+explícito deja de avanzar al llegar al cierre, pero admite eventos tardíos.
+`--cambios-desde` devuelve las altas, actualizaciones y resoluciones, incluso
+altas ya cerradas entre lecturas. Omite el mero paso del tiempo y conserva
+los totales completos. Usa el nuevo cursor para continuar. Para cambiar filtros
+o ante error de cursor (código 2), repite la consulta inicial. El cursor
+contiene huellas para detectar cambios del historial y corrupción accidental.
+La consulta vuelve a comprobar la inscripción y reconstruye la evidencia.
+
+`carril_s` suma las uniones de pausas de cada repo. `reloj_s` cuenta sólo una
+vez el solapamiento entre repos. Las retenciones individuales y el seguimiento
+de recibos tras una relegación se miden aparte. Una extensión manual conserva
+el inicio. Una nueva aparición recibe otro identificador. El lote se representa
+por una huella. La causa omite los detalles privados. El responsable y la
+acción orientan según la política. Una autorización del head pendiente se
+distingue de un juicio registrado. Un aviso nunca acredita resolución.
+
+Un dato desconocido aparece como `null`. El origen es la primera foto de la
+aparición conservada. Si falta el comienzo, la edad es un mínimo observado.
+Los tiempos abiertos llegan al corte, incluso si falta evidencia para cerrar.
+Comprueba `parcial`, `ultimo_tick` y `operador` antes de interpretar un cero.
+`sin_latido_s` suma tramos observables que exceden los 900 segundos de vigencia
+del tick. La última pasada de guardia es independiente. Si el archivo actual
+es incompatible, posterior o se podó, pueden faltar actuaciones e intentos.
+
+La consulta abre el ledger en modo de medición, sin candado de escritura,
+envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y
+la evidencia recorren por tramos el prefijo histórico de los repos elegidos.
+El coste depende de las filas, el tamaño de las fotos reconstruidas y los casos
+abiertos. Se conservan las apariciones abiertas y las de la ventana. El cursor
+crece con el número de casos. Para acotar una lectura muy grande (cursor de
+más de 120 000 caracteres), reduce el intervalo o filtra por repo.
+
 ### Resumen diario
 
 ```sh
