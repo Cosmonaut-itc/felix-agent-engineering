@@ -1440,3 +1440,71 @@ Para revertir: `install-reorder.py --retirar --seco`, después
 reversión: primero recuperarlas con la versión que las entiende. Se conserva
 el helper inerte, los recibos y la autoridad. Restaurar además la UI del rack
 con la versión anterior si se revierte su publicación.
+
+## Sombra del carril rápido
+
+`shadow.py` funciona fuera del controlador. Sólo devuelve recomendaciones en
+memoria o JSON por salida estándar. No instala nada ni inicia, interrumpe o
+cambia prioridades de tareas.
+
+Para observar, crea una `Queue(host, slots)` por host y generación de la cola
+`rapidas`. Conserva versión, configuración y eventos desde el origen. Repite
+`apply(secuencia, instante_ms, tipo, valor)` en orden, desde cero, con tiempos
+no decrecientes y desempate estable por secuencia. Un duplicado idéntico no
+tiene efecto. Ante un hueco o conflicto, descarta el consejo, conserva el
+orden del servicio y reconstruye desde un registro completo. No mezcles
+eventos de un ensayo con observaciones.
+
+- `add` recibe un `Job` de identidad única. El lector aporta prioridad entera,
+  dependencias por ID y recursos exclusivos por nombre. Usa `ready=False`
+  mientras falte confirmar el estado Queued, la disponibilidad o cualquier
+  condición externa. `ready` recibe (ID, disponible).
+- `pause` recibe un booleano y `limit` el máximo concurrente por presión
+  (cero cierra la admisión). Inicializa ambos antes de consultar.
+- `start` recibe el ID realmente iniciado y `finish` recibe (ID, éxito).
+  Cada final aporta la duración ocupada, incluso si falla. Sólo el éxito
+  desbloquea dependientes. El lector debe incluir los titulares de recursos
+  o reflejar conflictos externos en la disponibilidad.
+- `plan()` propone IDs para plazas libres, reservando recursos dentro de esa
+  propuesta. Sólo los eventos observados avanzan el estado. El consumidor
+  serializa eventos y consultas y vuelve a consultar ante cada cambio.
+
+Se respeta prioridad descendente, con desempate por ID salvo en prioridad
+cero. En ésta se congela al llegar la clase breve si los últimos tres finales
+estrictamente anteriores de idénticos host, repositorio y etiqueta no vacíos
+duraron cada uno menos de 30 s. Un final mayor o igual reinicia la racha.
+Cada cuatro inicios ordinarios, tres prefieren breves y el cuarto al resto,
+por llegada e ID, aprovechando siempre la otra fila si hace falta. Con k
+anteriores del resto, incluidas las bloqueadas, la espera hasta iniciar
+es como máximo 4(k+1) despachos ordinarios si la tarea permanece elegible
+y se siguen las decisiones. Sin elegibilidad continua o ante prioridades
+superiores no hay garantía de tiempo.
+
+Para comparar sin servicio, ejecuta desde la raíz del repositorio
+
+```sh
+python3 -I fleet/pueue-desk/shadow.py < muestra.tsv > informe.json
+```
+
+El TSV usa las columnas de `read_rows`, hora local ISO sin zona, segundos
+con precisión de milisegundos y cero dependencias. Por host, `observed`
+reconstruye inicios con la espera registrada, `base` simula prioridad e ID
+y `A` aplica la cuota. Ambas simulaciones parten vacías con tres plazas,
+sin pausas ni restricciones adicionales. Cada una aprende de sus propios
+finales. La duración sólo programa el final tras seleccionar. A igual hora
+se procesan altas, finales e inicios por ID dentro de cada tipo antes de
+volver a planificar.
+
+El informe agrupa por host, repositorio, duración real (cortes de 30 y
+240 s) y clase prevista en cada serie. Los percentiles usan rango superior.
+Los desplazamientos, factor y objetivo de p95 dividido entre 100 usan la
+base simulada para los mismos IDs. Un cociente indefinido es null.
+`after_drift` cuenta solicitudes tras romper una racha breve, hasta otro
+final. `contested_rest / contested` mide la cuota efectiva cuando ambas
+filas tienen candidatos. Los turnos incluyen el propio despacho. Para
+observaciones son aproximaciones bajo los mismos supuestos de elegibilidad.
+La ocupación divide trabajo por plazas nominales desde la primera llegada
+hasta el último final de las tres series, con drenaje completo. La muestra
+no permite inferir capacidad efectiva, presión, pausas, trabajo previo,
+estabilidad de etiquetas ni bloqueos reales. La simulación por sí sola
+no acredita una mejora en producción.
