@@ -334,7 +334,7 @@ La declaración del operador contiene:
   el motivo pide quitarlo. Las de más de 31 días se parten solas en tramos.
 
 Boat informa `createdAt`, `archiveAfter` y `stoppedAt` con milisegundos
-(`2026-12-15T13:59:55.203Z`). Generador y autoridad los pasan a segundos
+(`2030-01-02T03:04:05.203Z`). Generador y autoridad los pasan a segundos
 enteros con una sola función, `budget.boat_second`, que redondea en contra del
 gasto: el inicio (`createdAt`) hacia abajo y el plazo y la parada
 (`archiveAfter`, `stoppedAt`) hacia arriba. El fin del ciclo de `/limits`
@@ -399,7 +399,7 @@ Antes de instalar, desde el checkout:
 ```json
 {"resultado": "publicaria", "motivos": [], "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"],
  "instalacion": "pendiente", "instalacion_motivo": "faltan …/release.json",
- "corte": 1797499225, "vigente_hasta": 1797500125, "sesiones": ["…"]}
+ "corte": 1893553200, "vigente_hasta": 1893554100, "sesiones": ["…"]}
 ```
 
 `motivos` lista cada campo de `operador.json` que falta o no cuadra, cada VM

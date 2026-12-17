@@ -45,15 +45,15 @@ def keys_of(book, identifier):
 
 class Redondeo(unittest.TestCase):
     def test_una_funcion_en_contra_del_gasto(self):
-        whole = int(pool.epoch('2026-12-15T13:59:55Z'))
-        self.assertEqual(budget.boat_second('2026-12-15T13:59:55.203Z', False), whole)
-        self.assertEqual(budget.boat_second('2026-12-15T13:59:55.203Z', True), whole + 1)
-        for exact in ('2026-12-15T13:59:55Z', '2026-12-15T13:59:55.000Z', '2026-12-15T13:59:55+00:00'):
+        whole = int(pool.epoch('2030-01-02T03:04:05Z'))
+        self.assertEqual(budget.boat_second('2030-01-02T03:04:05.203Z', False), whole)
+        self.assertEqual(budget.boat_second('2030-01-02T03:04:05.203Z', True), whole + 1)
+        for exact in ('2030-01-02T03:04:05Z', '2030-01-02T03:04:05.000Z', '2030-01-02T03:04:05+00:00'):
             self.assertEqual((budget.boat_second(exact, False), budget.boat_second(exact, True)), (whole, whole))
         # Uno, dos o seis decimales, también con el Python 3.9 de macOS.
-        self.assertEqual(budget.boat_second('2026-12-15T13:59:55.2Z', True), whole + 1)
-        self.assertEqual(budget.boat_second('2026-12-15T13:59:55.000001Z', True), whole + 1)
-        for bad in ('2026-12-15T13:59:55.2034567Z', '2026-12-15T13:59:55-03:00', 1797499066, None):
+        self.assertEqual(budget.boat_second('2030-01-02T03:04:05.2Z', True), whole + 1)
+        self.assertEqual(budget.boat_second('2030-01-02T03:04:05.000001Z', True), whole + 1)
+        for bad in ('2030-01-02T03:04:05.2034567Z', '2030-01-02T03:04:05-03:00', 1893553445, None):
             with self.subTest(fecha=bad), self.assertRaises(ValueError):
                 budget.boat_second(bad, True)
 
