@@ -1230,8 +1230,8 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
                     if isinstance(lectura, Incierto) and not bloqueo:
                         observacion = replace(observacion, main=lectura, tren_id=tren.id,
                                               intento_promocion=tren.fase.intentos)
-                        # Conservar el ACK intacto: un segundo consumo no lo reemplaza.
-                        ledger.evento(repo, "reconciliacion-incierta", ahora, {"clave": efecto.clave})
+                        ledger.registrar_efecto(repo, efecto, ahora,
+                            {"error": "reconciliacion-incierta", "observacion": recibida})
                         intentados.add(efecto.clave)
                         continue
                 observacion = replace(observacion, **{

@@ -681,15 +681,10 @@ class ActivoTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(argv, 1)
             return original(argv, **kwargs)
         self.contexto.git.ejecutar = sin_lectura
-        with self.ledger() as ledger:
-            ack = ledger.outbox(REPO)[0]
         self.contexto.tick(3000)
         self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
         with self.ledger() as ledger:
-            self.assertEqual(ledger.outbox(REPO)[0], ack)
-            self.assertEqual(ack["estado"], "resultado")
-            self.assertEqual(ledger.db.execute(
-                "SELECT count(*) FROM events WHERE tipo='reconciliacion-incierta'").fetchone()[0], 1)
+            self.assertEqual(ledger.outbox(REPO)[0]["estado"], "fallido")
         self.contexto.git.ejecutar = original
         self.assert_aterrizado_una_vez()
 

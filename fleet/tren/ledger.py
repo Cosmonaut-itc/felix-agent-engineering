@@ -756,10 +756,6 @@ class Ledger:
 
     def _guardar_resultado(self, repo, efecto, ahora, resultado, completo=False,
                            sin_consumo=False):
-        if efecto.tipo == "promover":
-            previo = self.db.execute("SELECT estado FROM outbox WHERE clave=?", (efecto.clave,)).fetchone()
-            if previo and previo[0] in ("resultado", "completo", "cancelado"):
-                return
         self.db.execute("INSERT INTO effect_results VALUES (?, ?) ON CONFLICT(clave) "
                         "DO UPDATE SET payload=excluded.payload",
                         (efecto.clave, json.dumps(resultado, sort_keys=True)))
