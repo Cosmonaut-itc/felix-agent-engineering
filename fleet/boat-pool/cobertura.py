@@ -12,10 +12,10 @@ import sys
 from datetime import datetime, timezone
 
 import budget
-from admission import POLICY, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
-from authority import COLA_MAX, FACTOR_MAX, INVALID, new_book, read
+from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
+from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
-from pool import Unavailable, atomic_json, epoch, lock, stamp
+from pool import Unavailable, atomic_json, lock, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -184,7 +184,11 @@ def first_start(book, vm, declared, created):
     closed = [row['through'] for key, row in book['settled'].items()
               if row['closed'] and book['sessions'][key]['vm'] == vm]
     closed.append(book['pruned']['cerradas'].get(vm, 0))
-    return max([int(created), book['cutoff']] + closed)
+    return max([created, book['cutoff']] + closed)
+
+
+def generation_of(identifier, vm, start):
+    return 'boat-' + digest([identifier, vm.get('createdAt'), start])[:24]
 
 
 def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
@@ -207,35 +211,54 @@ def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
     open_ended = (vm.get('archiveAfter') is None and declared.get('sin_plazo') is True
                   and owner is None and name not in pool.vms)
     try:
-        created = epoch(vm['createdAt'])
+        # Fechas de Boat con milisegundos, redondeadas en contra del gasto:
+        # el inicio hacia abajo y el plazo hacia arriba (budget.boat_second).
+        created = budget.boat_second(vm['createdAt'], False)
         # Una VM ajena sin plazo en Boat, declarada así por su ID, se acredita
         # hasta el fin de este corte; el corte siguiente la vuelve a acreditar.
-        deadline = valid if open_ended else epoch(vm['archiveAfter'])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        raise Rejected(f'{name} sin archiveAfter o createdAt de Boat') from None
-    need(deadline == int(deadline), f'archiveAfter de {name} no es un segundo entero')
+        deadline = valid if open_ended else budget.boat_second(vm['archiveAfter'], True)
+    except (KeyError,) + INVALID:
+        raise Rejected(f'{name} sin archiveAfter o createdAt de Boat legibles '
+                       f'({vm.get("archiveAfter")!r}, {vm.get("createdAt")!r})') from None
     tail = whole(declared.get('cola_s'), f'cola_s de {name} inválida')
-    end = int(deadline) + tail
+    # La sin plazo se proyecta hasta el horizonte de cualquier expansión que este corte conceda.
+    end = deadline + (HORIZON if open_ended else 0) + tail
+    ours = name in pool.vms
+    rotated = None
     if identifier in open_sessions:
         # La misma sesión sigue viva: se conservan generación e inicio; renovar sólo alarga.
         key, session = open_sessions[identifier]
         generation = book['sessions'][key]['generation']
         start, end = session['start'], max(end, session['end'])
+        if end - start > SESSION_MAX and not ours:
+            # VM ajena encendida más de 31 días: el tramo vivo se cierra donde acaba lo ya
+            # acreditado (el corte, o su fin si hubo un hueco) y el tramo nuevo empieza ahí.
+            # Ni se cobra dos veces ni queda un segundo sin cobrar.
+            start = min(cutoff, session['end'])
+            rotated = key, start
+            generation = generation_of(identifier, vm, start)
     else:
-        start = first_start(book, identifier, declared, int(created))
-        generation = 'boat-' + digest([identifier, vm.get('createdAt'), start])[:24]
+        start = first_start(book, identifier, declared, created)
+        if not book and not ours:
+            # Sin libro, lo anterior a la inauguración ya está en el saldo de Boat:
+            # una VM ajena encendida hace más de 31 días entra con un tramo de 31 días.
+            start = max(start, end - SESSION_MAX)
+        generation = generation_of(identifier, vm, start)
     need(start <= cutoff, f'inicio de {name} posterior al corte')
+    need(end - start <= SESSION_MAX,
+         f'sesión de {name} ({identifier}) de {end - start} s, más que el máximo de {SESSION_MAX} s (31 días): '
+         'una VM del pool no se parte en tramos; párala o renueva su sesión')
     row = dict(generacion=generation, nombre=name, repo=repo, creada=vm.get('createdAt'), tipo=kind,
-               inicio=start, fin=end, servicio_hasta=int(deadline), cola_s=tail,
+               inicio=start, fin=end, servicio_hasta=deadline, cola_s=tail,
                factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
     if open_ended:
         row['sin_plazo'] = True
-    return identifier, row, owner
+    return identifier, row, owner, rotated
 
 
 def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
     """Una fila por VM que factura. Con `problems`, anota cada rechazo y sigue con las demás."""
-    rows, sessions, owners = {}, {}, {}
+    rows, sessions, owners, rotated = {}, {}, {}, {}
     open_sessions = {}
     if book:
         for key, session in book['sessions'].items():
@@ -245,13 +268,15 @@ def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
         if condition(vm.get('state')) == 'detenido':
             continue
         try:
-            identifier, row, owner = live_row(pool, operator, vm, book, open_sessions, cutoff, valid)
+            identifier, row, owner, closing = live_row(pool, operator, vm, book, open_sessions, cutoff, valid)
         except Rejected as error:
             if problems is None:
                 raise
             problems.append(error.reason)
             continue
         rows[identifier] = row
+        if closing:
+            rotated[closing[0]] = closing[1]
         key = digest([identifier, row['generacion']])
         sessions[key] = (identifier, row)
         if owner:
@@ -263,11 +288,12 @@ def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
             need(count <= policy['tope'], reason)
         elif type(policy.get('tope')) is int and count > policy['tope']:
             problems.append(reason)
-    return rows, sessions, owners
+    return rows, sessions, owners, rotated
 
 
-def settlements(book, operator, observed, live, cutoff, limits_proof):
-    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron."""
+def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=None):
+    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron o se partieron (`rotated`)."""
+    rotated = rotated or {}
     stopped = {vm.get('id'): vm for vm in observed if condition(vm.get('state')) == 'detenido'}
     listed = {vm.get('id') for vm in observed}
     settled = book['settled'] if book else {}
@@ -282,6 +308,10 @@ def settlements(book, operator, observed, live, cutoff, limits_proof):
             continue
         start, factor = session['start'], session['factor']
         if key in live:
+            need(key not in operator.get('cierres', {}),
+                 f'cierre declarado de la sesión viva {key[:12]} de {session["vm"]}: sólo se declara el cierre de '
+                 'una sesión que ya no está viva; una VM ajena encendida más de 31 días se parte sola en tramos. '
+                 'Quita ese cierre de operador.json')
             if start < cutoff:
                 rows.append(dict(id=f'prefijo-{key[:24]}-{cutoff}', session=key, through=cutoff,
                                  seconds=weighted(cutoff - start, factor), closed=False, proof=limits_proof))
@@ -289,13 +319,22 @@ def settlements(book, operator, observed, live, cutoff, limits_proof):
         closure = operator.get('cierres', {}).get(key)
         vm = stopped.get(session['vm'])
         name = book['inventory'].get(key, {}).get('nombre') if book else None
-        if closure is not None:
+        if key in rotated:
+            # Tramo de más de 31 días partido en este corte: se cierra donde empieza el siguiente.
+            through = rotated[key]
+            proof = f'boat-tramo-{session["vm"]}-{through}'
+        elif closure is not None:
             need(isinstance(closure, dict), 'cierre declarado inválido')
             through, proof = closure.get('through'), closure.get('prueba')
         elif vm is not None and vm.get('stoppedAt'):
-            through = epoch(vm['stoppedAt'])
-            need(through == int(through), 'stoppedAt no es un segundo entero')
-            through = int(through)
+            try:
+                # Parada redondeada hacia arriba: nunca se cobra de menos.
+                through = budget.boat_second(vm['stoppedAt'], True)
+            except INVALID:
+                raise Rejected(f'stoppedAt de {session["vm"]} ilegible: {vm.get("stoppedAt")!r}') from None
+            if through > cutoff:
+                raise Rejected(f'{session["vm"]} paró en el segundo del corte ({vm["stoppedAt"]}); '
+                               'la pasada siguiente la cierra', 'la siguiente pasada reintenta sola')
             proof = f'boat-parada-{session["vm"]}-{through}'
         elif session['vm'] not in listed and policy_of(operator, name):
             # VM de una política que Boat ya no lista: su coste real sale del
@@ -370,14 +409,15 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
                 raise
             problems.append(error.reason)
         try:
-            cycle_end = epoch(limits['subscriptionCurrentPeriodEnd'])
-        except (KeyError, TypeError, ValueError, OverflowError):
+            # Fin de ciclo hacia abajo: el comprobante vence antes, nunca después.
+            cycle_end = budget.boat_second(limits['subscriptionCurrentPeriodEnd'], False)
+        except (KeyError,) + INVALID:
             raise Rejected('Boat no informa el fin del ciclo') from None
         day = datetime.fromtimestamp(cutoff, timezone.utc).date()
         midnight = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() + 86400)
-        valid = min(cutoff + int(budget.FRESHNESS.total_seconds()), operator_until, int(cycle_end), midnight)
+        valid = min(cutoff + int(budget.FRESHNESS.total_seconds()), operator_until, cycle_end, midnight)
         need(valid > cutoff, 'el ciclo de Boat vence en el corte')
-        rows, live, owners = live_rows(pool, operator, observed, book, cutoff, valid, problems)
+        rows, live, owners, rotated = live_rows(pool, operator, observed, book, cutoff, valid, problems)
         if problems:
             return None
         data = dict(version=2, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
@@ -386,7 +426,7 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
                     limites=limits, externos=externals(operator, live, owners, cutoff), sesiones=rows,
                     garantias=guarantees(pool, operator, cutoff),
                     liquidaciones=settlements(book, operator, observed, live, cutoff,
-                                              'boat-limites-' + digest(limits)),
+                                              'boat-limites-' + digest(limits), rotated),
                     **{name: operator[name] for name in FIELDS})
     except Rejected as error:
         if problems is None:
@@ -441,37 +481,47 @@ def dry_run(pool):
 
     Lee Boat, el libro y operador.json como una pasada normal, arma el candidato
     y lo valida con la misma `Authority.validate` sobre una copia del libro. No
-    escribe comprobante, libro, estado ni avisos. Imprime cada motivo que
-    bloquearía la publicación. 0: publicaría; 75: no.
+    escribe comprobante, libro, estado ni avisos.
+
+    Imprime en stdout un JSON con dos veredictos separados:
+    - `resultado`: `publicaria` si el candidato pasa la autoridad, o
+      `bloqueado` con cada motivo en `motivos`.
+    - `instalacion`: `conforme`, `pendiente` (falta release.json, active.json
+      o el enlace: el paquete aún no está instalado) o `divergente` (instalado
+      pero no cuadra), con su motivo en `instalacion_motivo`. No cambia el
+      veredicto del candidato.
+    rc 0: publicaría y la instalación es conforme o pendiente; 75 si no.
     """
-    problems, notes, data = [], [], None
+    problems, notes, data, installed = [], [], None, {}
     try:
-        data = dry_pass(pool, problems, notes)
+        data = dry_pass(pool, problems, notes, installed)
     except (Denied, Unavailable, BoatError) + INVALID as error:
         problems.append(f'pasada en seco interrumpida: {type(error).__name__} {error}')
-    result = dict(resultado='bloqueado' if problems else 'publicaria', motivos=problems, notas=notes)
+    result = dict(resultado='bloqueado' if problems else 'publicaria', motivos=problems, notas=notes,
+                  **installed)
     if data:
         result.update(corte=data['corte'], vigente_hasta=data['vigente_hasta'], sesiones=sorted(
             row['nombre'] for row in data['sesiones'].values()))
     print(json.dumps(result, ensure_ascii=False))
     for reason in problems:
         print('boat-pool: seco: ' + reason, file=sys.stderr)
-    return 75 if problems else 0
+    if installed['instalacion'] != 'conforme':
+        print(f'boat-pool: seco: instalación {installed["instalacion"]}: {installed["instalacion_motivo"]}',
+              file=sys.stderr)
+    return 75 if problems or installed['instalacion'] == 'divergente' else 0
 
 
-def dry_pass(pool, problems, notes):
+def dry_pass(pool, problems, notes, installed):
+    """El candidato validado en seco. La instalación se informa aparte en `installed` y no lo bloquea."""
     auth = pool.authority
-    generation, divergent = '-', None
+    generation = '-'
     try:
         generation = auth.installation()
+        installed['instalacion'] = 'conforme'
     except (Denied,) + INVALID as error:
-        # Se anota al final: una instalación divergente no impide validar el resto.
-        divergent = 'instalación divergente: ' + (str(error) or type(error).__name__)
-    try:
-        return checked_candidate(pool, problems, notes, generation)
-    finally:
-        if divergent:
-            problems.append(divergent)
+        installed.update(instalacion='pendiente' if isinstance(error, Pending) else 'divergente',
+                         instalacion_motivo=str(error) or type(error).__name__)
+    return checked_candidate(pool, problems, notes, generation)
 
 
 def checked_candidate(pool, problems, notes, generation):

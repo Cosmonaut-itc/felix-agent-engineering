@@ -14,6 +14,7 @@ import unittest
 import test_escenarios as esc
 import test_pool as fixture
 import admission as rules
+import authority
 
 pool = fixture.pool
 NAME, VM, NOW, DOS = fixture.NAME, fixture.FAKE_ID, int(fixture.NOW), esc.DOS
@@ -170,7 +171,8 @@ class Real(esc.Escenario):
         # La siempre encendida se acredita hasta el fin del corte.
         self.assertTrue(rows[IDLE]['sin_plazo'])
         self.assertEqual(rows[IDLE]['servicio_hasta'], proof['vigente_hasta'])
-        self.assertEqual(rows[IDLE]['fin'], proof['vigente_hasta'] + 100)
+        # Y se proyecta hasta el horizonte de cualquier expansión de este corte.
+        self.assertEqual(rows[IDLE]['fin'], proof['vigente_hasta'] + authority.HORIZON + 100)
         prefix = {row['session']: row for row in proof['liquidaciones']}
         key = rules.digest([BIG, rows[BIG]['generacion']])
         self.assertEqual(prefix[key]['seconds'], ceil_weighted(NOW - rows[BIG]['inicio'], XLARGE))

@@ -1239,7 +1239,9 @@ class Pricing(unittest.TestCase):
 def compete(folder, key):
     # El proveedor de este modelo impone un vencimiento absoluto incluso al emisor suspendido.
     folder = Path(folder)
-    os.environ['HOME'] = str(folder)
+    # La autoridad sigue XDG: cada escenario con sus raíces bajo su propio HOME.
+    os.environ.update(HOME=str(folder), XDG_STATE_HOME=str(folder / '.local/state'),
+                      XDG_CONFIG_HOME=str(folder / '.config'))
     auth = authority.Authority(None, {'org': 'demo'})
     pool.private_dir(auth.root)
     scenario = folder.name

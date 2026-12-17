@@ -45,8 +45,11 @@ sys.path.insert(0, str(directory))
 import authority
 from pool import atomic_json
 config = authority.read(Path(sys.argv[2]) / 'pool.json')
+# Las raíces XDG de esta instalación: la autoridad sólo reconoce el paquete con ellas.
+config_dir, root = authority.roots()
 atomic_json(directory / 'release.json', dict(files=authority.release(directory),
-            home=str(Path.home().resolve()), org=config['org'], generation=directory.name))
+            home=str(Path.home().resolve()), org=config['org'], generation=directory.name,
+            raices=dict(config=str(config_dir), estado=str(root))))
 PY
 descargar boat-cobertura
 descargar boat-pool
@@ -55,9 +58,9 @@ import os, sys
 from pathlib import Path
 directory, dest = map(Path, sys.argv[1:])
 sys.path.insert(0, str(directory))
-from authority import digest, read
+from authority import digest, read, roots
 from pool import atomic_json, lock, private_dir, sync_dir
-root = private_dir(Path.home() / '.local/state/boat-authority')
+root = private_dir(roots()[1])
 with lock(root / 'org.lock'):
     link = dest / directory.name
     link.symlink_to(directory / 'boat-pool')

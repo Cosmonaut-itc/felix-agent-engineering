@@ -49,11 +49,15 @@ OFF = frozenset({'archived', 'stopped'})
 # racional que Boat cobra (5.555556 ≥ 50/9).
 FACTOR_QUANTUM = 10 ** 6
 MISSING = object()
+# Una sesión dura como mucho esto. El generador parte en tramos más cortos la
+# de una VM ajena encendida más tiempo (cobertura.live_row).
+SESSION_MAX = 31 * 86400
 
 
-def require(ok, reason='evidencia incoherente'):
+def require(ok, reason=None):
+    """Sin motivo explícito, el rechazo nombra la regla: función, línea, condición y valores."""
     if not ok:
-        raise Denied(reason)
+        raise Denied(reason or budget.broken_rule())
 
 
 class Denied(RuntimeError):
@@ -180,11 +184,19 @@ class Session:
     def __post_init__(self):
         budget.identifier(self.vm)
         budget.identifier(self.generation)
-        require(amount(self.start) < amount(self.end) <= self.start + 31 * 86400)
-        require(self.source in SOURCES and amount(self.starts) <= 1)
-        multiplier(self.factor)
-        for value in (self.quantum, self.minimum):
-            require(0 < amount(value) <= 86400)
+        start, end = amount(self.start), amount(self.end)
+        require(start < end, f'sesión de {self.vm}: fin {end} no posterior al inicio {start}')
+        require(end - start <= SESSION_MAX,
+                f'sesión de {self.vm}: dura {end - start} s, más que el máximo de {SESSION_MAX} s '
+                f'(31 días; inicio {start}, fin {end})')
+        require(self.source in SOURCES, f'sesión de {self.vm}: fuente {self.source!r} desconocida')
+        require(amount(self.starts) <= 1, f'sesión de {self.vm}: {self.starts} arranques, máximo 1')
+        try:
+            multiplier(self.factor)
+        except budget.INVALID:
+            raise Denied(f'sesión de {self.vm}: multiplicador {self.factor!r} inválido') from None
+        for name, value in (('quantum', self.quantum), ('minimum', self.minimum)):
+            require(0 < amount(value) <= 86400, f'sesión de {self.vm}: {name} {value} fuera de 1..86400 s')
 
     @property
     def key(self):
@@ -355,29 +367,13 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         budget.identifier(row['repo'])
         budget.identifier(row['tipo'])
         budget.identifier(row['nombre'])
-        require(row.get('fuente') == 'incluidos', 'fuente física incompatible')
+        require(row.get('fuente') == 'incluidos', f'fuente física de {key} incompatible: {row.get("fuente")!r}')
         s = Session(key, row['generacion'], row['inicio'], row['fin'], row['factor'], row['fuente'])
-        # En arranque o en parada, la misma sesión conserva identidad y plazo.
-        # Parar y volver a arrancar cambia archiveAfter: no cuadra con el corte.
-        deadline = amount(row['servicio_hasta'])
-        try:
-            after = budget.instant(vm['archiveAfter']).timestamp()
-        except (KeyError, ValueError, TypeError):
-            after = None
-        if row.get('sin_plazo') is True:
-            # VM ajena sin plazo en Boat: acreditada hasta el fin del corte, mientras siga sin plazo.
-            timely = vm.get('archiveAfter') is None and deadline == data.get('vigente_hasta')
-        else:
-            timely = after is not None and (after == deadline or deadline < after <= covered.get(key, deadline))
-        if not (timely and row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
-                and budget.instant(vm['createdAt']).timestamp() <= s.start <= data['corte'] < deadline
-                and deadline + amount(row['cola_s']) <= s.end
-                and row['tipo'] == vm.get('type', row['tipo'])
-                and same_factor(vm.get('billingMultiplier', s.factor), s.factor)
-                and row['sin_pendientes'] is True):
+        mismatch = physical_mismatch(data, row, vm, s, covered.get(key))
+        if mismatch:
             if between and key not in ours:
-                raise Refresh('VM ajena cambió desde el corte')
-            raise Denied('inventario físico incompatible')
+                raise Refresh(f'VM ajena cambió desde el corte: {key} ({row["nombre"]}), {mismatch}')
+            raise Denied(f'inventario físico incompatible: {key} ({row["nombre"]}), {mismatch}')
         require(s.key not in sessions, 'sesión duplicada')
         sessions[s.key] = s
     if newcomers:
@@ -386,6 +382,52 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         # Una VM del corte que ya no está viva sólo reduce gasto.
         raise Refresh('sesiones sin correspondencia física')
     return sessions
+
+
+def boat_deadline(vm):
+    """archiveAfter de Boat en segundo entero hacia arriba; None si no trae uno legible."""
+    try:
+        return budget.boat_second(vm['archiveAfter'], True)
+    except (KeyError,) + budget.INVALID:
+        return None
+
+
+def physical_mismatch(data, row, vm, s, covered):
+    """La primera regla que la VM observada incumple frente a su fila del corte, con sus valores. None: cuadra.
+
+    En arranque o en parada, la misma sesión conserva identidad y plazo.
+    Parar y volver a arrancar cambia archiveAfter: no cuadra con el corte.
+    """
+    deadline = amount(row['servicio_hasta'])
+    after = boat_deadline(vm)
+    if row.get('sin_plazo') is True:
+        # VM ajena sin plazo en Boat: acreditada hasta el fin del corte, mientras siga sin plazo.
+        if vm.get('archiveAfter') is not None:
+            return f'sin_plazo y Boat informa archiveAfter {vm.get("archiveAfter")}'
+        if deadline != data.get('vigente_hasta'):
+            return f'sin_plazo con servicio_hasta {deadline} distinto de vigente_hasta {data.get("vigente_hasta")}'
+    elif after is None:
+        return f'sin archiveAfter legible en Boat ({vm.get("archiveAfter")!r})'
+    elif not (after == deadline or deadline < after <= (deadline if covered is None else covered)):
+        return f'archiveAfter {after} distinto de servicio_hasta {deadline} sin expansión que lo cubra'
+    try:
+        created = budget.boat_second(vm['createdAt'], False)
+    except (KeyError,) + budget.INVALID:
+        return f'createdAt ilegible ({vm.get("createdAt")!r})'
+    checks = (
+        (row['nombre'] == vm.get('name'), f'nombre {vm.get("name")!r} distinto de {row["nombre"]!r}'),
+        (row['creada'] == vm['createdAt'], f'createdAt {vm["createdAt"]} distinto de {row["creada"]}'),
+        (created <= s.start, f'inicio {s.start} anterior a createdAt {created}'),
+        (s.start <= data['corte'], f'inicio {s.start} posterior al corte {data["corte"]}'),
+        (data['corte'] < deadline, f'servicio_hasta {deadline} no posterior al corte {data["corte"]}'),
+        (deadline + amount(row['cola_s']) <= s.end,
+         f'servicio_hasta {deadline} + cola_s {row["cola_s"]} pasa del fin {s.end}'),
+        (row['tipo'] == vm.get('type', row['tipo']), f'tipo {vm.get("type")!r} distinto de {row["tipo"]!r}'),
+        (same_factor(vm.get('billingMultiplier', s.factor), s.factor),
+         f'multiplicador {vm.get("billingMultiplier")!r} distinto de {s.factor!r}'),
+        (row['sin_pendientes'] is True, 'sin garantía sin_pendientes'),
+    )
+    return next((reason for ok, reason in checks if not ok), None)
 
 
 def claim(data, newcomers, observed):
@@ -413,10 +455,9 @@ def claim(data, newcomers, observed):
             raise Refresh('VM viva sin sesión en el corte ni política que la reclame')
         owner, = owners
         policy = policies[owner]
-        try:
-            after = int(budget.instant(vm['archiveAfter']).timestamp())
-        except (KeyError, ValueError, TypeError):
-            raise Refresh('VM nueva sin plazo de Boat') from None
+        after = boat_deadline(vm)
+        if after is None:
+            raise Refresh(f'VM nueva sin plazo de Boat: {vm.get("id")} ({name})')
         factor = vm.get('billingMultiplier', policy['factor'])
         try:
             fits = same_factor(factor, policy['factor'])

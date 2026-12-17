@@ -29,6 +29,24 @@ FACTOR_MAX = 4
 # Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
 # pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
 APPLY_MARGIN = 600
+# Lo más lejos que llega, desde el fin de un corte, el gasto de una expansión
+# concedida bajo ese corte: plazo local de envío, margen de aplicación, TTL y
+# cola. Una VM sin plazo se proyecta al menos hasta vigente_hasta + HORIZON,
+# para que ninguna expansión cuente con crédito que esa VM ya gasta.
+HORIZON = EXPANSION_WINDOW + APPLY_MARGIN + TTL_MAX + COLA_MAX
+
+
+def roots():
+    """Raíces de configuración y de estado: XDG si está definido, como el resto del pool."""
+    home = Path.home()
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config').resolve() / 'boat-pool'
+    state = Path(os.environ.get('XDG_STATE_HOME') or home / '.local/state').resolve() / 'boat-authority'
+    return config, state
+
+
+def boat_end(vm, field):
+    """Plazo o parada de Boat (`archiveAfter`, `stoppedAt`) en segundo entero, hacia arriba."""
+    return budget.boat_second(vm[field], True)
 
 
 def read(path):
@@ -222,35 +240,49 @@ class Expansion:
         return result
 
 
+class Pending(Denied):
+    """Paquete sin instalar: faltan release.json, active.json o el enlace. Para la puerta es Denied."""
+
+
 class Authority:
     def __init__(self, pool, config):
         self.pool = pool
         self.org = config['org']
         self.config = digest(config)
         self.home = Path.home().resolve()
-        self.root = self.home / '.local/state/boat-authority'
+        # Las mismas raíces XDG que pool.json y el estado del pool: una corrida
+        # con raíces aparte no lee ni escribe las reales.
+        self.config_dir, self.root = roots()
         self.directory = Path(__file__).resolve().parent
         self.file = self.root / 'book.json'
         self.head = self.root / 'head.json'
         self.intent = self.root / 'intent.json'
-        self.config_dir = self.home / '.config/boat-pool'
         self.marker = self.config_dir / 'activated.json'
         self.proof = self.config_dir / 'cobertura.json'
 
     def installation(self):
+        """La generación instalada. Sin release.json, active.json o enlace: Pending; si no cuadra: Denied."""
         entry = self.home / '.local/bin/boat-pool'
+        missing = [str(path) for path in (self.directory / 'release.json', self.root / 'active.json', entry)
+                   if not path.exists()]
+        if missing:
+            raise Pending('instalación pendiente: faltan ' + ', '.join(missing))
         manifest = read(self.directory / 'release.json')
-        require(entry.resolve(strict=True) == self.directory / 'boat-pool'
-                and read(self.root / 'active.json') == digest(manifest)
-                and manifest['files'] == release(self.directory)
-                and manifest['home'] == str(self.home)
-                and manifest['org'] == self.org
-                and self.pool.state.resolve() == self.home / '.local/state/boat-pool'
-                and Path(os.environ.get('XDG_CONFIG_HOME') or self.home / '.config').resolve()
-                == self.config_dir.parent
-                and self.root.resolve() == self.root
-                and digest(read(self.config_dir / 'pool.json')) == self.config,
-                'instalación o raíz divergente')
+        checks = (
+            (entry.resolve(strict=True) == self.directory / 'boat-pool', 'el enlace no apunta a este paquete'),
+            (read(self.root / 'active.json') == digest(manifest), 'active.json es de otra generación'),
+            (manifest['files'] == release(self.directory), 'módulos distintos de release.json'),
+            (manifest['home'] == str(self.home), 'HOME distinto del instalado'),
+            (manifest['org'] == self.org, 'organización distinta de la instalada'),
+            (manifest.get('raices') == dict(config=str(self.config_dir), estado=str(self.root)),
+             'raíces XDG distintas de las instaladas'),
+            (self.pool.state.resolve() == (self.root.parent / 'boat-pool').resolve(),
+             'estado del pool fuera de la raíz de estado'),
+            (self.root.resolve() == self.root, 'raíz de estado con enlaces o relativa'),
+            (digest(read(self.config_dir / 'pool.json')) == self.config, 'pool.json cambió desde la carga'),
+        )
+        for ok, reason in checks:
+            require(ok, 'instalación o raíz divergente: ' + reason)
         return digest(manifest)
 
     def commit(self, book):
@@ -373,6 +405,13 @@ class Authority:
         ours |= {key for key, row in data['sesiones'].items() if row.get('nombre') in self.pool.vms}
         live = physical_inventory(data, observed, None if publish else self.covered(book),
                                   between=not publish, ours=ours)
+        for key, row in data['sesiones'].items():
+            # Una VM sin plazo se proyecta hasta donde puede llegar una expansión de este corte.
+            if row.get('sin_plazo') is True:
+                need = amount(data['vigente_hasta']) + HORIZON + amount(row['cola_s'])
+                require(amount(row['fin']) >= need,
+                        f'VM sin plazo {key} ({row["nombre"]}) proyectada hasta {row["fin"]}, antes del horizonte '
+                        f'de expansión {need} (vigente_hasta + HORIZON {HORIZON} s + cola_s)')
         if publish:
             self.apply_releases(book)
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
@@ -431,7 +470,7 @@ class Authority:
             if item['state'] == 'pendiente':
                 if item['host'] != self.pool.host or pid_alive(item['pid']):
                     continue
-                after = epoch(vm['archiveAfter']) if live and vm.get('archiveAfter') else None
+                after = boat_end(vm, 'archiveAfter') if live and vm.get('archiveAfter') else None
                 shown = live and (item['action'] == 'resume' or
                                   (after is not None and after >= item['creada'] + item['ttl']))
                 if not shown:
@@ -439,15 +478,15 @@ class Authority:
                     if vm is None or now >= dead + APPLY_MARGIN + item['ttl'] + item.get('cola_s', 86400):
                         del expansions[key]
                     continue
-                item.update(state='respondida', respondida=now, hasta=int(after) if after else now + item['ttl'])
+                item.update(state='respondida', respondida=now, hasta=after if after else now + item['ttl'])
             if vm is None or (not live and vm.get('stoppedAt')
-                              and epoch(vm['stoppedAt']) >= item['respondida']):
+                              and boat_end(vm, 'stoppedAt') >= item['respondida']):
                 del expansions[key]
         for key, item in list(expansions.items()):
             vm = vms.get(item['vm'])
             if item['state'] != 'respondida' or not vm or vm.get('state') not in READY or not vm.get('archiveAfter'):
                 continue
-            after = epoch(vm['archiveAfter'])
+            after = boat_end(vm, 'archiveAfter')
             if any(other['vm'] == item['vm'] and other['state'] == 'respondida'
                    and other['creada'] >= item['respondida'] and other['hasta'] == after
                    for name, other in expansions.items() if name != key):
@@ -479,6 +518,15 @@ class Authority:
             if starts:
                 # Los arranques son volátiles entre cortes: el de este POST se mide con lo vivo.
                 require(quantity(limits.get('nextStartDollars', 0)) == 0, 'arranque con coste en Boat')
+            now = int(self.pool.now())
+            # Ninguna expansión pasa del fin acreditado de una VM sin plazo: después
+            # de él, el gasto de esa VM no está en la proyección (defensa del horizonte).
+            reach = now + EXPANSION_WINDOW + APPLY_MARGIN + ttl + tail
+            for key, row in data['sesiones'].items():
+                if row.get('sin_plazo') is True:
+                    require(reach <= row['fin'],
+                            f'expansión de {vm.name} hasta {reach} pasa del fin acreditado {row["fin"]} '
+                            f'de la VM sin plazo {key} ({row["nombre"]})')
             open_ = self.unabsorbed(book, data)
             projection = book['projection']
             free = min(int(v) for v in projection['cycles'].values()) - sum(e['seconds'] for e in open_)
@@ -488,7 +536,6 @@ class Authority:
             require(free >= seconds, 'reserva insuficiente: crédito incluido')
             require(cap >= micro, 'reserva insuficiente: tope mensual')
             require(launches >= starts, 'reserva insuficiente: arranques')
-            now = int(self.pool.now())
             key = uuid4().hex
             book['expansions'][key] = dict(
                 vm=vm.id, name=vm.name, action=action, ttl=ttl, cola_s=tail, seconds=seconds, micro=micro,
@@ -511,8 +558,8 @@ class Authority:
                 return
             now = int(self.pool.now())
             try:
-                after = int(epoch(sandbox['archiveAfter']))
-            except (KeyError, TypeError, ValueError, OverflowError):
+                after = boat_end(sandbox, 'archiveAfter')
+            except (KeyError,) + INVALID:
                 after = now + item['ttl']
             item.update(state='respondida', respondida=now, hasta=after)
             self.commit(book)
@@ -650,7 +697,7 @@ class Authority:
                 bound = data['sesiones'][vm.id]
                 s = Session(vm.id, bound['generacion'], bound['inicio'], bound['fin'], bound['factor'])
                 deadline = amount(bound['servicio_hasta'])
-                after = epoch(info['archiveAfter'])
+                after = boat_end(info, 'archiveAfter')
                 require(bound['tipo'] == vm.tipo == info.get('type', vm.tipo)
                         and same_factor(info.get('billingMultiplier', s.factor), s.factor)
                         and bound['nombre'] == vm.name
