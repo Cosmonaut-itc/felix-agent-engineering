@@ -26,14 +26,15 @@ import time
 from uuid import uuid4
 
 from boat_api import Boat, BoatError
-from admission import Denied, Refresh
+from admission import LIVE, OFF, Denied, Refresh
 
 
 POOL_TYPES = ('default', 'large', 'xlarge')
 PRIORITY = {'preparar': 0, 'tren': 1, 'suite': 2, 'otra': 3}
 RESERVATION_EXEMPT_PRIORITIES = {'preparar', 'tren'}
-READY = {'ready', 'idle', 'running'}
-STOPPED = {'archived', 'stopped'}
+# Las clases de estado son las de admission: vivo, en transición y detenido.
+READY = set(LIVE)
+STOPPED = set(OFF)
 STARTING = {'init', 'provisioning', 'provisioned', 'cloning', 'resuming'}
 STOPPING = {'archiving', 'stopping'}
 VM_ID = re.compile(r'bx_[a-z0-9]{8}')
@@ -714,7 +715,8 @@ def pid_alive(pid):
 
 class Pool:
     def __init__(self, config, state, *, boat_factory=Boat, notify=unix_notify,
-                 now=time.time, sleep=time.sleep, wake_launcher=launch_wake, probe_runner=run_probe):
+                 now=time.time, sleep=time.sleep, wake_launcher=launch_wake, probe_runner=run_probe,
+                 readonly=False):
         if integer(config['version'], 1) != 1:
             raise ValueError('versión del pool inválida')
         self.now = now
@@ -724,7 +726,8 @@ class Pool:
         self.probe_runner = probe_runner
         self.host = socket.gethostname()
         self.prohibited = read_prohibited(config['prohibidos'])
-        self.state = private_dir(state)
+        # En seco (`cobertura --seco`) no se crea ni el directorio de estado.
+        self.state = state if readonly else private_dir(state)
         from authority import Authority
         self.authority = Authority(self, config)
         self.boat = boat_factory(label(config['org']), label(config['llavero']))
@@ -2278,8 +2281,11 @@ def parser():
         target.add_argument('--todas', action='store_true')
     commands.add_parser('despertar').add_argument('--repo', required=True)
     commands.add_parser('vigilar')
-    for name in ('conciliar', 'cobertura'):
-        commands.add_parser(name).add_argument('--inicio', action='store_true')
+    commands.add_parser('conciliar').add_argument('--inicio', action='store_true')
+    mode = commands.add_parser('cobertura').add_mutually_exclusive_group()
+    mode.add_argument('--inicio', action='store_true')
+    mode.add_argument('--seco', action='store_true',
+                      help='validar el corte sin escribir nada: imprime cada motivo que bloquearía la publicación')
     commands.add_parser('reporte').add_argument('--dia', type=iso_day)
     cmd = commands.add_parser('presupuesto', help='consultar el gasto mensual de la organización sin modificar el pool')
     cmd.add_argument('--datos', type=Path, help='JSON privado de cargos y atribución mensual en UTC')
@@ -2322,7 +2328,8 @@ def main(argv=None, **pool_options):
             from budget import report
             return report(args, label(declaration['org']), label(declaration['llavero']),
                           pool_options.get('boat_factory'), pool_options.get('now', time.time))
-        pool = Pool(declaration, state, **pool_options)
+        dry = args.command == 'cobertura' and args.seco
+        pool = Pool(declaration, state, readonly=dry, **pool_options)
     except InvalidUse as error:
         print(str(error), file=sys.stderr)
         return 64
@@ -2333,6 +2340,9 @@ def main(argv=None, **pool_options):
         print('configuración o argumentos del pool inválidos', file=sys.stderr)
         return 64
     try:
+        if dry:
+            from cobertura import dry_run
+            return dry_run(pool)
         if args.command == 'cobertura':
             from cobertura import run
             return run(pool, args.inicio)

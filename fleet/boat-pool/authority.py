@@ -10,7 +10,8 @@ from uuid import uuid4
 
 import budget
 from admission import MICRO, Deficit, Denied, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import month, physical_inventory, project, quantity, require, separate_external, utc
+from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
+from admission import separate_external, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
 from pool import remove
 
@@ -97,13 +98,13 @@ def reconcile(book, cut, budget_args, live):
         # El prefijo es acumulado desde el encendido. Sólo su intersección
         # con el ciclo figura en el consumo de los límites actuales.
         start = max(session.start, current['desde'])
-        total += max(0, item.through - start) * session.factor
+        total += weighted(max(0, item.through - start), session.factor)
         if previous:
             start = max(start, previous['through'])
         # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
         # el máximo. El cruce de saldo exige el consumo de las ya asentadas.
         if item.session in known:
-            incorporated += max(0, item.through - start) * session.factor
+            incorporated += weighted(max(0, item.through - start), session.factor)
         require(book['receipts'].setdefault(item.id, row) == row)
         settlements[item.session] = item
         if item.closed:
@@ -157,7 +158,7 @@ def prune(book, cutoff, observed):
             vm = session['vm']
             pruned['cerradas'][vm] = max(pruned['cerradas'].get(vm, 0), row['through'])
             start = max(session['start'], cycle)
-            pruned['segundos'] += max(0, row['through'] - start) * session['factor']
+            pruned['segundos'] += weighted(max(0, row['through'] - start), session['factor'])
     seen = {vm.get('id') for vm in observed}
     # Una VM que Boat ya no lista no puede volver con el mismo ID.
     pruned['cerradas'] = {vm: t for vm, t in pruned['cerradas'].items() if vm in seen}
@@ -193,7 +194,7 @@ def check_guarantees(data, vms):
     require(isinstance(guarantees, dict))
     for name, row in guarantees.items():
         vm = vms.get(name)
-        require(vm is not None and row['tipo'] == vm.tipo and 0 < amount(row['factor']) <= FACTOR_MAX
+        require(vm is not None and row['tipo'] == vm.tipo and multiplier(row['factor']) <= FACTOR_MAX
                 and amount(row['cola_s']) <= COLA_MAX, 'garantía de expansión incompatible')
         budget.identifier(row['id'])
 
@@ -349,11 +350,14 @@ class Authority:
         except INVALID as exc:
             raise Denied('faltan límites o comprobante') from exc
 
+    def stored(self):
+        return read(self.proof)
+
     def validate(self, book, sample, *, publish=False):
         data, limits, observed = sample
         now = self.pool.now()
         generation = self.installation()
-        require(digest(read(self.proof)) == digest(data), 'cambió el corte')
+        require(digest(self.stored()) == digest(data), 'cambió el corte')
         require(data['instalacion'] == generation and data['config'] == self.config)
         if publish:
             require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
@@ -423,7 +427,7 @@ class Authority:
         expansions = book['expansions']
         for key, item in list(expansions.items()):
             vm = vms.get(item['vm'])
-            live = vm is not None and vm.get('state') not in STOPPED
+            live = vm is not None and billing(vm.get('state'))
             if item['state'] == 'pendiente':
                 if item['host'] != self.pool.host or pid_alive(item['pid']):
                     continue
@@ -463,12 +467,12 @@ class Authority:
             guarantee = data['garantias'].get(vm.name)
             require(isinstance(guarantee, dict) and guarantee['id'] == vm.id and guarantee['tipo'] == vm.tipo
                     and info.get('type', vm.tipo) == vm.tipo
-                    and amount(info.get('billingMultiplier', guarantee['factor'])) == guarantee['factor'],
+                    and same_factor(info.get('billingMultiplier', guarantee['factor']), guarantee['factor']),
                     'VM sin garantía de expansión')
             require(info.get('state') in (READY if action == 'renew' else STOPPED), 'estado sin expansión')
             self.require_no_stop(book, vm.id)
             tail = amount(guarantee['cola_s'])
-            seconds = amount(guarantee['factor']) * (ttl + tail)
+            seconds = weighted(ttl + tail, guarantee['factor'])
             rate = budget.seconds(limits['creditSecondsPerDollar'])
             micro = (seconds * MICRO + rate - 1) // rate
             starts = int(action == 'resume')
@@ -648,7 +652,7 @@ class Authority:
                 deadline = amount(bound['servicio_hasta'])
                 after = epoch(info['archiveAfter'])
                 require(bound['tipo'] == vm.tipo == info.get('type', vm.tipo)
-                        and amount(info.get('billingMultiplier', s.factor)) == s.factor
+                        and same_factor(info.get('billingMultiplier', s.factor), s.factor)
                         and bound['nombre'] == vm.name
                         and bound['creada'] == info['createdAt'] and bound['repo'] == vm.repo
                         and s.start <= self.pool.now() and deadline <= s.end

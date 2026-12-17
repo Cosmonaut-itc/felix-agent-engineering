@@ -2,6 +2,7 @@
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
@@ -35,8 +36,18 @@ CONTRACT = (
 # Su cargo ya es un movimiento `paquete` del operador.
 PREPAID = (('packBalanceSeconds',), ('packBalanceHours',), ('packBalanceDollars',),
            ('creditBalanceSeconds',), ('creditBalanceHours',))
-# Estados de Boat en los que la VM ya no factura.
-OFF = ('archived', 'stopped')
+# Estados de Boat, en tres clases. Vivo y en transición facturan; detenido no.
+# `error` y `cancelled` se cuentan como en transición: Boat no dice si facturan
+# y contarlos sólo reserva de más. Un estado que no está aquí falla cerrado.
+LIVE = frozenset({'ready', 'idle', 'running'})
+TRANSIT = frozenset({'init', 'provisioning', 'provisioned', 'cloning', 'resuming', 'archiving', 'stopping',
+                     'error', 'cancelled'})
+OFF = frozenset({'archived', 'stopped'})
+# Multiplicador de Boat (`billingMultiplier`): entero o float, como 0.5 o
+# 5.555555555555555. Se toma el decimal más corto que lo representa (`repr`)
+# y se redondea hacia arriba a millonésimas: nunca queda por debajo del
+# racional que Boat cobra (5.555556 ≥ 50/9).
+FACTOR_QUANTUM = 10 ** 6
 MISSING = object()
 
 
@@ -93,6 +104,43 @@ def hours(value):
     return number * 3600, 3600 * Decimal(10) ** exponent
 
 
+def condition(state):
+    """Clase de un estado de Boat: 'vivo', 'transicion' o 'detenido'. Desconocido: None."""
+    if not isinstance(state, str):
+        return None
+    for name, states in (('vivo', LIVE), ('transicion', TRANSIT), ('detenido', OFF)):
+        if state in states:
+            return name
+    return None
+
+
+def billing(state):
+    """La VM factura o puede facturar. Un estado desconocido cuenta como que factura."""
+    return condition(state) != 'detenido'
+
+
+def multiplier(value):
+    """El multiplicador exacto de un dato de Boat o de la declaración, como Fraction."""
+    if isinstance(value, float):
+        budget.require(math.isfinite(value))
+        exact = Decimal(repr(value))
+    else:
+        budget.require(type(value) is int)
+        exact = Decimal(value)
+    micro = math.ceil(exact * FACTOR_QUANTUM)
+    budget.require(0 < micro <= 86400 * FACTOR_QUANTUM)
+    return Fraction(micro, FACTOR_QUANTUM)
+
+
+def weighted(duration, factor):
+    """Segundos ponderados de `duration` segundos enteros a `factor`, redondeados hacia arriba."""
+    return math.ceil(amount(duration) * multiplier(factor))
+
+
+def same_factor(left, right):
+    return multiplier(left) == multiplier(right)
+
+
 def same_hours(value, seconds, reason):
     exact, step = hours(value)
     require(abs(exact - amount(seconds)) <= step, reason)
@@ -123,7 +171,7 @@ class Session:
     generation: str
     start: int
     end: int
-    factor: int
+    factor: object  # int o float tal como lo informa Boat; se opera con multiplier().
     source: str = 'incluidos'
     starts: int = 0
     quantum: int = 1
@@ -134,7 +182,8 @@ class Session:
         budget.identifier(self.generation)
         require(amount(self.start) < amount(self.end) <= self.start + 31 * 86400)
         require(self.source in SOURCES and amount(self.starts) <= 1)
-        for value in (self.factor, self.quantum, self.minimum):
+        multiplier(self.factor)
+        for value in (self.quantum, self.minimum):
             require(0 < amount(value) <= 86400)
 
     @property
@@ -143,20 +192,23 @@ class Session:
 
     def extend(self, end, factor):
         # Ante una transición incierta se cobra el mayor tamaño en toda la unión.
-        require(amount(factor) > 0 and amount(end) > self.start)
-        return replace(self, end=max(self.end, amount(end)), factor=max(self.factor, amount(factor)))
+        require(amount(end) > self.start)
+        larger = factor if multiplier(factor) > multiplier(self.factor) else self.factor
+        return replace(self, end=max(self.end, amount(end)), factor=larger)
 
     def seconds(self, changes=()):
         # En el modelo, los cambios acreditados fijan el precio desde el
         # instante de transición. El redondeo sólo se aplica al final físico.
+        # Cada tramo redondea hacia arriba: la suma nunca queda por debajo del exacto.
         duration = max(self.end - self.start, self.minimum)
         end = self.start + ((duration + self.quantum - 1) // self.quantum) * self.quantum
         cursor, factor, total = self.start, self.factor, 0
         for at, size in changes:
-            require(cursor < amount(at) < self.end and 0 < amount(size) <= 86400)
-            total += (at - cursor) * factor
+            require(cursor < amount(at) < self.end)
+            multiplier(size)
+            total += weighted(at - cursor, factor)
             cursor, factor = at, size
-        return total + (end - cursor) * factor
+        return total + weighted(end - cursor, factor)
 
     def split(self, cycles):
         cursor = self.start
@@ -164,9 +216,11 @@ class Session:
             cycle = next((c for c in cycles if c['desde'] <= cursor < c['hasta']), None)
             require(cycle is not None, 'ciclo sin cobertura')
             end = min(self.end, cycle['hasta'], next_month(cursor))
-            # La tarifa acreditada imputa el mínimo y redondeo al último tramo.
-            extra = self.seconds() - (self.end - self.start) * self.factor if end == self.end else 0
-            yield month(cursor), cycle['desde'], (end - cursor) * self.factor + extra
+            # La tarifa acreditada imputa el mínimo y redondeo al último tramo. Los
+            # tramos son diferencias de lo acumulado: suman el total sin redondear dos veces.
+            extra = self.seconds() - weighted(self.end - self.start, self.factor) if end == self.end else 0
+            part = weighted(end - self.start, self.factor) - weighted(cursor - self.start, self.factor)
+            yield month(cursor), cycle['desde'], part + extra
             cursor = end
 
 
@@ -184,7 +238,7 @@ class Settlement:
         budget.identifier(self.proof)
         require(type(self.closed) is bool and session.key == self.session)
         require(session.start <= amount(self.through) <= min(session.end, cutoff))
-        require(amount(self.seconds) == (self.through - session.start) * session.factor)
+        require(amount(self.seconds) == weighted(self.through - session.start, session.factor))
         require(self.closed or self.through < session.end, 'falta acreditar cierre')
 
 
@@ -281,8 +335,13 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
     sessions = {}
     newcomers = []
     for vm in observed:
-        state = vm['state']
-        if state in OFF:
+        kind = condition(vm['state'])
+        if kind is None:
+            # Falla cerrado: al publicar no hay corte; entre cortes, otro corte, sin bloquear ni apagar.
+            if between:
+                raise Refresh('estado de Boat desconocido')
+            raise Denied('estado de Boat desconocido')
+        if kind == 'detenido':
             continue
         key = vm['id']
         if key not in data['sesiones']:
@@ -303,14 +362,18 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         deadline = amount(row['servicio_hasta'])
         try:
             after = budget.instant(vm['archiveAfter']).timestamp()
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError):
             after = None
-        if not (after is not None and row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
+        if row.get('sin_plazo') is True:
+            # VM ajena sin plazo en Boat: acreditada hasta el fin del corte, mientras siga sin plazo.
+            timely = vm.get('archiveAfter') is None and deadline == data.get('vigente_hasta')
+        else:
+            timely = after is not None and (after == deadline or deadline < after <= covered.get(key, deadline))
+        if not (timely and row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
                 and budget.instant(vm['createdAt']).timestamp() <= s.start <= data['corte'] < deadline
-                and (after == deadline or deadline < after <= covered.get(key, deadline))
                 and deadline + amount(row['cola_s']) <= s.end
                 and row['tipo'] == vm.get('type', row['tipo'])
-                and amount(vm.get('billingMultiplier', s.factor)) == s.factor
+                and same_factor(vm.get('billingMultiplier', s.factor), s.factor)
                 and row['sin_pendientes'] is True):
             if between and key not in ours:
                 raise Refresh('VM ajena cambió desde el corte')
@@ -334,7 +397,7 @@ def claim(data, newcomers, observed):
     proyección ya resta del crédito libre.
     """
     policies = data.get('politicas', {})
-    live = {vm['id'] for vm in observed if vm['state'] not in OFF}
+    live = {vm['id'] for vm in observed if billing(vm['state'])}
     ids = {digest([vm, row['generacion']]): vm for vm, row in data['sesiones'].items()}
     count, seconds = {}, {}
     for owner, bound in data['externos'].items():
@@ -355,10 +418,14 @@ def claim(data, newcomers, observed):
         except (KeyError, ValueError, TypeError):
             raise Refresh('VM nueva sin plazo de Boat') from None
         factor = vm.get('billingMultiplier', policy['factor'])
-        if factor != policy['factor'] or vm.get('type', policy.get('tipo')) != policy.get('tipo', vm.get('type')):
+        try:
+            fits = same_factor(factor, policy['factor'])
+        except budget.INVALID:
+            fits = False
+        if not fits or vm.get('type', policy.get('tipo')) != policy.get('tipo', vm.get('type')):
             raise Refresh('VM nueva distinta de su política')
         count[owner] = count.get(owner, 0) + 1
-        seconds[owner] = seconds.get(owner, 0) + (max(after, cutoff) + policy['cola_s'] - cutoff) * factor
+        seconds[owner] = seconds.get(owner, 0) + weighted(max(after, cutoff) + policy['cola_s'] - cutoff, factor)
         bound = data['externos'].get(owner, {}).get('incluidos', 0)
         if count[owner] > policy['tope'] or seconds[owner] > amount(bound):
             raise Refresh('VM nueva por encima de la cota de su política')
@@ -375,9 +442,9 @@ def check_policies(data):
             re.compile(policy['nombre'])
         except re.error:
             raise Denied('política incompatible') from None
-        for field in ('tope', 'factor', 'cola_s'):
+        for field in ('tope', 'cola_s'):
             amount(policy[field])
-        require(0 < policy['factor'] <= 86400, 'política incompatible')
+        multiplier(policy['factor'])
 
 
 def separate_external(data, live, current):
@@ -389,7 +456,7 @@ def separate_external(data, live, current):
             key = row['session']
             require(key in live and key not in assigned, 'asignación externa ambigua')
             session = live[key]
-            seconds = (session.end - data['corte']) * session.factor
+            seconds = weighted(session.end - data['corte'], session.factor)
             require(amount(row['desde']) == data['corte'] and amount(row['hasta']) == session.end
                     and amount(row['segundos']) == seconds, 'tramo externo incompatible')
             assigned[key] = dict(owner=owner, seconds=seconds, proof=bound['prueba'])
@@ -436,7 +503,7 @@ def check_limits(data, limits, now, reserved):
         require(same(at(cut, path), at(limits, path)), 'límites cambiaron fuera del consumo')
     before, after = amount(cut['subscriptionRemainingSeconds']), amount(limits['subscriptionRemainingSeconds'])
     cutoff = amount(data['corte'])
-    seconds = sum(amount(row['factor']) * max(0, min(int(now), amount(row['fin'])) - cutoff)
+    seconds = sum(weighted(max(0, min(int(now), amount(row['fin'])) - cutoff), row['factor'])
                   for row in data['sesiones'].values())
     seconds += sum(amount(bound['incluidos']) for bound in data['externos'].values())
     require(after <= before <= after + seconds + amount(reserved),

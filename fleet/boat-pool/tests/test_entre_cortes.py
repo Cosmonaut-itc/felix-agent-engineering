@@ -348,7 +348,7 @@ class Reserva(Base):
 
     def test_cola_y_factor_acotados(self):
         for field, value, fragment in (('cola_s', authority.COLA_MAX + 1, 'cola_s de ' + NAME + ' por encima de 600 s'),
-                                       ('factor', authority.FACTOR_MAX + 1, 'factor de ' + NAME + ' fuera de 1..4')):
+                                       ('factor', authority.FACTOR_MAX + 1, 'factor de ' + NAME + ' por encima de 4')):
             with self.subTest(campo=field):
                 self.setUp()
                 self.inaugurate()

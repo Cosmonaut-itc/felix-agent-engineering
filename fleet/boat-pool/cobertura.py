@@ -12,10 +12,10 @@ import sys
 from datetime import datetime, timezone
 
 import budget
-from admission import POLICY, Deficit, Denied, digest
+from admission import POLICY, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
 from authority import COLA_MAX, FACTOR_MAX, INVALID, new_book, read
 from boat_api import BoatError
-from pool import STOPPED, Unavailable, atomic_json, epoch, lock, stamp
+from pool import Unavailable, atomic_json, epoch, lock, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -42,40 +42,72 @@ def whole(value, reason):
     return value
 
 
-def operator_data(auth, cutoff):
+def valid_factor(value):
+    """Multiplicador entero o float de Boat o del operador, convertible a exacto (admission.multiplier)."""
+    try:
+        multiplier(value)
+    except INVALID:
+        return False
+    return True
+
+
+def read_operator(auth):
     path = auth.config_dir / OPERATOR
     try:
-        data = read(path)
+        return read(path)
     except FileNotFoundError:
         raise Rejected('falta la declaración del operador en ' + str(path)) from None
     except INVALID:
         raise Rejected('declaración del operador ilegible') from None
-    need(isinstance(data, dict) and data.get('version') == 2 and data.get('org') == auth.org,
-         'declaración del operador de otra versión u organización')
-    until = whole(data.get('vigente_hasta'), 'declaración del operador sin vigente_hasta entero')
-    need(until > cutoff, 'declaración del operador vencida en ' + stamp(until))
-    need(data.get('completa') is True and data.get('drenado') is True,
-         'el operador no declara movimientos completos y productores drenados')
+
+
+def declaration_problems(auth, data, cutoff):
+    """Cada campo de operador.json que falta o no cuadra, en orden. Vacía: la declaración sirve."""
+    found = []
+
+    def check(ok, reason):
+        if not ok:
+            found.append(reason)
+        return ok
+    if not check(isinstance(data, dict) and data.get('version') == 2 and data.get('org') == auth.org,
+                 'declaración del operador de otra versión u organización'):
+        return found
+    until = data.get('vigente_hasta')
+    if check(type(until) is int and until >= 0, 'declaración del operador sin vigente_hasta entero'):
+        check(until > cutoff, 'declaración del operador vencida en ' + stamp(until))
+    check(data.get('completa') is True and data.get('drenado') is True,
+          'el operador no declara movimientos completos y productores drenados')
     sources = data.get('fuentes')
-    need(isinstance(sources, dict) and sorted(sources) == ['derechos', 'drenaje', 'facturacion', 'garantia'],
-         'fuentes del operador incompletas')
+    check(isinstance(sources, dict) and sorted(sources) == ['derechos', 'drenaje', 'facturacion', 'garantia'],
+          'fuentes del operador incompletas')
     for name in FIELDS + ('externos', 'garantias'):
-        need(name in data, 'falta ' + name + ' en la declaración del operador')
-    need(isinstance(data['garantias'], dict) and isinstance(data['externos'], dict)
-         and isinstance(data.get('politicas', {}), dict) and isinstance(data.get('cierres', {}), dict),
-         'garantias, politicas, externos o cierres no son objetos')
+        check(name in data, 'falta ' + name + ' en la declaración del operador')
+    if not check(all(isinstance(data.get(name, {}), dict) for name in ('garantias', 'externos', 'politicas', 'cierres')),
+                 'garantias, politicas, externos o cierres no son objetos'):
+        return found
     for owner, policy in data.get('politicas', {}).items():
-        need(owner in data['externos'] and isinstance(policy, dict), 'política de un productor sin cota: ' + str(owner))
+        if not check(owner in data.get('externos', {}) and isinstance(policy, dict),
+                     'política de un productor sin cota: ' + str(owner)):
+            continue
         try:
             policy['patron'] = re.compile(policy['nombre'])
         except (KeyError, TypeError, re.error):
-            raise Rejected('política de ' + owner + ' sin criterio de nombre válido') from None
-        whole(policy.get('tope'), 'tope de la política de ' + owner + ' inválido')
-        need(type(policy.get('factor')) is int and policy['factor'] > 0,
-             'multiplicador de la política de ' + owner + ' inválido')
-        whole(policy.get('cola_s'), 'cola_s de la política de ' + owner + ' inválida')
-        need(isinstance(policy.get('tipo', ''), str), 'tipo de la política de ' + owner + ' inválido')
-    return data, until
+            policy['patron'] = re.compile('(?!)')
+            found.append('política de ' + owner + ' sin criterio de nombre válido')
+        tope = policy.get('tope')
+        check(type(tope) is int and tope >= 0, 'tope de la política de ' + owner + ' inválido')
+        check(valid_factor(policy.get('factor')), 'multiplicador de la política de ' + owner + ' inválido')
+        tail = policy.get('cola_s')
+        check(type(tail) is int and tail >= 0, 'cola_s de la política de ' + owner + ' inválida')
+        check(isinstance(policy.get('tipo', ''), str), 'tipo de la política de ' + owner + ' inválido')
+    return found
+
+
+def operator_data(auth, cutoff):
+    data = read_operator(auth)
+    problems = declaration_problems(auth, data, cutoff)
+    need(not problems, problems[0] if problems else '')
+    return data, data['vigente_hasta']
 
 
 def cycle_plan(operator, limits):
@@ -109,7 +141,8 @@ def published_policies(operator):
 def policy_of(operator, name):
     """El productor cuya política reclama una VM por su nombre. Ambigüedad: ninguno."""
     owners = [owner for owner, policy in sorted(operator.get('politicas', {}).items())
-              if isinstance(name, str) and policy['patron'].fullmatch(name)]
+              if isinstance(name, str) and isinstance(policy, dict) and 'patron' in policy
+              and policy['patron'].fullmatch(name)]
     need(len(owners) <= 1, f'{name} casa con más de una política: {", ".join(owners)}')
     return owners[0] if owners else None
 
@@ -154,8 +187,54 @@ def first_start(book, vm, declared, created):
     return max([int(created), book['cutoff']] + closed)
 
 
-def live_rows(pool, operator, observed, book, cutoff):
-    """Una fila por VM viva. Identidad, plazo y sesión de Boat; garantía del operador o de su política."""
+def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
+    """La fila de una VM que factura: identidad, plazo y sesión de Boat; garantía del operador o de su política."""
+    identifier, name, state = vm.get('id'), vm.get('name'), vm.get('state')
+    # Un estado que no se conoce falla cerrado: no se publica.
+    need(condition(state) is not None, f'estado de Boat desconocido en {name} ({identifier}): {state}')
+    # Una VM en arranque o en parada ya factura: entra como viva, con su garantía o su política.
+    declared, owner = guarantee_of(pool, operator, vm)
+    repo = declared.get('repo')
+    need(isinstance(repo, str), f'repo de {name} ausente')
+    kind = vm.get('type', declared.get('tipo'))
+    need(declared.get('tipo', kind) == kind, f'tipo de {name} distinto del declarado')
+    factor = vm.get('billingMultiplier', declared.get('factor'))
+    need(valid_factor(factor) and ('factor' not in declared or (valid_factor(declared['factor'])
+                                                               and same_factor(declared['factor'], factor))),
+         f'multiplicador de {name} sin acreditar o distinto del declarado')
+    need(declared.get('sin_pendientes') is True,
+         f'{name} sin garantía de cierre sin aplicaciones pendientes')
+    open_ended = (vm.get('archiveAfter') is None and declared.get('sin_plazo') is True
+                  and owner is None and name not in pool.vms)
+    try:
+        created = epoch(vm['createdAt'])
+        # Una VM ajena sin plazo en Boat, declarada así por su ID, se acredita
+        # hasta el fin de este corte; el corte siguiente la vuelve a acreditar.
+        deadline = valid if open_ended else epoch(vm['archiveAfter'])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise Rejected(f'{name} sin archiveAfter o createdAt de Boat') from None
+    need(deadline == int(deadline), f'archiveAfter de {name} no es un segundo entero')
+    tail = whole(declared.get('cola_s'), f'cola_s de {name} inválida')
+    end = int(deadline) + tail
+    if identifier in open_sessions:
+        # La misma sesión sigue viva: se conservan generación e inicio; renovar sólo alarga.
+        key, session = open_sessions[identifier]
+        generation = book['sessions'][key]['generation']
+        start, end = session['start'], max(end, session['end'])
+    else:
+        start = first_start(book, identifier, declared, int(created))
+        generation = 'boat-' + digest([identifier, vm.get('createdAt'), start])[:24]
+    need(start <= cutoff, f'inicio de {name} posterior al corte')
+    row = dict(generacion=generation, nombre=name, repo=repo, creada=vm.get('createdAt'), tipo=kind,
+               inicio=start, fin=end, servicio_hasta=int(deadline), cola_s=tail,
+               factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
+    if open_ended:
+        row['sin_plazo'] = True
+    return identifier, row, owner
+
+
+def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
+    """Una fila por VM que factura. Con `problems`, anota cada rechazo y sigue con las demás."""
     rows, sessions, owners = {}, {}, {}
     open_sessions = {}
     if book:
@@ -163,54 +242,33 @@ def live_rows(pool, operator, observed, book, cutoff):
             if not book['settled'].get(key, {}).get('closed'):
                 open_sessions[session['vm']] = (key, session)
     for vm in observed:
-        identifier, name, state = vm.get('id'), vm.get('name'), vm.get('state')
-        if state in STOPPED:
+        if condition(vm.get('state')) == 'detenido':
             continue
-        # Una VM en arranque o en parada ya factura: entra como viva, con su garantía o su política.
-        declared, owner = guarantee_of(pool, operator, vm)
-        repo = declared.get('repo')
-        need(isinstance(repo, str), f'repo de {name} ausente')
-        kind = vm.get('type', declared.get('tipo'))
-        need(declared.get('tipo', kind) == kind, f'tipo de {name} distinto del declarado')
-        factor = vm.get('billingMultiplier', declared.get('factor'))
-        need(type(factor) is int and declared.get('factor', factor) == factor,
-             f'multiplicador de {name} sin acreditar o distinto del declarado')
-        need(declared.get('sin_pendientes') is True,
-             f'{name} sin garantía de cierre sin aplicaciones pendientes')
         try:
-            deadline = epoch(vm['archiveAfter'])
-            created = epoch(vm['createdAt'])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            raise Rejected(f'{name} sin archiveAfter o createdAt de Boat') from None
-        need(deadline == int(deadline), f'archiveAfter de {name} no es un segundo entero')
-        tail = whole(declared.get('cola_s'), f'cola_s de {name} inválida')
-        end = int(deadline) + tail
-        if identifier in open_sessions:
-            # La misma sesión sigue viva: se conservan generación e inicio; renovar sólo alarga.
-            key, session = open_sessions[identifier]
-            generation = book['sessions'][key]['generation']
-            start, end = session['start'], max(end, session['end'])
-        else:
-            start = first_start(book, identifier, declared, int(created))
-            generation = 'boat-' + digest([identifier, vm.get('createdAt'), start])[:24]
-        need(start <= cutoff, f'inicio de {name} posterior al corte')
-        row = dict(generacion=generation, nombre=name, repo=repo, creada=vm.get('createdAt'), tipo=kind,
-                   inicio=start, fin=end, servicio_hasta=int(deadline), cola_s=tail,
-                   factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
+            identifier, row, owner = live_row(pool, operator, vm, book, open_sessions, cutoff, valid)
+        except Rejected as error:
+            if problems is None:
+                raise
+            problems.append(error.reason)
+            continue
         rows[identifier] = row
-        key = digest([identifier, generation])
+        key = digest([identifier, row['generacion']])
         sessions[key] = (identifier, row)
         if owner:
             owners[key] = owner
     for owner, policy in operator.get('politicas', {}).items():
         count = sum(1 for item in owners.values() if item == owner)
-        need(count <= policy['tope'], f'{count} VM vivas de {owner}, por encima de su tope de {policy["tope"]}')
+        reason = f'{count} VM vivas de {owner}, por encima de su tope de {policy.get("tope")}'
+        if problems is None:
+            need(count <= policy['tope'], reason)
+        elif type(policy.get('tope')) is int and count > policy['tope']:
+            problems.append(reason)
     return rows, sessions, owners
 
 
 def settlements(book, operator, observed, live, cutoff, limits_proof):
     """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron."""
-    stopped = {vm.get('id'): vm for vm in observed if vm.get('state') in STOPPED}
+    stopped = {vm.get('id'): vm for vm in observed if condition(vm.get('state')) == 'detenido'}
     listed = {vm.get('id') for vm in observed}
     settled = book['settled'] if book else {}
     known = dict(book['sessions']) if book else {}
@@ -226,7 +284,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof):
         if key in live:
             if start < cutoff:
                 rows.append(dict(id=f'prefijo-{key[:24]}-{cutoff}', session=key, through=cutoff,
-                                 seconds=(cutoff - start) * factor, closed=False, proof=limits_proof))
+                                 seconds=weighted(cutoff - start, factor), closed=False, proof=limits_proof))
             continue
         closure = operator.get('cierres', {}).get(key)
         vm = stopped.get(session['vm'])
@@ -250,7 +308,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof):
         need(start <= through <= min(session['end'], cutoff),
              f'cierre de {key[:12]} fuera de la sesión acreditada')
         rows.append(dict(id=f'cierre-{key[:24]}-{through}', session=key, through=through,
-                         seconds=(through - start) * factor, closed=True, proof=proof))
+                         seconds=weighted(through - start, factor), closed=True, proof=proof))
     return rows
 
 
@@ -266,9 +324,10 @@ def guarantees(pool, operator, cutoff):
             identifier, _, _ = vm.registration(cutoff)
         except (Unavailable, OSError, KeyError, TypeError, ValueError, OverflowError):
             raise Rejected(f'{name} sin registro en el pool') from None
-        factor = whole(row.get('factor'), f'factor de {name} inválido')
+        factor = row.get('factor')
+        need(valid_factor(factor), f'factor de {name} inválido')
         tail = whole(row.get('cola_s'), f'cola_s de {name} inválida')
-        need(0 < factor <= FACTOR_MAX, f'factor de {name} fuera de 1..{FACTOR_MAX}')
+        need(multiplier(factor) <= FACTOR_MAX, f'factor de {name} por encima de {FACTOR_MAX}')
         need(tail <= COLA_MAX, f'cola_s de {name} por encima de {COLA_MAX} s')
         result[name] = dict(id=identifier, tipo=vm.tipo, factor=factor, cola_s=tail)
     return result
@@ -284,7 +343,7 @@ def externals(operator, live, owners, cutoff):
         if included is not None or owner in operator.get('politicas', {}):
             included = included or []
             bound['incluye'] = [dict(session=key, desde=cutoff, hasta=row['fin'],
-                                     segundos=(row['fin'] - cutoff) * row['factor'])
+                                     segundos=weighted(row['fin'] - cutoff, row['factor']))
                                 for key, (identifier, row) in live.items()
                                 if key in included or identifier in included or owners.get(key) == owner]
         result[owner] = bound
@@ -300,6 +359,47 @@ def current_book(auth, initial):
         return auth.load()
 
 
+def assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until, problems=None):
+    """El candidato del corte. Con `problems`, anota cada rechazo y devuelve None si hubo alguno."""
+    auth = pool.authority
+    try:
+        try:
+            cycle_plan(operator, limits)
+        except Rejected as error:
+            if problems is None:
+                raise
+            problems.append(error.reason)
+        try:
+            cycle_end = epoch(limits['subscriptionCurrentPeriodEnd'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise Rejected('Boat no informa el fin del ciclo') from None
+        day = datetime.fromtimestamp(cutoff, timezone.utc).date()
+        midnight = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() + 86400)
+        valid = min(cutoff + int(budget.FRESHNESS.total_seconds()), operator_until, int(cycle_end), midnight)
+        need(valid > cutoff, 'el ciclo de Boat vence en el corte')
+        rows, live, owners = live_rows(pool, operator, observed, book, cutoff, valid, problems)
+        if problems:
+            return None
+        data = dict(version=2, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
+                    instalacion=generation, config=auth.config, corte=cutoff, vigente_hasta=valid,
+                    completa=True, drenado=True, fuentes=operator['fuentes'], politica=dict(POLICY),
+                    limites=limits, externos=externals(operator, live, owners, cutoff), sesiones=rows,
+                    garantias=guarantees(pool, operator, cutoff),
+                    liquidaciones=settlements(book, operator, observed, live, cutoff,
+                                              'boat-limites-' + digest(limits)),
+                    **{name: operator[name] for name in FIELDS})
+    except Rejected as error:
+        if problems is None:
+            raise
+        problems.append(error.reason)
+        return None
+    if 'renovacion' in operator:
+        data['renovacion'] = operator['renovacion']
+    if operator.get('politicas'):
+        data['politicas'] = published_policies(operator)
+    return data
+
+
 def build(pool, initial):
     auth = pool.authority
     book = current_book(auth, initial)
@@ -309,37 +409,24 @@ def build(pool, initial):
     cutoff = int(pool.now())
     need(not book or cutoff > book['cutoff'], 'corte no posterior al asentado; reintenta')
     operator, operator_until = operator_data(auth, cutoff)
-    cycle_plan(operator, limits)
-    try:
-        cycle_end = epoch(limits['subscriptionCurrentPeriodEnd'])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        raise Rejected('Boat no informa el fin del ciclo') from None
-    day = datetime.fromtimestamp(cutoff, timezone.utc).date()
-    midnight = int(datetime(day.year, day.month, day.day, tzinfo=timezone.utc).timestamp() + 86400)
-    valid = min(cutoff + int(budget.FRESHNESS.total_seconds()), operator_until, int(cycle_end), midnight)
-    need(valid > cutoff, 'el ciclo de Boat vence en el corte')
-    rows, live, owners = live_rows(pool, operator, observed, book, cutoff)
-    data = dict(version=2, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
-                instalacion=generation, config=auth.config, corte=cutoff, vigente_hasta=valid,
-                completa=True, drenado=True, fuentes=operator['fuentes'], politica=dict(POLICY),
-                limites=limits, externos=externals(operator, live, owners, cutoff), sesiones=rows,
-                garantias=guarantees(pool, operator, cutoff),
-                liquidaciones=settlements(book, operator, observed, live, cutoff,
-                                          'boat-limites-' + digest(limits)),
-                **{name: operator[name] for name in FIELDS})
-    if 'renovacion' in operator:
-        data['renovacion'] = operator['renovacion']
-    if operator.get('politicas'):
-        data['politicas'] = published_policies(operator)
+    data = assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until)
     return data, book, (limits, observed)
 
 
-def rehearse(pool, data, book, sample):
-    """La misma validación de `conciliar`, sobre una copia del libro y un candidato aparte."""
+def rehearse(pool, data, book, sample, *, dry=False):
+    """La misma validación de `conciliar`, sobre una copia del libro y un candidato aparte.
+
+    En seco (`dry`) el candidato no se escribe: la copia de la autoridad lo lee
+    de memoria, y la instalación divergente ya anotada no impide validar el resto.
+    """
     auth = pool.authority
     shadow = copy.copy(auth)
-    shadow.proof = pool.state / 'cobertura-candidato.json'
-    atomic_json(shadow.proof, data)
+    if dry:
+        shadow.stored = lambda: data
+        shadow.installation = lambda: data['instalacion']
+    else:
+        shadow.proof = pool.state / 'cobertura-candidato.json'
+        atomic_json(shadow.proof, data)
     try:
         shadow.validate(copy.deepcopy(book) if book else new_book(auth.org), (data, *sample), publish=True)
     except Deficit as error:
@@ -347,6 +434,95 @@ def rehearse(pool, data, book, sample):
     except (Denied,) + INVALID as error:
         raise Rejected('el candidato no pasa la autoridad: ' + (str(error) or type(error).__name__)) from None
     return None
+
+
+def dry_run(pool):
+    """`cobertura --seco`: la pasada completa sin escribir nada ni tomar candados.
+
+    Lee Boat, el libro y operador.json como una pasada normal, arma el candidato
+    y lo valida con la misma `Authority.validate` sobre una copia del libro. No
+    escribe comprobante, libro, estado ni avisos. Imprime cada motivo que
+    bloquearía la publicación. 0: publicaría; 75: no.
+    """
+    problems, notes, data = [], [], None
+    try:
+        data = dry_pass(pool, problems, notes)
+    except (Denied, Unavailable, BoatError) + INVALID as error:
+        problems.append(f'pasada en seco interrumpida: {type(error).__name__} {error}')
+    result = dict(resultado='bloqueado' if problems else 'publicaria', motivos=problems, notas=notes)
+    if data:
+        result.update(corte=data['corte'], vigente_hasta=data['vigente_hasta'], sesiones=sorted(
+            row['nombre'] for row in data['sesiones'].values()))
+    print(json.dumps(result, ensure_ascii=False))
+    for reason in problems:
+        print('boat-pool: seco: ' + reason, file=sys.stderr)
+    return 75 if problems else 0
+
+
+def dry_pass(pool, problems, notes):
+    auth = pool.authority
+    generation, divergent = '-', None
+    try:
+        generation = auth.installation()
+    except (Denied,) + INVALID as error:
+        # Se anota al final: una instalación divergente no impide validar el resto.
+        divergent = 'instalación divergente: ' + (str(error) or type(error).__name__)
+    try:
+        return checked_candidate(pool, problems, notes, generation)
+    finally:
+        if divergent:
+            problems.append(divergent)
+
+
+def checked_candidate(pool, problems, notes, generation):
+    auth = pool.authority
+    book = None
+    if auth.file.exists():
+        # Sin candado: el libro sólo se reemplaza de forma atómica.
+        try:
+            book = read(auth.file)
+        except INVALID:
+            problems.append('libro de la autoridad ilegible')
+        if auth.intent.exists():
+            notes.append('libro con una transacción a medias; la pasada siguiente la recupera')
+    else:
+        notes.append('autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)')
+    try:
+        limits = pool.boat.limits()
+        observed = list(pool.boat.org_inventory(max_pages=10)[0])
+    except (BoatError, Unavailable) + INVALID as error:
+        problems.append(f'fuente no disponible: {type(error).__name__} {error}')
+        return None
+    cutoff = int(pool.now())
+    if book and not cutoff > book.get('cutoff', 0):
+        problems.append('corte no posterior al asentado')
+    try:
+        operator = read_operator(auth)
+    except Rejected as error:
+        problems.append(error.reason)
+        return None
+    problems.extend(declaration_problems(auth, operator, cutoff))
+    if not (isinstance(operator, dict) and isinstance(operator.get('garantias'), dict)
+            and isinstance(operator.get('externos'), dict) and isinstance(operator.get('politicas', {}), dict)):
+        return None
+    until = operator.get('vigente_hasta')
+    if type(until) is not int or until <= cutoff:
+        until = cutoff + int(budget.FRESHNESS.total_seconds())
+    known = len(problems)
+    data = assemble(pool, book, generation, limits, observed, cutoff, operator, until, problems)
+    if data is None or len(problems) > known:
+        return None
+    if problems:
+        # La declaración ya falla: el candidato sólo sirve para listar el resto.
+        return data
+    try:
+        deficit = rehearse(pool, data, book, (limits, observed), dry=True)
+    except Rejected as error:
+        problems.append(error.reason)
+        return data
+    if deficit is not None:
+        problems.append('déficit: ' + str(deficit))
+    return data
 
 
 def restore(auth, previous, data):
