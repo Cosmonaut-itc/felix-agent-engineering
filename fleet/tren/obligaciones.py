@@ -15,16 +15,21 @@ def instalar(db):
                    "WHERE json_extract(payload,'$.fase._tipo')='Promoviendo'")
     db.execute("CREATE TABLE IF NOT EXISTS pre_aterrizajes (id TEXT PRIMARY KEY, repo TEXT NOT NULL, "
                "payload TEXT NOT NULL, pendiente INTEGER NOT NULL)")
+    # Sólo el escritor v3 relee main tras un corte. Un v2 no la conoce.
+    db.execute("CREATE TABLE IF NOT EXISTS recuperacion_main (repo TEXT PRIMARY KEY, payload TEXT NOT NULL)")
     # Una conexión anterior pudo haber leído user_version antes del cambio.
     # Impedir que confirme un efecto o un paso incluso sin volver a abrir.
     for tabla, accion in (("outbox", "UPDATE"), ("outbox", "INSERT"), ("trains", "INSERT"),
                           ("requests", "INSERT"), ("pre_aterrizajes", "INSERT"),
                           ("pre_aterrizajes", "UPDATE"), ("obligaciones", "INSERT"),
-                          ("obligaciones", "UPDATE"), ("obligaciones", "DELETE")):
+                          ("obligaciones", "UPDATE"), ("obligaciones", "DELETE"),
+                          ("recuperacion_main", "INSERT"), ("recuperacion_main", "UPDATE"),
+                          ("recuperacion_main", "DELETE")):
         nombre = f"compatible_{tabla}_{accion}"
         db.execute(f"DROP TRIGGER IF EXISTS {nombre}")
-        db.execute(f"CREATE TRIGGER IF NOT EXISTS v2_{nombre} BEFORE {accion} ON {tabla} "
-                   "BEGIN SELECT escritor_tren_v2(); END")
+        db.execute(f"DROP TRIGGER IF EXISTS v2_{nombre}")
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS v3_{nombre} BEFORE {accion} ON {tabla} "
+                   "BEGIN SELECT escritor_tren_v3(); END")
 
 
 def pendientes(db, repo):

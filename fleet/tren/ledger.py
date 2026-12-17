@@ -120,9 +120,10 @@ def actualizar_escritor(db, version):
     # SQLite resuelve las funciones al preparar la sentencia, incluso si el
     # WHEN es falso. Consultar el registro permite las órdenes administrativas
     # de una conexión anterior sin darle autoridad para confirmar una foto.
-    db.execute(f"""CREATE TRIGGER IF NOT EXISTS compatible_operativo BEFORE INSERT ON {tabla}
+    db.execute("DROP TRIGGER IF EXISTS compatible_operativo")
+    db.execute(f"""CREATE TRIGGER compatible_operativo BEFORE INSERT ON {tabla}
         WHEN NEW.tipo='operativo' AND NOT EXISTS (
-            SELECT 1 FROM pragma_function_list WHERE name='escritor_tren_v2')
+            SELECT 1 FROM pragma_function_list WHERE name='escritor_tren_v3')
         BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
     nueva = VERSION_ESCRITOR + fisico if fisico in (1, 2) else VERSION_ACTUAL
     db.execute(f"PRAGMA user_version={nueva}")
@@ -130,7 +131,7 @@ def actualizar_escritor(db, version):
 
 class Ledger:
     VERSION = VERSION_ACTUAL
-    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION)
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, 24, 31, 32, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -139,7 +140,7 @@ class Ledger:
         self.db = conectar_ledger(str(self.directorio / "ledger.sqlite3"),
                                  isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
-        self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
+        self.db.create_function("escritor_tren_v3", 0, lambda: VERSION_ESCRITOR)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:

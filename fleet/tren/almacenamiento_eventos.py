@@ -6,8 +6,9 @@ from sqlar import _sqlar_uncompress, registrar_sqlar
 
 
 # El dígito bajo conserva el formato físico. Un escritor anterior rechaza
-# las versiones con obligaciones incluso si la política está apagada.
-VERSION_ESCRITOR = 20
+# las versiones con obligaciones incluso si la política está apagada. La
+# decena 3 añade la recuperación de main: un escritor v2 tampoco la abre.
+VERSION_ESCRITOR = 30
 VERSION_ACTUAL = VERSION_ESCRITOR + 4
 
 
