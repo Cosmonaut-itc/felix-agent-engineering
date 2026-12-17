@@ -2816,6 +2816,10 @@ guarda un 125 con interrupción final de la tarea publicada,
 su diagnóstico y `PUEUE_INTERRUPTED=1` sin recibo, el
 detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
 llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
+Un 125 con `PUEUE_INTERRUPTED=1` pero sin `PUEUE_ID` y `PUEUE_REF`, como el
+de una corrida lanzada antes del relevo, no acredita la interrupción. Sigue
+la política de `salida-sin-recibo`: dos reenganches sin otra clave ni
+registro, y después relega el lote.
 `lanzador-rechazo`, `corrida-interrumpida` y `salida-sin-recibo` conservan la ruta de
 `coordinador.log`. La política de relegación también se aplica al recuperar
 un efecto ya fallido. `reanudar` en una pausa por `lanzador-rechazo` o

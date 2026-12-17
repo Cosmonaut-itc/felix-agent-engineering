@@ -116,6 +116,9 @@ if f.get('relevo'):
               'PUEUE_CANCEL_METADATA_ERROR=\n'
               f'REMOTE_RUN_RELEVO: tope de rapidas (10 min); reencolo en normal sobre {sha}\n')
     publicacion = rapida + publicacion.replace('script=demo', 'script=ffffffffffff') + 'carril=normal\n'
+if f.get('sin_publicacion'):
+    # Log de un lanzador que no publicó PUEUE_ID ni PUEUE_REF.
+    publicacion = ''
 if host == 'boat':
     identidad = dict(owner=boat['SEN_RUN_OWNER'], mode=modo, sha=sha, filters=filtros, repetition=clave)
     texto = json.dumps(identidad, sort_keys=True, separators=(',', ':'))
@@ -407,6 +410,76 @@ class JaleTests(Aislado):
 
     def test_sen7279_125_sin_marcador_pausa_por_salida_sin_recibo(self):
         self.verificar_rechazo('iniciar-suite', codigo=125, decision='abortar', relanzamientos_previos=2)
+
+    def recorrer_interrupcion_sin_publicacion(self, *, sin_destino):
+        """Un 125 con PUEUE_INTERRUPTED=1 sin PUEUE_ID ni PUEUE_REF, por ticks reales."""
+        from coordinadores import ejecutar_tick
+        from dominio import Admitido, Entrada, Entrega, Estado, Observacion, Tren, VistaPR
+        from ledger import Ledger
+        from observador import Falso
+        from operativo import resultado_observacion, tick
+        from test_hasito import GitFalso
+        self.git = GitFalso(self.raiz)
+        self.plan({'contract': [{'codigo': 125, 'sin_linea': True, 'interrumpida': True,
+                                 'sin_publicacion': True}], 'e2e': [{}]})
+        entradas = tuple(Entrada(Entrega('example/project', pr, head, 'apto', 'dirigida'), pr,
+                                 Admitido(), pr, tren='lote') for pr, head, _ in CANDIDATO.eslabones)
+        actual = Estado('example/project', entradas, (Tren(
+            'lote', tuple(e.entrega.recibo for e in entradas), EsperandoCI(CANDIDATO)),))
+        obs = Observacion(100, B, tuple(VistaPR(e.entrega.pr, e.entrega.head, apto=True, hallazgos=0,
+                                                dirigida=True, ci='verde', conflicto=False)
+                                        for e in entradas),
+                          ci_candidato='verde', costo_suite_sana_s=10000, ci_recibo='recibo-ci')
+        actual, (efecto,) = paso(actual, obs)
+        self.assertEqual(efecto.tipo, 'iniciar-suite')
+        ledger = Ledger(self.raiz / 'ledger')
+        self.addCleanup(ledger.close)
+        for entrada in entradas:
+            ledger.entregar(entrada.entrega, entrada.recibida)
+        ledger.guardar_paso(actual, (efecto,), obs.ahora)
+        llegada = esperar_resultado(ejecutar, efecto, actual, obs, self.git, self.adaptador)
+        self.assertEqual(llegada.observacion.resultado_suite,
+                         RechazoLanzador(llegada.observacion.resultado_suite.evidencia, 'salida-sin-recibo'))
+        ledger.registrar_efecto(actual.repo, efecto, obs.ahora,
+            {'observacion': resultado_observacion(efecto, llegada.observacion)}, True)
+        registro = Path(next(log for _, log, modo, *_ in self.lanzamientos() if modo == 'contract')).parent
+        self.assertNotIn('PUEUE_ID=', (registro / 'corrida.log').read_text())
+        if sin_destino:
+            # La versión publicada antes del relevo no fijaba la intención de destino.
+            (registro / 'destino.json').unlink()
+        salida = (registro / 'corrida.log').read_bytes()
+        lanzamientos = self.lanzamientos()
+        invocaciones = self.invocaciones()
+        escritor = Mock()
+        escritor.ejecutar_feedback.return_value = {'comentario_url': 'aviso', 'status_sha': None}
+        observador = Falso(obs)
+        trayecto = []
+        for n in range(1, 9):
+            ejecutar_tick(tick, ledger, actual.repo, observador, obs.ahora + n, self.git,
+                          adaptador=self.adaptador, escritor=escritor)
+            final = ledger.estado(actual.repo, operativo=True)
+            tren = final.trenes[0]
+            trayecto.append((type(tren.fase).__name__, tren.relanzamientos_automaticos,
+                             final.pausa and final.pausa.detalle))
+            if isinstance(tren.fase, Terminal):
+                break
+        self.assertEqual(trayecto, [('Corriendo', 1, None), ('Corriendo', 2, None), ('Terminal', 2, None)])
+        self.assertEqual(tren.fase, Terminal('RELEGADO'))
+        self.assertIsNone(final.pausa)
+        self.assertEqual(tren.relanzamientos_automaticos, 2)
+        evento = next(r for r in ledger.ultimos_eventos(actual.repo) if r['tipo'] == 'lote-relegado')
+        self.assertEqual(json.loads(evento['payload'])['motivo'], 'salida-sin-recibo')
+        self.assertTrue(all(e.tren is None and e.relegada_en_base == B for e in final.entradas))
+        # Sin interrupción acreditada no se abre otra clave ni otro registro.
+        self.assertEqual(self.lanzamientos(), lanzamientos)
+        self.assertEqual(self.invocaciones(), invocaciones)
+        self.assertEqual((registro / 'corrida.log').read_bytes(), salida)
+
+    def test_sen9731_125_interrumpido_sin_publicacion_relega_tras_dos_reenganches(self):
+        self.recorrer_interrupcion_sin_publicacion(sin_destino=False)
+
+    def test_sen9731_125_interrumpido_sin_publicacion_ni_destino_relega(self):
+        self.recorrer_interrupcion_sin_publicacion(sin_destino=True)
 
     def test_suite_verde_dos_modos_y_argv_sin_filtros(self):
         ruta, r = self.suite()

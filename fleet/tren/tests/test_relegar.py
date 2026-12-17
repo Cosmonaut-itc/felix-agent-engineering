@@ -14,6 +14,14 @@ from feedback import EscritorGitHub
 from adaptadores.jale import leer_recibo
 
 
+def log_interrumpido(commit, tarea="999"):
+    """Interrupción acreditada: publicación, estado, diagnóstico y marca final."""
+    return [f"ref={commit} sha={commit} script=demo", f"PUEUE_ID={tarea}", "PUEUE_REF=job-abcdefgh",
+            f"Pueue: tarea {tarea} estado=Interrupted",
+            f"Pueue: tarea {tarea}: interrupción no recuperada tras 10 min; relanzar es una corrida nueva",
+            "PUEUE_INTERRUPTED=1"]
+
+
 class RelegarTests(Aislado):
     def test_reincidencia_con_plazo_de_progreso_limpio(self):
         self.preparar(2, solos=(1,))
@@ -142,7 +150,8 @@ class RelegarTests(Aislado):
             self.assertEqual(self.prs_lote(), (1,))
             c = self.candidato()
             recibo = leer_recibo("corrida.log", 125, c.C, "contract", (),
-                                 host="desktop", lineas=["PUEUE_INTERRUPTED=1"])
+                                 host="desktop", lineas=log_interrumpido(c.C))
+            self.assertEqual(recibo.detalle, "corrida-interrumpida")
             efectos = self.suite(recibo)
             self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
             self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
@@ -171,6 +180,27 @@ class RelegarTests(Aislado):
                     self.assertEqual(efectos[1].tipo, "devolver")
                 else:
                     self.assertEqual(self.prs_lote(), (1,))
+
+    def test_interrupcion_sin_publicacion_reengancha_dos_veces_y_relega(self):
+        # Sin PUEUE_ID ni PUEUE_REF el 125 no acredita la interrupción: es salida sin recibo.
+        self.preparar(2, solos=(1,))
+        self.tick()
+        c = self.candidato()
+        recibo = leer_recibo("corrida.log", 125, c.C, "contract", (),
+                             host="desktop", lineas=["PUEUE_INTERRUPTED=1"])
+        self.assertEqual(recibo, RechazoLanzador("coordinador.log", "salida-sin-recibo"))
+        # recibo_ci sólo vale en EsperandoCI; en Corriendo llega la suite sola.
+        de_nuevo = lambda: self.tick(tren_id=self.lote().id, suite="suite.json", resultado_suite=recibo)
+        for numero, llegar in ((1, lambda: self.suite(recibo)), (2, de_nuevo)):
+            efectos = llegar()
+            self.assertIsInstance(self.lote().fase, Corriendo)
+            self.assertEqual(self.lote().relanzamientos_automaticos, numero)
+            self.assertEqual([e.tipo for e in efectos],
+                             ["registrar-relanzamiento-automatico", "reanudar-suite"])
+        efectos = de_nuevo()
+        self.assertEqual(self.lote().fase, Terminal("RELEGADO"))
+        self.assertEqual([e.tipo for e in efectos], ["avisar-relegacion", "lote-relegado"])
+        self.assertEqual(json.loads(efectos[1].datos[1])["motivo"], "salida-sin-recibo")
 
     def test_atasco_de_host_guardado_antes_de_la_correccion_no_es_reincidencia(self):
         self.preparar(2, solos=(1,))
