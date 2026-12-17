@@ -49,7 +49,7 @@ class Generator(unittest.TestCase):
     # -- entorno -------------------------------------------------------------
     def clock(self, at, raw=None, consumed=0, limits=None):
         self.raw = self.raw if raw is None else raw
-        limits = limits or copy.deepcopy(self.ledger.data['limites'])
+        limits = copy.deepcopy(self.ledger.data['limites']) if limits is None else limits
         remaining = self.raw - consumed
         limits.update(subscriptionRemainingSeconds=remaining, planIncluded=dict(vmHoursRemaining=remaining // 3600))
         self.h.api.now, self.h.api.limits = at, limits
