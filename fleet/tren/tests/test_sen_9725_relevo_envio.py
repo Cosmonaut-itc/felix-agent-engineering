@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from sqlar import registrar_sqlar
 import test_aterrizaje as fixtures
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -153,7 +154,10 @@ class RelevoEnvioPrevio(unittest.TestCase):
 
     def diario(self):
         ruta = self.raiz / "state/pao-tren/ledger.sqlite3"
-        return sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+        db = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+        # La vista de eventos del diario migrado descomprime con esta función.
+        registrar_sqlar(db)
+        return db
 
     def version_diario(self):
         db = self.diario()
@@ -311,9 +315,8 @@ class RelevoEnvioPrevio(unittest.TestCase):
             self.tick()
             estado = self.estado()
             self.assertEqual(self.tren_promovido(estado)["fase"]["_tipo"], "Promoviendo")
-            retenido, = estado["envios_retenidos"]
-            self.assertEqual((retenido["tren"], retenido["estado"], retenido["motivo"]),
-                             (inicial["id"], "incierto", "emisor-previo-activo"))
+            self.assertEqual([(r["tren"], r["estado"], r["motivo"]) for r in estado.get("envios_retenidos", ())],
+                             [(inicial["id"], "incierto", "emisor-previo-activo")])
         self.assertEqual(len(self.ordenes()), 1)
         self.assertEqual(self.remoto(), self.B)
         self.assertEqual(self.avisos(), [])
