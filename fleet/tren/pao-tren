@@ -314,7 +314,7 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                            "admision": decision_json(entrada.admision)}
         if args.comando == "estado":
             from operativo import resumen_outbox
-            from preaterrizaje import resumen_cancelaciones
+            from preaterrizaje import resumen_cancelaciones, resumen_envios
             # Snapshot SQLite consistente, legible incluso con IO bajo flock.
             with ledger.transaccion(escritura=False):
                 resultado = {"estado": datos(ledger.estado(args.repo, historia=True)),
@@ -322,7 +322,8 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                                                          historia=True,
                                                          doble_camino=modo(args.repo) == "sombra")),
                            "outbox": resumen_outbox(ledger, args.repo),
-                           "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo)}
+                           "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo),
+                           "envios_retenidos": resumen_envios(ledger, args.repo)}
                 eventos = ledger.leer_ultimos_eventos(args.repo)
                 if args.juicio:
                     from juicios import capturar_expediente, expediente

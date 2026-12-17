@@ -1146,8 +1146,23 @@ copia automáticamente.
 Sin prueba de llegada ni terminación se requiere que el
 responsable autorizado del repositorio concilie con el proveedor. El tick
 carece de una orden para dar por terminado un transporte remoto incierto.
-Ni un juicio ni el paso del tiempo otorgan esa facultad. Este límite también
-afecta a los intentos históricos en ejecución sin exclusión heredada.
+Ni un juicio ni el paso del tiempo otorgan esa facultad.
+
+Un intento en ejecución que deja una versión previa sin exclusión heredada,
+por ejemplo un envío en vuelo cuando el checkout avanza y el diario migra, se
+importa como incierto con origen `version-previa`. Esa versión ejecutaba Git
+dentro de su tick, con el candado del repo tomado y sin pasarlo a Git. Por eso,
+con el candado readquirido, el tick busca entre los procesos vivos cualquiera que
+nombre el remoto, el git-dir del ejecutor junto a `push`, o C. Si encuentra uno,
+o no puede leer la lista de procesos, el intento sigue retenido sin segundo
+envío. `estado` lo muestra en `envios_retenidos` con el motivo
+`emisor-previo-activo` o `emisor-previo-no-verificable`. Si no queda ninguno y
+main sigue en B, el intento concluye como no llegado. Se escribe el evento
+`envio-previo-no-llegado` una sola vez, y el lote se rearma por la vía ordinaria,
+con otra generación, otro candidato y otro certificado, sin reutilizar C. Si
+C ya llegó, se reconoce una vez como cualquier llegada. Un servidor remoto que
+aplicara la actualización después del fin de los procesos locales chocaría con
+la concesión del siguiente envío, y su llegada se leería como escritor externo.
 Para escalar el caso, conservar la clave del efecto, la operación si existe,
 el repositorio, la ref, B y C. Pedir al proveedor el resultado definitivo
 de esa actualización y la evidencia de recepción y término. Si C llegó,
