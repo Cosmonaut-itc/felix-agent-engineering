@@ -44,7 +44,14 @@ renovación es una **expansión acotada**:
 - Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
   por petición pendiente, contado en el libro.
 
-**Riesgo residual.** Lo único que puede escapar a la proyección es una
+**Riesgo residual.** Una VM ajena sin plazo (`sin_plazo`) se proyecta en
+cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
+60 + 600 + 10 800 + 600 = 12 060 s es lo más lejos que llega el gasto de una
+expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
+`TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
+acaba antes y niega una expansión que pase de ese fin, así que ninguna
+expansión cuenta con crédito que la VM sin plazo ya gasta. Lo único que
+puede escapar a la proyección es una
 petición de un emisor muerto que Boat aplica más de `APPLY_MARGIN` (600 s)
 después de que una pasada viera muerto al emisor. Por petición cuesta como
 mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
@@ -71,9 +78,14 @@ cobertura propia para mantenerse activa.
 2. Instala desde una sola revisión. Se comprueban las importaciones de un
    paquete privado completo y se sustituye el enlace de entrada bajo el
    candado de la organización. Conserva el libro y la generación activa en
-   `~/.local/state/boat-authority`. La autoridad comprueba los módulos, el
-   enlace y las raíces estándar de configuración y estado. Un XDG distinto
-   sirve para consultas independientes. Mantén las rutas y el usuario
+   `$XDG_STATE_HOME/boat-authority` (por omisión
+   `~/.local/state/boat-authority`). La autoridad usa las mismas raíces XDG
+   que el pool: `operador.json`, `cobertura.json` y `activated.json` en
+   `$XDG_CONFIG_HOME/boat-pool`, y el libro en `$XDG_STATE_HOME`. Una corrida
+   con raíces XDG aparte no lee ni escribe las reales. `install.sh` anota las
+   raíces en `release.json`; con otras, la instalación es divergente y la
+   puerta queda cerrada, así que un XDG distinto sólo sirve para consultas
+   independientes. Mantén las rutas y el usuario
    estables. El candado sólo coordina procesos cooperantes del mismo host.
 3. Publica por reemplazo atómico el comprobante privado
    `~/.config/boat-pool/cobertura.json`. Ejecuta `boat-pool conciliar --inicio`
@@ -286,10 +298,22 @@ La declaración del operador contiene:
   del pool) y por ID para una VM ajena concreta (además `repo` y, si Boat no
   los informa, `tipo` y `factor`). Una VM ajena siempre encendida, que Boat
   informa sin `archiveAfter` ni `ttlSeconds`, declara además
-  `sin_plazo: true`. Cada corte la acredita hasta su `vigente_hasta` más
-  `cola_s`, y la fila lleva `sin_plazo: true`. Si Boat le pone plazo, la
-  autoridad deja de reconocer la fila y el corte siguiente la acredita con
-  su `archiveAfter`. Sin esa marca, una VM sin plazo no publica.
+  `sin_plazo: true`. Cada corte la acredita hasta su `vigente_hasta`
+  (`servicio_hasta`) y la proyecta hasta `vigente_hasta + HORIZON + cola_s`
+  (ver el riesgo residual); la fila lleva `sin_plazo: true`. Si Boat le pone
+  plazo, la autoridad deja de reconocer la fila y el corte siguiente la
+  acredita con su `archiveAfter`. Sin esa marca, una VM sin plazo no publica.
+  Una sesión dura como mucho 31 días (`SESSION_MAX`). Una VM ajena encendida
+  más tiempo se parte sola en tramos: cuando el fin del tramo vivo pasaría de
+  31 días desde su inicio, el corte cierra ese tramo en el corte (o en su fin
+  acreditado, si hubo un hueco entre cortes) y abre otro que empieza ahí, con
+  una generación nueva. Lo liquidado hasta el corte queda en el tramo cerrado
+  y lo demás en el nuevo: ni se cobra dos veces ni queda tiempo sin cobrar.
+  Al inaugurar, una VM ajena encendida hace más de 31 días entra con un tramo
+  de 31 días que acaba en su fin acreditado; lo anterior ya está en el saldo
+  de Boat. `inicio` (Unix UTC, no anterior a `createdAt`) es opcional y sólo
+  adelanta el inicio de la primera sesión. Una VM del pool no se parte: una
+  sesión suya de más de 31 días no publica y el motivo lo dice.
 - `politicas` opcional por productor de `externos`: `nombre` (expresión
   regular que debe casar con el nombre entero de la VM), `tope` de VM vivas a
   la vez, `repo`, `cola_s`, `sin_pendientes: true`, `prueba` y, si Boat no
@@ -305,7 +329,18 @@ La declaración del operador contiene:
   la VM cubierta. Nunca bloquea el libro.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política
-  que Boat deja de listar se cierra sola con lo ya liquidado.
+  que Boat deja de listar se cierra sola con lo ya liquidado. Una sesión viva
+  no se cierra a mano: un cierre declarado de una sesión viva no publica, y
+  el motivo pide quitarlo. Las de más de 31 días se parten solas en tramos.
+
+Boat informa `createdAt`, `archiveAfter` y `stoppedAt` con milisegundos
+(`2026-12-15T13:59:55.203Z`). Generador y autoridad los pasan a segundos
+enteros con una sola función, `budget.boat_second`, que redondea en contra del
+gasto: el inicio (`createdAt`) hacia abajo y el plazo y la parada
+(`archiveAfter`, `stoppedAt`) hacia arriba. El fin del ciclo de `/limits`
+redondea hacia abajo, así el comprobante vence antes. Una parada en el mismo
+segundo del corte, que hacia arriba caería después, espera a la pasada
+siguiente.
 
 La generación de cada sesión sale de los hechos de Boat: huella de ID,
 `createdAt` e inicio. Mientras la sesión sigue viva se conservan generación e
@@ -348,18 +383,30 @@ otra pasada ni a `conciliar`. Funciona sin autoridad inaugurada (valida como
 `--inicio`) y con `operador.json` ausente o incompleto.
 
 Imprime un objeto JSON en la salida estándar y cada motivo de bloqueo en la de
-errores, con el prefijo `boat-pool: seco:`:
+errores, con el prefijo `boat-pool: seco:`. Da dos veredictos separados:
+
+- `resultado`: `publicaria` si el candidato pasa la autoridad, o `bloqueado`
+  con cada motivo en `motivos`.
+- `instalacion`: el estado del paquete que corre, que no cambia el veredicto
+  del candidato. `conforme` si es la instalación activa; `pendiente` si aún
+  no está instalado (faltan `release.json`, `active.json` o el enlace
+  `~/.local/bin/boat-pool`), como al probar desde el checkout antes del
+  corte; `divergente` si está instalado y no cuadra. Fuera de `conforme`
+  añade `instalacion_motivo` y una línea `boat-pool: seco: instalación …`.
+
+Antes de instalar, desde el checkout:
 
 ```json
-{"resultado": "bloqueado", "motivos": ["falta autorizado en la declaración del operador",
- "VM viva sin garantía declarada: …, ni política que la reclame"],
- "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"]}
+{"resultado": "publicaria", "motivos": [], "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"],
+ "instalacion": "pendiente", "instalacion_motivo": "instalación pendiente: faltan …/release.json, …",
+ "corte": 1797499225, "vigente_hasta": 1797500125, "sesiones": ["…"]}
 ```
 
 `motivos` lista cada campo de `operador.json` que falta o no cuadra, cada VM
-viva que no cubre, el rechazo de la autoridad o el déficit. Con
-`resultado: publicaria` añade `corte`, `vigente_hasta` y los nombres de las
-sesiones. Sale con 0 si publicaría y con 75 si no.
+viva que no cubre, el rechazo de la autoridad o el déficit. Cada rechazo de la
+autoridad nombra la VM, la regla y el valor. Con `resultado: publicaria`
+añade `corte`, `vigente_hasta` y los nombres de las sesiones. Sale con 0 si
+publicaría y la instalación es `conforme` o `pendiente`, y con 75 si no.
 
 ### Poda del libro
 
