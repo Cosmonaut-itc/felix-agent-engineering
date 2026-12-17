@@ -525,11 +525,9 @@ class PausasTests(ContextoR1):
         self.llegada()
         self.salida()
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_ci_agotado(self):
         self.ci(True)
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_ci_agotado_apagada(self):
         self.ci(False)
 

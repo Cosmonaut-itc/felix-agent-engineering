@@ -1018,20 +1018,23 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
         from juicios import error_decision, politica as politica_juicio
         tren = next((t for t in estado.trenes if t.id == decision.tren), None)
         operacion = politica_juicio(estado.pausa).get(decision.decision)
-        if (operacion in ("abortar", "promover") and promocion_abierta(tren) and
+        # C1 (opción A): la pausa congela la promoción; cualquier juicio sobre
+        # un tren en Promoviendo lee main antes y reconoce la llegada de C.
+        completo = operacion in ("abortar", "promover") and promocion_abierta(tren)
+        if (operacion and tren and isinstance(tren.fase, Promoviendo) and
                 not error_decision(estado, decision, observacion.pausa_id)):
             cert = tren.fase.certificado
             heads = tuple(e.entrega.head for e in estado.entradas
                           if e.entrega.recibo in tren.recibos)
             # Sólo lectura: un aborto no puede esconder un CAS sin ACK.
             lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads)
-            if releer(lectura, efecto_promover(tren.id, tren.fase.intentos).clave):
+            if completo and releer(lectura, efecto_promover(tren.id, tren.fase.intentos).clave):
                 actualizar_reserva_boat(ledger, config, adaptador, activo, estado, observacion)
                 return salida(estado)
-            if isinstance(lectura, Incierto):
+            if completo and isinstance(lectura, Incierto):
                 # Sigue pendiente. Nunca conceder un intento que compita con él.
                 return terminar(estado, ())
-            if isinstance(lectura, EscritorExterno) or (
+            if completo and isinstance(lectura, EscritorExterno) or (completo and
                     isinstance(lectura, EnBase) and (caducidades or rojo)):
                 estado, recuperados = cerrar_barrera(replace(estado, pausa=None), tren,
                     observacion, lectura, caducidades)

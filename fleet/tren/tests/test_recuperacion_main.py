@@ -938,7 +938,6 @@ c.tick(2000, frontera)
         self.assertEqual(len(avisos), len(self.miembros))
         self.assertEqual(len(set(avisos)), len(avisos))
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_r1_historico_consumido_aterriza_una_vez(self):
         self.contexto.config['recuperar_main'] = True
         cert = self.hasta_fase(Certificado).trenes[0].fase
@@ -1110,7 +1109,6 @@ class GanchoTests(ContextoR1):
     def test_vigencia_compactacion(self):
         self.gancho_historico(True, compactar=True, decision='abortar')
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_vigencia_ci_historico(self):
         self.retener_otro()
         self.pausar_con_cancelacion_fallida()
@@ -1302,11 +1300,9 @@ class GanchoTests(ContextoR1):
             self.assertIsNone(estado.pausa)
             self.assertEqual(self.pushes_main(), envios)
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_r2_llegada_tras_rechazos(self):
         self.llegada_tras_rechazos(False)
 
-    @pendiente_s('temporal: exige C1 (juicio con lectura de main en pausa); se retira en el commit C1')
     def test_r2_llegada_tras_rechazos_activa(self):
         self.llegada_tras_rechazos(True)
 

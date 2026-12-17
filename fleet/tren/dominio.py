@@ -1709,9 +1709,13 @@ def reducir(estado, observacion):
     # En pausa no se consume ni recupera promover: su push puede haber cerrado
     # los PR. Diferir sólo si falta el resultado; reintento_pendiente guarda
     # que ya se consumió EnBase y no hay un push cuyo aterrizaje sea incierto.
+    # Un PR fusionado de un tren pausado en Promoviendo puede ser la llegada
+    # de C: no caduca hasta que el juicio o la salida de la pausa lean main.
+    fusionados = {v.recibo or str(v.pr) for v in observacion.prs if v.mergeado and not v.abierto}
     promociones_pausadas = {t.id for t in activos
                            if estado.pausa and isinstance(t.fase, Promoviendo)
-                           and not t.fase.reintento_pendiente and not observacion.sin_envio}
+                           and ((not t.fase.reintento_pendiente and not observacion.sin_envio)
+                                or any(r in fusionados for r in t.recibos))}
     en_vuelo = {t.id: t for t in activos if not isinstance(t.fase, Promoviendo)}
     esperando_ci = {t.id for t in activos if isinstance(t.fase, EsperandoCI)}
     certificados = {t.id for t in activos if isinstance(t.fase, Certificado)}

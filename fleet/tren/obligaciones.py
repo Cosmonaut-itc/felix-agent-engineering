@@ -163,6 +163,12 @@ class Hechos:
         for e in estado.entradas:
             recibo = e.entrega.recibo
             vista = vistas.get(recibo)
+            if (estado.pausa and vista and vista.mergeado and not vista.abierto and tren
+                    and isinstance(tren.fase, Promoviendo) and recibo in tren.recibos
+                    and recibo not in rechazos):
+                # Como en reducir: un PR fusionado de una promoción pausada puede
+                # ser la llegada de C y no caduca hasta leer main.
+                continue
             if (vista and vista.pr == e.entrega.pr and not isinstance(e.admision, Rechazado)
                     and not e.terminal):
                 decision = admision_entrada(e, vistas, obs)
