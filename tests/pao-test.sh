@@ -768,6 +768,22 @@ update_tren_ausente() {
     assert grep -q '^overall ok$' "$STATE/status"
 }
 
+update_tren_candado_roto() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    printf '#!/bin/bash\nexit 2\n' > "$HOME/tren-roto"
+    chmod +x "$HOME/tren-roto"
+    hold_tick "$HOME/release"
+    PAO_TREN=$HOME/tren-roto pao update
+    # The lock tool failed: the checkout still advances, but status says so.
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert grep -F $'warn\tgit\tcandado del tren no disponible (rc 2)' "$STATE/status"
+    assert grep -q '^overall warn$' "$STATE/status"
+    release_tick "$HOME/release"
+}
+
 update_tren_al_dia() {
     tren_fixture
     local before
@@ -782,7 +798,7 @@ update_tren_al_dia() {
 
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
+for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
     CASE=$((CASE + 1))
     (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
     result=$?

@@ -556,29 +556,32 @@ tren_gap() {
 merge_under_lock() {
     local motivo
     if ! motivo=$(tren_gap); then printf '%s\n' "$motivo" > "$STATE/merge.defer"; return 0; fi
-    "$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main > "$STATE/merge.out" 2>&1
+    "$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore "$PAO_TARGET" > "$STATE/merge.out" 2>&1
     printf '%s\n' "$?" > "$STATE/merge.rc"
 }
 
 # Fast-forwards the checkout. Sets output; returns 0 merged (or nothing to merge), 1 merge
-# refused (output holds the reason), 3 deferred (output holds the reason, retried next pass).
+# refused (output holds the reason), 3 deferred (output holds the reason, retried next pass),
+# 4 merged without the train lock because the lock tool failed (output holds the warning).
 advance_checkout() {
-    local tren=${PAO_TREN:-$PAO_ROOT/fleet/tren/pao-tren} ledger rc motivo
+    local tren=${PAO_TREN:-$PAO_ROOT/fleet/tren/pao-tren} ledger rc motivo target
     ledger=${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/ledger.sqlite3
-    if ! "$GIT_BIN" -C "$PAO_ROOT" merge-base --is-ancestor HEAD origin/main 2>/dev/null \
-        || [ "$("$GIT_BIN" -C "$PAO_ROOT" rev-parse HEAD)" = "$("$GIT_BIN" -C "$PAO_ROOT" rev-parse origin/main)" ]; then
-        # Nothing to install (up to date) or no straight line (the merge reports it): no lock needed.
-        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+    # Merge the commit compared, not the ref: a concurrent fetch must not slip a newer one past the lock.
+    target=$("$GIT_BIN" -C "$PAO_ROOT" rev-parse origin/main) || return 1
+    if [ "$("$GIT_BIN" -C "$PAO_ROOT" rev-parse HEAD)" = "$target" ]; then output=; return 0; fi
+    if ! "$GIT_BIN" -C "$PAO_ROOT" merge-base --is-ancestor HEAD "$target" 2>/dev/null; then
+        # No straight line: the merge reports it and installs nothing, so no lock is needed.
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore "$target" 2>&1) || return 1
         return 0
     fi
     if [ ! -f "$tren" ] || [ ! -f "$ledger" ] || ! command -v python3 > /dev/null 2>&1; then
         # No train here (or it never ran): there is no tick to exclude.
-        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore "$target" 2>&1) || return 1
         output="sin pao-tren o sin ledger: avanza sin candado${output:+ $output}"
         return 0
     fi
     rm -f "$STATE/merge.rc" "$STATE/merge.out" "$STATE/merge.defer"
-    export GIT_BIN PAO_ROOT STATE PAO_TREN_PS PAO_TREN_ESPERA_POOL
+    export GIT_BIN PAO_ROOT STATE PAO_TREN_PS PAO_TREN_ESPERA_POOL PAO_TARGET=$target
     export -f merge_under_lock tren_gap
     "$tren" candado -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
     rc=$?
@@ -592,10 +595,11 @@ advance_checkout() {
         motivo=$(cat "$STATE/merge.defer")
     elif [ "$rc" = 75 ]; then motivo='candado del tren ocupado (tick abierto)'
     else
-        # The lock tool itself failed (rc 2 without ledger, a broken python): do not freeze updates behind it.
-        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+        # The lock tool itself failed (rc 2 without ledger, a broken python): do not freeze updates
+        # behind it, but leave a warning in status, since a live tick may not have been excluded.
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore "$target" 2>&1) || return 1
         output="candado del tren no disponible (rc $rc): avanza sin candado${output:+ $output}"
-        return 0
+        return 4
     fi
     output="aplazado: $motivo"
     return 3
@@ -616,7 +620,7 @@ update() {
             advance_checkout
             case $? in
                 0) ;;
-                3) PAO_UPDATE_WARN=$output ;;
+                3|4) PAO_UPDATE_WARN=$output ;;
                 *) PAO_UPDATE_ERROR="$output $("$GIT_BIN" -C "$PAO_ROOT" status --short) $("$GIT_BIN" -C "$PAO_ROOT" diff --name-only HEAD origin/main)" ;;
             esac
         else PAO_UPDATE_WARN="rama $branch: no se hace merge"; fi
