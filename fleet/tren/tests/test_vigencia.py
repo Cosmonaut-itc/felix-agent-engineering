@@ -575,7 +575,8 @@ class PausasTests(ContextoR1):
     def test_orden_antes_de_compactar(self):
         self.archivo(False, True)
 
-    def test_tres_bloqueos_tres_rechazos_y_un_permiso(self):
+    def tres_bloqueos(self, activa):
+        self.config["recuperar_main"] = activa
         self.preparar()
         self.modo("pausar")
         for _ in range(3):
@@ -590,14 +591,22 @@ class PausasTests(ContextoR1):
         self.assertEqual(self.estado().pausa, Pausa("promocion-rechazada"))
         with self.ledger() as ledger:
             marcas = marcas_envio.estados(ledger, activo.REPO)
-        # En N un gancho-pausar no abre el envío: no hay marca omitido.
-        self.assertEqual(marcas, ["rechazado"] * 3)
+        # Un gancho-pausar no abre el envío: no hay marca omitido. Sin la
+        # opción cuenta como intento, como en N: el primer rechazo agota el tope.
+        self.assertEqual(marcas, ["rechazado"] * (3 if activa else 1))
         self.juicio("reanudar")
         for _ in range(4):
             self.tick()
         self.assertEqual(self.estado().pausa, Pausa("promocion-rechazada"))
         with self.ledger() as ledger:
-            self.assertEqual(marcas_envio.estados(ledger, activo.REPO).count("rechazado"), 4)
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO).count("rechazado"), 4 if activa else 2)
+        self.assertEqual(self.pushes_main(), 0)
+
+    def test_tres_bloqueos_tres_rechazos_y_un_permiso(self):
+        self.tres_bloqueos(True)
+
+    def test_tres_bloqueos_sin_recuperar_cuentan_como_intentos(self):
+        self.tres_bloqueos(False)
 
     def test_apertura_anterior_no_liquida_la_nueva(self):
         from preaterrizaje import Previo

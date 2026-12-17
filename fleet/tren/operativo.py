@@ -272,8 +272,13 @@ def espera_lectura(ahora, anterior, origen, causa, identidad):
     return vigencia.agregar(reserva, ahora, origen, causa, identidad)
 
 
-def rechazos_push(ledger, repo, tren):
-    """D3: sólo los envíos con rechazo porcelain probado, uno por intento."""
+def rechazos_push(ledger, repo, tren, recuperar):
+    """D3: sólo los envíos con rechazo porcelain probado, uno por intento.
+
+    Sin recuperar_main se cuentan los intentos, como en N (None).
+    """
+    if not recuperar:
+        return None
     finales = {}
     for payload, in ledger.db.execute(
             "SELECT payload FROM events WHERE repo=? AND tipo='obligacion' "
@@ -1048,7 +1053,8 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
                 # El juicio queda rechazado por pausa ya resuelta; el éxito y
                 # su feedback se guardan atómicamente con ese rechazo.
         if activo and isinstance(activo.fase, Promoviendo):
-            observacion = replace(observacion, rechazos_push=rechazos_push(ledger, repo, activo))
+            observacion = replace(observacion,
+                                  rechazos_push=rechazos_push(ledger, repo, activo, recuperar))
         nuevo, efectos = paso(estado, observacion)
         aplicada = efectos[0].datos[1] == "aplicada"
         if (aplicada and rojo and decision.tren == activo.id
@@ -1259,7 +1265,8 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
             observacion = replace(observacion, main=lectura, tren_id=activo.id,
                                   intento_promocion=activo.fase.intentos)
     if activo and isinstance(activo.fase, Promoviendo):
-        observacion = replace(observacion, rechazos_push=rechazos_push(ledger, repo, activo))
+        observacion = replace(observacion,
+                              rechazos_push=rechazos_push(ledger, repo, activo, recuperar))
     nuevo, efectos = paso(estado, observacion)
     if activo and isinstance(activo.fase, Promoviendo):
         nuevo, efectos = hechos.resolver_al_cerrar(nuevo, efectos)

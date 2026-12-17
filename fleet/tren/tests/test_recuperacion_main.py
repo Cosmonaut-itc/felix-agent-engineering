@@ -1369,6 +1369,72 @@ class GanchoTests(ContextoR1):
         with self.ledger() as ledger:
             return marcas_envio.estados(ledger, activo.REPO).count('rechazado')
 
+    def omitir_y_reanudar(self):
+        """El gancho vence justo antes de abrir el envío: el intento queda omitido."""
+        vencido = []
+
+        def frontera(punto, efecto):
+            if punto == 'antes-envio' and not vencido:
+                vencido.append(efecto)
+                self.ahora += 100000
+
+        for _ in range(10):
+            self.tick(frontera)
+            if self.estado().pausa is not None:
+                break
+        self.assertEqual(self.estado().pausa.detalle, 'pre-aterrizaje:gancho-espera-vencida')
+        self.juicio('reanudar')
+
+    def conteo(self, recuperar, omitidos):
+        self.config['recuperar_main'] = recuperar
+        self.preparar()
+        self.modo('seguir')
+        (self.raiz / 'rechazar-push').touch()
+        self.hasta(lambda: self.rechazos() == 1)
+        for _ in range(omitidos):
+            self.omitir_y_reanudar()
+        self.hasta(lambda: self.rechazos() == 2 or self.estado().pausa is not None)
+
+    def estados_envio(self):
+        with self.ledger() as ledger:
+            return marcas_envio.estados(ledger, activo.REPO)
+
+    def test_d3_rechazo_omitido_rechazo_aterriza_con_recuperar(self):
+        """D3: con recuperar_main el omitido no agota el límite; el tercer envío aterriza."""
+        self.conteo(True, 1)
+        self.assertIsNone(self.estado().pausa)
+        (self.raiz / 'rechazar-push').unlink()
+        cert = self.estado().trenes[0].fase.certificado
+        self.hasta(lambda: self.estado().pausa is not None or
+                   self.estado().trenes[0].fase == Terminal('ATERRIZADO'))
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.estados_envio(), ['rechazado', 'omitido', 'rechazado', 'aceptado'])
+
+    def test_d3_rechazo_omitido_rechazo_cuenta_intentos_sin_recuperar(self):
+        """Apagada, como N: el intento omitido cuenta y el tercero agota el límite."""
+        self.conteo(False, 1)
+        for _ in range(3):
+            if self.estado().pausa is not None:
+                break
+            self.tick()
+        self.assertEqual(self.estado().pausa, Pausa('promocion-rechazada'))
+        self.assertEqual(self.estado().trenes[0].fase.intentos, 3)
+        self.assertEqual(self.estados_envio(), ['rechazado', 'omitido', 'rechazado'])
+        self.assertEqual(self.remoto(), self.B)
+
+    def test_conteo_de_n_con_dos_omitidos_sin_recuperar(self):
+        """Apagada, como N: rechazo, dos omitidos y rechazo pausan sin un quinto envío."""
+        self.conteo(False, 2)
+        for _ in range(3):
+            if self.estado().pausa is not None:
+                break
+            self.tick()
+        self.assertEqual(self.estado().pausa, Pausa('promocion-rechazada'))
+        self.assertEqual(self.estado().trenes[0].fase.intentos, 4)
+        self.assertEqual(self.estados_envio(), ['rechazado', 'omitido', 'omitido', 'rechazado'])
+        self.assertEqual(self.remoto(), self.B)
+
     def test_r1_juicio_ajeno(self):
         self.juicio_ajeno(False)
 

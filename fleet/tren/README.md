@@ -1374,8 +1374,9 @@ verificar la procedencia y preservar aparte la copia ambigua antes de dejar
 libre la ruta para regenerarla. No fabricar una marca para forzar la apertura.
 
 Con main en B y transporte terminado hay hasta tres intentos totales,
-con claves estables por intento. Sólo un rechazo porcelain del servidor para la
-ref e intento exactos cuenta para ese límite. Antes de cada reintento se readmiten los
+con claves estables por intento. Con `recuperar_main`, sólo un rechazo porcelain
+del servidor para la ref e intento exactos cuenta para ese límite; apagada,
+cuenta cada intento, como en N. Antes de cada reintento se readmiten los
 miembros. Una retención conserva `reintento_pendiente` sin gastar otro intento. Al
 recuperarse la admisión, una lectura fresca basta para emitir el reintento.
 Después de tres intentos pausa `promocion-rechazada`. El ejecutor aplica la
