@@ -26,6 +26,7 @@ def declaration(data):
     """Sólo lo que Boat no informa. El resto lo lee el generador."""
     result = {key: copy.deepcopy(data[key])
               for key in ('fuentes', 'saldo_inicial', 'movimientos', 'futuros', 'autorizado', 'externos')}
+    result['garantias'] = {}
     result.update(version=1, org=data['org'], vigente_hasta=NOW + 30 * 86400, completa=True, drenado=True,
                   sesiones={vm: {key: row[key] for key in ('generacion', 'inicio', 'cola_s', 'prueba',
                                                            'sin_pendientes')}

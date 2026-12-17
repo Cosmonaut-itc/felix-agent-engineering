@@ -1,4 +1,4 @@
-"""Genera, valida, publica y concilia el comprobante de cobertura (contrato privado v1).
+"""Genera, valida, publica y concilia el comprobante de cobertura (contrato privado v2).
 
 Cada cifra sale de una lectura de Boat, del estado local de la autoridad o de
 la declaración privada del operador. El candidato pasa por la misma
@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 import budget
 from admission import POLICY, Deficit, Denied, digest
-from authority import INVALID, read
+from authority import INVALID, new_book, read
 from boat_api import BoatError
 from pool import READY, STOPPED, Unavailable, atomic_json, epoch, lock, stamp
 
@@ -139,6 +139,23 @@ def settlements(book, operator, observed, live, cutoff, limits_proof):
     return rows
 
 
+def guarantees(pool, operator, cutoff):
+    """Garantía de expansión por VM del pool: multiplicador y cola, declarados una vez."""
+    declared = operator.get('garantias', {})
+    need(isinstance(declared, dict), 'garantias no es un objeto')
+    result = {}
+    for name, row in sorted(declared.items()):
+        vm = pool.vms.get(name)
+        need(vm is not None and isinstance(row, dict), f'garantía de {name} fuera del pool')
+        try:
+            identifier, _, _ = vm.registration(cutoff)
+        except (Unavailable, OSError, KeyError, TypeError, ValueError, OverflowError):
+            raise Rejected(f'{name} sin registro en el pool') from None
+        result[name] = dict(id=identifier, tipo=vm.tipo, factor=whole(row.get('factor'), f'factor de {name} inválido'),
+                            cola_s=whole(row.get('cola_s'), f'cola_s de {name} inválida'))
+    return result
+
+
 def externals(operator, live, cutoff):
     result = {}
     for owner, bound in operator['externos'].items():
@@ -155,11 +172,6 @@ def externals(operator, live, cutoff):
             bound['incluye'] = rows
         result[owner] = bound
     return result
-
-
-def empty_book(org):
-    return dict(version=1, org=org, revision=0, sessions={}, operations={}, effects={}, receipts={},
-                settled={}, charges={}, cutoff=0, inventory={}, requests={})
 
 
 def current_book(auth, initial):
@@ -189,10 +201,15 @@ def build(pool, initial):
     valid = min(cutoff + int(budget.FRESHNESS.total_seconds()), operator_until, int(cycle_end), midnight)
     need(valid > cutoff, 'el ciclo de Boat vence en el corte')
     rows, live = live_rows(pool, operator, observed)
-    data = dict(version=1, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
+    for key, (identifier, row) in live.items():
+        # Una renovación alarga la sesión asentada; el fin nunca retrocede.
+        if book and key in book['sessions']:
+            row['fin'] = max(row['fin'], book['sessions'][key]['end'])
+    data = dict(version=2, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
                 instalacion=generation, config=auth.config, corte=cutoff, vigente_hasta=valid,
                 completa=True, drenado=True, fuentes=operator['fuentes'], politica=dict(POLICY),
                 limites=limits, externos=externals(operator, live, cutoff), sesiones=rows,
+                garantias=guarantees(pool, operator, cutoff),
                 liquidaciones=settlements(book, operator, observed, live, cutoff,
                                           'boat-limites-' + digest(limits)),
                 **{name: operator[name] for name in FIELDS})
@@ -208,7 +225,7 @@ def rehearse(pool, data, book, sample):
     shadow.proof = pool.state / 'cobertura-candidato.json'
     atomic_json(shadow.proof, data)
     try:
-        shadow.validate(copy.deepcopy(book) if book else empty_book(auth.org), (data, *sample), publish=True)
+        shadow.validate(copy.deepcopy(book) if book else new_book(auth.org), (data, *sample), publish=True)
     except Deficit as error:
         return error
     except (Denied,) + INVALID as error:

@@ -26,7 +26,7 @@ import time
 from uuid import uuid4
 
 from boat_api import Boat, BoatError
-from admission import Denied
+from admission import Denied, Refresh
 
 
 POOL_TYPES = ('default', 'large', 'xlarge')
@@ -55,8 +55,11 @@ POWER_UNCONFIRMED = 'Boat no confirmó el cambio de estado'
 SUITE_MAX = 7200
 RESERVATION_TTL_MAX = 3600
 AUTO_STOP_CLOCK_TOLERANCE = 60
-RENEW_BEFORE = 48 * 3600
-RENEW_FOR = 7 * 86400
+# TTL relativo máximo de un POST/PATCH a Boat. Cubre una suite (SUITE_MAX) más
+# la inactividad de una VM con auto-stop, y deja a `vigilar` (cada 300 s) más
+# de veinte pasadas para renovar una VM siempre encendida antes de que venza.
+TTL_MAX = 3 * 3600
+RENEW_BEFORE = 2 * 3600
 STOPPED_NOTICE = 12 * 86400
 LOCK_WAIT = 10
 INCIERTO = 1.0
@@ -444,7 +447,12 @@ class VM:
 
     @property
     def auto_stop_ttl(self):
-        return None if self.idle is None else SUITE_MAX + int(self.idle)
+        return None if self.idle is None else min(SUITE_MAX + int(self.idle), TTL_MAX)
+
+    @property
+    def resume_ttl(self):
+        # Siempre un TTL acotado: sin él, un arranque no tendría fin propio.
+        return self.auto_stop_ttl or TTL_MAX
 
     def read_registration(self):
         record = read_json(self.path / 'registro.json')
@@ -906,8 +914,6 @@ class Pool:
             append_event(vm.journal, vm.event(kind, when, operacion=operation['id']))
 
     def send_power(self, vm, action, *, restart=False, before_resume=None):
-        if action == 'resume':
-            self.authority.expansion()
         self.validate(vm)
         previous = self.power_operation(vm)
         now = self.now()
@@ -932,9 +938,16 @@ class Pool:
             if self.authority.root.exists():
                 operation['enviado'] = True
             self.authority.before_stop(vm, operation)
+        ticket = None
+        if action == 'resume':
+            ttl = vm.resume_ttl
+            ticket = self.authority.expansion(vm, 'resume', ttl)
         atomic_json(vm.path / 'operacion.json', operation)
         remove(vm.path / 'auto-stop.json')
-        self.boat.power(vm, action, ttl=vm.auto_stop_ttl)
+        if ticket is None:
+            self.boat.power(vm, action)
+        else:
+            ticket.send(lambda: self.boat.power(vm, action, ttl=ttl))
         if action == 'resume':
             self.record_power_event(vm, operation, 'arranque', epoch(operation['desde']))
         return operation
@@ -958,7 +971,6 @@ class Pool:
             self.check_resumed(vm, info, pending, wait=wait)
 
     def resume_step(self, vm, state, pending, *, send, requested_at, deadline, before_resume=None):
-        self.authority.expansion()
         until = resume_deadline(pending)
         can_restart = False
         if until is not None:
@@ -993,7 +1005,6 @@ class Pool:
         if state in READY:
             self.authority.reserve(vm, info, 'encender')
             return info
-        self.authority.expansion()
         if state in STOPPING and resume_deadline(pending) is None:
             self.wait_power(vm, STOPPED, STOPPING)
             state = 'archived'
@@ -1256,7 +1267,6 @@ class Pool:
         return None, [], False, False, contended, eligible, locked_until
 
     def ask_resume(self, vm, state, pending, waits, *, send, requested_at, deadline, before_resume):
-        self.authority.expansion()
         if resume_deadline(pending) is None and state in STARTING | STOPPING:
             # Boat también puede iniciar una transición sin una marca local.
             timeout = RESUME_TIMEOUT if state in STARTING else POWER_TIMEOUT
@@ -1367,7 +1377,7 @@ class Pool:
                             if state in READY:
                                 if can_grant:
                                     probe = self.probes.get(args.repo) if args.clase != 'preparar' else None
-                                    args.funding = self.authority.reserve(
+                                    args.funding, info = self.fund(
                                         vm, info, 'pedir:' + self.authority.request(args).key,
                                         args.ttl + (probe.timeout if probe else 0), self.authority.request(args))
                                 if (not can_grant and vm.name not in blocked
@@ -1476,6 +1486,28 @@ class Pool:
         finally:
             with lock(self.state / 'espera.lock'):
                 remove(path)
+
+    def fund(self, vm, info, action, duration, request):
+        """Reserva el plazo de un arriendo. Renueva el TTL y pide otro corte si hace falta."""
+        try:
+            remaining = epoch(info['archiveAfter']) - self.now()
+        except (KeyError, TypeError, ValueError, OverflowError):
+            remaining = math.inf
+        if remaining <= duration + LOCK_WAIT:
+            self.renew_vm(vm, info)
+            info = self.sandbox_info(vm)
+        try:
+            return self.authority.reserve(vm, info, action, duration, request), info
+        except Refresh:
+            self.refresh_coverage()
+        info = self.sandbox_info(vm)
+        return self.authority.reserve(vm, info, action, duration, request), info
+
+    def refresh_coverage(self):
+        # Mismo candado que el generador periódico: a lo sumo una pasada a la vez.
+        from cobertura import attempt
+        with lock(self.state / 'cobertura.lock'):
+            attempt(self, False)
 
     @staticmethod
     def sick_or(registered, turn, error):
@@ -1731,7 +1763,7 @@ class Pool:
     def renew_vm(self, vm, info):
         seconds = vm.auto_stop_ttl
         if seconds is None:
-            seconds, minimum = RENEW_FOR, RENEW_BEFORE
+            seconds, minimum = TTL_MAX, RENEW_BEFORE
             if info.get('archiveAfter') is None or epoch(info['archiveAfter']) - self.now() >= minimum:
                 return
         else:
@@ -1750,9 +1782,9 @@ class Pool:
                         and (info is None or info.get('ttlSeconds') == seconds)):
                     return
         self.validate(vm)
+        ticket = self.authority.expansion(vm, 'renew', seconds)
         now = self.now()
-        self.authority.expansion()
-        result = self.boat.renew_lifetime(vm, seconds)
+        result = ticket.send(lambda: self.boat.renew_lifetime(vm, seconds))
         if (not isinstance(result, dict)
                 or (result.get('id'), result.get('name')) != (vm.id, vm.name)
                 or epoch(result.get('archiveAfter')) - now < minimum):
@@ -1798,12 +1830,15 @@ class Pool:
                 try:
                     if self.authority.reserve(vm, info, 'vigilar') is False:
                         return
+                except Refresh:
+                    # Corte vencido o anterior a una expansión acotada: la sesión
+                    # sigue proyectada hasta su fin. Se mantiene hasta el próximo corte.
+                    return
                 except Denied as error:
                     notices['ttl:' + vm.name] = str(error)
                     protect = False
             if busy or protect:
-                renewable = READY | STOPPED if vm.idle is None else READY
-                if state in renewable and not self.try_renew_vm(vm, info):
+                if state in READY and not self.try_renew_vm(vm, info):
                     notices['ttl:' + vm.name] = 'No se pudo renovar el plazo de Boat de ' + vm.name
                 return covered and not busy and state in STOPPED | STOPPING and not vm.blocks_wake(pending)
             if info['state'] not in READY:

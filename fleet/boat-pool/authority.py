@@ -1,18 +1,26 @@
 """Último candado del pool. Sólo transacciones locales, nunca transporte."""
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
+from uuid import uuid4
 
 import budget
-from admission import Deficit, Denied, Session, Settlement, amount, canonical, check_cut, digest, project, require
-from admission import physical_inventory, separate_external, utc
-from pool import STOPPED, TOKEN, Unavailable, atomic_json, epoch, lock, private_dir, remove
+from admission import MICRO, Deficit, Denied, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import month, physical_inventory, project, require, separate_external, utc
+from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
+from pool import remove
 
-FILES = ('boat-pool', 'boat_api.py', 'budget.py', 'pool.py', 'admission.py', 'authority.py')
+FILES = ('boat-pool', 'boat_api.py', 'budget.py', 'pool.py', 'admission.py', 'authority.py', 'cobertura.py')
 INVALID = budget.INVALID + (AttributeError, IndexError)
+VERSION = 2
+# Plazo local entre reservar una expansión y enviarla. Se comprueba justo antes del envío.
+EXPANSION_WINDOW = 60
+# Lo liquidado, cerrado o soltado hace más de esto se resume en `pruned`.
+RETENTION = 6 * 3600
 
 
 def read(path):
@@ -57,10 +65,15 @@ class Effect:
 
 def reconcile(book, cut, budget_args, live):
     sessions = {k: Session(**v) for k, v in book['sessions'].items()}
+    known = set(sessions)
     for key, session in live.items():
-        require(sessions.setdefault(key, session) == session, 'generación modificada')
+        # Renovar sólo alarga el fin de la misma generación. Nunca lo acorta.
+        old = sessions.setdefault(key, session)
+        require(old == session or (replace(old, end=session.end) == session and session.end > old.end),
+                'generación modificada')
+        sessions[key] = session
         row = cut['sesiones'][session.vm]
-        identity = {k: row[k] for k in ('nombre', 'repo', 'tipo', 'creada', 'servicio_hasta')}
+        identity = {k: row[k] for k in ('nombre', 'repo', 'tipo', 'creada')}
         require(book['inventory'].setdefault(key, identity) == identity, 'identidad física cambió')
     book['sessions'] = {k: asdict(v) for k, v in sessions.items()}
     settlements = {}
@@ -80,7 +93,10 @@ def reconcile(book, cut, budget_args, live):
         total += max(0, item.through - start) * session.factor
         if previous:
             start = max(start, previous['through'])
-        incorporated += max(0, item.through - start) * session.factor
+        # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
+        # el máximo. El cruce de saldo exige el consumo de las ya asentadas.
+        if item.session in known:
+            incorporated += max(0, item.through - start) * session.factor
         require(book['receipts'].setdefault(item.id, row) == row)
         settlements[item.session] = item
         if item.closed:
@@ -92,6 +108,9 @@ def reconcile(book, cut, budget_args, live):
                 if effect['session'] == item.session:
                     effect.update(state='cerrado', proof=item.proof)
     require(set(book['settled']) <= settlements.keys(), 'falta conciliación previa')
+    pruned = book['pruned']
+    if pruned['ciclo'] == current['desde']:
+        total += pruned['segundos']
     require(total <= current['usados'], 'liquidaciones superiores al consumo del ciclo')
     old = book.get('cycle')
     if old and old['desde'] == current['desde']:
@@ -110,8 +129,89 @@ def reconcile(book, cut, budget_args, live):
         require(key in live and session.end > cut['corte'], 'sesión sin cierre')
         if session.start < cut['corte']:
             require(prefix and prefix.through == cut['corte'], 'falta cruce de consumo')
+    require(all(new.start >= pruned['cerradas'].get(new.vm, new.start) for new in live.values()),
+            'generaciones solapadas')
     book['external'] = separate_external(cut, live, current)
     book['projection'] = project(**budget_args, sessions=sessions, settled=settlements)
+
+
+def prune(book, cutoff, observed):
+    """Resume lo que ya no puede cambiar. Va en el mismo commit que la conciliación."""
+    horizon = cutoff - RETENTION
+    pruned = book['pruned']
+    cycle = book['cycle']['desde']
+    if pruned['ciclo'] != cycle:
+        pruned.update(ciclo=cycle, segundos=0)
+    gone = set()
+    for key, row in book['settled'].items():
+        if row['closed'] and row['through'] <= horizon:
+            session = book['sessions'][key]
+            gone.add(key)
+            vm = session['vm']
+            pruned['cerradas'][vm] = max(pruned['cerradas'].get(vm, 0), row['through'])
+            start = max(session['start'], cycle)
+            pruned['segundos'] += max(0, row['through'] - start) * session['factor']
+    seen = {vm.get('id') for vm in observed}
+    # Una VM que Boat ya no lista no puede volver con el mismo ID.
+    pruned['cerradas'] = {vm: t for vm, t in pruned['cerradas'].items() if vm in seen}
+    stale = {key for key, op in book['operations'].items()
+             if op['session'] in gone or epoch(op['lease']['vence']) <= horizon}
+    for key in stale:
+        del book['operations'][key]
+    book['requests'] = {key: binding for key, binding in book['requests'].items()
+                        if binding['session'] not in gone and key not in stale}
+    for name in ('sessions', 'settled', 'inventory'):
+        book[name] = {key: value for key, value in book[name].items() if key not in gone}
+    book['effects'] = {
+        key: effect for key, effect in book['effects'].items()
+        if effect['session'] not in gone and (
+            effect['state'] == 'incierto' or (effect['until'] > horizon and not (
+                effect['action'].startswith('pedir:') and effect['action'][6:] not in book['requests'])))}
+    current = {row['id'] for row in book['settled'].values()}
+    dropped = sorted(key for key, row in book['receipts'].items()
+                     if key not in current and row['through'] <= horizon)
+    if dropped:
+        pruned['recibos'] += len(dropped)
+        pruned['huella'] = digest([pruned['huella'], dropped])
+        for key in dropped:
+            del book['receipts'][key]
+    this_month = month(cutoff)
+    book['charges'] = {key: row for key, row in book['charges'].items()
+                       if row['state'] == 'pendiente' or month(row['date']) >= this_month}
+
+
+def check_guarantees(data, vms):
+    """Garantía de expansión por VM del pool, declarada una vez por el operador."""
+    guarantees = data['garantias']
+    require(isinstance(guarantees, dict))
+    for name, row in guarantees.items():
+        vm = vms.get(name)
+        require(vm is not None and row['tipo'] == vm.tipo and 0 < amount(row['factor']) <= 86400
+                and amount(row['cola_s']) <= 86400, 'garantía de expansión incompatible')
+        budget.identifier(row['id'])
+
+
+def new_book(org):
+    return dict(version=VERSION, org=org, revision=0, sessions={}, operations={}, effects={}, receipts={},
+                settled={}, charges={}, cutoff=0, inventory={}, requests={}, expansions={},
+                pruned=dict(ciclo=None, segundos=0, cerradas={}, recibos=0, huella=''))
+
+
+@dataclass(frozen=True)
+class Expansion:
+    """Un POST de arranque o un PATCH de TTL con su peor caso ya reservado en el libro."""
+    authority: object
+    key: str
+    deadline: int
+
+    def send(self, call):
+        auth = self.authority
+        if auth.pool.now() >= self.deadline:
+            auth.forget(self.key)
+            raise Denied('plazo local de la expansión vencido; no se envió')
+        result = call()
+        auth.answered(self.key, result)
+        return result
 
 
 class Authority:
@@ -167,8 +267,8 @@ class Authority:
             else:
                 require(head == current == change['before'])
             remove(self.intent)
-        require(canonical(head) == canonical(current) and amount(book['version']) == 1 and book['org'] == self.org,
-                'libro incoherente')
+        require(canonical(head) == canonical(current) and amount(book['version']) == VERSION
+                and book['org'] == self.org, 'libro incoherente')
         sessions = {k: Session(**v) for k, v in book['sessions'].items()}
         require(all(s.key == key for key, s in sessions.items()))
         if 'inventory' in book:
@@ -189,6 +289,16 @@ class Authority:
             require(op['session'] in book['sessions'] and op['state'] in ('granted', 'released'))
             session = sessions[op['session']]
             require(op['id'] == session.vm and epoch(lease['vence']) <= amount(op['limit']) <= session.end)
+        for key, item in book['expansions'].items():
+            require(TOKEN.fullmatch(key) and item['action'] in ('resume', 'renew')
+                    and item['state'] in ('pendiente', 'respondida')
+                    and 0 < amount(item['ttl']) <= TTL_MAX and amount(item['seconds']) > 0
+                    and amount(item['micro']) > 0 and amount(item['starts']) <= 1
+                    and amount(item['creada']) < amount(item['plazo']))
+            budget.identifier(item['vm'])
+        pruned = book['pruned']
+        require(amount(pruned['segundos']) >= 0 and amount(pruned['recibos']) >= 0
+                and all(amount(t) >= 0 for t in pruned['cerradas'].values()))
         return book
 
     @contextmanager
@@ -211,9 +321,7 @@ class Authority:
                                 canonical(read(self.marker)) == canonical(provisional))
                                 and (not self.intent.exists() or read(self.intent)['before'] is None),
                                 'restaurar autoridad anterior')
-                        book = dict(version=1, org=self.org, revision=0, sessions={}, operations={},
-                                    effects={}, receipts={}, settled={}, charges={}, cutoff=0,
-                                    inventory={}, requests={})
+                        book = new_book(self.org)
                 else:
                     book = self.load()
                     marker = read(self.marker)
@@ -246,13 +354,139 @@ class Authority:
         else:
             require(book['generation'] == generation
                     and book['proof'] == digest(data), 'conciliación pendiente')
-        charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'])
-        live = physical_inventory(data, observed)
+        self.settle_expansions(book, observed)
+        open_ = self.unabsorbed(book, data)
+        reserved = (sum(e['seconds'] for e in open_), sum(e['starts'] for e in open_))
+        charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
+        check_guarantees(data, self.pool.vms)
+        live = physical_inventory(data, observed, None if publish else self.covered(book))
         if publish:
             self.apply_releases(book)
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
+            self.check_renewals(book, data)
             reconcile(book, data, args, live)
+            prune(book, data['corte'], observed)
+
+    def check_renewals(self, book, data):
+        """Una VM del pool alarga su sesión sólo con una expansión del libro que lo explique."""
+        pool_vms = {item['id'] for item in data['garantias'].values()}
+        covered = self.covered(book)
+        for key, row in data['sesiones'].items():
+            old = book['sessions'].get(digest([key, row['generacion']]))
+            ours = key in pool_vms or row.get('nombre') in self.pool.vms
+            if ours and old and row['fin'] > old['end']:
+                require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
+
+    @staticmethod
+    def unabsorbed(book, data):
+        """Reservas abiertas cuyo efecto el corte todavía no proyecta.
+
+        Una respondida cuyo plazo ya está dentro de la sesión del corte sigue
+        abierta en el libro, pero su coste ya cuenta en la proyección: restarla
+        otra vez sería cobrar dos veces el mismo tramo.
+        """
+        return [item for item in book['expansions'].values()
+                if item['state'] == 'pendiente' or item['vm'] not in data['sesiones']
+                or data['sesiones'][item['vm']]['servicio_hasta'] < item['hasta']]
+
+    @staticmethod
+    def covered(book):
+        """Por VM, el mayor archiveAfter que puede explicar una expansión abierta."""
+        result = {}
+        for item in book['expansions'].values():
+            end = math.inf if item['state'] == 'pendiente' else item['hasta']
+            result[item['vm']] = max(result.get(item['vm'], 0), end)
+        return result
+
+    def settle_expansions(self, book, observed):
+        """Libera una reserva sólo con hechos de Boat: efecto terminado o emisor que ya no puede enviar."""
+        vms = {vm.get('id'): vm for vm in observed}
+        now = int(self.pool.now())
+        expansions = book['expansions']
+        for key, item in list(expansions.items()):
+            vm = vms.get(item['vm'])
+            live = vm is not None and vm.get('state') not in STOPPED
+            if item['state'] == 'pendiente':
+                if item['host'] != self.pool.host or pid_alive(item['pid']):
+                    continue
+                after = epoch(vm['archiveAfter']) if live and vm.get('archiveAfter') else None
+                shown = live and (item['action'] == 'resume' or
+                                  (after is not None and after >= item['creada'] + item['ttl']))
+                if not shown:
+                    del expansions[key]
+                    continue
+                item.update(state='respondida', respondida=now, hasta=int(after) if after else now + item['ttl'])
+            if vm is None or (not live and vm.get('stoppedAt')
+                              and epoch(vm['stoppedAt']) >= item['respondida']):
+                del expansions[key]
+        for key, item in list(expansions.items()):
+            vm = vms.get(item['vm'])
+            if item['state'] != 'respondida' or not vm or vm.get('state') not in READY or not vm.get('archiveAfter'):
+                continue
+            after = epoch(vm['archiveAfter'])
+            if any(other['vm'] == item['vm'] and other['state'] == 'respondida'
+                   and other['creada'] >= item['respondida'] and other['hasta'] == after
+                   for name, other in expansions.items() if name != key):
+                del expansions[key]
+
+    def expansion(self, vm, action, ttl):
+        """Reserva el peor caso de un POST/PATCH con TTL relativo antes de enviarlo."""
+        if type(ttl) is not int or not 0 < ttl <= TTL_MAX:
+            raise Denied(f'TTL {ttl} por encima del máximo de {TTL_MAX} s')
+        require(action in ('resume', 'renew'))
+        sample = self.sample()
+        with self.transaction() as book:
+            require(not book.get('blocked'), 'conciliación pendiente')
+            self.validate(book, sample)
+            data, limits, observed = sample
+            info, = [item for item in observed if item.get('id') == vm.id and item.get('name') == vm.name]
+            guarantee = data['garantias'].get(vm.name)
+            require(isinstance(guarantee, dict) and guarantee['id'] == vm.id and guarantee['tipo'] == vm.tipo
+                    and info.get('type', vm.tipo) == vm.tipo
+                    and amount(info.get('billingMultiplier', guarantee['factor'])) == guarantee['factor'],
+                    'VM sin garantía de expansión')
+            require(info.get('state') in (READY if action == 'renew' else STOPPED), 'estado sin expansión')
+            self.require_no_stop(book, vm.id)
+            seconds = amount(guarantee['factor']) * (ttl + amount(guarantee['cola_s']))
+            rate = budget.seconds(limits['creditSecondsPerDollar'])
+            micro = (seconds * MICRO + rate - 1) // rate
+            starts = int(action == 'resume')
+            open_ = self.unabsorbed(book, data)
+            projection = book['projection']
+            free = min(int(v) for v in projection['cycles'].values()) - sum(e['seconds'] for e in open_)
+            cap = min(projection['months'].values()) - sum(e['micro'] for e in open_)
+            launches = projection['starts'] - sum(e['starts'] for e in open_)
+            require(free >= seconds, 'reserva insuficiente: crédito incluido')
+            require(cap >= micro, 'reserva insuficiente: tope mensual')
+            require(launches >= starts, 'reserva insuficiente: arranques')
+            now = int(self.pool.now())
+            key = uuid4().hex
+            book['expansions'][key] = dict(
+                vm=vm.id, name=vm.name, action=action, ttl=ttl, seconds=seconds, micro=micro, starts=starts,
+                creada=now, plazo=now + EXPANSION_WINDOW, host=self.pool.host, pid=os.getpid(),
+                state='pendiente', respondida=None, hasta=None)
+            self.commit(book)
+            return Expansion(self, key, now + EXPANSION_WINDOW)
+
+    def forget(self, key):
+        with self.transaction() as book:
+            if book['expansions'].pop(key, None):
+                self.commit(book)
+
+    def answered(self, key, result):
+        sandbox = result.get('sandbox', result) if isinstance(result, dict) else {}
+        with self.transaction() as book:
+            item = book['expansions'].get(key)
+            if not item or item['state'] != 'pendiente':
+                return
+            now = int(self.pool.now())
+            try:
+                after = int(epoch(sandbox['archiveAfter']))
+            except (KeyError, TypeError, ValueError, OverflowError):
+                after = now + item['ttl']
+            item.update(state='respondida', respondida=now, hasta=after)
+            self.commit(book)
 
     def publish(self, initial):
         sample = self.sample()
@@ -321,8 +555,10 @@ class Authority:
             require(digest(data) == book['proof'] and data['config'] == self.config,
                     'identidad de apagado sin acreditar')
             row = data['sesiones'][vm.id]
-            live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}), [info])
-            require(row['repo'] == vm.repo and row['tipo'] == vm.tipo and self.pool.now() < row['servicio_hasta'],
+            covered = self.covered(book)
+            live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}), [info], covered)
+            require(row['repo'] == vm.repo and row['tipo'] == vm.tipo
+                    and self.pool.now() < max(row['servicio_hasta'], covered.get(vm.id, 0)),
                     'registro de apagado incompatible')
             for op in book['operations'].values():
                 if op['vm'] == vm.name or op['id'] == vm.id:
@@ -373,34 +609,46 @@ class Authority:
                 require(not book.get('blocked'), 'conciliación pendiente')
                 self.validate(book, sample)
                 data = sample[0]
+                covered = self.covered(book)
                 if action == 'vigilar' and info['state'] in STOPPED:
                     require(vm.id not in data['sesiones'], 'estado de archivo contradictorio')
                     return False
+                if vm.id not in data['sesiones'] and vm.id in covered:
+                    raise Refresh('VM encendida por una expansión posterior al corte')
                 bound = data['sesiones'][vm.id]
                 s = Session(vm.id, bound['generacion'], bound['inicio'], bound['fin'], bound['factor'])
                 deadline = amount(bound['servicio_hasta'])
+                after = epoch(info['archiveAfter'])
                 require(bound['tipo'] == vm.tipo == info.get('type', vm.tipo)
                         and amount(info.get('billingMultiplier', s.factor)) == s.factor
                         and bound['nombre'] == vm.name
                         and bound['creada'] == info['createdAt'] and bound['repo'] == vm.repo
                         and s.start <= self.pool.now() and deadline <= s.end
-                        and epoch(info['archiveAfter']) == deadline and info['state'] in ('ready', 'idle', 'running')
+                        and (after == deadline or deadline < after <= covered.get(vm.id, deadline))
+                        and info['state'] in ('ready', 'idle', 'running')
                         and bound['sin_pendientes'] is True, 'sesión sin garantía')
                 require(amount(bound['cola_s']) + deadline <= s.end)
                 proof = budget.identifier(bound['prueba'])
-                require(not any(raw['end'] <= self.pool.now() and
-                                not book['settled'].get(key, {}).get('closed')
-                                for key, raw in book['sessions'].items()), 'cierre pendiente')
+                overdue = {raw['vm'] for key, raw in book['sessions'].items()
+                           if raw['end'] <= self.pool.now() and not book['settled'].get(key, {}).get('closed')}
+                if overdue and overdue <= covered.keys():
+                    raise Refresh('sesión renovada después del corte')
+                require(not overdue, 'cierre pendiente')
                 require(not book['settled'].get(s.key, {}).get('closed'))
                 require(book['sessions'][s.key] == asdict(s))
                 pending = vm.read_power_operation()
                 require(not pending or pending['accion'] != 'stop', 'apagado sin confirmar')
+            except Refresh:
+                raise
             except (Denied,) + INVALID:
                 if book['generation'] == self.installation() and not book.get('blocked'):
                     book['blocked'] = True
                     self.commit(book)
                 raise
-            require(self.pool.now() + duration < deadline, 'plazo sin cubrir')
+            if self.pool.now() + duration >= deadline:
+                if after > deadline:
+                    raise Refresh('plazo renovado después del corte')
+                raise Denied('plazo sin cubrir')
             self.require_no_stop(book, vm.id)
             if request:
                 self.bind(book, request, s.key)
@@ -441,11 +689,6 @@ class Authority:
 
     def request(self, args):
         return Request.of(self.org, args, self.pool.vms.values())
-
-    @staticmethod
-    def expansion():
-        # El proveedor no admite vencimiento absoluto de aplicación.
-        raise Denied('POST/PATCH sin vencimiento vinculante')
 
     def recover(self, args):
         if not self.root.exists():

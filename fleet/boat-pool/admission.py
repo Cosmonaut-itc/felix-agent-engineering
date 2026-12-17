@@ -32,6 +32,10 @@ class Deficit(Denied):
     """Inventario conciliado que supera el margen de la autorización."""
 
 
+class Refresh(Denied):
+    """El corte sigue íntegro, pero vencido o anterior a un efecto acotado. Pide otro corte, no bloquea."""
+
+
 def canonical(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
 
@@ -211,14 +215,21 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
                 wallet=cash, starts=remaining, allocations=allocations)
 
 
-def physical_inventory(data, observed):
-    """Una fila por VM viva, antes de elegir un destino. Sólo incluidos."""
+def physical_inventory(data, observed, covered=None):
+    """Una fila por VM viva, antes de elegir un destino. Sólo incluidos.
+
+    `covered` da, por VM, el mayor archiveAfter que explica una expansión con
+    reserva abierta. Esa VM puede ir por delante del corte hasta el siguiente.
+    """
+    covered = covered or {}
     sessions = {}
     for vm in observed:
         if vm['state'] in ('archived', 'stopped'):
             continue
         require(vm['state'] in ('ready', 'idle', 'running'), 'estado físico sin acreditar')
         key = vm['id']
+        if key not in data['sesiones'] and key in covered:
+            continue
         require(key in data['sesiones'], 'falta sesión viva')
         row = data['sesiones'][key]
         budget.identifier(row['prueba'])
@@ -228,16 +239,19 @@ def physical_inventory(data, observed):
         require(row.get('fuente') == 'incluidos', 'fuente física incompatible')
         s = Session(key, row['generacion'], row['inicio'], row['fin'], row['factor'], row['fuente'])
         deadline = amount(row['servicio_hasta'])
+        after = budget.instant(vm['archiveAfter']).timestamp()
         require(row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
                 and budget.instant(vm['createdAt']).timestamp() <= s.start <= data['corte'] < deadline
-                and budget.instant(vm['archiveAfter']).timestamp() == deadline
+                and (after == deadline or deadline < after <= covered.get(key, deadline))
                 and deadline + amount(row['cola_s']) <= s.end
                 and row['tipo'] == vm.get('type', row['tipo'])
                 and amount(vm.get('billingMultiplier', s.factor)) == s.factor
                 and row['sin_pendientes'] is True, 'inventario físico incompatible')
         require(s.key not in sessions, 'sesión duplicada')
         sessions[s.key] = s
-    require(len(sessions) == len(data['sesiones']), 'sesiones sin correspondencia física')
+    if len(sessions) != len(data['sesiones']):
+        # Una VM del corte que ya no está viva sólo reduce gasto.
+        raise Refresh('sesiones sin correspondencia física')
     return sessions
 
 
@@ -260,13 +274,45 @@ def separate_external(data, live, current):
     return assigned
 
 
-def check_cut(data, org, limits, thresholds, now, previous):
-    require(data['version'] == 1 and type(data['version']) is int and data['org'] == org)
+def moved(cut, live, path):
+    for key in path[:-1]:
+        cut, live = cut[key], live[key]
+    return amount(cut.pop(path[-1])), amount(live.pop(path[-1]))
+
+
+def check_limits(data, limits, now, reserved):
+    """Límites vivos frente a los del corte: sólo pueden moverse en el sentido del consumo.
+
+    Todo lo que no está en MOVING debe seguir igual: topes, ciclo, tarifa,
+    plan, paquetes y monedero. El saldo incluido y los arranques sólo bajan, y
+    a lo sumo lo que el propio corte y las reservas abiertas ya cubren.
+    """
+    cut, live = json.loads(canonical(data['limites'])), json.loads(canonical(limits))
+    remaining = moved(cut, live, ('subscriptionRemainingSeconds',))
+    starts = moved(cut, live, ('starts', 'day', 'remaining'))
+    for path in (('planIncluded', 'vmHoursRemaining'), ('last24hUsageSeconds',)):
+        moved(cut, live, path)
+    require(canonical(cut) == canonical(live), 'límites cambiaron fuera del consumo')
+    cutoff = amount(data['corte'])
+    seconds = sum(amount(row['factor']) * max(0, min(int(now), amount(row['fin'])) - cutoff)
+                  for row in data['sesiones'].values())
+    seconds += sum(amount(bound['incluidos']) for bound in data['externos'].values())
+    require(remaining[1] <= remaining[0] <= remaining[1] + seconds + amount(reserved[0]),
+            'saldo incluido sin explicar por consumo')
+    launches = sum(amount(bound['arranques']) for bound in data['externos'].values())
+    require(starts[1] <= starts[0] <= starts[1] + launches + amount(reserved[1]),
+            'arranques sin explicar por consumo')
+
+
+def check_cut(data, org, limits, thresholds, now, previous, reserved=(0, 0)):
+    require(data['version'] == 2 and type(data['version']) is int and data['org'] == org)
     require(canonical(data['politica']) == canonical(POLICY), 'tarifa no admitida')
     cutoff = amount(data['corte'])
     valid = amount(data['vigente_hasta'])
-    require(cutoff <= now < valid <= cutoff + budget.FRESHNESS.total_seconds(), 'corte vencido')
-    require(utc(cutoff).date() == utc(int(now)).date() and data['moneda'] == 'USD')
+    require(cutoff <= now and cutoff < valid <= cutoff + budget.FRESHNESS.total_seconds()
+            and utc(cutoff).date() == utc(valid - 1).date() and data['moneda'] == 'USD', 'corte incoherente')
+    if not (now < valid and utc(cutoff).date() == utc(int(now)).date()):
+        raise Refresh('corte vencido')
     require(data['completa'] is True and data['drenado'] is True)
     require(isinstance(data['sesiones'], dict) and isinstance(data['liquidaciones'], list))
     for name in ('facturacion', 'garantia', 'derechos', 'drenaje'):
@@ -277,7 +323,7 @@ def check_cut(data, org, limits, thresholds, now, previous):
     require(begin <= cutoff <= now < end and end - begin <= 31 * 86400)
     require(cycle['desde'].microsecond == cycle['hasta'].microsecond == 0)
     require(cycle['paquetes_disponibles_usd'] == 0, 'paquetes sin equivalencia')
-    require(canonical(data['limites']) == canonical(limits), 'límites cambiaron')
+    check_limits(data, limits, now, (amount(reserved[0]), amount(reserved[1]) + amount(thresholds['reserva_arranques'])))
     require(amount(limits['planIncluded']['vmHoursRemaining']) == cycle['restantes_s'] // 3600)
     start_month = utc(cutoff).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     budget.charges(data, start_month, utc(cutoff), cycle)

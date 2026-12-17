@@ -157,10 +157,15 @@ class Double:
         pool.atomic_json(self.path, vms)
 
 
+class Sent:
+    def send(self, call):
+        return call()
+
+
 class CoveredProvider(authority.Authority):
     """Las pruebas históricas aíslan fila, transporte y TTL con cobertura ilimitada."""
-    def expansion(self):
-        pass
+    def expansion(self, *args):
+        return Sent()
 
     def reserve(self, *args):
         pass
@@ -2255,7 +2260,11 @@ class Harness(PoolFixture):
         self.api.sandbox(FAKE_ID, state='archived', archiveAfter=deadline)
         self.api.resume_fields = {}
         self.api.stop_fails = True
+        resumed = self.api.now
         self.assert_unavailable('api', *self.args())
+        # Sin apagado automático, el arranque lleva el TTL máximo acotado.
+        deadline = pool.stamp(resumed + pool.TTL_MAX)
+        self.assertEqual(pool.read_json(self.api.path)[FAKE_ID]['archiveAfter'], deadline)
         for fails in (True, False):
             self.api.stop_fails = fails
             self.api.calls.clear()
@@ -2608,23 +2617,21 @@ class Harness(PoolFixture):
         self.assertEqual(self.writes(), [('POST', '/sandboxes/' + shortened + '/stop', None)])
         self.assertEqual(pool.read_json(self.api.path)[FAKE_ID]['state'], 'ready')
 
-    def test_renueva_ttl_de_vm_activa_y_detenida_si_quedan_menos_de_48_horas(self):
+    def test_renueva_ttl_de_vm_activa_con_menos_de_dos_horas(self):
         archived = fake_id('efgh2345')
         limit = fake_id('nprt2345')
         self.add_vm('vm-detenida', archived, remote_state='archived')
         self.add_vm('vm-en-limite', limit)
         for vm in self.config['vms']:
             vm['inactividad_min'] = None
-        for identifier, remaining in ((FAKE_ID, 3600), (archived, 7200), (limit, 48 * 3600)):
+        for identifier, remaining in ((FAKE_ID, 3600), (archived, 600), (limit, pool.RENEW_BEFORE)):
             self.api.sandbox(identifier, archiveAfter=pool.stamp(self.api.now + remaining))
         self.get_lease()
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.run_cli('vigilar')[0], 0)
         self.assertEqual(self.run_cli('vigilar')[0], 0)
-        self.assertEqual(self.writes(), [
-            ('PATCH', '/sandboxes/' + identifier, {'ttlSeconds': pool.RENEW_FOR})
-            for identifier in (FAKE_ID, archived)
-        ])
+        # Sólo una VM viva renueva, y nunca más allá del TTL máximo.
+        self.assertEqual(self.writes(), [('PATCH', '/sandboxes/' + FAKE_ID, {'ttlSeconds': pool.TTL_MAX})])
         self.assertEqual(pool.read_json(self.api.path)[archived]['state'], 'archived')
 
     def test_avisa_si_falla_renovacion_o_no_hay_endpoint_de_retencion(self):

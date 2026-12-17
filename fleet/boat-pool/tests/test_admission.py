@@ -67,7 +67,7 @@ def proof(config, generation):
                   creditSecondsPerDollar=100000, sandboxPlanDollars=100, last24hUsageSeconds=1000,
                   packBalanceDollars=0, wallet=dict(balanceDollars=14.5),
                   planIncluded=dict(vmHoursRemaining=53), starts=dict(day=dict(remaining=101)))
-    data = dict(version=1, instalacion=generation, config=rules.digest(config), revision=0,
+    data = dict(version=2, instalacion=generation, config=rules.digest(config), revision=0,
                 corte=NOW, vigente_hasta=NOW + 900, org=config['org'], moneda='USD', completa=True,
                 fuentes=dict(facturacion='a', garantia='b', derechos='c', drenaje='d'),
                 drenado=True, politica=rules.POLICY.copy(), limites=limits, saldo_inicial='14.5',
@@ -75,7 +75,8 @@ def proof(config, generation):
                              movement('c', 'otro', 3, 'pendiente')], futuros=[],
                 externos={k: dict(desde=NOW, hasta=int(pool.epoch(end)), prueba='hard-' + k,
                                   factura=0, incluidos=0, debito=0, arranques=0)
-                          for k in rules.PRODUCERS}, autorizado=0, sesiones={}, liquidaciones=[])
+                          for k in rules.PRODUCERS}, autorizado=0, sesiones={}, liquidaciones=[],
+                garantias={})
     data['externos']['otros'].update(factura=10000, incluidos=1000)
     for vm, key in zip(config['vms'], [VM, 'bx_abcdefgh']):
         data['sesiones'][key] = dict(generacion='g1', nombre=vm['nombre'], repo=vm['repo'],
@@ -112,15 +113,45 @@ main = pool.main
 def notify(message):
     with (home / 'notices').open('a') as stream:
         print(message, file=stream)
-pool.main = lambda: main(probe_runner=probe, notify=notify)
+real_sleep = time.sleep
+def sleep(seconds):
+    # Una espera larga (la pasada anclada a medianoche) avanza el reloj simulado.
+    if seconds >= 30:
+        step = int(seconds + 0.999)
+        (home / 'clock').write_text(str(int((home / 'clock').read_text()) + step))
+        rate = home / 'consumo'
+        if rate.exists():
+            # Las VM vivas consumen mientras el proceso espera.
+            limits = json.loads((home / 'limits').read_text())
+            remaining = limits['subscriptionRemainingSeconds'] - int(rate.read_text()) * step
+            limits.update(subscriptionRemainingSeconds=remaining,
+                          planIncluded=dict(vmHoursRemaining=remaining // 3600))
+            (home / 'limits').write_text(json.dumps(limits))
+            double.limits = limits
+    else:
+        real_sleep(seconds)
+pool.main = lambda: main(probe_runner=probe, notify=notify, sleep=sleep)
+resumed = set()
 def request(self, method, path, body=None):
     if path == '/limits' and barrier:
         (home / ('ready-' + barrier)).touch()
         test_pool.wait_for_marker(home / 'go')
     with (home / ('calls-' + barrier)).open('a') as f:
         print(method, path, file=f)
-    return double.transport(method, path, {'Authorization':'Bearer ' + test_pool.MOCK_KEY,
-                                          'X-Boat-Org':'org-prueba'}, body, 10)
+    double.now = int((home / 'clock').read_text())
+    if method == 'GET' and resumed:
+        # Lo que este proceso reanudó termina de arrancar en la siguiente lectura.
+        vms = json.loads(double.path.read_text())
+        for identifier in resumed:
+            if vms[identifier]['state'] == 'provisioning':
+                vms[identifier]['state'] = 'ready'
+        double.path.write_text(json.dumps(vms))
+        resumed.clear()
+    result = double.transport(method, path, {'Authorization':'Bearer ' + test_pool.MOCK_KEY,
+                                            'X-Boat-Org':'org-prueba'}, body, 10)
+    if method == 'POST' and path.endswith('/resume'):
+        resumed.add(path.split('/')[2])
+    return result
 boat_api.Boat._request = request
 sys.argv = [command, *args]
 runpy.run_path(command, run_name='__main__')
@@ -1121,7 +1152,8 @@ class Pricing(unittest.TestCase):
                    creada=pool.stamp(start), servicio_hasta=start+1700)}, liquidaciones=[row], externos={})
         actual = sum(2 for t in range(start, cutoff) if t >= renewal)
         for used in (actual-1, actual, actual+100):
-            book = dict(sessions={}, inventory={}, settled={}, receipts={}, cycle=dict(desde=start, hasta=renewal))
+            book = dict(sessions={}, inventory={}, settled={}, receipts={}, cycle=dict(desde=start, hasta=renewal),
+                        pruned=authority.new_book('org')['pruned'])
             current = dict(desde=renewal, hasta=start+2000, saldo=2000-used, usados=used, piso=0, externo=0)
             args = dict(cycles=[current], bills={'2027-01': 0}, wallet=10**7, floor=0,
                         authorized=0, starts=0, rate=100000)
@@ -1242,8 +1274,9 @@ def compete(folder, key):
     fixture.wait_for_marker(folder / 'go')
     try:
         with pool.lock(auth.root / 'org.lock'):
-            book = auth.load() if auth.file.exists() else dict(version=1, revision=0, org='demo',
-                                                               operations={}, effects={}, sessions={})
+            book = auth.load() if auth.file.exists() else dict(version=authority.VERSION, revision=0, org='demo',
+                                                               operations={}, effects={}, sessions={},
+                                                               expansions={}, pruned=authority.new_book('demo')['pruned'])
             book['sessions'][vm.key] = authority.asdict(vm)
             sessions = {k: rules.Session(**v) for k, v in book['sessions'].items()}
             book['projection'] = rules.project(**options, sessions=sessions, settled={})
