@@ -227,6 +227,17 @@ El job corre cada cuatro horas y al cargar el LaunchAgent en macOS. Usa
 LaunchAgent en macOS, cron en Linux y el Programador de tareas en Windows.
 Hace `git fetch` y sólo avanza `main` con un fast-forward de `origin/main`.
 Un conflicto local o una rama divergente queda registrado como error.
+El checkout es también la instalación del tren (`pao-tren` enlaza a él), así
+que el fast-forward corre bajo `pao-tren candado`, el candado del programa
+que todo tick vivo conserva, y sólo si no hay un coordinador de Jale ni una
+espera del pool de Boat abiertos (las mismas comprobaciones de
+`instalar-paquete.sh`). Si algo lo ocupa, no espera: deja el checkout como
+está, anota `aplazado: <motivo>` en `update.log` y en `status` (`warn git`) y
+lo reintenta en la pasada siguiente, a las 4 h. Sin nada que avanzar no toma
+el candado. Sin `pao-tren` en el checkout, sin `python3` o sin ledger del tren
+(nunca corrió aquí) avanza como antes y lo anota; lo mismo si el propio
+candado falla por otra causa, para no congelar las actualizaciones. Variables
+de prueba: `PAO_TREN`, `PAO_TREN_PS`, `PAO_TREN_ESPERA_POOL`.
 Después sincroniza enlaces y plugins. Si encuentra un archivo real durante
 la actualización, lo conserva y lo marca `held`. En macOS notifica los
 errores y los archivos `held`. Sin red, el job sólo avisa si hubo un
