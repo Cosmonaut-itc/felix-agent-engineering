@@ -101,7 +101,7 @@ def entorno(aislado=False):
 def verificar_publicado(git, B, C, arbol, heads, main, recuperacion=None):
     """Sólo reconstruye objetos del bare privado y de la publicación exacta."""
     try:
-        if main is not None:
+        if main is not None and git.procedencia:
             git.validar_almacen()
         git.verificar(B, C, arbol, heads)
         return
@@ -154,7 +154,7 @@ class GitTren:
     Métodos públicos devuelven datos tipados, incluidos errores de git/versión.
     """
     def __init__(self, remoto, ruta=None, ejecutar=None, identidad=IDENTIDAD_TREN,
-                 refs_origen=False):
+                 refs_origen=False, config=None):
         if not isinstance(remoto, str) or not remoto or remoto.startswith("-"):
             raise ValueError("remoto explícito inválido")
         url = urlsplit(remoto)
@@ -166,13 +166,19 @@ class GitTren:
         self.ejecutar = ejecutar or subprocess.run
         self.identidad = identidad
         self.refs_origen = refs_origen
+        self.config = config
         self._validado = None
         self._origen = clave("git", remoto)
+
+    @property
+    def procedencia(self):
+        """Marca y procedencia del bare sólo rigen con recuperar_main; apagada, como N."""
+        return self.config is not None and self.config.get("recuperar_main") is True
 
     def git(self, *args, aislado=False, input=None, env_extra=None, timeout=120, text=True, pass_fds=()):
         # El candado serializa el carril, pero otra copia puede aparecer
         # entre admisión, el gancho y el envío. No hereda la validación.
-        if args[0] in ("fetch", "push", "update-ref", "worktree", "-c"):
+        if self.procedencia and args[0] in ("fetch", "push", "update-ref", "worktree", "-c"):
             self.comprobar_copia(para_fetch=args[0] == "fetch")
         env = entorno(aislado)
         env.update(env_extra or {})
@@ -259,6 +265,12 @@ class GitTren:
         numeros = re.search(r"git version (\d+)\.(\d+)", version)
         if not numeros or tuple(map(int, numeros.groups())) < (2, 38):
             raise FalloGit("requiere-git-2.38-merge-tree-write-tree")
+        if not self.procedencia:
+            self.ruta.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if not (self.ruta / "HEAD").exists():
+                self.texto("init", "--bare", "--object-format=sha1", str(self.ruta))
+            self.validar_config()
+            return
         self.comprobar_ruta()
         if self.ruta.is_symlink() or (self.ruta.exists() and not self.ruta.is_dir()):
             raise FalloGit("almacen-ocupado")
@@ -300,6 +312,9 @@ class GitTren:
             raise FalloGit("almacen-no-disponible") from None
 
     def comprobar_copia(self, *, para_fetch=False):
+        if self._validado is None:
+            # La opción pudo encenderse tras preparar la copia como N.
+            self.validar_almacen()
         self.comprobar_firma()
         identidad, _, _, marca, _ = self._validado
         if marca is not None:
@@ -319,8 +334,8 @@ class GitTren:
             raise FalloGit("almacen-no-disponible") from None
 
     def copia_anterior(self):
-        # El tren construía C en local. Descargar C y anclarlo por su
-        # nombre no deja el rastro del último PR ni el del lote de tags.
+        # N construía C en local y sólo traía heads de PR, bases y etiquetas.
+        # Descargar C y anclarlo por su nombre no acredita la copia.
         if self.ruta != directorio_estado() / "git" / (self._origen + ".git"):
             return False
         candidatos = set()
@@ -359,7 +374,8 @@ class GitTren:
         # Una sola consulta de los merges anclados, sin recorrer la historia.
         merges = self.texto("log", "--no-walk=unsorted", "--format=%H %P%n%B%x00",
                             "--stdin", input="\n".join(candidatos) + "\n")
-        bases, ultimos = set(), set()
+        anclados = {os.fsencode(c) for c in candidatos}
+        bases = set()
         for entrada in merges.rstrip("\0").split("\0"):
             merge = re.fullmatch(r"([0-9a-f]{40}) [0-9a-f]{40} ([0-9a-f]{40})\n"
                                  r"pao-tren merge PR ([1-9]\d*)\n\nbase ([0-9a-f]{40})\n"
@@ -368,20 +384,27 @@ class GitTren:
                 return False
             candidatos.remove(merge[1])
             bases.add(merge[4])
-            ultimos.add(f"{merge[2]}\t\t'refs/pull/{merge[3]}/head'")
         if candidatos:
             return False
 
         remoto = self.remoto.rstrip("/").removesuffix(".git")
         lineas = fetch.read_bytes().splitlines()
+        # Armar, el lector del observador y el gancho de N dejan una sola línea:
+        # el head de un PR por su ref o un objeto por su SHA. Un fetch fallido
+        # puede dejarla vacía. Ninguno trae por SHA un C anclado.
+        traido = len(lineas) == 1 and re.fullmatch(
+            rb"([0-9a-f]{40})\t\t'(refs/pull/[1-9][0-9]*/head|[0-9a-f]{40})' of (.+)", lineas[0])
+        fetch_de_n = not lineas or bool(
+            traido and traido[3] == os.fsencode(remoto) and traido[1] not in anclados
+            and (traido[2].startswith(b"refs/") or traido[2] == traido[1]))
         if origen is None:
-            return not etiquetas and len(lineas) == 1 and any(
-                lineas[0] == os.fsencode(f"{pr} of {remoto}") for pr in ultimos)
+            return not etiquetas and fetch_de_n
         # refs_origen pudo cambiar. El productor anterior fijaba B y traía
         # todas las etiquetas, incluso las que no descienden de main.
         esperadas = {os.fsencode(f"{objeto}\t\ttag '{nombre}' of {remoto}")
                      for nombre, objeto in etiquetas.items()}
-        return origen in bases and len(lineas) == len(esperadas) and set(lineas) == esperadas
+        return origen in bases and (fetch_de_n or (
+            len(lineas) == len(esperadas) and set(lineas) == esperadas))
 
     def validar_almacen(self):
         self._validado = None
@@ -649,7 +672,8 @@ class GitTren:
                 return impedimento
         # La copia se comprueba antes de marcar un posible envío.
         try:
-            self.comprobar_copia()
+            if self.procedencia:
+                self.comprobar_copia()
         except FalloGit as exc:
             return Incierto(B, C, str(exc))
         opciones = {"env_extra": {"LC_ALL": "C"}}

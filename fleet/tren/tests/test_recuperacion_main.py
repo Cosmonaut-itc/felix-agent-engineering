@@ -729,7 +729,7 @@ class RecuperacionTests(unittest.TestCase):
     def test_armado_no_confunde_fetch_de_base_con_el_del_head(self):
         from git_ops import FalloGit, GitTren
         self.contexto.config['recuperar_main'] = True
-        self.contexto.observador.almacen = GitTren(str(self.origen))
+        self.contexto.observador.almacen = GitTren(str(self.origen), config=self.contexto.config)
         git = self.contexto.git
         original = git.traer
 
@@ -929,7 +929,7 @@ class RecuperacionTests(unittest.TestCase):
         ruta = self.raiz / 'ocupado'
         ruta.mkdir()
         (ruta / 'config').write_text('ajeno')
-        git = GitTren(str(self.origen), ruta)
+        git = GitTren(str(self.origen), ruta, config={'recuperar_main': True})
         self.assertEqual(git.leer_ref('refs/heads/main'), self.B)
         with self.assertRaisesRegex(FalloGit, 'almacen-ocupado'):
             git.preparar()

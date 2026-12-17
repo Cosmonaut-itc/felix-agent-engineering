@@ -17,6 +17,7 @@ from observador import configuracion
 
 
 TAG = "refs/tags/herramienta-base"
+RECUPERAR = {"recuperar_main": True}
 
 
 class RefsOrigenTests(unittest.TestCase):
@@ -94,7 +95,8 @@ class RefsOrigenTests(unittest.TestCase):
                          "refs/tren/candidatos/" + candidato.C)
 
     def anterior(self):
-        git = GitTren(str(self.origen), refs_origen=True)
+        # La procedencia de la copia sólo rige con recuperar_main.
+        git = GitTren(str(self.origen), refs_origen=True, config=RECUPERAR)
         self.push(self.B, "refs/tags/base")
         self.armar(git)
         (git.ruta / "pao-tren").rename(self.raiz / "marca")
@@ -103,10 +105,10 @@ class RefsOrigenTests(unittest.TestCase):
     def test_etiquetas_anteriores_al_desactivar_refs_origen(self):
         git = self.anterior()
         self.comando(git.ruta, "pack-refs", "--all")
-        nuevo = GitTren(str(self.origen))
+        nuevo = GitTren(str(self.origen), config=RECUPERAR)
         nuevo.preparar()
         self.assertEqual(nuevo.traer(self.avanzar_main()), self.comando(self.origen, "rev-parse", "main"))
-        GitTren(str(self.origen)).preparar()
+        GitTren(str(self.origen), config=RECUPERAR).preparar()
         self.assertEqual(self.comando(git.ruta, "rev-parse", TAG), self.lateral)
 
     def test_etiqueta_adicional_en_copia_anterior(self):
@@ -123,6 +125,71 @@ class RefsOrigenTests(unittest.TestCase):
         with self.assertRaisesRegex(FalloGit, "almacen-ocupado"):
             git.preparar()
         self.assertFalse((git.ruta / "pao-tren").exists())
+
+    # Bare de N (df5667bc): sin marca y con el FETCH_HEAD que deja su uso normal.
+    def bare_de_n(self, caso, refs_origen=False):
+        git = GitTren(str(self.origen), refs_origen=refs_origen)
+        candidato = self.armar(git)
+        if caso == "pr-nuevo":
+            # El lector del observador trae el head de un PR que no está en
+            # ningún candidato, como el bare de Jale.
+            otro = self.commit({"otro.txt": "pr nuevo\n"}, padres=(self.B,), mensaje="pr nuevo")
+            self.push(otro, "refs/pull/9/head")
+            self.assertEqual(git.traer("refs/pull/9/head"), otro)
+        elif caso == "base-nueva":
+            # El lector trae por SHA la base nueva que todavía no tiene.
+            base = self.avanzar_main()
+            self.assertEqual(git.traer(base), base)
+        elif caso == "c-descargado":
+            # C sólo existe en el bare del tren: se publica desde ahí.
+            self.comando(git.ruta, "push", "-f", str(self.origen), candidato.C + ":refs/heads/tren/ajeno")
+            self.assertEqual(git.traer(candidato.C), candidato.C)
+        elif caso == "fetch-fallido":
+            with self.assertRaises(FalloGit):
+                git.traer("refs/pull/77/head")
+        elif caso == "remoto-caido":
+            self.origen.rename(self.raiz / "caido")
+            try:
+                with self.assertRaises(FalloGit):
+                    git.traer("refs/pull/1/head")
+            finally:
+                (self.raiz / "caido").rename(self.origen)
+        # N no escribe la marca; se quita también si este código la escribió.
+        (git.ruta / "pao-tren").unlink(missing_ok=True)
+        return git.ruta, candidato
+
+    def abrir_bare_de_n(self, caso, recuperar, refs_origen=False):
+        ruta, candidato = self.bare_de_n(caso, refs_origen)
+        try:
+            git = GitTren(str(self.origen), refs_origen=refs_origen)
+            git.config = {"recuperar_main": recuperar}
+            git.preparar()
+            self.assertEqual(self.armar(git), candidato)
+            self.assertEqual((ruta / "pao-tren").exists(), recuperar)
+        finally:
+            shutil.rmtree(ruta)
+
+    def test_bare_de_n_abre_con_la_opcion_apagada_y_encendida(self):
+        casos = ("control", "pr-nuevo", "base-nueva", "c-descargado", "fetch-fallido", "remoto-caido")
+        for recuperar in (False, True):
+            for caso in casos:
+                if recuperar and caso == "c-descargado":
+                    continue
+                with self.subTest(recuperar=recuperar, caso=caso):
+                    self.abrir_bare_de_n(caso, recuperar)
+
+    def test_bare_de_n_con_refs_origen_tras_el_lector(self):
+        for recuperar in (False, True):
+            for caso in ("control", "pr-nuevo", "base-nueva"):
+                with self.subTest(recuperar=recuperar, caso=caso):
+                    self.abrir_bare_de_n(caso, recuperar, refs_origen=True)
+
+    def test_c_descargado_por_sha_no_acredita_la_copia_de_n(self):
+        ruta, _ = self.bare_de_n("c-descargado")
+        git = GitTren(str(self.origen), config=RECUPERAR)
+        with self.assertRaisesRegex(FalloGit, "almacen-ocupado"):
+            git.preparar()
+        self.assertFalse((ruta / "pao-tren").exists())
 
     def test_rearmar_el_mismo_lote_converge(self):
         git = GitTren(str(self.origen), refs_origen=True)

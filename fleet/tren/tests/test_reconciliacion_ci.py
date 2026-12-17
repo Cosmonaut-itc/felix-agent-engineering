@@ -443,6 +443,10 @@ class ReconciliacionTests(unittest.TestCase):
         self.c.tick(1420, frontera)
         self.ruta_contexto.write_text(json.dumps(self.c.config))
         activo.Contexto(self.ruta_contexto).tick(1540)
+        if not self.c.config["recuperar_main"]:
+            # Apagada, como N: la copia sustituida se usa sin acreditar su procedencia.
+            self.assertEqual((self.envios(), self.remoto()), (1, tren.fase.C))
+            return
         self.assertTrue(huella)
         self.assertEqual(set(contenido()), set(huella))
         self.assertEqual(contenido(), huella)

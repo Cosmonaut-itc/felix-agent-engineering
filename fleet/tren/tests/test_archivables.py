@@ -214,15 +214,23 @@ class ArchivablesTests(Aislado):
         self.assertEqual(unidad["StartInterval"], 3600)
         self.assertNotIn("RunAtLoad", unidad)
 
+    def recuperar(self):
+        # La marca de la copia sólo rige con recuperar_main.
+        self.git.config = {"recuperar_main": True}
+        (self.estado / "config.json").write_text(json.dumps(
+            {"repos": {REPO: {"remoto": self.git.remoto, "recuperar_main": True}}}))
+
     def test_poda_una_vez_y_omite_solo_la_copia_dudosa(self):
+        self.recuperar()
         wt = self.checkout()
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
         propio = self.git
-        self.git = GitTren(str(self.raiz / "otro"))
+        self.git = GitTren(str(self.raiz / "otro"), config={"recuperar_main": True})
         otro = self.checkout()
         (self.git.ruta / "pao-tren").write_text("otra copia")
         (self.estado / "config.json").write_text(json.dumps({"repos": {
-            REPO: {"remoto": propio.remoto}, "example/other": {"remoto": self.git.remoto}}}))
+            REPO: {"remoto": propio.remoto, "recuperar_main": True},
+            "example/other": {"remoto": self.git.remoto, "recuperar_main": True}}}))
 
         def inventario():
             return {p.relative_to(self.estado): p.stat().st_mtime_ns for p in self.estado.rglob("*")}
@@ -239,6 +247,7 @@ class ArchivablesTests(Aislado):
         self.assertEqual(propio.worktree(wt.name), wt)
 
     def test_no_limpia_la_cuarentena_con_almacen_sustituido(self):
+        self.recuperar()
         wt = self.checkout()
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
         with patch("archivables.shutil.rmtree", side_effect=OSError):

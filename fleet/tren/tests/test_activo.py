@@ -49,7 +49,7 @@ class Contexto:
         self.config = json.loads(self.ruta.read_text())
         self.raiz = self.ruta.parent
         self.muerte = muerte
-        self.git = GitTren(self.config["remoto"], ejecutar=self.transporte)
+        self.git = GitTren(self.config["remoto"], ejecutar=self.transporte, config=self.config)
         # Como pao-tren: la admisión activa lee el bare del ejecutor.
         self.observador = GitHubGit(self.config, ejecutar=self.gh, activo=True,
                                     almacen=self.git)
@@ -624,7 +624,7 @@ class ActivoTests(unittest.TestCase):
         # Falla sólo el armado: la admisión trae los objetos con el transporte
         # sano al mismo bare (U17 cubre la falla al observar).
         self.contexto.observador.almacen = GitTren(self.contexto.config["remoto"],
-                                                   ejecutar=original)
+                                                   ejecutar=original, config=self.contexto.config)
         self.contexto.tick()
         with self.ledger() as ledger:
             fila = ledger.outbox(REPO)[0]

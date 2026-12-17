@@ -217,6 +217,8 @@ class ContinuidadTests(unittest.TestCase):
         t = test_snapshot_operador.SnapshotTests()
         self.addCleanup(t.doCleanups)
         t.setUp()
+        # La marca y la procedencia de la copia sólo rigen con recuperar_main.
+        t.contexto.config["recuperar_main"] = True
         t.gancho()
         C = t.hasta_fase(Certificado).trenes[0].fase.C
         t.comprobar_snapshot(t.argv(), t.nuevo)
@@ -245,7 +247,8 @@ class ContinuidadTests(unittest.TestCase):
             if caso == "sin-checkout":
                 wt.rename(t.raiz / "retirado")
         else:
-            (bare / "pao-tren").rename(t.raiz / "marca")
+            if t.c.config["recuperar_main"]:
+                (bare / "pao-tren").rename(t.raiz / "marca")
             if caso != "original":
                 (registro / caso).write_text(t.B + "\n")
 
@@ -258,7 +261,8 @@ class ContinuidadTests(unittest.TestCase):
             c = activo.Contexto(t.ruta_contexto)
             c.git.refs_origen = True
             c.tick(hora)
-            if caso in ("sin-checkout", "original"):
+            # Apagada, como N: la copia se usa sin acreditar su procedencia.
+            if caso in ("sin-checkout", "original") or not t.c.config["recuperar_main"]:
                 self.assertEqual(t.remoto(), C)
                 continue
             self.assertEqual(t.remoto(), t.B)

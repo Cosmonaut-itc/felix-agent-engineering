@@ -220,7 +220,8 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
     pendientes = worktrees / ".podando"
     almacen = clave(str(git.ruta.resolve()))
     # Sólo validar la copia existente, incluso para recuperar una poda.
-    git.validar_almacen()
+    if git.procedencia:
+        git.validar_almacen()
     for ruta in directorios(pendientes):
         marca = pendientes / (ruta.name + ".json")
         if not EN_PODA.fullmatch(ruta.name) or not marca.is_file():
@@ -268,7 +269,8 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
             continue
         destino = con_sufijo(pendientes / ruta.name, ahora, reservado=".json")
         marca = pendientes / (destino.name + ".json")
-        git.comprobar_copia()
+        if git.procedencia:
+            git.comprobar_copia()
         destino_seguro(raiz, destino)
         atomico(marca, json.dumps(almacen).encode("utf-8"))
         os.rename(ruta, destino)
@@ -350,7 +352,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
     config = raiz / "config.json"
     repos = json.loads(config.read_text(encoding="utf-8"))["repos"] if config.exists() else {}
     remotos = Counter(c.get("remoto") for c in repos.values())
-    almacenes = {r: GitTren(c["remoto"])
+    almacenes = {r: GitTren(c["remoto"], config=c)
                  for r, c in repos.items() if c.get("remoto") and remotos[c["remoto"]] == 1}
     conocidos = set()
     if (raiz / "ledger.sqlite3").is_file():

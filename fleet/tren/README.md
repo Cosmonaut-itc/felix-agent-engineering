@@ -1340,19 +1340,26 @@ incluido el número de solicitud. Se comprueban el SHA, el árbol y la ascendenc
 de B y de cada head. La descarga comparte el presupuesto y la espera de lectura.
 No se sustituye el almacén ni se usa el checkout del operador.
 
+La marca y la procedencia del bare sólo rigen con `recuperar_main`. Con la
+opción apagada el bare se prepara y se usa como en N, sin marca ni retención
+por procedencia.
+
 Al crear el bare en una ruta ausente, el tren deja una marca local ligada al
 remoto, ruta, dispositivo e inodo. Antes de escribir vuelve a comprobar la
 identidad de la copia validada. Una rama local, incluso empaquetada, o una
 marca de otra copia impiden usarla.
 
 En una copia anterior sin marca se comprueban la ruta del remoto, los merges
-anclados en `refs/tren/candidatos/<C>` y el rastro de su construcción.
-`FETCH_HEAD` debe acreditar la descarga del último head de un candidato
-desde la ref de su PR. Si el productor usó `refs_origen`, se exige en cambio
-una base del tren en `origin/main` y la coincidencia exacta de las etiquetas
-con el fetch del origen, incluso si tienen otra raíz o la lista está vacía.
+anclados en `refs/tren/candidatos/<C>` y el rastro de su uso por N.
+`FETCH_HEAD` debe ser el de un fetch de N: una sola línea del remoto con el
+head de un PR por su ref, de cualquier PR, o un objeto por su SHA, como dejan
+el armado, el lector del observador y el gancho; o vacío tras un fetch
+fallido. Si el productor usó `refs_origen`, se exige además una base del tren
+en `origin/main`, y vale también la coincidencia exacta de las etiquetas con
+el fetch del origen, incluso si tienen otra raíz o la lista está vacía.
 Cuenta el rastro del productor aunque hoy haya cambiado la opción. Descargar
-C y fijar su ref no acredita la copia. Si queda un checkout por SHA en el
+C y fijar su ref no acredita la copia: un `FETCH_HEAD` con un C anclado no
+es de N. Si queda un checkout por SHA en el
 directorio de ese almacén, su `.git` debe apuntar a un registro del bare
 con el mismo HEAD, el vínculo de vuelta y el directorio común correctos.
 Un checkout ya podado o un adaptador con otro árbol, como Jale, no exige
@@ -1361,8 +1368,8 @@ primera vez se vincula la copia histórica comprobada con la misma marca local.
 
 Se presupone que los escritores respetan el candado del carril. Una réplica
 sin marca idéntica en todos esos rastros es indistinguible del original.
-Si faltan pruebas, por ejemplo si otro fetch sustituyó el de las etiquetas,
-el tren retiene el uso del bare. Con el carril detenido, el operador debe
+Si faltan pruebas, por ejemplo con una ref que N no escribe o un C anclado
+en `FETCH_HEAD`, el tren retiene el uso del bare. Con el carril detenido, el operador debe
 verificar la procedencia y preservar aparte la copia ambigua antes de dejar
 libre la ruta para regenerarla. No fabricar una marca para forzar la apertura.
 
