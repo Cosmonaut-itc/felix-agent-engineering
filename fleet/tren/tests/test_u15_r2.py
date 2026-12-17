@@ -1,22 +1,62 @@
 """U15 R2: caducidad real con promoción resuelta, CLI y origen git real."""
 import json
 import unittest
+from unittest.mock import patch
 
+from test_activo import Contexto, REPO
 from test_u15_r1 import ContextoPausa
-from dominio import Admitido, Certificado, Motivo, Promoviendo, Rechazado, Terminal
+import obligaciones
+from dominio import Admitido, Certificado, Motivo, Promoviendo, Rechazado, Terminal, efecto_promover
 
 
 class RegresionesTests(ContextoPausa):
-    def pausa_resuelta(self, head_cambiado=False):
-        self.hasta_fase(Certificado)
+    def pausa_resuelta(self, head_cambiado=False, reiniciar=False):
+        tren, = self.hasta_fase(Certificado).trenes
         (self.raiz / "rechazar-push").write_text("rechazar")
         if head_cambiado:
-            self.hasta_fase(Promoviendo)
+            if reiniciar:
+                self.contexto.tick(2000)
+            else:
+                self.hasta_fase(Promoviendo)
+            clave = efecto_promover(tren.id, 1).clave
+            with self.ledger() as ledger:
+                envio = obligaciones.pendientes(ledger.db, REPO)["envio", tren.id]
+                self.assertEqual((envio["estado"], envio["clave"]), ("rechazado", clave))
+                fila, = ledger.outbox(REPO)
+                self.assertEqual((fila["clave"], fila["estado"]), (clave, "resultado"))
             nuevo = self.commit({"comun": "base\n", "nuevo": "head\n"},
                                 (self.miembros[0][1],))
             self.push(nuevo, "refs/pull/1/head")
             self.contexto.config["miembros"][0][1] = nuevo
-        antes = self.hasta_pausa()
+            if reiniciar:
+                self.ruta_contexto.write_text(json.dumps(self.contexto.config))
+                self.contexto = Contexto(self.ruta_contexto)
+            lecturas = []
+            api = self.contexto.observador.api
+
+            def leer(endpoint, *args, **kwargs):
+                doc = api(endpoint, *args, **kwargs)
+                if endpoint.endswith("/pulls/1"):
+                    lecturas.append((doc["number"], doc["id"], doc["head"]["sha"]))
+                return doc
+
+            with patch.object(self.contexto.observador, "api", leer), \
+                    patch.object(self.contexto.git, "promover", side_effect=AssertionError):
+                self.contexto.tick(5000)
+            antes = self.estado()
+            self.assertEqual(lecturas, [(1, 9001, nuevo)])
+            self.assertEqual(antes.entradas[0].admision, Rechazado(Motivo.HEAD))
+            self.assertEqual([t.id for t in antes.trenes], [tren.id])
+            self.assertIsInstance(antes.trenes[0].fase, Promoviendo)
+            self.assertEqual(antes.trenes[0].fase.intentos, 1)
+            with self.ledger() as ledger:
+                self.assertFalse(obligaciones.pendientes(ledger.db, REPO))
+                consumos = ledger.db.execute(
+                    "SELECT instante FROM events WHERE tipo='operativo' "
+                    "AND json_extract(payload, '$.consumido')=?", (clave,))
+                self.assertEqual([t for t, in consumos], [5000])
+        else:
+            antes = self.hasta_pausa()
         self.assertEqual(antes.pausa.motivo,
                          "head-cambiado-en-tren" if head_cambiado else "promocion-rechazada")
         self.assertIsInstance(antes.trenes[0].fase, Promoviendo)
@@ -24,6 +64,12 @@ class RegresionesTests(ContextoPausa):
         self.assertEqual(self.promocion_pendiente(), [])
         self.assertEqual(self.remoto(), self.B)
         return antes
+
+    def test_head_cambiado_tras_reabrir_con_rechazo_acreditado(self):
+        antes = self.pausa_resuelta(True, reiniciar=True)
+        self.contexto.tick(5120)
+        self.assertEqual(self.estado().pausa, antes.pausa)
+        self.assertEqual(len(self.posts("/issues/1/comments")), 1)
 
     def caducidad_cerrada(self, indice):
         pr, _ = self.miembros[indice]

@@ -835,6 +835,14 @@ class TickActivoTests(Productor, unittest.TestCase):
                 c.B, c.C, 'a' * 40)):
             self.tick()
             self.tick()
+        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+        self.assertFalse(self.eventos('suite-prelanzada-sin-leer'))
+        ajeno = self.commit({'externo': 'avance'}, (c.B,))
+        self.push(ajeno, 'refs/heads/main')
+        with patch.object(self.contexto.git, 'reconciliar', return_value=EscritorExterno(
+                c.B, c.C, ajeno)):
+            self.tick()
+            self.tick()
         self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
         self.assert_canceladas(registros)
         self.assert_avisos_cancelacion(tren, 2, True)

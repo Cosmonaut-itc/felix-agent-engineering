@@ -11,8 +11,10 @@ import sqlite3
 import time
 
 from dominio import Entrada, clave, datos, desde_datos, inicial
-from almacenamiento_eventos import conectar_ledger, crear_eventos, descomprimir_payload
-from archivo_foto import (TIPOS_FOTO, VERSION_FOTOS_COMPACTAS, cambios_archivo, estado_completo,
+from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, formato, conectar_ledger,
+                                    crear_eventos, descomprimir_payload)
+import obligaciones
+from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
                           eventos_completos, existe_archivo, guardar_foto, leer_archivo,
                           leer_estado, limites_archivo, ultima_foto)
 
@@ -104,15 +106,31 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
             fcntl.flock(handle, fcntl.LOCK_EX)
         else:
             tomar_con_plazo(handle, plazo, al_esperar)
-        try:
-            yield handle.fileno()
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+        # El cierre del último descriptor libera el flock. LOCK_UN aquí
+        # también lo soltaría para un escritor Git que todavía lo hereda.
+        yield handle.fileno()
+
+
+def actualizar_escritor(db, version):
+    """Bajo la misma transacción que crea o convierte el almacenamiento."""
+    fisico = formato(version)
+    tabla = "events" if fisico == 1 else "event_rows"
+    db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
+    obligaciones.instalar(db)
+    # SQLite resuelve las funciones al preparar la sentencia, incluso si el
+    # WHEN es falso. Consultar el registro permite las órdenes administrativas
+    # de una conexión anterior sin darle autoridad para confirmar una foto.
+    db.execute(f"""CREATE TRIGGER IF NOT EXISTS compatible_operativo BEFORE INSERT ON {tabla}
+        WHEN NEW.tipo='operativo' AND NOT EXISTS (
+            SELECT 1 FROM pragma_function_list WHERE name='escritor_tren_v2')
+        BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
+    nueva = VERSION_ESCRITOR + fisico if fisico in (1, 2) else VERSION_ACTUAL
+    db.execute(f"PRAGMA user_version={nueva}")
 
 
 class Ledger:
-    VERSION = VERSION_FOTOS_COMPACTAS
-    VERSIONES = (1, 2, 3, VERSION)
+    VERSION = VERSION_ACTUAL
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -121,6 +139,7 @@ class Ledger:
         self.db = conectar_ledger(str(self.directorio / "ledger.sqlite3"),
                                  isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
+        self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
@@ -141,15 +160,16 @@ class Ledger:
                     ):
                         self.db.execute(sql)
                     crear_eventos(self.db)
-                if version in (0, 3):
-                    # El formato 3 ya tiene el mismo esquema de eventos. La
-                    # barrera queda publicada antes de escribir fotos compactas.
-                    self.db.execute(f"PRAGMA user_version={self.VERSION}")
+                if version < VERSION_ESCRITOR:
+                    actualizar_escritor(self.db, version)
                 # Extensiones aditivas: los snapshots antiguos
                 # siguen leyéndose sin transformar la historia de sombra.
                 self.db.execute("CREATE TABLE IF NOT EXISTS effect_results ("
                                 "clave TEXT PRIMARY KEY REFERENCES effects(clave), "
                                 "payload TEXT NOT NULL)")
+                self.db.execute("CREATE TABLE IF NOT EXISTS liberaciones ("
+                                "repo TEXT NOT NULL, tren TEXT NOT NULL, confirmada REAL, "
+                                "avance REAL, PRIMARY KEY(repo, tren))")
                 self.db.execute("CREATE TABLE IF NOT EXISTS decisions ("
                                 "id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, "
                                 "estado TEXT NOT NULL, resultado TEXT)")
@@ -250,8 +270,45 @@ class Ledger:
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
         return replace(estado, entradas=estado.entradas + nuevas)
 
+    def armado_consumido(self, estado, consumido):
+        # Reanudar emite otra clave. Contrastar el ACK con el efecto y su resultado.
+        tren = estado.trenes[-1]
+        fila = self.db.execute(
+            "SELECT e.payload, r.payload FROM effects e JOIN effect_results r USING(clave) "
+            "WHERE e.repo=? AND e.clave=?", (estado.repo, consumido)).fetchone()
+        if not fila:
+            return False
+        efecto = desde_datos(json.loads(fila[0]))
+        obs = json.loads(fila[1]).get("observacion", {})
+        return (efecto.clave == consumido and efecto.tipo == "armar-candidato"
+                and efecto.datos == (tren.id,) and obs.get("tren_id") == tren.id
+                and desde_datos(obs.get("candidato")) == tren.fase.candidato)
+
+    def primer_avance(self, estado, ahora):
+        from dominio import apartados
+        for lote in apartados(estado):
+            exp = lote.fase.expediente
+            if exp and self.db.execute(
+                    "UPDATE liberaciones SET avance=? WHERE repo=? AND tren=? AND avance IS NULL",
+                    (ahora, estado.repo, lote.id)).rowcount:
+                self.evento(estado.repo, "avance-independiente", ahora, {
+                    "apartado": lote.id, "tren": estado.trenes[-1].id,
+                    "segundos": ahora - exp.detectado})
+
+    def confirmar_liberacion(self, repo, expediente, instante):
+        with self.transaccion():
+            cambio = self.db.execute("UPDATE liberaciones SET confirmada=? "
+                                     "WHERE repo=? AND tren=? AND confirmada IS NULL",
+                                     (instante, repo, expediente.tren.id))
+            if cambio.rowcount:
+                demora = instante - expediente.detectado
+                self.evento(repo, "liberacion-confirmada", instante, {
+                    "tren": expediente.tren.id, "segundos": demora,
+                    "en_plazo": 0 <= demora <= 300, "oferta": expediente.oferta})
+
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
-                     prelanzadas=(), suites_sin_leer=(), vencimientos=(), cierres_sin_relevo=()):
+                     expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
+                     cierres_sin_relevo=(), reloj=None):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
             for lote, hasta in cierres_sin_relevo:
@@ -304,18 +361,40 @@ class Ledger:
                                 (efecto.clave, estado.repo, codificar(efecto)))
                 self.db.execute("INSERT OR IGNORE INTO outbox VALUES (?, 'pendiente')",
                                 (efecto.clave,))
+            if expediente:
+                from apartados import diario
+                origen = diario(self.db, estado.repo, expediente.tren, consumido)
+                if (self.fd_candado is None or not consumido or not origen
+                        or origen["identidad"] != expediente.identidad_politica
+                        or origen["detectado"] != expediente.detectado):
+                    raise ValueError("apartamiento sin diario definitivo")
             if consumido is not None:
-                self.db.execute("UPDATE outbox SET estado='completo' WHERE clave=? AND estado='resultado'",
-                                (consumido,))
+                ack = self.db.execute("UPDATE outbox SET estado='completo' WHERE clave=? AND estado='resultado'",
+                                      (consumido,))
+                if expediente:
+                    if ack.rowcount != 1 or self.siguiente_decision(estado.repo):
+                        raise ValueError("apartamiento sin ACK exclusivo")
+                    self.db.execute("INSERT INTO liberaciones(repo, tren) VALUES (?, ?)",
+                                    (estado.repo, expediente.tren.id))
+                    self.evento(estado.repo, "diagnostico-apartado", expediente.inconcluso, {
+                        "tren": expediente.tren.id, "detectado": expediente.detectado,
+                        "inconcluso": expediente.inconcluso, "conjunto": expediente.conjunto,
+                        "oferta": expediente.oferta,
+                        "politica": expediente.politica, "sha256": expediente.sha256})
             if fallo_operador is not None:
                 efecto, detalle = fallo_operador
                 self._guardar_resultado(estado.repo, efecto, ahora,
                     {"error": {"codigo": "checkout-operador", "detalle": detalle}})
             # Una nueva generación no puede consumir ni recuperar IO de la
             # anterior. El feedback conserva el orden y se drena igualmente.
-            from dominio import Terminal
+            from dominio import Armado, Terminal
             from feedback import FEEDBACK
-            terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)}
+            if (consumido and ack.rowcount == 1 and estado.trenes
+                    and isinstance(estado.trenes[-1].fase, Armado)
+                    and self.armado_consumido(estado, consumido)):
+                self.primer_avance(estado, reloj() if reloj else ahora)
+            terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
+                          and t.fase.resultado != "APARTADO"}
             cancelados = []
             pendientes = []
             for fila in self.outbox(estado.repo):
@@ -328,6 +407,7 @@ class Ledger:
                     pendientes.append(efecto)
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
+            obligaciones.consumir(self, estado, ahora, efectos)
             guardar_foto(self.db, self.evento, estado, "operativo", ahora,
                          {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 
@@ -369,6 +449,28 @@ class Ledger:
             "SELECT e.clave, e.payload, o.estado, r.payload AS resultado FROM effects e "
             "JOIN outbox o ON o.clave=e.clave LEFT JOIN effect_results r ON r.clave=e.clave "
             "WHERE e.repo=? AND o.estado NOT IN ('completo', 'cancelado') ORDER BY e.rowid", (repo,))]
+
+    def ultimo_fallo(self, repo, efecto):
+        """Fecha el resultado de la fila vigente, nunca el de un IO posterior sin ACK."""
+        fila = self.db.execute(
+            "SELECT r.payload FROM effects e JOIN outbox o USING(clave) "
+            "JOIN effect_results r USING(clave) WHERE e.repo=? AND e.clave=? "
+            "AND e.payload=? AND o.estado='fallido'",
+            (repo, efecto.clave, codificar(efecto))).fetchone()
+        if not fila:
+            return None
+        evento = self.db.execute(
+            "SELECT seq, instante, tipo, payload FROM events WHERE repo=? AND tipo IN "
+            "('efecto-iniciado','efecto-resultado','efecto-fallido') "
+            "AND json_extract(payload,'$.clave')=? ORDER BY seq DESC LIMIT 1",
+            (repo, efecto.clave)).fetchone()
+        resultado = json.loads(fila[0])
+        if (evento and evento["tipo"] == "efecto-fallido"
+                and json.loads(evento["payload"])["resultado"] == resultado):
+            posterior = self.db.execute(
+                "SELECT 1 FROM events WHERE repo=? AND tipo='operativo' AND seq>? LIMIT 1",
+                (repo, evento["seq"])).fetchone()
+            return resultado, evento["instante"], bool(posterior)
 
     def pausa_id(self, repo, estado=None):
         """Identidad de la aparición de una pausa, aun si se repite su texto."""
@@ -542,7 +644,7 @@ class EventosHistoria:
         self.techo = secuencia_repo(db, repo)
         self.piso = previo if previo <= self.techo else 0
         self.carriles = carriles if carriles and existe_archivo(db) else ()
-        self.comprimidos = (columnas == "*" and db.execute("PRAGMA user_version").fetchone()[0] >= 3
+        self.comprimidos = (columnas == "*" and formato(db.execute("PRAGMA user_version").fetchone()[0]) >= 3
                             and db.execute("PRAGMA encoding").fetchone()[0] == "UTF-8")
 
     def tramos(self):

@@ -333,7 +333,8 @@ class Snapshots:
                                        "WHERE repo=? ORDER BY rowid DESC", (self.repo,)).fetchall()
         if len(filas) <= 1:
             return
-        vivos = {t.id for t in estado.trenes if not isinstance(t.fase, Terminal)}
+        vivos = {t.id for t in estado.trenes if not isinstance(t.fase, Terminal)
+                 or t.fase.resultado == "APARTADO"}
         usadas = self.snapshots_retenidos | {d.get("snapshot") for d in diarios}
         sin_recibo = []
         for ruta, tren, recibo in self.ledger.db.execute(

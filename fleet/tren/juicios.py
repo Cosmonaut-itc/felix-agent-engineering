@@ -65,6 +65,8 @@ def tren_pausado(estado):
     if not estado.pausa or estado.pausa.motivo in ("manual", "etapa-1"):
         return None
     if estado.pausa.motivo == "escritor-externo":
+        if estado.pausa.tren_externo:
+            return next((t for t in estado.trenes if t.id == estado.pausa.tren_externo), None)
         return next((t for t in reversed(estado.trenes)
                      if t.fase == Terminal("REARMAR")), None)
     return next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
@@ -276,7 +278,10 @@ def resolver(estado, observacion):
             "juicio": {"motivo": decision.motivo, "pausa": datos(decision.pausa)}}, sort_keys=True)
         efecto = Efecto(clave("devolver", tren.id, entrada.entrega.recibo), "devolver",
                         (tren.id, entrada.entrega.recibo, payload))
-        estado, efectos = separar_devueltos(estado, tren, base, {decision.pr}, (efecto,))
+        # Con rojo propio los supervivientes vuelven a la fila por U16.
+        # No emitir armado ni avisos de un lote que quizá haya que partir.
+        estado, efectos = separar_devueltos(estado, tren, base, {decision.pr}, (efecto,),
+                                            reagrupar=lectura_ci(tren, observacion) != "rojo")
     elif operacion == "ci-nuevo":
         fase = replace(tren.fase, desde=observacion.ahora,
                        solicitud=tren.fase.solicitud + 1, suite_solicitada=False)

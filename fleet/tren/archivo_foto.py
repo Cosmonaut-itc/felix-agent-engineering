@@ -2,6 +2,7 @@
 
 import json
 
+from almacenamiento_eventos import formato
 from dominio import clave, datos
 
 
@@ -28,7 +29,7 @@ def separar_foto(estado, anterior, antigua, efectos_pendientes):
     if (estado.get("pausa") or {}).get("motivo") == "escritor-externo":
         rearmado = next((t["id"] for t in reversed(trenes)
                          if t["fase"].get("resultado") == "REARMAR"), None)
-        referencias.add(rearmado)
+        referencias.add(estado["pausa"].get("tren_externo") or rearmado)
 
     def separar(campo, llave, es_retirada):
         previos = {llave(fila): fila for fila in anterior[campo]}
@@ -43,6 +44,7 @@ def separar_foto(estado, anterior, antigua, efectos_pendientes):
         return vigentes
 
     retirados = {}
+    referencias.update(t["id"] for t in trenes if t["fase"].get("resultado") == "APARTADO")
     retirables = terminales - referencias
     vigentes = separar("trenes", lambda t: t["id"], lambda t: t["id"] in retirables)
     protegidos = referencias | {r for t in vigentes for r in t["recibos"]}
@@ -195,7 +197,7 @@ def eventos_completos(tramos):
 
 def guardar_foto(db, evento, estado, tipo, ahora, plan, efectos_pendientes=()):
     """Guarda la foto y el cambio de archivo en la transacción del llamador."""
-    if db.execute("PRAGMA user_version").fetchone()[0] != VERSION_FOTOS_COMPACTAS:
+    if formato(db.execute("PRAGMA user_version").fetchone()[0]) != VERSION_FOTOS_COMPACTAS:
         # El formato legado sigue escribiendo fotos enteras hasta que se convierta.
         if existe_archivo(db):
             raise ValueError("convierte el ledger con fotos compactas antes de guardar fotos")

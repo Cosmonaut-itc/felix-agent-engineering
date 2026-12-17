@@ -99,14 +99,15 @@ class GitTren:
         self.identidad = identidad
         self.refs_origen = refs_origen
 
-    def git(self, *args, aislado=False, input=None, env_extra=None, timeout=120, text=True):
+    def git(self, *args, aislado=False, input=None, env_extra=None, timeout=120, text=True, pass_fds=()):
         env = entorno(aislado)
         env.update(env_extra or {})
         comando = ["git", "--no-replace-objects", "-c", "core.hooksPath=" + os.devnull,
                    "--git-dir=" + str(self.ruta), *args]
         try:
             return self.ejecutar(comando, capture_output=True, text=text,
-                                 timeout=timeout, check=False, input=input, env=env)
+                                 timeout=timeout, check=False, input=input, env=env,
+                                 **({"pass_fds": pass_fds} if pass_fds else {}))
         except (OSError, subprocess.SubprocessError):
             raise FalloGit("git-no-disponible") from None
 
@@ -346,7 +347,7 @@ class GitTren:
         except FalloGit as exc:
             return Incierto(B, C, str(exc))
 
-    def promover(self, B, C, arbol, heads, antes_push=None):
+    def promover(self, B, C, arbol, heads, antes_push=None, envio=None):
         heads = tuple(heads)
         try:
             self.preparar()
@@ -358,11 +359,21 @@ class GitTren:
             impedimento = antes_push()
             if impedimento is not None:
                 return impedimento
+        opciones = {}
+        if envio:
+            impedimento = envio.abrir()
+            if impedimento:
+                return impedimento
+            opciones["pass_fds"] = (envio.descriptor,)
+            if envio.local:
+                opciones["env_extra"] = {"GIT_ALLOW_PROTOCOL": "file"}
         try:
-            self.git("push", "--porcelain", "--no-verify", "--no-follow-tags",
+            resultado = self.git("push", "--porcelain", "--no-verify", "--no-follow-tags",
                 "--recurse-submodules=no", "--force-with-lease=refs/heads/main:" + B,
-                self.remoto, C + ":refs/heads/main")
+                self.remoto, C + ":refs/heads/main", **opciones)
         except FalloGit:
-            pass
-        # Never infer success/failure from push's exit/ACK. Always read the remote.
+            resultado = None
+        if envio:
+            envio.retornar(resultado)
+        # La salida del proceso nunca acredita la llegada.
         return self.reconciliar(B, C, arbol, heads)
