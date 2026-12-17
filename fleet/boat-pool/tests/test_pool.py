@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import pool
+import authority
 from boat_api import Boat, BoatError
 
 
@@ -38,11 +39,82 @@ FAKE_ID = fake_id('abcd2345')
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc).timestamp()
 MONTH = '2026-11-01T00:00:00Z'
 MOCK_KEY = 'boat_demo_local'
-LIMITS = {
-    'starts': {'day': {'remaining': 100}},
-    'planIncluded': {'vmHoursRemaining': 48},
-    'wallet': {'balanceDollars': 10},
-}
+def plan_hours(seconds):
+    """Horas como las informa Boat: float redondeado a centésimas (18 s)."""
+    return round(seconds / 3600, 2)
+
+
+def boat_limits(*, quota=10500000, remaining=48 * 3600, end='2026-12-01T00:00:00Z', rate=100000, plan=100,
+                last24h=1000, wallet=10, day=100, packs=1250000):
+    """La forma completa del /limits real de Boat, con valores sintéticos.
+
+    Los tipos son los de una lectura real: horas y dólares en float, segundos
+    en int. No trae subscriptionCurrentPeriodStart, como Boat.
+    """
+    pack_usd = packs / rate
+    return {
+        'accessTier': 'pago', 'accountPlan': 'equipo', 'activeSandboxPlanKey': 'plan-prueba',
+        'activeSandboxes': 1, 'activeStates': ['init', 'provisioning', 'ready', 'idle', 'running'],
+        'billingStatus': 'active', 'blockedReason': None, 'canStart': True, 'checkoutRequired': False,
+        'contactMessage': 'contacto de prueba',
+        'creditBalanceHours': plan_hours(packs), 'creditBalanceSeconds': packs,
+        'creditPurchasedSeconds': 2 * packs, 'creditSecondsPerDollar': rate, 'creditUsedSeconds': packs,
+        'currentLimits': {'activeSandboxes': 10, 'creationRatePerMinute': 15, 'creationRequestsPerDay': 240,
+                          'creationRequestsPerHour': 90},
+        'features': [{'available': True, 'kept': True, 'key': 'instantaneas', 'label': 'Instantáneas',
+                      'minPlanDollars': 0, 'newAccountMinPlanDollars': 0}],
+        'giftLimit': None, 'hasPaymentHistory': True, 'hasSeatPlan': False, 'hasSubscription': True,
+        'keepGoing': {'available': True, 'capDollars': 80, 'capReached': False, 'command': 'boat keep-going',
+                      'enabled': False, 'enabledAt': None, 'mode': 'manual', 'summary': ['resumen'],
+                      'terms': 'condiciones', 'usedDollars': 0, 'usedUnits': 0},
+        'last24hUsageSeconds': last24h, 'liveUsageSeconds': 0,
+        'machineTypes': [{'available': True, 'reason': None, 'type': 'large'}],
+        'maxActiveSandboxes': 10, 'maxCreationRequestsPerDay': 240, 'maxCreationRequestsPerMinute': 15,
+        'nextStartDollars': 0,
+        'overagePrices': {'savedSnapshotDayDollars': 0.05,
+                          'startBrackets': [{'aboveMultiple': 1, 'dollars': 0.01, 'upToMultiple': 1.25}],
+                          'startLimitMultiplier': 2, 'startMinuteLimitMultiplier': 2, 'vmHourDollars': 0.18},
+        'packBalanceDollars': pack_usd, 'packBalanceHours': plan_hours(packs), 'packBalanceSeconds': packs,
+        'plan': None,
+        'planIncluded': {'periodEnd': end, 'vmHours': plan_hours(quota), 'vmHoursRemaining': plan_hours(remaining)},
+        'planName': None, 'planNudge': None, 'sandboxPlanDollars': plan, 'sandboxPlanKey': 'plan-prueba',
+        'sandboxPlanTiers': [{'displayPrice': '$100', 'dollars': 100, 'includedSeconds': quota, 'key': 'plan-prueba',
+                              'maxActiveSandboxes': 10, 'purchasable': True, 'startsPerDay': 240,
+                              'startsPerHour': 90, 'startsPerMinute': 15}],
+        'scheduledPlanKey': None, 'serviceAccount': False,
+        'standardLimits': {'activeSandboxes': 10, 'creationRatePerMinute': 15, 'creationRequestsPerDay': 240,
+                           'creationRequestsPerHour': 90},
+        'startBlockedReason': None,
+        'startLimits': {'perDay': 240, 'perHour': 90, 'perMinute': 15},
+        'startLimitsWithWallet': {'perDay': 480, 'perHour': 180, 'perMinute': 30},
+        'startWindowFull': None,
+        'starts': {'day': {'limit': 240, 'remaining': day, 'used': 240 - day},
+                   'hour': {'limit': 90, 'remaining': 90, 'used': 0},
+                   'minute': {'limit': 15, 'remaining': 15, 'used': 0}, 'unlimited': False},
+        'subscriptionCancelAtPeriodEnd': False, 'subscriptionCurrentPeriodEnd': end,
+        'subscriptionQuotaSeconds': quota, 'subscriptionRemainingSeconds': remaining,
+        'subscriptionStatus': 'active', 'subscriptionTrialEndsAt': None, 'teamId': 'equipo-prueba',
+        'teamRole': 'owner', 'trialComputeCapSeconds': None, 'trialComputeUsedSeconds': None,
+        'trialLimits': {'activeSandboxes': 1, 'creationRatePerMinute': 1, 'creationRequestsPerDay': 10,
+                        'creationRequestsPerHour': 5},
+        'trialLine': None, 'unlimited': False,
+        'upgradeEffects': {'endTrialOrFirstPayment': {'activeSandboxes': 10, 'creationRequestsPerDay': 240,
+                                                      'note': 'nota'},
+                           'startTrial': {'activeSandboxes': 1, 'canCreate': True, 'creationRequestsPerDay': 10,
+                                          'note': 'nota'}},
+        'wallet': {'balanceDollars': wallet},
+    }
+
+
+def at_remaining(limits, remaining):
+    """Cambia en su sitio el saldo incluido; las horas del plan lo acompañan."""
+    limits['subscriptionRemainingSeconds'] = remaining
+    limits.setdefault('planIncluded', {})['vmHoursRemaining'] = plan_hours(remaining)
+    return limits
+
+
+LIMITS = boat_limits()
+LIMITS['planIncluded']['vmHoursRemaining'] = 48
 RESERVATION_VM = {
     'lugares': 2, 'peso_clase': {'contract': 2, 'e2e': 2},
     'paralelismo_clase': {'contract': 6, 'e2e': 4},
@@ -156,6 +228,30 @@ class Double:
         pool.atomic_json(self.path, vms)
 
 
+class Sent:
+    def send(self, call):
+        return call()
+
+
+class CoveredProvider(authority.Authority):
+    """Las pruebas históricas aíslan fila, transporte y TTL con cobertura ilimitada."""
+    def expansion(self, *args):
+        return Sent()
+
+    def reserve(self, *args):
+        pass
+
+    def recover(self, args):
+        pass
+
+    def grant(self, *args):
+        pass
+
+    def update(self, *args):
+        return True
+
+
+@patch.object(authority, 'Authority', CoveredProvider)
 def worker():
     state = Path(os.environ['XDG_STATE_HOME']) / 'boat-pool'
     double = Double(state)
@@ -172,6 +268,7 @@ def wait_for_marker(path):
     raise AssertionError('no apareció ' + path.name)
 
 
+@patch.object(authority, 'Authority', CoveredProvider)
 def launchd_worker():
     state = Path(os.environ['XDG_STATE_HOME']) / 'boat-pool'
     double = Double(state)
@@ -191,7 +288,7 @@ def launchd_worker():
     return code
 
 
-class Harness(unittest.TestCase):
+class PoolFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -331,6 +428,13 @@ class Harness(unittest.TestCase):
 
     def usage_calls(self):
         return [route for method, route, _ in self.api.calls if method == 'GET' and '/usage?' in route]
+
+class Harness(PoolFixture):
+    def setUp(self):
+        super().setUp()
+        provider = patch.object(authority, 'Authority', CoveredProvider)
+        provider.start()
+        self.addCleanup(provider.stop)
 
     def test_solo_un_lugar_con_dos_procesos(self):
         requests = [self.start_worker(*self.args(run, 'contract', '--esperar', '1'))
@@ -2227,7 +2331,11 @@ class Harness(unittest.TestCase):
         self.api.sandbox(FAKE_ID, state='archived', archiveAfter=deadline)
         self.api.resume_fields = {}
         self.api.stop_fails = True
+        resumed = self.api.now
         self.assert_unavailable('api', *self.args())
+        # Sin apagado automático, el arranque lleva el TTL máximo acotado.
+        deadline = pool.stamp(resumed + pool.TTL_MAX)
+        self.assertEqual(pool.read_json(self.api.path)[FAKE_ID]['archiveAfter'], deadline)
         for fails in (True, False):
             self.api.stop_fails = fails
             self.api.calls.clear()
@@ -2580,23 +2688,21 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.writes(), [('POST', '/sandboxes/' + shortened + '/stop', None)])
         self.assertEqual(pool.read_json(self.api.path)[FAKE_ID]['state'], 'ready')
 
-    def test_renueva_ttl_de_vm_activa_y_detenida_si_quedan_menos_de_48_horas(self):
+    def test_renueva_ttl_de_vm_activa_con_menos_de_dos_horas(self):
         archived = fake_id('efgh2345')
         limit = fake_id('nprt2345')
         self.add_vm('vm-detenida', archived, remote_state='archived')
         self.add_vm('vm-en-limite', limit)
         for vm in self.config['vms']:
             vm['inactividad_min'] = None
-        for identifier, remaining in ((FAKE_ID, 3600), (archived, 7200), (limit, 48 * 3600)):
+        for identifier, remaining in ((FAKE_ID, 3600), (archived, 600), (limit, pool.RENEW_BEFORE)):
             self.api.sandbox(identifier, archiveAfter=pool.stamp(self.api.now + remaining))
         self.get_lease()
         self.assertEqual(self.writes(), [])
         self.assertEqual(self.run_cli('vigilar')[0], 0)
         self.assertEqual(self.run_cli('vigilar')[0], 0)
-        self.assertEqual(self.writes(), [
-            ('PATCH', '/sandboxes/' + identifier, {'ttlSeconds': pool.RENEW_FOR})
-            for identifier in (FAKE_ID, archived)
-        ])
+        # Sólo una VM viva renueva, y nunca más allá del TTL máximo.
+        self.assertEqual(self.writes(), [('PATCH', '/sandboxes/' + FAKE_ID, {'ttlSeconds': pool.TTL_MAX})])
         self.assertEqual(pool.read_json(self.api.path)[archived]['state'], 'archived')
 
     def test_avisa_si_falla_renovacion_o_no_hay_endpoint_de_retencion(self):
@@ -3949,7 +4055,7 @@ class Install(unittest.TestCase):
             log = base / 'commands.txt'
             stubs.mkdir()
             (config / 'boat-pool').mkdir(parents=True)
-            (config / 'boat-pool' / 'pool.json').write_text('{}')
+            (config / 'boat-pool' / 'pool.json').write_text('{"org":"org-prueba"}')
             for binary in ('plutil', 'launchctl', 'sleep'):
                 command = stubs / binary
                 command.write_text(
@@ -3982,18 +4088,30 @@ class Install(unittest.TestCase):
             parsed = plistlib.loads(agent.read_bytes())
             self.assertEqual(parsed['StartInterval'], 300)
             self.assertIn('boat-pool" vigilar', parsed['ProgramArguments'][-1])
-            self.assertEqual(commands[0], 'plutil -lint ' + str(agent))
-            self.assertEqual(commands[-1], f'launchctl bootstrap gui/{os.getuid()} {agent}')
+            cover = agent.with_name('local.pao.boat-cobertura.plist')
+            parsed = plistlib.loads(cover.read_bytes())
+            self.assertEqual((parsed['Label'], parsed['StartInterval'], parsed['RunAtLoad']),
+                             ('local.pao.boat-cobertura', 180, True))
+            self.assertIn('boat-pool" cobertura 2>>', parsed['ProgramArguments'][-1])
+            self.assertNotIn('--inicio', parsed['ProgramArguments'][-1])
+            self.assertTrue((link.resolve().parent / 'cobertura.py').is_file())
+            self.assertEqual(commands[:2], ['plutil -lint ' + str(agent), 'plutil -lint ' + str(cover)])
+            self.assertEqual(commands[-2:], [f'launchctl bootstrap gui/{os.getuid()} {agent}',
+                                             f'launchctl bootstrap gui/{os.getuid()} {cover}'])
 
     def test_recarga_espera_bootout(self):
         with self.install(loaded=True) as (home, _, commands):
             domain = f'gui/{os.getuid()}'
             agent = home / 'Library/LaunchAgents/local.pao.boat-pool.plist'
-            inspect = f'launchctl print {domain}/local.pao.boat-pool'
-            self.assertEqual(commands[1:], [
-                inspect, f'launchctl bootout {domain} {agent}',
+            cover = agent.with_name('local.pao.boat-cobertura.plist')
+            inspect = f'launchctl print {domain}/local.pao.boat-cobertura'
+            # El generador se descarga antes que vigilar y antes de cambiar el enlace.
+            self.assertEqual(commands[2:], [
+                inspect, f'launchctl bootout {domain} {cover}',
                 inspect, 'sleep 1', inspect, 'sleep 1', inspect,
+                f'launchctl print {domain}/local.pao.boat-pool',
                 f'launchctl bootstrap {domain} {agent}',
+                f'launchctl bootstrap {domain} {cover}',
             ])
 
 

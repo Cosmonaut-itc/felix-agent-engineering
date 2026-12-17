@@ -1859,8 +1859,9 @@ Cada modo de una suite y cada intento de una repetición paralela conserva su
 registro y clave mientras pueda seguir vivo. Un 75 sin recibo conserva su
 clave si Pueue no confirmó el fin y Boat no indicó una causa sin resultado
 recuperable. Para el desk, incluso si llegó por fallback de Boat,
-`PUEUE_STATE=Done` seguido de `PUEUE_EXIT=75` confirma el fin de la corrida
-y la siguiente reanudación abre otro registro y clave. Un 75 tras perder el
+el aviso de fin para esa tarea y el pie completo del supervisor con
+`PUEUE_STATE=Done`, `PUEUE_EXIT=75`, corte y cancelación acreditan el fin.
+Una reanudación de infraestructura puede entonces abrir otro registro y clave. Un 75 tras perder el
 contacto con el desk conserva su clave para recuperar el mismo trabajo.
 Si el fallback deja `corrida.log.boat-pendiente`, el fin confirmado sólo
 prevalece cuando `corrida.log` tiene una fecha de modificación estrictamente
@@ -1869,7 +1870,7 @@ la reanudación conserva la clave.
 En un reenganche de la suite, el modo señalado por la pausa recupera su
 registro y clave. Los demás aplican la regla a su propia corrida y abren
 otro registro y clave si su fin está confirmado y hace falta volver a correrla.
-Los recibos válidos con código distinto de 75 se reutilizan desde la caché.
+La caché reutiliza los recibos válidos, incluido un 75 de producto acreditado.
 La regla se aplica a los reenganches automáticos y a las decisiones de la
 tabla, incluso al reanudar una pausa histórica.
 
@@ -2722,10 +2723,13 @@ Boat sigue caído, la reserva larga vence por su TTL de 1800 s desde la
 [Instalar una versión nueva](#instalar-una-versión-nueva).
 
 `"boat_esperar_s": 180` fija cuánto espera Boat un lugar con prioridad
-`tren` antes de enviar al desk en la misma invocación. Acepta enteros entre
+`tren`. Al agotarse la capacidad mantiene el pendiente con la misma identidad.
+Un rechazo previo por `puerta` permite al lanzador usar el desk en una suite
+o repetición compatible. Un fragmento explícito espera en Boat. Un 69
+posterior al despacho exige seguir consultando la carga. El plazo acepta enteros entre
 0 y 7200 y vale 180 por omisión. Las repeticiones filtradas usan el host de
 su modo. En Boat piden el lugar con la misma prioridad y la misma espera que
-la suite, y sin lugar corren en el desk en la misma invocación. Esto exige un
+la suite. Esto exige un
 lanzador de Jale que emita en Boat el recibo parcial de una corrida filtrada
 (SEN-7601) y VMs preparadas con esa revisión: sin él, la repetición termina
 sin recibo y el tren se pausa con `salida-sin-recibo`.
@@ -2735,8 +2739,8 @@ que comparten las corridas nuevas de Boat del mismo tick. Conserva
 `boat_esperar_s` si los grupos del desk están en ejecución y la carga de un
 minuto es menor o igual a `nproc`. Si el desk
 está saturado, un grupo está en pausa o la sonda falla, el lanzador usa la
-espera configurada y, si el pool sigue lleno, cae al desk en la misma
-invocación. La espera debe estar entre `boat_esperar_s` y 7200 segundos.
+espera configurada y, si el pool sigue lleno, conserva el pendiente.
+La espera debe estar entre `boat_esperar_s` y 7200 segundos.
 `desk_host` indica el alias SSH y vale `"desk"` por omisión. `desk_grupos`
 vale `["pesadas", "jale"]` por omisión. El registro de la corrida guarda
 el motivo, la carga y la espera elegida en `salud-desk.json`. Al reanudar
@@ -2755,7 +2759,7 @@ coordinador sigue vivo. Una adelantada que ya terminó no ocupa lugar ni se
 vuelve a lanzar. Si uno de los dos intentos simultáneos de una reproducción
 no deja un resultado utilizable (un rechazo del lanzador, un 75 o un recibo
 inválido), el efecto recoge antes el otro intento. Si ese intento deja un
-recibo válido con código distinto de 75, queda en la caché y el intento
+resultado de producto válido, queda en la caché y el intento
 siguiente no lo vuelve a lanzar. El efecto devuelve el resultado del primer
 intento que impide la repetición, en orden de intento, salvo un rechazo del
 lanzador como `recibo-malformado`, que gana sobre un 75 pendiente en
@@ -3027,18 +3031,35 @@ estado. Un coordinador desacoplado y un candado por corrida permiten recuperar
 el resultado tras una caída del tick. Cada registro guarda su clave en
 `iniciado.json` antes de lanzar el hijo. Boat recibe la clave como
 `SEN_RUN_ID` desde `entorno.json`. Los demás hosts la reciben como
-`REMOTE_RUN_CLAVE`. Si muere también el coordinador sin salida durable, el
-siguiente tick relanza el mismo argv con la clave guardada y recupera el
-trabajo aceptado por el lanzador, sin otro envío. Los registros antiguos con
-`iniciado.json` sin clave conservan el lanzamiento incierto y detienen su
-recuperación.
-El coordinador permite como máximo tres invocaciones ante una salida 255
-o 127. Usa la misma clave y guarda la última salida. Guarda el 125 sin
+`REMOTE_RUN_CLAVE`. Antes de transmitir se fija la intención en `destino.json`.
+El coordinador puede morir entre el alta de Pueue y la publicación de la
+clave. Ante un corte, conserva el registro y consulta la tarea de Desk con
+`run-suite.sh --pueue-poll` por ID y referencia. Requiere `DESKTOP` explícito,
+el mismo transporte, el mismo guion y SHA. Si la rápida terminó con 124
+por el tope de 600 segundos, el relevo debe enlazar el mismo SHA y guion
+con una segunda publicación de ID y referencia distintos. Sólo se consulta
+esa segunda tarea. El 143 que puede imprimir la carga interrumpida antes
+del pie 124 pertenece a la rápida.
+La consulta usa el mismo destino SSH y sólo admite el pie completo del
+supervisor. Sin esas pruebas, o si el alta siguiente de una rápida pudo
+quedar a medias, espera. Recupera el terminal en el host original y verifica
+la identidad antes de absolver. Repetir el lanzador de Desk podría encolar
+otra carga aunque la clave coincida.
+Boat permite seguir el estado `dispatched` bajo la solicitud guardada, y
+volver a pedir capacidad desde `new` incluso si aún falta `state.json`
+cuando consta el pendiente inicial y no hay reserva ni envío. La raíz y
+el destino deben continuar vinculados. Ante 255 o 127 hay hasta tres
+invocaciones sólo si se acredita la consulta. Guarda el 125 sin
 reintentar. Un 75 sigue la política de reanudación del tren. Un 64 cierra
 el efecto como `lanzador-rechazo` y relega cuando el rechazo es relanzable. Si Jale
-guarda un 125 con `PUEUE_INTERRUPTED=1` en `corrida.log` y sin recibo, el
+guarda un 125 con interrupción final de la tarea publicada,
+su diagnóstico y `PUEUE_INTERRUPTED=1` sin recibo, el
 detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
 llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
+Un 125 con `PUEUE_INTERRUPTED=1` pero sin `PUEUE_ID` y `PUEUE_REF`, como el
+de una corrida lanzada antes del relevo, no acredita la interrupción. Sigue
+la política de `salida-sin-recibo`: dos reenganches sin otra clave ni
+registro, y después relega el lote.
 `lanzador-rechazo`, `corrida-interrumpida` y `salida-sin-recibo` conservan la ruta de
 `coordinador.log`. La política de relegación también se aplica al recuperar
 un efecto ya fallido. `reanudar` en una pausa por `lanzador-rechazo` o
@@ -3052,14 +3073,21 @@ reenganchar repetiría la misma salida, `absolver` abre un registro y una
 clave nueva para la corrida que figura en la pausa. El modo con recibo
 válido se recupera de la caché.
 `abortar` libera las entregas sin rojo.
-Si Boat devuelve 75 con un resultado recuperable, una suite o repetición
-paralela reengancha el registro con el host y la clave guardados. Esto también
-recupera un envío del fallback cuyo desk devolvió 75 sin confirmar el fin. En una
-repetición en serie, el siguiente intento usa un log nuevo y conserva la
-identidad si el modo sigue configurado en Boat. Si el host cambia, el nuevo
-intento usa el host y la clave que le corresponden. Una causa de interrupción,
-resultado desconocido, cancelación o despacho sin VM en Boat abre otro
-intento con una identidad nueva.
+Un 75 con un recibo de producto validado, fallos y RESULT y EXIT canónicos
+concordantes conserva el rojo en suite, repetición y caché. El recibo aislado
+es insuficiente. Se acepta `coverage=partial` de Boat cuando la única
+marca es `PARTIAL: boat types-skipped=tren` y todas las unidades se ejecutaron.
+En una repetición filtrada, el aviso de archivos seleccionados de Desk
+debe coincidir con el número y las rutas de la selección del recibo.
+El resultado cubre sólo esas unidades. Si la infraestructura terminó antes
+de ejecutarlas, el pie confirmado permite continuar sin guardar un resultado
+de producto en caché.
+Las omisiones reales o una unidad pendiente impiden certificar el resultado.
+Una tarea de infraestructura terminada en Pueue puede abrir
+otra clave. Cada hermano incierto conserva su registro, entorno y destino,
+también en serie y al cambiar la configuración. Una cancelación o falta de VM
+requiere consultar la misma carga o esperar. Un recibo de interrupción del
+supervisor o el cierre acreditado por el propietario permite otro intento.
 Un marcador `PARTIAL: boat omitted=N` con N mayor que cero produce el detalle
 `cobertura-parcial-boat` con `corrida.log` como evidencia y relega el lote.
 Un rechazo del lanzador prevalece sobre un recibo inválido del otro

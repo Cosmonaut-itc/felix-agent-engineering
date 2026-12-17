@@ -4,8 +4,6 @@ import io
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -427,13 +425,11 @@ class Presupuesto(unittest.TestCase):
         self.assertIsNone(missing['margen_usd'])
 
     def test_distribucion_sin_instalar(self):
-        root = Path(pool.__file__).parent
-        copy = next(line for line in (root / 'install.sh').read_text().splitlines()
-                    if line.startswith('cp ') and '"$lib/"' in line)
-        lib = self.root / 'lib'
-        lib.mkdir()
-        for path in shlex.split(copy)[1:-1]:
-            shutil.copy(root / Path(path).name, lib)
+        from test_pool import Install
+        context = Install().install()
+        home, _, _ = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        lib = (home / '.local/bin/boat-pool').resolve().parent
         command = [sys.executable, '-IB', '-c',
                    'import runpy, sys; sys.argv.pop(0); '
                    'runpy.run_path(sys.argv[0], run_name="__main__")',

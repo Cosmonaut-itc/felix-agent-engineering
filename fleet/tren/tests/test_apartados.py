@@ -513,10 +513,13 @@ Ledger.evento = interceptar
         import base64
         log = registro / "corrida.log"
         original = log.read_text()
-        recibo = json.loads(base64.b64decode(original.split()[2]))
+        lineas = original.splitlines(keepends=True)
+        n = next(i for i, linea in enumerate(lineas) if linea.startswith("RECIBO "))
+        recibo = json.loads(base64.b64decode(lineas[n].split()[2]))
         recibo["codigo"] = 75
-        log.write_text("RECIBO jale-recibo@1 " + base64.b64encode(
-            json.dumps(recibo).encode()).decode() + "\n")
+        lineas[n] = "RECIBO jale-recibo@1 " + base64.b64encode(
+            json.dumps(recibo).encode()).decode() + "\n"
+        log.write_text("".join(lineas))
         (registro / "codigo.json").write_text("75")
         self.assertFalse(jale.sin_adelantos_pendientes(tren))
         log.write_text(original)

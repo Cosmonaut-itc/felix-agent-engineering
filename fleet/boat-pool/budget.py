@@ -4,7 +4,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, Inexact, localcontext
 from functools import partial
 import json
+import linecache
 import re
+import sys
 
 from boat_api import Boat, BoatError, http
 
@@ -14,9 +16,26 @@ FRESHNESS = timedelta(minutes=15)
 INVALID = (BoatError, OSError, ValueError, TypeError, KeyError, ArithmeticError, RecursionError)
 
 
+def broken_rule(depth=2):
+    """La regla que no se cumplió: función, archivo, línea, su texto y los valores simples que nombra."""
+    frame = sys._getframe(depth)
+    code = frame.f_code
+    text = linecache.getline(code.co_filename, frame.f_lineno).strip()
+    values = []
+    for name in dict.fromkeys(re.findall(r'(?<![.\w])[A-Za-z_]\w*', text)):
+        value = frame.f_locals.get(name, MISSING_VALUE)
+        if value is not MISSING_VALUE and (value is None or type(value) in (bool, int, float, str)):
+            values.append(f'{name}={value!r}'[:80])
+    location = f'{code.co_name} ({code.co_filename.rsplit("/", 1)[-1]}:{frame.f_lineno})'
+    return f'regla {location} no se cumple: {text}' + (f' [{", ".join(values)}]' if values else '')
+
+
+MISSING_VALUE = object()
+
+
 def require(condition):
     if not condition:
-        raise ValueError
+        raise ValueError(broken_rule())
 
 
 def identifier(value):
@@ -25,9 +44,26 @@ def identifier(value):
 
 
 def instant(value):
-    require(isinstance(value, str) and re.fullmatch(
-        r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)', value))
-    return datetime.fromisoformat(value.replace('Z', '+00:00'))
+    """Fecha ISO UTC de Boat o del operador, con hasta seis decimales de segundo."""
+    match = isinstance(value, str) and re.fullmatch(
+        r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(?:Z|\+00:00)', value)
+    require(match)
+    # Python 3.9 sólo admite 3 o 6 decimales: se completan a 6.
+    return datetime.fromisoformat(match[1] + '.' + (match[2] or '').ljust(6, '0') + '+00:00')
+
+
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def boat_second(value, up):
+    """Un instante ISO de Boat, con o sin milisegundos, en segundo Unix entero.
+
+    Redondea siempre en contra del gasto: un inicio (`createdAt`) hacia abajo
+    (`up=False`) y un fin, plazo o parada (`archiveAfter`, `stoppedAt`) hacia
+    arriba (`up=True`). Generador y autoridad usan sólo esta función.
+    """
+    delta = instant(value) - EPOCH
+    return delta.days * 86400 + delta.seconds + (1 if up and delta.microseconds else 0)
 
 
 def seconds(value):
