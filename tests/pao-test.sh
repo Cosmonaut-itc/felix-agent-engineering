@@ -64,6 +64,7 @@ fixture() {
 
 pao() { "$TEST_BASH" "$PAO_ROOT/bin/pao" "$@"; }
 install_pao() { pao install --no-schedule --no-plugins; }
+assert_no() { if "$@"; then printf 'assertion failed: ! %s\n' "$*" >&2; return 1; fi; }
 assert() { "$@" || { printf 'assertion failed: %s\n' "$*" >&2; return 1; }; }
 
 clean_install() {
@@ -647,10 +648,163 @@ STUB
     assert test "$(wc -l < "$HOME/refs-calls" | tr -d ' ')" = 3
 }
 
+# Train lock: a synthetic train state (ledger file) plus the real pao-tren from this checkout.
+tren_fixture() {
+    fixture
+    install_pao
+    export PAO_TREN=$REPO/fleet/tren/pao-tren PYTHONDONTWRITEBYTECODE=1
+    export PAO_TREN_PS=$HOME/ps-stub PAO_TREN_ESPERA_POOL=$HOME/pool-espera
+    mkdir -p "$XDG_STATE_HOME/pao-tren"
+    : > "$XDG_STATE_HOME/pao-tren/ledger.sqlite3"
+    printf '#!/bin/bash\nprintf "1 /sbin/launchd\\n"\n' > "$PAO_TREN_PS"
+    chmod +x "$PAO_TREN_PS"
+}
+
+# Holds the shared program lock, as a live tick does, until $1 appears; $1.ready marks the hold.
+hold_tick() {
+    python3 -I - "$XDG_STATE_HOME/pao-tren/programa.lock" "$1" "${2:-}" <<'PY' &
+import fcntl, os, sys, time
+handle = open(sys.argv[1], "a")
+fcntl.flock(handle, fcntl.LOCK_SH)
+open(sys.argv[2] + ".ready", "w").close()
+limit = time.time() + 120
+while not os.path.exists(sys.argv[2]) and time.time() < limit:
+    time.sleep(0.05)
+if sys.argv[3]:
+    open(sys.argv[3], "w").close()
+PY
+    HOLDER=$!
+    local n=0
+    while [ ! -e "$1.ready" ]; do n=$((n + 1)); [ "$n" -lt 400 ] || return 1; sleep 0.05; done
+}
+
+release_tick() {
+    : > "$1"
+    wait "$HOLDER"
+}
+
+update_tren_libre() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert_no grep -q aplazado "$STATE/update.log"
+    assert grep -q '^overall ok$' "$STATE/status"
+    assert test ! -d "$STATE/lock"
+}
+
+update_tren_tick_abierto() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    hold_tick "$HOME/release"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: candado del tren ocupado' "$STATE/status"
+    assert grep -q 'aplazado: candado del tren ocupado' "$STATE/update.log"
+    assert grep -q '^overall warn$' "$STATE/status"
+    assert test ! -d "$STATE/lock"
+    # Next pass, tick gone: the checkout advances and the deferral clears.
+    release_tick "$HOME/release"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert_no grep -q aplazado "$STATE/status"
+    assert grep -q '^overall ok$' "$STATE/status"
+}
+
+update_tren_envio_en_vuelo() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    # A tick is mid-send to main: it keeps the lock until the send lands ($HOME/sent).
+    hold_tick "$HOME/release" "$HOME/sent"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert test ! -e "$HOME/sent"
+    release_tick "$HOME/release"
+    assert test -e "$HOME/sent"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+}
+
+update_tren_coordinador() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    printf '#!/bin/bash\nprintf "4242 python3 /x/ejecucion_jale.py desc reg\\n"\n' > "$PAO_TREN_PS"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: coordinador de Jale abierto' "$STATE/status"
+    printf '#!/bin/bash\nprintf "1 /sbin/launchd\\n"\n' > "$PAO_TREN_PS"
+    mkdir -p "$PAO_TREN_ESPERA_POOL"
+    : > "$PAO_TREN_ESPERA_POOL/espera-1"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: espera del pool de Boat abierta' "$STATE/status"
+    rm "$PAO_TREN_ESPERA_POOL/espera-1"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+}
+
+update_tren_ausente() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    PAO_TREN=$HOME/no-existe pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert grep -q 'sin pao-tren o sin ledger: avanza sin candado' "$STATE/update.log"
+    assert grep -q '^overall ok$' "$STATE/status"
+    # A train that never ran has no ledger, hence no tick to exclude, even with the real binary.
+    git -C "$PAO_ROOT" reset --hard --quiet "$before"
+    rm "$XDG_STATE_HOME/pao-tren/ledger.sqlite3"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert grep -q '^overall ok$' "$STATE/status"
+}
+
+update_tren_candado_roto() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    printf '#!/bin/bash\nexit 2\n' > "$HOME/tren-roto"
+    chmod +x "$HOME/tren-roto"
+    hold_tick "$HOME/release"
+    PAO_TREN=$HOME/tren-roto pao update
+    # The lock tool failed: the checkout still advances, but status says so.
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert grep -F $'warn\tgit\tcandado del tren no disponible (rc 2)' "$STATE/status"
+    assert grep -q '^overall warn$' "$STATE/status"
+    release_tick "$HOME/release"
+}
+
+update_tren_al_dia() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    hold_tick "$HOME/release"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert_no grep -q aplazado "$STATE/update.log"
+    assert grep -q '^overall ok$' "$STATE/status"
+    release_tick "$HOME/release"
+}
+
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links update_ignored_file prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
+for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
     CASE=$((CASE + 1))
+    # The train's program lock needs fcntl, which Windows Python lacks; pao-tren never runs there.
+    case $test_case in
+        update_tren_ausente) ;;
+        update_tren_*) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
+    esac
     (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
     result=$?
     if [ "$result" = 0 ]; then printf 'PASS %s\n' "$test_case";
