@@ -233,15 +233,12 @@ class ReanudacionTests(unittest.TestCase):
             self.assertIsNone(self.estado().pausa)
             self.assertEqual(self.remoto(), self.B)
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_cierre_serie(self):
         self.cierre(1, False)
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_head_paralelo(self):
         self.cierre(8, False)
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_cierre_parcial(self):
         self.cierre(8, True)
 

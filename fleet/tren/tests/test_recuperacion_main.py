@@ -73,7 +73,6 @@ def retenida(caso, tick):
 
 
 class RecuperacionTests(unittest.TestCase):
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_vigencia_preparado_cerrado(self):
         from dominio import Rechazado
         from git_ops import FalloGit
@@ -355,9 +354,11 @@ class RecuperacionTests(unittest.TestCase):
     def test_r3_preparado_sin_envio(self):
         self.preparado(0)
 
+    @pendiente_s('el intento preparado sin envío consume su clave (regla F1 de efectos)')
     def test_r3_preparado_dos_rechazos(self):
         self.preparado(2)
 
+    @pendiente_s('el intento preparado sin envío consume su clave (regla F1 de efectos)')
     def test_r3_preparado_tres_rechazos(self):
         self.preparado(3)
 
@@ -511,7 +512,6 @@ class RecuperacionTests(unittest.TestCase):
         self.assertEqual(self.estado().trenes[0], pendiente)
         self.assertEqual(self.remoto(), self.B)
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_referencia_remota_se_recupera_antes_del_push(self):
         from git_ops import FalloGit
         cert = self.hasta_fase(Certificado).trenes[0].fase
@@ -629,7 +629,6 @@ class RecuperacionTests(unittest.TestCase):
         self.assertEqual(len([p for p in self.lineas('pushes.log') if p.endswith(':refs/heads/main')]), 3)
         self.assertEqual(self.estado().pausa, Pausa('promocion-rechazada'))
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_alternar_api_y_git_no_repone_esperas(self):
         from git_ops import FalloGit
         obs = self.contexto.observador

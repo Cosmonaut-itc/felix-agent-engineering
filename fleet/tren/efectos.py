@@ -296,7 +296,11 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 and isinstance(lectura, (EnBase, Incierto))):
             # El CAS sin custodia tolera un fallo al leer main, pero no una
             # punta distinta ya observada que podría contener el candidato.
-            if punta_sin_verificar(lectura) or (observacion.custodia and isinstance(lectura, Incierto)):
+            # Con recuperar_main (escritor v3) una lectura incierta tampoco
+            # autoriza el CAS: queda preparada y el reintento reserva la relectura.
+            recuperar = bool(previo and previo.config.get("recuperar_main"))
+            if punta_sin_verificar(lectura) or ((observacion.custodia or recuperar)
+                                                and isinstance(lectura, Incierto)):
                 return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), False)
             if lectura_ci(tren, observacion) != "verde":
                 if isinstance(lectura, EnBase):

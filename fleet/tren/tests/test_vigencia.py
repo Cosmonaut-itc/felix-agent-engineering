@@ -107,14 +107,12 @@ class VigenciaTests(unittest.TestCase):
         c.tick(50120)
         self.assertFalse(any(s.endswith(':refs/heads/main') for s in self.lineas('pushes.log')))
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_cierre_preparado(self):
         self.caducar({'state': 'closed'}, Motivo.CERRADO, True)
 
     def test_head_preparado(self):
         self.caducar({'head': {'sha': self.B}}, Motivo.HEAD, False)
 
-    @pendiente_s('temporal: exige F1 (regla de efectos); se retira en el commit F1')
     def test_rama_preparada(self):
         # D6: el validador de identidad de N exige el repositorio de destino.
         self.caducar({'base': {'ref': 'otra', 'sha': self.B, 'repo': {'full_name': activo.REPO}}},
