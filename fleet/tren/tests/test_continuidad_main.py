@@ -15,7 +15,6 @@ from dominio import (Armado, Aterrizado, Certificado, Congelado, EscritorExterno
                      clave, datos, efecto_promover)
 from ledger import Ledger, directorio_estado
 from test_recuperacion_main import corte_tick
-from conflictos_n import conflicto_n, pendiente_s
 
 
 @contextmanager
@@ -54,7 +53,6 @@ def preparar_corte(c, commit, rojo, antes):
 
 
 class ContinuidadTests(unittest.TestCase):
-    @conflicto_n('K5')
     def test_juicio_de_rama_ocupada(self):
         for recuperar in (False, True):
             for caso, accion in (("avance-hueco", "reanudar"), ("rojo", "reanudar"),
@@ -94,7 +92,11 @@ class ContinuidadTests(unittest.TestCase):
         actual = expediente()
         for campo in ("tren", "pausa_id", "miembros"):
             self.assertEqual(actual[campo], original[campo])
-        terminal = caso in ("avance-hueco", "avance-antiguo-hueco", "rojo")
+        # K5: la pausa congela reducir. Q rearmaba antes del juicio con avance o
+        # rojo; en N sólo el avance leído en el hueco con recuperar_main
+        # cierra el tren antes del juicio. El rojo no se aplica bajo la pausa.
+        terminal = (t.c.config["recuperar_main"] and
+                    caso in ("avance-hueco", "avance-antiguo-hueco"))
         if terminal:
             self.assertEqual(t.estado().trenes[0].fase, Terminal("REARMAR"))
             self.assertEqual(decidir("abortar", "--tren", tren.id), 2)
@@ -127,10 +129,15 @@ class ContinuidadTests(unittest.TestCase):
         self.assertFalse(t.lineas("pushes.log"))
         nuevo.tick(15240)
         siguiente = t.estado().trenes[-1]
+        if caso == "rojo":
+            # K5: reanudar retoma el mismo tren; el rojo no envía nada a main.
+            self.assertEqual(siguiente.id, tren.id)
+            self.assertFalse(t.lineas("pushes.log"))
+            self.assertEqual(t.remoto(), base)
+            return
         self.assertNotEqual(siguiente.id, tren.id)
         self.assertEqual(siguiente.fase, Congelado(base))
 
-    @pendiente_s('con rojo tras el rechazo, el ACK no se consume en 1420')
     def test_acuse_y_conciliacion_a_ambos_lados_del_commit(self):
         for recuperar in (False, True):
             for rojo in (False, True):
@@ -172,12 +179,24 @@ class ContinuidadTests(unittest.TestCase):
             return ack
 
         original = diario(0)
-        corte_tick(t, 1420, None, preparar=(preparar_corte, C, rojo, llave))
-        self.assertEqual(diario(0), original)
-        corte_tick(t, 1540, "paso-guardado", preparar=(preparar_corte, C, rojo, None))
-        self.assertEqual(diario(1), original)
-        activo.Contexto(t.ruta_contexto).tick(1660)
-        self.assertEqual(diario(1), original)
+        if rojo:
+            # D2 y K1: con el rojo leído tras el rechazo, N cierra la barrera
+            # (cerrar_barrera) con la lectura de main; el ACK de EnBase no se
+            # consume con `operativo` y no hay ese corte. Queda un solo envío.
+            for hora in (1420, 1540):
+                c = activo.Contexto(t.ruta_contexto)
+                preparar_corte(c, C, True, None)
+                c.tick(hora)
+            activo.Contexto(t.ruta_contexto).tick(1660)
+            with t.ledger() as ledger:
+                self.assertEqual(dict(marcas_envio.marcas(ledger, REPO))[llave], "rechazado")
+        else:
+            corte_tick(t, 1420, None, preparar=(preparar_corte, C, rojo, llave))
+            self.assertEqual(diario(0), original)
+            corte_tick(t, 1540, "paso-guardado", preparar=(preparar_corte, C, rojo, None))
+            self.assertEqual(diario(1), original)
+            activo.Contexto(t.ruta_contexto).tick(1660)
+            self.assertEqual(diario(1), original)
         self.assertEqual(t.estado().trenes[0].fase, Terminal("ATERRIZADO" if llega else "REARMAR"))
         self.assertEqual(getattr(t.estado().pausa, "motivo", None), None if llega else "escritor-externo")
         self.assertEqual(t.lineas("recepciones"), [f"{t.B} {C} refs/heads/main"])

@@ -7,10 +7,9 @@ import test_activo as activo
 import marcas_envio
 import test_u16_r1 as ci
 import test_vigencia
-from dominio import Certificado, Motivo, Rechazado, Terminal, efecto_promover, recibo_ci
+from dominio import Certificado, Motivo, Rechazado, Retenido, Terminal, efecto_promover, recibo_ci
 from git_ops import FalloGit
 from test_recuperacion_main import comprobar_ack, corte_tick
-from conflictos_n import conflicto_n, pendiente_s
 
 
 class ReconciliacionTests(unittest.TestCase):
@@ -146,13 +145,32 @@ class ReconciliacionTests(unittest.TestCase):
     def test_falta_verificado(self):
         self.restriccion(dict(labels=[dict(name="alto-riesgo")]))
 
-    @pendiente_s('sin CAS tras la etiqueta en la relectura')
     def test_riesgo_final_con_verificacion_y_permiso_del_head(self):
         self.riesgo_verificado(True)
 
-    @pendiente_s('sin CAS tras la etiqueta en la relectura')
     def test_riesgo_final_exige_viaje_individual_sin_permiso_de_lote(self):
         self.riesgo_verificado(False)
+
+    def test_identidad_de_pr_distinta_entre_lecturas_no_envia(self):
+        # D6: el validador de N (`observador.identidad_pr`) compara el id del PR
+        # con el de la lectura anterior; un PR que cambia de identidad no envía.
+        self.hasta_fase(Certificado)
+        api = self.o.api
+        vistas = []
+
+        def respuesta(ruta, *args, **kw):
+            d = api(ruta, *args, **kw)
+            if ruta.endswith("/pulls/1"):
+                if vistas:
+                    d = dict(d, id=d["id"] + 1000)
+                vistas.append(ruta)
+            return d
+
+        with patch.object(self.o, "api", respuesta):
+            self.c.tick(1300)
+        self.assertGreater(len(vistas), 1)
+        self.assertEqual((self.envios(), self.remoto()), (0, self.B))
+        self.assertEqual(self.estado().entradas[0].admision, Retenido(Motivo.INCIERTO))
 
     def riesgo_verificado(self, en_lote):
         tren = self.hasta_fase(Certificado).trenes[0]
@@ -171,16 +189,28 @@ class ReconciliacionTests(unittest.TestCase):
                 vistas.append(ruta)
             return d
 
+        # N compara los controles de la primera y la última lectura de una
+        # misma admisión: la etiqueta que aparece entre ambas deja la vista
+        # incompleta, y el miembro queda Retenido(INCIERTO) sin CAS.
         with patch.object(self.o, "api", respuesta):
             self.c.tick(1300)
+        self.assertEqual((len(vistas), self.envios(), self.remoto()), (2, 0, self.B))
+        self.assertEqual(self.estado().entradas[0].admision, Retenido(Motivo.INCIERTO))
+        self.assertFalse(self.avisos("avisar-caducidad"))
+        hora = 1420
         if not en_lote:
-            self.assertEqual((len(vistas), self.envios(), self.remoto()), (2, 0, self.B))
-            self.assertFalse(self.avisos("avisar-caducidad"))
-            self.c.config["alto_riesgo_en_lote"] = True
-            vistas.clear()
+            # Con la etiqueta estable, el lote no lleva alto riesgo sin permiso:
+            # se rearma sin envío.
             with patch.object(self.o, "api", respuesta):
-                self.c.tick(1420)
-        self.assertEqual((len(vistas), self.envios(), self.remoto()), (2, 1, tren.fase.C))
+                self.c.tick(hora)
+            self.assertEqual((self.envios(), self.remoto()), (0, self.B))
+            self.assertFalse(self.avisos("avisar-caducidad"))
+            trenes = self.estado().trenes
+            self.assertEqual(trenes[0].fase, Terminal("REARMAR"))
+            return
+        with patch.object(self.o, "api", respuesta):
+            self.c.tick(hora)
+        self.assertEqual((self.envios(), self.remoto()), (1, tren.fase.C))
 
     def perder_almacen(self, tren):
         self.c.git.ruta.rename(self.raiz / "anterior")
@@ -275,6 +305,8 @@ class ReconciliacionTests(unittest.TestCase):
         else:
             tren, rama = self.numerada(not lote)
         candidato = tren.fase.C
+        # N avisa a los miembros que numerada cerró del primer lote (CERRADO).
+        previos = self.avisos("avisar-caducidad")
         self.ruta_contexto.write_text(json.dumps(self.c.config))
         contexto = ci.ContextoR1(self.ruta_contexto)
         if pausa:
@@ -334,7 +366,7 @@ class ReconciliacionTests(unittest.TestCase):
         self.assertEqual(self.estado().trenes[int(not ordinaria)].fase, Terminal(fase))
         self.assertEqual(len(self.avisos("devolver")), int(fase == "DEVUELTO"))
         if caduca:
-            self.assertEqual(self.avisos("avisar-caducidad"), [[tren.recibos[0]]])
+            self.assertEqual(self.avisos("avisar-caducidad")[len(previos):], [[tren.recibos[0]]])
         if fase == "DEVUELTO":
             self.assertEqual((self.remoto(), self.envios()), (self.B, 0))
             aviso, = self.avisos("devolver")
@@ -348,7 +380,6 @@ class ReconciliacionTests(unittest.TestCase):
         self.c.config["recuperar_main"] = False
         self.observar_rojo(pausa=True, lote=True)
 
-    @pendiente_s('avisos de caducidad distintos')
     def test_pausa_con_rojo_y_caducidad(self):
         self.observar_rojo(pausa=True, caduca=True)
 
@@ -436,7 +467,6 @@ class ReconciliacionTests(unittest.TestCase):
         self.c.config["recuperar_main"] = False
         self.sustituir("admision", espejo=True, etiqueta=True)
 
-    @pendiente_s('envío incierto en lugar de espera retenida almacen-ocupado')
     def test_mismo_candidato_con_etiqueta_tardia(self):
         self.c.git.refs_origen = True
         self.push(self.B, "refs/tags/herramienta/base")
@@ -449,13 +479,20 @@ class ReconciliacionTests(unittest.TestCase):
             if punto == "antes-envio":
                 self.comando(ruta, "update-ref", ref, self.B)
 
+        # N: el fallo del transporte dentro de promover es incierto y se
+        # relee main. El almacén ocupado se retiene en el tick siguiente.
         self.c.tick(1420, agregar)
         self.assertEqual(self.comando(ruta, "rev-parse", ref), self.B)
         self.assertEqual((self.envios(), self.remoto()), (0, self.B))
-        self.assertTrue(self.espera()["retenida"])
-        self.assertEqual(self.espera()["causa"], "almacen-ocupado")
-        with self.ledger() as ledger:
-            self.assertIn(marcas_envio.ultimo(ledger, activo.REPO), marcas_envio.SIN_ENVIO)
+        self.c.tick(1540)
+        self.assertEqual(self.comando(ruta, "rev-parse", ref), self.B)
+        self.assertEqual((self.envios(), self.remoto()), (0, self.B))
+        espera = self.espera()
+        self.assertTrue(espera["retenida"])
+        # La espera retenida conserva primero el transporte pendiente; el
+        # almacén ocupado va en `otras`.
+        self.assertIn("almacen-ocupado",
+                      [espera["causa"]] + [o["causa"] for o in espera.get("otras", [])])
 
     def test_bare_ajeno_en_admision(self):
         self.sustituir("admision")
@@ -487,10 +524,13 @@ class ReconciliacionTests(unittest.TestCase):
         self.assertEqual(self.estado().pausa.hasta, 7060)
         evidencia.rename(self.raiz / "anterior")
         self.assertEqual(self.cli("pausa", "--levantar", "--motivo", "local", ahora=7010)[0], 0)
+        # N (U2): la marca posible se resuelve como no llegada con main en B
+        # y el rojo devuelve el tren sin esperar la llegada.
         for hora in (7020, 7120):
             activo.Contexto(self.ruta_contexto).tick(hora)
-        self.assertIsInstance(self.estado().trenes[-1].fase, activo.Promoviendo)
-        self.assertFalse(self.avisos("devolver"))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("DEVUELTO"))
+        self.assertEqual(len(self.avisos("devolver")), 1)
+        self.assertEqual((self.envios(), self.remoto()), (0, self.B))
         comprobar_ack(self, llave, 0)
         if llega:
             self.comando(self.origen, "update-ref", "refs/heads/main", candidato, self.B)
@@ -499,16 +539,14 @@ class ReconciliacionTests(unittest.TestCase):
             destino = self.avance()
         for hora in (7240, 7480, 7960):
             activo.Contexto(self.ruta_contexto).tick(hora)
-        self.assertEqual(self.estado().trenes[-1].fase, Terminal("ATERRIZADO" if llega else "DEVUELTO"))
-        self.assertEqual(len(self.avisos("devolver")), int(not llega))
+        self.assertEqual(self.estado().trenes[-1].fase, Terminal("DEVUELTO"))
+        self.assertEqual(len(self.avisos("devolver")), 1)
         self.assertEqual((self.envios(), self.remoto()), (0, destino))
-        comprobar_ack(self, llave)
+        comprobar_ack(self, llave, 0)
 
-    @conflicto_n('K3')
     def test_pausa_con_rojo_y_llegada_posible(self):
         self.rojo_en_promocion(True)
 
-    @conflicto_n('K3')
     def test_pausa_con_rojo_y_avance_externo(self):
         self.rojo_en_promocion(False)
 

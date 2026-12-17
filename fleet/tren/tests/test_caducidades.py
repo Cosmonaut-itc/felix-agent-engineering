@@ -4,13 +4,13 @@ import unittest
 from unittest.mock import patch
 
 import test_activo as activo
+import marcas_envio
 import test_recuperacion_main as recuperacion
 import test_u18
 import test_vigencia
 from dominio import Certificado, Motivo, Rechazado, Terminal, efecto_promover
 from git_ops import FalloGit
 from observador import LimiteGitHub
-from conflictos_n import conflicto_n, pendiente_s
 
 
 def lectura_con_cuota(c, candidato, otro, segunda):
@@ -94,7 +94,6 @@ class AdmisionTests(unittest.TestCase):
         self.comprobar_pausa()
         self.comprobar_desvio(tren.recibos[0])
 
-    @conflicto_n('K5')
     def test_orden_con_otra_base_y_descarga_fallida(self):
         self.c.tick(100)
         tren = self.estado().trenes[0]
@@ -105,10 +104,12 @@ class AdmisionTests(unittest.TestCase):
         traer.assert_called_once()
         self.assertEqual(self.estado().pausa.hasta, 280)
         self.assertEqual((self.espera()["identidad"], self.espera()["proxima"]), (y, 340))
-        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
+        # K5: la pausa congela reducir; el tren no se rearma durante ella.
+        self.assertEqual(self.estado().trenes[0].fase, tren.fase)
         self.comando(self.origen, "update-ref", "refs/heads/main", self.B, y)
         self.c.tick(340)
-        self.assertNotEqual(self.estado().trenes[-1].id, tren.id)
+        # K5: con main de vuelta en B el mismo tren sigue; sólo caduca el desviado.
+        self.assertEqual([t.id for t in self.estado().trenes], [tren.id])
         self.comprobar_desvio(tren.recibos[0])
 
     def test_orden_con_base_estable(self):
@@ -191,7 +192,6 @@ class AdmisionTests(unittest.TestCase):
     def test_cuota_en_otra_relectura(self):
         self.cuota(otro=True)
 
-    @conflicto_n('K3')
     def test_marca_posible_y_dos_caidas(self):
         tren = self.hasta_fase(Certificado).trenes[0]
         llave = efecto_promover(tren.id, 1).clave
@@ -200,18 +200,20 @@ class AdmisionTests(unittest.TestCase):
         self.assertFalse(self.avisos("avisar-caducidad"))
         self.assertEqual(self.remoto(), self.B)
         y = self.avance()
-        recuperacion.corte_tick(self, 1660, "resultado-guardado", "promover")
-        recuperacion.corte_tick(self, 1900, "paso-guardado")
-        recuperacion.comprobar_ack(self, llave)
-        self.assertEqual(self.estado().pausa.main, y)
-        self.assertEqual(self.cli("juicio", "--decision", "reanudar", "--tren", tren.id,
-                                  "--motivo", "revisado", ahora=1910)[0], 0)
-        self.c.tick(2020)
-        self.assertEqual(self.estado().entradas[0].admision, Rechazado(Motivo.BASE))
+        # K3: N no reejecuta el promover tras la marca posible. Con main en y la
+        # lectura es de escritor externo: el CAS con lease sobre B ya no puede
+        # llegar, el tren se rearma, pausa con y y caduca el PR desviado.
+        self.c.tick(1660)
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase, Terminal("REARMAR"))
+        self.assertEqual(estado.pausa.main, y)
+        self.assertEqual(estado.entradas[0].admision, Rechazado(Motivo.BASE))
         self.assertEqual(self.avisos("avisar-caducidad"), [[tren.recibos[0]]])
+        self.assertEqual(self.remoto(), y)
         self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.promovidas(ledger, activo.REPO), [llave])
 
-    @conflicto_n('K3')
     def test_llegada_tras_cambio_de_destino_con_marca_posible(self):
         tren = self.hasta_fase(Certificado).trenes[0]
         self.comando(self.origen, "config", "core.logAllRefUpdates", "true")
@@ -221,20 +223,23 @@ class AdmisionTests(unittest.TestCase):
         self.assertEqual(self.estado().trenes[0].fase.caducidades,
                          ((tren.recibos[0], Rechazado(Motivo.BASE)),))
         self.c.tick(1540)
+        # K3 (U2): con main en B y el carril bajo el mismo flock, la marca posible
+        # del tick muerto no puede seguir enviando: se resuelve como no llegada,
+        # la barrera cierra y el PR desviado caduca.
         self.assertEqual(self.remoto(), self.B)
-        self.assertFalse(self.avisos("avisar-caducidad"))
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
+        self.assertEqual(self.avisos("avisar-caducidad"), [[tren.recibos[0]]])
         self.comando(self.fuente, "fetch", str(self.origen), tren.fase.C)
         self.push(tren.fase.C, "refs/heads/main")
         self.c.tick(1780)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
-        recuperacion.comprobar_ack(self, efecto_promover(tren.id, 1).clave)
-        self.assertFalse(self.avisos("avisar-caducidad"))
+        # C llega después sólo por otro escritor: el tren no la reclama ni reenvía.
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
         self.assertFalse(any(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")))
         self.assertEqual(self.comando(self.origen, "reflog", "show", "--format=%H", "main"), tren.fase.C)
 
-    @pendiente_s('dos envíos a main; el lote siguiente aterriza')
     def test_rechazo_y_referencia_ilegible_antes_de_consumir(self):
         tren = self.hasta_fase(Certificado).trenes[0]
+        self.comando(self.origen, "config", "core.logAllRefUpdates", "true")
         hook = self.origen / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o700)
@@ -245,7 +250,13 @@ class AdmisionTests(unittest.TestCase):
         self.assertFalse(self.avisos("avisar-caducidad"))
         self.comprobar_desvio(tren.recibos[0])
         recuperacion.comprobar_ack(self, efecto_promover(tren.id, 1).clave)
-        self.assertEqual(sum(p.endswith(":refs/heads/main") for p in self.lineas("pushes.log")), 1)
+        # Q contaba todo envío a main. Bajo N el lote siguiente (sin el PR
+        # desviado) aterriza dentro de la ventana: C se envió una sola vez, el
+        # gancho lo rechazó y main nunca apuntó a C.
+        a_main = [p for p in self.lineas("pushes.log") if p.endswith(":refs/heads/main")]
+        self.assertEqual(a_main.count(tren.fase.C + ":refs/heads/main"), 1)
+        self.assertEqual(len(a_main), len(set(a_main)))
+        self.assertNotIn(tren.fase.C, self.comando(self.origen, "reflog", "show", "--format=%H", "main").split())
 
 
 class GanchoTests(test_u18.ContextoU18):

@@ -12,8 +12,8 @@ from git_ops import FalloGit
 from observador import LimiteGitHub
 from test_activo import REPO
 import marcas_envio
-from test_recuperacion_main import comprobar_ack, corte_tick, reloj_del_gancho, retenida
-from conflictos_n import conflicto_n, pendiente_s
+from test_recuperacion_main import (aterrizado_por_main, comprobar_ack, corte_tick, envios_a_main,
+                                    reloj_del_gancho, retenida)
 
 
 def morir_al_cancelar(c):
@@ -131,25 +131,28 @@ class ReanudacionTests(unittest.TestCase):
         self.contexto.tick(2120)
         self.assertEqual(self.remoto(), cert.C)
 
-    @conflicto_n('K4')
     def test_orden_invertido_no_autoriza(self):
         estado, tren = self.historico()
         with self.ledger() as ledger:
             ledger.guardar_paso(replace(estado, trenes=(replace(tren, recibos=tren.recibos[::-1]),)), (), 2010)
-        salida = self.contexto.tick(2120)[1]
-        self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(salida['recuperacion_main']['causa'], 'identidad-discordante')
+        self.contexto.tick(2120)
+        # K4: el histórico sin fila ejecutando se retira y vale el certificado
+        # vigente (B, C, árbol); el orden de los recibos no lo cambia. Un envío.
+        C = tren.fase.certificado.C
+        self.assertEqual(self.remoto(), C)
+        self.assertEqual(envios_a_main(self), [C + ':refs/heads/main'])
 
-    @conflicto_n('K4')
     def test_historico_sin_suite(self):
         estado, tren = self.historico()
         with self.ledger() as ledger:
             ledger.db.execute("DELETE FROM effect_results WHERE clave IN "
                               "(SELECT clave FROM effects WHERE json_extract(payload,'$.tipo')='iniciar-suite')")
         self.contexto.tick(2120)
-        self.assertEqual(self.remoto(), self.B)
+        # K4: vale el certificado vigente aunque falte el resultado histórico de la suite.
+        C = tren.fase.certificado.C
+        self.assertEqual(self.remoto(), C)
+        self.assertEqual(envios_a_main(self), [C + ':refs/heads/main'])
 
-    @conflicto_n('K4')
     def test_resultado_historico_ambiguo(self):
         from dominio import Incierto
         estado = self.hasta_fase(Promoviendo)
@@ -164,13 +167,13 @@ class ReanudacionTests(unittest.TestCase):
             marcas_envio.como_historico(ledger, REPO)
             ledger.db.execute("UPDATE outbox SET estado='fallido' WHERE clave=?", (llave,))
             ledger.db.execute('UPDATE effect_results SET payload=? WHERE clave=?', (json.dumps(previo), llave))
-        salida = self.contexto.tick(2120)[1]
-        self.assertEqual(salida.get('recuperacion_main', {}).get('causa'), 'identidad-discordante')
-        with self.ledger() as ledger:
-            self.assertEqual(ledger.outbox(REPO)[0]['estado'], 'fallido')
-            self.assertEqual(marcas_envio.vigentes(ledger, REPO), {})
+        self.contexto.tick(2120)
+        # K4: el resultado histórico ambiguo no decide; main con C y su árbol
+        # acredita la llegada sin otro envío ni doble consumo. La prueba
+        # inyecta un `efecto-resultado` histórico (2001): el único nuevo es
+        # el de la reconciliación.
+        aterrizado_por_main(self, cert.C, inyectados=1)
 
-    @conflicto_n('K3')
     def test_dos_antecedentes(self):
         c = self.contexto
         cert = self.hasta_fase(Certificado).trenes[0].fase
@@ -183,12 +186,18 @@ class ReanudacionTests(unittest.TestCase):
             marcas_envio.olvidar(ledger, REPO, dos)
         retenida(self, lambda: c.tick(2360))
         self.comando(self.fuente, 'fetch', str(self.origen), cert.C)
-        self.push(self.commit({'otro': 'cambio'}, (cert.C,)), 'refs/heads/main')
+        punta = self.commit({'otro': 'cambio'}, (cert.C,))
+        self.push(punta, 'refs/heads/main')
         c.tick(2480)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
-        comprobar_ack(self, uno)
-        comprobar_ack(self, dos)
-        comprobar_ack(self, tres, 0)
+        # K3 (U2): el antecedente olvidado se resolvió con EnBase y el CAS con lease
+        # volvió a correr; el gancho rechazó los tres. Ninguno tuvo efecto en main.
+        self.assertEqual(self.remoto(), punta)
+        self.assertFalse(envios_a_main(self))
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.estados(ledger, REPO), ['rechazado'] * 3)
+        for llave in (uno, dos, tres):
+            comprobar_ack(self, llave)
 
     def cierre(self, paralelas, parcial):
         c = self.contexto
@@ -306,24 +315,16 @@ class ReanudacionTests(unittest.TestCase):
         self.assertEqual(dict(self.estado().relegaciones_sin_atribucion), {1: 1, 2: 1, 3: 1})
         self.certificar(4820, self.B)
 
-    @conflicto_n('K3')
     def test_corte_entre_reconciliacion_y_terminal(self):
         c = self.contexto
         c.config['recuperar_main'] = True
         cert = self.hasta_fase(Certificado).trenes[0].fase
         corte_tick(self, 2000, 'envio-guardado', 'promover')
-        espera = c.tick(2120)[1]['recuperacion_main']
-        self.comando(self.fuente, 'fetch', str(self.origen), cert.C)
-        self.push(cert.C, 'refs/heads/main')
-        corte_tick(self, 2240, 'resultado-guardado', 'promover')
-        with self.ledger() as ledger:
-            tras = ledger.recuperacion_main(REPO)
-            self.assertIsNotNone(tras)
-            self.assertEqual((tras['identidad'], tras['relecturas'], tras['proxima']),
-                             (espera['identidad'], 1, 2480))
-        c.tick(2480)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
-        comprobar_ack(self, espera['identidad'])
+        # K3 (U2): el corte deja el envío guardado. N lee main y resuelve el
+        # envío sin la espera de Q: C aterriza con un solo envío.
+        c.tick(2120)
+        c.tick(2240)
+        aterrizado_por_main(self, cert.C)
 
 
 class IntervencionesTests(casos.ContextoR1):

@@ -13,7 +13,6 @@ from dominio import (PLAZO_CI, Certificado, Motivo, Pausa, Rechazado, Retenido, 
 from git_ops import FalloGit
 from observador import GitHubGit, LimiteGitHub
 from test_u18_r1 import ContextoR1
-from conflictos_n import conflicto_n, pendiente_s
 
 
 def fallo_de_armado(c, base):
@@ -399,11 +398,9 @@ class VigenciaTests(unittest.TestCase):
         self.assertNotIn("recuperacion_main", salida)
         self.assertTrue(any(f["estado"] == "fallido" for f in salida["outbox"]))
 
-    @conflicto_n('K3')
     def test_antecedente_ambiguo_y_preparado(self):
         self.antecedente(False)
 
-    @conflicto_n('K3')
     def test_antecedente_y_descendiente(self):
         self.antecedente(True)
 
@@ -422,15 +419,18 @@ class VigenciaTests(unittest.TestCase):
         self.push(punta, 'refs/heads/main')
         c.tick(2360)
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
-        recuperacion.comprobar_ack(self, anterior)
-        recuperacion.comprobar_ack(self, actual, 0)
+        # K3 (U2): EnBase resolvió el antecedente olvidado como no llegado y el CAS
+        # con lease volvió a correr; el gancho rechazó cada intento. Ningún envío
+        # tuvo efecto: main sólo avanzó por el escritor externo, y ninguna clave
+        # se confirma dos veces.
+        self.assertEqual(self.remoto(), punta)
+        self.assertFalse(recuperacion.envios_a_main(self))
         with self.ledger() as ledger:
-            self.assertEqual(ledger.db.execute('SELECT estado FROM outbox WHERE clave=?',
-                                               (actual,)).fetchone()[0], 'cancelado')
-            eventos = [json.loads(r[0]) for r in ledger.db.execute(
-                "SELECT payload FROM events WHERE tipo='promocion-reconciliada'")]
-            self.assertEqual([e["posibles"] for e in eventos], [[anterior]])
-            self.assertFalse(ledger.db.execute("SELECT 1 FROM effect_results WHERE clave=?", (actual,)).fetchone())
+            self.assertEqual(set(marcas_envio.estados(ledger, activo.REPO)), {'rechazado'})
+            llaves = marcas_envio.promovidas(ledger, activo.REPO)
+        self.assertEqual(llaves[:2], [anterior, actual])
+        for llave in llaves:
+            recuperacion.comprobar_ack(self, llave)
 
     def test_perdida_del_acuse_de_status(self):
         self.comando(self.origen, 'config', 'core.logAllRefUpdates', 'true')
@@ -877,7 +877,9 @@ class LecturasTests(unittest.TestCase):
                 self.c.tick(100)
             r = self.espera()
             self.assertIsNotNone(r)
-            self.assertEqual((r["identidad"], r["relecturas"], r["proxima"]), (y, 0, 220))
+            # K6: la fusión se evalúa sobre main (principal), que la API da en B;
+            # la lectura retenida es la de B, no la punta y.
+            self.assertEqual((r["identidad"], r["relecturas"], r["proxima"]), (self.B, 0, 220))
             with patch.object(self.o, "api", side_effect=AssertionError("antes de plazo")):
                 self.c.tick(101)
             self.assertEqual(traer.call_count, 1)
@@ -885,21 +887,20 @@ class LecturasTests(unittest.TestCase):
             if not distintas:
                 for h in (220, 460, 940, 2000):
                     self.c.tick(h)
-                self.assertEqual([a.args[0] for a in traer.call_args_list], [y] * 4)
+                # Las relecturas de N toman main del almacén (y), no de la API.
+                self.assertEqual([a.args[0] for a in traer.call_args_list], [self.B] + [y] * 3)
                 self.assertTrue(self.espera()["retenida"])
+                self.assertEqual(self.espera()["identidad"], y)
                 return
         self.comando(self.origen, "update-ref", "refs/heads/main", self.B, y)
         self.certificar(220, self.B)
 
-    @conflicto_n('K6')
     def test_avance_serie(self):
         self.vistas(1)
 
-    @conflicto_n('K6')
     def test_avance_paralelo(self):
         self.vistas(8)
 
-    @conflicto_n('K6')
     def test_vistas_distintas_y_confirmacion_de_otra_base(self):
         self.vistas(8, distintas=True)
 
@@ -987,16 +988,19 @@ class LecturasTests(unittest.TestCase):
             self.c.git.ruta.rename(self.raiz / "sin-bare")
         with patch.object(self.c.git, "traer", side_effect=FalloGit("lectura-remota-fallida")):
             self.c.tick(2120)
-            self.assertEqual(self.espera()["origen"], "base")
+            # K2: con main en y, la reconciliación del intento lee main antes que
+            # la admisión y no puede bajar y: Incierto('ascendencia-incierta').
+            self.assertEqual(self.espera()["origen"], "referencia" if externa else "base")
             for pr, _ in self.miembros[:1 if parcial else 3]:
                 (self.raiz / f"pr-cerrado-{pr}").touch()
             if incierta:
                 with patch.object(self.c.git, "leer_ref", side_effect=FalloGit("lectura-remota-fallida")):
                     for h in (2240, 2480, 2960):
                         self.c.tick(h)
-                self.assertTrue(self.espera()["retenida"])
-                self.assertFalse(any(isinstance(e.admision, Rechazado) for e in self.estado().entradas))
-                self.assertEqual(self.cli("releer-main", ahora=3000)[0], 0)
+                # K3 (U2): el rechazo porcelain ya resolvió el envío; con él probado,
+                # los PR cerrados caducan sin esperar otra lectura de main.
+                self.assertIsNone(self.espera())
+                self.assertTrue(all(isinstance(e.admision, Rechazado) for e in self.estado().entradas))
             if parcial:
                 self.c.tick(2240)
         if not parcial:
@@ -1026,14 +1030,12 @@ class LecturasTests(unittest.TestCase):
     def test_rechazo_consumido_y_cierre(self):
         self.rechazo(consumido=True)
 
-    @pendiente_s("espera con origen 'referencia' en lugar de 'base'")
     def test_rechazo_y_avance(self):
         self.rechazo(externa=True)
 
     def test_rechazo_y_cierre_parcial(self):
         self.rechazo(parcial=True)
 
-    @pendiente_s('sin espera de recuperación')
     def test_rechazo_y_reapertura(self):
         self.rechazo(incierta=True)
 
@@ -1182,7 +1184,6 @@ class LecturasTests(unittest.TestCase):
             ).fetchone()[0], 1)
         self.assertEqual(self.remoto(), self.B)
 
-    @conflicto_n('K1')
     def test_rojo_con_otra_solicitud_no_retira(self):
         self.hasta_fase(Certificado)
         self.final(2000, activo.ResultadoCI("rojo", ("check",)))
@@ -1193,22 +1194,26 @@ class LecturasTests(unittest.TestCase):
             ledger.db.execute("UPDATE effect_results SET payload=? WHERE clave=?",
                               (json.dumps(fallo), fila["clave"]))
         self.c.tick(2120)
-        self.assertEqual(self.espera()["causa"], "identidad-discordante")
-        self.assertIsInstance(self.estado().trenes[0].fase, activo.Promoviendo)
+        # K1 y D2: el recibo del ACK no decide; el rojo vigente es la obligación
+        # `rojo` y con main en B cierra la barrera sin enviar.
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
         self.assertEqual(self.remoto(), self.B)
+        self.assertFalse(recuperacion.envios_a_main(self))
 
-    @conflicto_n('K3')
     def test_rojo_no_descarta_envio_posible(self):
         tren = self.hasta_fase(Certificado).trenes[0]
         self.final(2000, activo.ResultadoCI("rojo", ("check",)))
+        # K3: el rojo se leyó antes del CAS y N no abrió ningún envío que forzar.
         with self.ledger() as ledger:
-            marcas_envio.forzar(ledger, activo.REPO, "posible")
-        recuperacion.retenida(self, lambda: self.c.tick(2120))
+            self.assertEqual(marcas_envio.marcas(ledger, activo.REPO), [])
+        self.c.tick(2120)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
         self.comando(self.fuente, "fetch", str(self.origen), tren.fase.C)
         self.push(tren.fase.C, "refs/heads/main")
         self.c.tick(2240)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
-        self.assertFalse(any(x.endswith(":refs/heads/main") for x in self.lineas("pushes.log")))
+        self.assertEqual(self.estado().trenes[0].fase, Terminal("REARMAR"))
+        self.assertEqual(self.remoto(), tren.fase.C)
+        self.assertFalse(recuperacion.envios_a_main(self))
 
     def acuse_sustituido(self, ambiguo=False):
         from dominio import Incierto, datos, efecto_promover
@@ -1230,19 +1235,13 @@ class LecturasTests(unittest.TestCase):
                                     dict(original, error="ejecucion-incompleta"))
         self.c.tick(2320)
         self.c.tick(2440)
-        if ambiguo:
-            self.assertIsNotNone(self.espera())
-            self.assertEqual(self.espera()["causa"], "identidad-discordante")
-            self.assertEqual(self.estado().trenes[0], tren)
-        else:
-            recuperacion.comprobar_ack(self, efecto.clave)
-            self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
+        # K1: ni el acuse sustituido ni el histórico ambiguo deciden; main con C y
+        # su árbol acredita la llegada, sin otro envío ni doble consumo.
+        recuperacion.aterrizado_por_main(self, cert.C, inyectados=int(ambiguo))
 
-    @pendiente_s('acuse sustituido no consumido')
     def test_acuse_sustituido_tras_dos_timeouts(self):
         self.acuse_sustituido()
 
-    @pendiente_s('el acuse histórico ambiguo no retiene')
     def test_acuse_historico_ambiguo_retiene(self):
         self.acuse_sustituido(ambiguo=True)
 
@@ -1258,7 +1257,6 @@ class LecturasTests(unittest.TestCase):
         self.assertIsInstance(tren.fase, activo.Promoviendo)
         return tren
 
-    @conflicto_n('K5')
     def test_rojo_y_escritor_con_pausa_previa(self):
         tren = self.rojo_guardado()
         self.assertEqual(self.cli("pausa", "--motivo", "local", "--minutos", "1", ahora=1370)[0], 0)
@@ -1267,13 +1265,17 @@ class LecturasTests(unittest.TestCase):
         self.c.tick(1430)
         estado = self.estado()
         self.assertEqual(estado.pausa.hasta, 1480)
-        self.assertEqual(estado.pausa_diferida, Pausa("escritor-externo", main=y))
+        # K5: la pausa congela reducir; no hay pausa diferida ni rearme durante ella.
+        self.assertIsNone(estado.pausa_diferida)
+        self.assertIsInstance(estado.trenes[0].fase, activo.Promoviendo)
         self.comando(self.origen, "update-ref", "refs/heads/main", self.B, y)
         self.c.tick(1540)
         estado = self.estado()
-        self.assertEqual(estado.pausa, Pausa("escritor-externo", main=y))
+        # Vencida la pausa, el rojo guardado cierra la barrera con main en B.
         self.assertEqual(estado.trenes[0].fase, Terminal("REARMAR"))
         self.assertTrue(all(e.rearme_ci == tren.id for e in estado.entradas))
+        self.assertEqual(self.remoto(), self.B)
+        self.assertFalse(recuperacion.envios_a_main(self))
 
     def test_reincidencia_y_escritor_de_lote(self):
         self.rojo_guardado()
@@ -1289,7 +1291,6 @@ class LecturasTests(unittest.TestCase):
         self.assertEqual(estado.trenes[-1].fase, Terminal("PARTIDO"))
         self.assertTrue(all(e.partida for e in estado.entradas))
 
-    @pendiente_s('el tick 7120 no llega a paso-guardado')
     def test_reincidencia_y_escritor_individual(self):
         for pr in (2, 3):
             (self.raiz / f"pr-cerrado-{pr}").touch()
@@ -1303,14 +1304,12 @@ class LecturasTests(unittest.TestCase):
         self.assertTrue(tren.fase.ci.endswith(":tren/" + tren.id + "-ci-1"))
         self.final(7000, rojo)
         y = self.avance()
-        recuperacion.corte_tick(self, 7120, "paso-guardado")
-        with self.ledger() as ledger:
-            ledger.renovar_tick(self.estado(), 200000)
-        self.assertEqual(self.estado().pausa, Pausa("escritor-externo", main=y))
-        self.assertEqual(self.cli("juicio", "--decision", "reanudar", "--tren", tren.id,
-                                  "--motivo", "verificado", ahora=200010)[0], 0)
-        for hora in range(200020, 202000, 120):
-            self.c.tick(hora)
+        # N cierra la barrera en el mismo tick: el rojo reincidente devuelve el
+        # tren y el escritor externo queda como pausa, sin juicio intermedio
+        # ni corte tras guardar el paso (Q).
+        self.c.tick(7120)
+        pausa = self.estado().pausa
+        self.assertEqual((pausa.motivo, pausa.main, pausa.tren_externo), ("escritor-externo", y, tren.id))
         with self.ledger() as ledger:
             historia = ledger.estado(activo.REPO, historia=True)
         self.assertEqual(next(t.fase for t in historia.trenes if t.id == tren.id), Terminal("DEVUELTO"))

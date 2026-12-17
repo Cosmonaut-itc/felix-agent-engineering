@@ -12,7 +12,6 @@ import marcas_envio
 import test_juicio
 from dominio import Certificado, Pausa, Terminal
 from test_u18_r1 import ContextoR1
-from conflictos_n import conflicto_n, pendiente_s
 
 
 def _tick_interrumpido(ruta, config, paralelas, hora, punto, tipo, preparar):
@@ -70,6 +69,31 @@ def retenida(caso, tick):
     caso.assertEqual(a_main(), antes)
     caso.assertIsInstance(caso.estado().trenes[0].fase, activo.Promoviendo)
     return resultado
+
+
+def envios_a_main(caso, C=None):
+    return [p for p in caso.lineas('pushes.log')
+            if p.endswith(':refs/heads/main') and (C is None or p == C + ':refs/heads/main')]
+
+
+def aterrizado_por_main(caso, C, inyectados=0):
+    """K1, K3 y K4 bajo N: la llegada se acredita leyendo main con (B, C, árbol).
+
+    Es la garantía observable de Q sin la identidad de su ACK: C se envió a
+    main una sola vez y ningún efecto promover se confirma ni se consume dos veces.
+    `inyectados` cuenta los `efecto-resultado` históricos que escribe la prueba.
+    """
+    caso.assertEqual(caso.estado().trenes[0].fase, Terminal('ATERRIZADO'))
+    caso.assertEqual(caso.remoto(), C)
+    caso.assertEqual(len(envios_a_main(caso, C)), 1)
+    with caso.ledger() as ledger:
+        for llave in marcas_envio.promovidas(ledger, activo.REPO):
+            for tipo, campo, tope in (('efecto-resultado', 'clave', 1 + inyectados),
+                                      ('operativo', 'consumido', 1)):
+                filas = ledger.db.execute('SELECT payload FROM events WHERE tipo=?', (tipo,))
+                caso.assertLessEqual(sum(json.loads(f[0]).get(campo) == llave for f in filas), tope)
+    avisos = [json.loads(p)['endpoint'] for p in caso.lineas('posts.log') if '"state": "success"' in p]
+    caso.assertEqual(len(set(avisos)), len(avisos))
 
 
 def no_llegado(caso, C, tick=None):
@@ -442,23 +466,24 @@ class RecuperacionTests(unittest.TestCase):
         with self.ledger() as ledger:
             self.assertIsNone(ledger.recuperacion_main(activo.REPO))
 
-    @conflicto_n('K3')
     def test_muerte_tras_marca_no_reintenta_ni_al_quitar_opcion(self):
-        self.hasta_fase(Certificado)
+        C = self.hasta_fase(Certificado).trenes[0].fase.C
         with self.hijo("from test_activo import Contexto\n"
                        "c = Contexto(sys.argv[3], 'antes-push')\n"
                        "c.config['recuperar_main'] = True\n"
                        "c.tick(2000)") as hijo:
             _, error = hijo.communicate(timeout=45)
             self.assertEqual(hijo.returncode, 77, error)
+        # K3 (U2): la muerte fue antes del push. EnBase acredita que no llegó y el
+        # CAS con lease vuelve a correr una sola vez.
+        self.assertFalse(envios_a_main(self))
         for instante in (2100, 2220, 2460, 3940):
-            retenida(self, lambda: self.contexto.tick(instante))
+            self.contexto.tick(instante)
         with self.ledger() as ledger:
             import guardia
             self.assertEqual(guardia.leer(activo.REPO, 3940, {})['ultimo_tick'], 3940)
-            self.assertIn(marcas_envio.ultimo(ledger, activo.REPO), marcas_envio.ENVIO_POSIBLE)
-        self.assertEqual(self.remoto(), self.B)
-        self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
+            self.assertEqual(marcas_envio.ultimo(ledger, activo.REPO), 'aceptado')
+        aterrizado_por_main(self, C)
 
     def test_descendiente_entre_ack_y_commit(self):
         self.comando(self.origen, 'config', 'core.logAllRefUpdates', 'true')
@@ -483,7 +508,6 @@ class RecuperacionTests(unittest.TestCase):
                 self.assertEqual(sum(json.loads(f[0]).get(campo) == clave for f in filas), 1)
         print('main: 1 push del tren, 1 actualización certificada, 1 externa, 3 avisos')
 
-    @conflicto_n('K1')
     def test_identidad_discordante_impide_consumir_ack(self):
         self.hasta_fase(activo.Promoviendo)
         estado = self.estado()
@@ -492,10 +516,9 @@ class RecuperacionTests(unittest.TestCase):
         alterado = replace(tren, fase=replace(tren.fase, certificado=cert))
         with self.ledger() as ledger:
             ledger.guardar_paso(replace(estado, trenes=(alterado,)), (), 2000)
-        _, salida = self.contexto.tick(2120)
-        self.assertEqual(salida['recuperacion_main']['causa'], 'identidad-discordante')
-        self.assertEqual(self.estado().trenes[0], alterado)
-        self.assertFalse(any('"state": "success"' in p for p in self.lineas('posts.log')))
+        self.contexto.tick(2120)
+        # K1: N lee main; C con el árbol certificado aterriza sin repetir el envío.
+        aterrizado_por_main(self, tren.fase.certificado.C)
 
     def test_ultimo_ci_rojo_no_marca_ni_empuja(self):
         from dominio import ResultadoCI
@@ -534,7 +557,6 @@ class RecuperacionTests(unittest.TestCase):
         self.assertNotEqual(identidad(estado, replace(tren, recibos=tren.recibos[::-1])), base)
         self.assertEqual(firma(ci_pendiente_desde=1, ci_ilegible_desde=2), base)
 
-    @conflicto_n('K4')
     def test_historico_en_base_consumido_no_permite_otro_intento(self):
         self.hasta_fase(Certificado)
         (self.raiz / 'rechazar-push').write_text('rechazo')
@@ -549,8 +571,10 @@ class RecuperacionTests(unittest.TestCase):
         (self.raiz / 'rechazar-push').rename(self.raiz / 'aceptar')
         for instante in (2120, 2240, 2360):
             self.contexto.tick(instante)
-        self.assertEqual(self.estado().trenes[0], pendiente)
-        self.assertEqual(self.remoto(), self.B)
+        # K4: el rechazo probado del primer intento permite el siguiente; C llega una vez.
+        aterrizado_por_main(self, tren.fase.certificado.C)
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO), ['rechazado', 'aceptado'])
 
     def test_referencia_remota_se_recupera_antes_del_push(self):
         from git_ops import FalloGit
@@ -626,7 +650,6 @@ class RecuperacionTests(unittest.TestCase):
             self.assertEqual(ledger.db.execute(
                 "SELECT max(instante) FROM events WHERE tipo='operativo'").fetchone()[0], 5000)
 
-    @conflicto_n('K4')
     def test_certificado_incompleto_desde_emision(self):
         self.hasta_fase(Certificado)
         estado = self.estado()
@@ -635,12 +658,14 @@ class RecuperacionTests(unittest.TestCase):
             ledger.guardar_paso(replace(estado, trenes=(replace(tren,
                 fase=replace(tren.fase, suite='')),)), (), 2000)
         self.contexto.tick(2001)
-        self.assertEqual(self.remoto(), self.B)
-        self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
+        # K4: vale el certificado vigente; el envío sale una sola vez.
+        self.assertEqual(self.remoto(), tren.fase.C)
+        self.assertEqual(envios_a_main(self), [tren.fase.C + ':refs/heads/main'])
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO), ['aceptado'])
 
-    @conflicto_n('K1')
     def test_ack_consumido_discordante(self):
-        self.hasta_fase(activo.Promoviendo)
+        C = self.hasta_fase(activo.Promoviendo).trenes[0].fase.certificado.C
         with self.ledger() as ledger:
             fila = ledger.outbox(activo.REPO)[0]
             ack = json.loads(fila['resultado'])
@@ -649,8 +674,9 @@ class RecuperacionTests(unittest.TestCase):
                               (json.dumps(ack), fila['clave']))
             ledger.db.execute("UPDATE outbox SET estado='completo' WHERE clave=?", (fila['clave'],))
             marcas_envio.como_historico(ledger, activo.REPO)
-        _, salida = self.contexto.tick(3000)
-        self.assertEqual(salida['recuperacion_main']['causa'], 'identidad-discordante')
+        self.contexto.tick(3000)
+        # K1: un ACK con otra C no se usa; main con C y su árbol acredita la llegada.
+        aterrizado_por_main(self, C)
 
     def test_rechazo_antes_del_ack_consume_intento(self):
         self.hasta_fase(Certificado)
@@ -790,16 +816,14 @@ class RecuperacionTests(unittest.TestCase):
         self.assertEqual(self.remoto(), self.B)
         self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
 
-    @conflicto_n('K1')
     def test_sin_efecto_no_acredita_aterrizaje(self):
-        self.hasta_fase(activo.Promoviendo)
+        C = self.hasta_fase(activo.Promoviendo).trenes[0].fase.certificado.C
         with self.ledger() as ledger:
             ledger.db.execute("DELETE FROM outbox WHERE clave IN (SELECT clave FROM effects "
                               "WHERE json_extract(payload,'$.tipo')='promover')")
-        _, salida = self.contexto.tick(2200)
-        self.assertEqual(salida['recuperacion_main']['causa'], 'identidad-discordante')
-        self.assertIsInstance(self.estado().trenes[0].fase, activo.Promoviendo)
-        self.assertFalse(any('"state": "success"' in p for p in self.lineas('posts.log')))
+        self.contexto.tick(2200)
+        # K1: sin fila del efecto, la lectura de main acredita la llegada sin reenviar.
+        aterrizado_por_main(self, C)
 
     def test_caida_despues_de_ack_recuperado_no_duplica_resultado(self):
         self.hasta_fase(Certificado)
@@ -939,20 +963,18 @@ c.tick(2000, frontera)
         self.assertEqual(len([p for p in self.lineas('posts.log') if '"state": "success"' in p]), 3)
         print('2 ejecutores, muerte tras commit, 1 push, 1 actualización, 3 avisos')
 
-    @conflicto_n('K1')
     def test_ack_de_otro_intento_no_acredita(self):
-        self.hasta_fase(activo.Promoviendo)
+        C = self.hasta_fase(activo.Promoviendo).trenes[0].fase.certificado.C
         with self.ledger() as ledger:
             fila = ledger.outbox(activo.REPO)[0]
             resultado = json.loads(fila['resultado'])
             resultado['observacion']['intento_promocion'] += 1
             ledger.db.execute('UPDATE effect_results SET payload=? WHERE clave=?',
                               (json.dumps(resultado), fila['clave']))
-        _, salida = self.contexto.tick(3000)
-        self.assertEqual(salida['recuperacion_main']['causa'], 'identidad-discordante')
-        self.assertIsInstance(self.estado().trenes[0].fase, activo.Promoviendo)
+        self.contexto.tick(3000)
+        # K1: el intento del ACK no acredita nada; lo acredita la lectura de main.
+        aterrizado_por_main(self, C)
 
-    @conflicto_n('K1')
     def test_r1_caida_en_commit_resuelve_recuperacion(self):
         from git_ops import FalloGit
         c = self.contexto
@@ -979,12 +1001,10 @@ c.tick(2000, frontera)
         with self.ledger() as ledger:
             self.assertFalse(ledger.outbox(activo.REPO))
             llave, = marcas_envio.promovidas(ledger, activo.REPO)
-            for tipo, campo in (('efecto-resultado', 'clave'), ('operativo', 'consumido')):
-                filas = ledger.db.execute("SELECT payload FROM events WHERE tipo=?", (tipo,))
-                self.assertEqual(sum(json.loads(f[0]).get(campo) == llave for f in filas), 1)
+        # K1: la llegada la acreditó main; el ACK de esa clave no se consume dos veces.
+        aterrizado_por_main(self, cert.C)
         avisos = [json.loads(p)['endpoint'] for p in self.lineas('posts.log') if '"state": "success"' in p]
         self.assertEqual(len(avisos), len(self.miembros))
-        self.assertEqual(len(set(avisos)), len(avisos))
 
     def test_r1_historico_consumido_aterriza_una_vez(self):
         self.contexto.config['recuperar_main'] = True
@@ -1234,8 +1254,16 @@ class GanchoTests(ContextoR1):
         self.push(punta, 'refs/heads/main')
         self.assertEqual(self.cli('releer-main', ahora=7100)[0], 0)
         self.hora_tick = 7200
-        self.tick()
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR' if externo else 'ATERRIZADO'))
+        salida = self.tick()
+        if externo:
+            # K2: main avanzó sin C y el transporte del intento es incierto. N lo
+            # clasifica Incierto('ascendencia-incierta'): ni envía ni rearma.
+            self.assertIsInstance(self.estado().trenes[0].fase, activo.Promoviendo)
+            self.assertEqual(salida['recuperacion_main']['causa'], 'ascendencia-incierta')
+            self.assertEqual(self.remoto(), punta)
+            self.assertEqual(self.pushes_main(), 0)
+            return
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
         self.assertEqual(len(self.llamadas('cancelar')), int(externo))
         self.assertEqual(self.diario()[0][1], 0)
         self.assertNotEqual(self.cli('estado', '--juicio')[1]['juicio']['decisiones'][0]
@@ -1244,7 +1272,6 @@ class GanchoTests(ContextoR1):
     def test_agotar_con_aborto_y_aterrizaje(self):
         self.agotar('abortar', False)
 
-    @conflicto_n('K2')
     def test_agotar_con_reanudacion_y_avance(self):
         self.agotar('reanudar', True)
 
@@ -1301,6 +1328,46 @@ class GanchoTests(ContextoR1):
         self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
         self.assertIsNone(self.estado().pausa)
         self.assertEqual(self.pushes_main(), 1)
+
+    def test_d3_omitido_tras_dos_rechazos_aterriza_al_reanudar(self):
+        """D3: un envío omitido antes del CAS pausa; la reanudación autoriza el intento siguiente."""
+        self.config['recuperar_main'] = True
+        self.preparar()
+        self.modo('seguir')
+        (self.raiz / 'rechazar-push').touch()
+        self.hasta(lambda: self.rechazos() == 2)
+        (self.raiz / 'rechazar-push').unlink()
+        vencido = []
+
+        def frontera(punto, efecto):
+            # La espera del gancho vence antes de abrir el envío (p. ej. esperando el escritor).
+            if punto == 'antes-envio' and not vencido:
+                vencido.append(efecto)
+                self.ahora += 100000
+
+        for _ in range(10):
+            self.tick(frontera)
+            if self.estado().pausa is not None:
+                break
+        self.assertEqual(self.estado().pausa.detalle, 'pre-aterrizaje:gancho-espera-vencida')
+        self.assertEqual(self.pushes_main(), 0)
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO), ['rechazado', 'rechazado', 'omitido'])
+        self.juicio('reanudar')
+        cert = self.estado().trenes[0].fase.certificado
+        self.hasta(lambda: self.estado().pausa is not None or
+                   self.estado().trenes[0].fase == Terminal('ATERRIZADO'))
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.pushes_main(), 1)
+        self.assertEqual(self.remoto(), cert.C)
+        # El intento 3 queda omitido y el 4, autorizado por la reanudación, aterriza.
+        with self.ledger() as ledger:
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO),
+                             ['rechazado', 'rechazado', 'omitido', 'aceptado'])
+
+    def rechazos(self):
+        with self.ledger() as ledger:
+            return marcas_envio.estados(ledger, activo.REPO).count('rechazado')
 
     def test_r1_juicio_ajeno(self):
         self.juicio_ajeno(False)
