@@ -320,6 +320,12 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads, lectura)
         if previo is not None and not pendiente:
             lectura = previo.resolver(estado, tren, lectura)
-        return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos),
-                         not isinstance(lectura, (Incierto, EsperaPrevia)))
+        completo = not isinstance(lectura, (Incierto, EsperaPrevia))
+        if completo and previo is not None and previo.config.get("recuperar_main") and isinstance(lectura, EnBase):
+            # F1 (opción B): sin envío abierto para esta clave, EnBase no prueba
+            # un intento. La clave sigue viva y su reintento no la cuenta.
+            abierta = previo.envios.get(tren.id)
+            if not (abierta and abierta["clave"] == efecto.clave and abierta["intento"] == fase.intentos):
+                completo = False
+        return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), completo)
     raise ValueError("efecto o fase no soportados")

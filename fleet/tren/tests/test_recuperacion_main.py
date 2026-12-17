@@ -364,15 +364,41 @@ class RecuperacionTests(unittest.TestCase):
         else:
             self.assertIsNone(self.estado().pausa)
 
-    @pendiente_s('un envío a main donde Q no enviaba')
+    def conteo_sin_envio(self, recuperar):
+        """F1 (opción B): un promover sin envío que termina en EnBase."""
+        from git_ops import FalloGit
+        c = self.contexto
+        c.config['recuperar_main'] = recuperar
+        self.hasta_fase(Certificado)
+        with patch.object(c.git, 'promover', side_effect=FalloGit('operacion-git-fallida')):
+            c.tick(2000)
+        (self.raiz / 'apto-1.json').write_bytes(b'{}')
+        # 2120 relee main en B; 2240 consume el resultado si el intento contó.
+        c.tick(2120)
+        c.tick(2240)
+        self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
+        with self.ledger() as ledger:
+            return marcas_envio.promovidas(ledger, activo.REPO)
+
+    def test_f1_sin_envio_no_cuenta_con_recuperar(self):
+        llaves = self.conteo_sin_envio(True)
+        self.assertEqual(len(llaves), 1)
+        comprobar_ack(self, llaves[0], 0)
+        fase = self.estado().trenes[0].fase
+        self.assertEqual((fase.intentos, fase.reintento_pendiente), (1, False))
+
+    def test_f1_sin_envio_cuenta_como_en_n_sin_recuperar(self):
+        llaves = self.conteo_sin_envio(False)
+        comprobar_ack(self, llaves[0], 1)
+        fase = self.estado().trenes[0].fase
+        self.assertTrue(fase.intentos == 2 or fase.reintento_pendiente, fase)
+
     def test_r3_preparado_sin_envio(self):
         self.preparado(0)
 
-    @pendiente_s('el intento preparado sin envío consume su clave (regla F1 de efectos)')
     def test_r3_preparado_dos_rechazos(self):
         self.preparado(2)
 
-    @pendiente_s('el intento preparado sin envío consume su clave (regla F1 de efectos)')
     def test_r3_preparado_tres_rechazos(self):
         self.preparado(3)
 

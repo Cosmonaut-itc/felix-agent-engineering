@@ -494,8 +494,8 @@ class PausasTests(ContextoR1):
         self.llave, self.recibos = llave, tren.recibos
         return tren.id
 
-    def salida(self, decision='reanudar'):
-        """El juicio sobre el tren aterriza sin envío, con un ACK y un aviso por recibo."""
+    def salida(self, decision='reanudar', ack=1):
+        """El juicio sobre el tren aterriza sin envío, con `ack` ACK y un aviso por recibo."""
         self.juicio(decision)
         for _ in range(2):
             self.hora_tick += 120
@@ -505,7 +505,7 @@ class PausasTests(ContextoR1):
             historia = ledger.estado(activo.REPO, operativo=True, historia=True)
             self.assertEqual(historia.trenes[0].fase, Terminal('ATERRIZADO'))
         self.assertEqual(self.pushes_main(), 0)
-        recuperacion.comprobar_ack(self, self.llave)
+        recuperacion.comprobar_ack(self, self.llave, ack)
         avisos = [json.loads(p)['endpoint'] for p in self.lineas('posts.log') if '"state": "success"' in p]
         self.assertEqual(len(avisos), len(self.recibos))
         self.assertEqual(len(set(avisos)), len(avisos))
@@ -522,7 +522,9 @@ class PausasTests(ContextoR1):
         self.tick()
         self.assertEqual(self.estado().pausa.detalle, 'pre-aterrizaje:ci-sin-resultado')
         self.llegada()
-        self.salida()
+        # F1 (opción B): con recuperar_main, el promover que lee main en B sin
+        # envío abierto no cuenta como intento ni consume su clave. N la consume.
+        self.salida(ack=0 if activa else 1)
 
     def test_ci_agotado(self):
         self.ci(True)
