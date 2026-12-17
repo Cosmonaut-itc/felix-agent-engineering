@@ -4010,18 +4010,30 @@ class Install(unittest.TestCase):
             parsed = plistlib.loads(agent.read_bytes())
             self.assertEqual(parsed['StartInterval'], 300)
             self.assertIn('boat-pool" vigilar', parsed['ProgramArguments'][-1])
-            self.assertEqual(commands[0], 'plutil -lint ' + str(agent))
-            self.assertEqual(commands[-1], f'launchctl bootstrap gui/{os.getuid()} {agent}')
+            cover = agent.with_name('local.pao.boat-cobertura.plist')
+            parsed = plistlib.loads(cover.read_bytes())
+            self.assertEqual((parsed['Label'], parsed['StartInterval'], parsed['RunAtLoad']),
+                             ('local.pao.boat-cobertura', 180, True))
+            self.assertIn('boat-pool" cobertura 2>>', parsed['ProgramArguments'][-1])
+            self.assertNotIn('--inicio', parsed['ProgramArguments'][-1])
+            self.assertTrue((link.resolve().parent / 'cobertura.py').is_file())
+            self.assertEqual(commands[:2], ['plutil -lint ' + str(agent), 'plutil -lint ' + str(cover)])
+            self.assertEqual(commands[-2:], [f'launchctl bootstrap gui/{os.getuid()} {agent}',
+                                             f'launchctl bootstrap gui/{os.getuid()} {cover}'])
 
     def test_recarga_espera_bootout(self):
         with self.install(loaded=True) as (home, _, commands):
             domain = f'gui/{os.getuid()}'
             agent = home / 'Library/LaunchAgents/local.pao.boat-pool.plist'
-            inspect = f'launchctl print {domain}/local.pao.boat-pool'
-            self.assertEqual(commands[1:], [
-                inspect, f'launchctl bootout {domain} {agent}',
+            cover = agent.with_name('local.pao.boat-cobertura.plist')
+            inspect = f'launchctl print {domain}/local.pao.boat-cobertura'
+            # El generador se descarga antes que vigilar y antes de cambiar el enlace.
+            self.assertEqual(commands[2:], [
+                inspect, f'launchctl bootout {domain} {cover}',
                 inspect, 'sleep 1', inspect, 'sleep 1', inspect,
+                f'launchctl print {domain}/local.pao.boat-pool',
                 f'launchctl bootstrap {domain} {agent}',
+                f'launchctl bootstrap {domain} {cover}',
             ])
 
 

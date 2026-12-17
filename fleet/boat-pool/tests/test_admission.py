@@ -109,7 +109,10 @@ def probe(argv, timeout):
         print(name, file=stream)
     return test_pool.sick_reply('docker-sin-respuesta') if name == test_pool.NAME else test_pool.HEALTHY
 main = pool.main
-pool.main = lambda: main(probe_runner=probe)
+def notify(message):
+    with (home / 'notices').open('a') as stream:
+        print(message, file=stream)
+pool.main = lambda: main(probe_runner=probe, notify=notify)
 def request(self, method, path, body=None):
     if path == '/limits' and barrier:
         (home / ('ready-' + barrier)).touch()

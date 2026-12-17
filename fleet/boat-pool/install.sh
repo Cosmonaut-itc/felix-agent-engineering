@@ -5,32 +5,36 @@ umask 077
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 lib="$HOME/.local/lib/boat-pool"
 bin="$HOME/.local/bin"
-agent="$HOME/Library/LaunchAgents/local.pao.boat-pool.plist"
+agents="$HOME/Library/LaunchAgents"
 domain="gui/$(id -u)"
-job="$domain/local.pao.boat-pool"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/boat-pool"
 config="${XDG_CONFIG_HOME:-$HOME/.config}/boat-pool"
 
-mkdir -p "$lib" "$bin" "${agent%/*}" "$state" "$config"
+mkdir -p "$lib" "$bin" "$agents" "$state" "$config"
 release=$(mktemp -d "$lib/package.XXXXXXXX")
-for module in boat-pool boat_api.py pool.py budget.py admission.py authority.py; do
+for module in boat-pool boat_api.py pool.py budget.py admission.py authority.py cobertura.py; do
   cp "$source_dir/$module" "$release/"
 done
-cp "$source_dir/launchagents/local.pao.boat-pool.plist" "$agent"
-plutil -lint "$agent"
+# vigilar reduce la exposición; cobertura renueva el comprobante antes de que venza.
+for label in boat-pool boat-cobertura; do
+  cp "$source_dir/launchagents/local.pao.$label.plist" "$agents/local.pao.$label.plist"
+  plutil -lint "$agents/local.pao.$label.plist"
+done
 
 if [ ! -f "$config/pool.json" ]; then
   printf 'Configura %s antes de cargar el LaunchAgent.\n' "$config/pool.json" >&2
   exit 64
 fi
 descargar() {
+  job="$domain/local.pao.$1"
+  agent="$agents/local.pao.$1.plist"
   launchctl print "$job" >/dev/null 2>&1 || return 0
   launchctl bootout "$domain" "$agent"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     launchctl print "$job" >/dev/null 2>&1 || return 0
     sleep 1
   done
-  echo 'boat-pool: launchd no soltó el job en 10 s' >&2
+  echo "boat-pool: launchd no soltó $1 en 10 s" >&2
   exit 1
 }
 python3 -IB - "$release" "$config" <<'PY'
@@ -44,7 +48,8 @@ config = authority.read(Path(sys.argv[2]) / 'pool.json')
 atomic_json(directory / 'release.json', dict(files=authority.release(directory),
             home=str(Path.home().resolve()), org=config['org'], generation=directory.name))
 PY
-descargar
+descargar boat-cobertura
+descargar boat-pool
 python3 -IB - "$release" "$bin" <<'PY'
 import os, sys
 from pathlib import Path
@@ -60,4 +65,5 @@ with lock(root / 'org.lock'):
     os.replace(link, dest / 'boat-pool')
     sync_dir(dest)
 PY
-launchctl bootstrap "$domain" "$agent"
+launchctl bootstrap "$domain" "$agents/local.pao.boat-pool.plist"
+launchctl bootstrap "$domain" "$agents/local.pao.boat-cobertura.plist"

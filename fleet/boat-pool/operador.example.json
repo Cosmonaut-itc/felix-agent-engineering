@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "org": "<org>",
+  "vigente_hasta": 1798761600,
+  "completa": true,
+  "drenado": true,
+  "fuentes": {
+    "facturacion": "<ref-extracto-de-facturacion>",
+    "garantia": "<ref-garantia-de-cierre>",
+    "derechos": "<ref-contrato-del-plan>",
+    "drenaje": "<ref-acta-de-drenaje>"
+  },
+  "saldo_inicial": "<saldo-del-monedero-al-inicio-del-mes>",
+  "movimientos": [
+    {"id": "<id-pago-del-plan>", "tipo": "plan", "estado": "pagado", "fecha": "<fecha-UTC>",
+     "usd": "<precio-del-plan>", "monedero": "0", "desde": "<inicio-del-ciclo-UTC>", "hasta": "<fin-del-ciclo-UTC>"}
+  ],
+  "futuros": [],
+  "autorizado": 0,
+  "externos": {
+    "altas": {"prueba": "<ref-cota-altas>", "desde": 1796083200, "hasta": 1798761600,
+              "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0},
+    "renovaciones": {"prueba": "<ref-cota-renovaciones>", "desde": 1796083200, "hasta": 1798761600,
+                     "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0},
+    "ci": {"prueba": "<ref-cota-ci>", "desde": 1796083200, "hasta": 1798761600,
+           "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0},
+    "alineacion": {"prueba": "<ref-cota-alineacion>", "desde": 1796083200, "hasta": 1798761600,
+                   "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0, "incluye": ["<id-vm>"]},
+    "legado": {"prueba": "<ref-cota-legado>", "desde": 1796083200, "hasta": 1798761600,
+               "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0},
+    "otros": {"prueba": "<ref-cota-otros>", "desde": 1796083200, "hasta": 1798761600,
+              "factura": 0, "debito": 0, "incluidos": 0, "arranques": 0}
+  },
+  "sesiones": {
+    "<id-vm>": {"generacion": "<generacion>", "inicio": 1796083200, "cola_s": 600,
+                "sin_pendientes": true, "prueba": "<ref-garantia-de-la-sesion>"},
+    "<id-vm-ajena>": {"generacion": "<generacion>", "inicio": 1796083200, "cola_s": 600,
+                      "sin_pendientes": true, "prueba": "<ref-garantia>", "repo": "<organizacion>/<repo>",
+                      "tipo": "large", "factor": 2}
+  },
+  "cierres": {
+    "<huella-de-sesion>": {"through": 1796090000, "prueba": "<ref-cierre-de-facturacion>"}
+  }
+}

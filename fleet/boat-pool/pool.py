@@ -2241,8 +2241,8 @@ def parser():
         target.add_argument('--todas', action='store_true')
     commands.add_parser('despertar').add_argument('--repo', required=True)
     commands.add_parser('vigilar')
-    cmd = commands.add_parser('conciliar')
-    cmd.add_argument('--inicio', action='store_true')
+    for name in ('conciliar', 'cobertura'):
+        commands.add_parser(name).add_argument('--inicio', action='store_true')
     commands.add_parser('reporte').add_argument('--dia', type=iso_day)
     cmd = commands.add_parser('presupuesto', help='consultar el gasto mensual de la organización sin modificar el pool')
     cmd.add_argument('--datos', type=Path, help='JSON privado de cargos y atribución mensual en UTC')
@@ -2296,8 +2296,15 @@ def main(argv=None, **pool_options):
         print('configuración o argumentos del pool inválidos', file=sys.stderr)
         return 64
     try:
+        if args.command == 'cobertura':
+            from cobertura import run
+            return run(pool, args.inicio)
         if args.command == 'conciliar':
-            print(json.dumps(pool.authority.publish(args.inicio)))
+            # El generador de cobertura toma el mismo candado durante todo su ciclo.
+            with lock(pool.state / 'cobertura.lock', wait=False) as held:
+                if not held:
+                    raise Unavailable('puerta', 'generador de cobertura en curso. Reintentar al terminar')
+                print(json.dumps(pool.authority.publish(args.inicio)))
         elif args.command == 'pedir':
             print(json.dumps(pool.ask(args), ensure_ascii=False))
         elif args.command == 'latido':

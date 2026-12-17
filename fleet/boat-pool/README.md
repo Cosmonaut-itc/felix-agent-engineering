@@ -39,7 +39,8 @@ reserva capacidad. Cada VM necesita cobertura propia para mantenerse activa.
    sólo al inaugurar una autoridad sin historia. Para los demás cortes,
    incluida una actualización, usa `boat-pool conciliar`. Si cambió la
    revisión vuelve a preparar el cruce. La salida informa el saldo posterior.
-   `presupuesto` sigue siendo una consulta independiente.
+   `presupuesto` sigue siendo una consulta independiente. El
+   [generador](#generador-del-comprobante) hace este paso y el cruce.
 4. Repite una inicialización interrumpida con el comprobante original vigente.
    Si vence después de asentar la revisión 1, conserva el libro, su cabecera
    y la marca provisional. Publica un comprobante fresco contra la revisión 1
@@ -152,6 +153,61 @@ queda en espera de capacidad incluso si se soltó antes del despacho.
 Un veredicto activo de sonda enferma permite probar otra VM cubierta
 antes de conceder. El cuerpo queda fijado desde la primera reserva.
 
+### Generador del comprobante
+
+`boat-pool cobertura` arma el comprobante, lo valida con la misma
+`Authority.validate` que usa `conciliar` sobre una copia del libro, lo
+publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
+
+- **Boat**: `limites` completos, inventario de la organización, y por VM viva
+  nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
+  (`servicio_hasta`). Un `stoppedAt` de una VM detenida o archivada fija el
+  cierre de su generación.
+- **Estado local**: `revision` y sesiones del libro, `instalacion` de
+  `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
+  liquidaciones cerradas se repiten tal cual. Cada sesión viva iniciada antes
+  del corte lleva su prefijo hasta el corte con el multiplicador acreditado.
+- **Operador**: todo lo que Boat no informa, en `~/.config/boat-pool/operador.json`
+  (fuera del repositorio, sólo legible por su dueño). Parte de
+  [operador.example.json](operador.example.json).
+
+La declaración del operador contiene:
+
+- `version=1`, `org` y `vigente_hasta` (Unix UTC). Hasta ese instante el
+  operador responde de los movimientos y de las cotas. El comprobante nunca
+  vence después.
+- `completa` y `drenado` en `true`, y las cuatro referencias de `fuentes`.
+- `saldo_inicial`, `movimientos`, `futuros`, `renovacion` si el ciclo vence
+  dentro del mes y `autorizado`, según el contrato v1.
+- `externos` con los seis productores. En `incluye` basta listar el ID de VM
+  o la huella de sesión. El generador calcula cada tramo desde el corte.
+- `sesiones` por ID de VM viva: `generacion`, `inicio`, `cola_s`,
+  `sin_pendientes: true` y `prueba`. Una VM ajena al pool añade `repo` y,
+  si Boat no los informa, `tipo` y `factor`. Una garantía nueva se declara
+  antes de que la VM aparezca viva. Si no, el generador no publica.
+- `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
+  cuando la VM ya no aparece en Boat o volvió a encenderse con otra generación.
+
+Si falta una fuente, vence, contradice a Boat o al libro, o el candidato no
+pasa la autoridad, el generador no toca el comprobante y sale con 75. El
+comprobante anterior vence solo. Un déficit coherente sí se publica para
+asentar la deuda, también sale con 75 y no abre plazas. Si `conciliar`
+rechaza el corte ya publicado, el generador restituye el anterior mientras
+siga asentado y reintenta hasta tres veces. Cada pasada deja el resultado,
+el motivo y la condición de reintento en
+`~/.local/state/boat-pool/cobertura-estado.json`. Cada motivo nuevo se avisa
+una vez en `avisos.log` y por notificación.
+
+El LaunchAgent `local.pao.boat-cobertura` ejecuta `boat-pool cobertura` al
+cargar y cada 180 s. El comprobante vale hasta 900 s y nunca pasa del fin del
+día UTC, del ciclo ni de la declaración. Tras la medianoche UTC puede quedar
+cerrado hasta la pasada siguiente. El generador y `conciliar` comparten el
+candado `cobertura.lock`. Otra pasada o una conciliación manual en curso
+salen con 75 sin escribir. Un corte en cualquier punto se recupera en la pasada
+siguiente: antes de publicar no cambia nada, entre publicar y conciliar el
+corte nuevo bloquea las plazas hasta el siguiente cruce, y tras conciliar
+sólo falta el estado. El LaunchAgent nunca usa `--inicio`.
+
 ## Instalación en la MacBook
 
 Copia [pool.example.json](pool.example.json) a
@@ -160,7 +216,8 @@ Copia [pool.example.json](pool.example.json) a
 reservados del inventario privado. Los bloqueos permanentes se escriben
 como cadena y los temporales como un objeto con `id` y `hasta` en UTC.
 El instalador copia el programa a `~/.local/lib/boat-pool`, lo enlaza en
-`~/.local/bin/boat-pool` y carga el LaunchAgent en la sesión gráfica.
+`~/.local/bin/boat-pool` y carga en la sesión gráfica los LaunchAgents de
+`vigilar` y del generador. Descarga el generador antes de cambiar el enlace.
 
 ```sh
 fleet/boat-pool/install.sh
@@ -177,8 +234,26 @@ pao-tren candado -- sh -c '
 ' sh "$checkout" "$sha"
 ```
 
-El instalador copia el pool y recarga `vigilar` bajo el candado. El tick
-siguiente ya puede usar el pool nuevo. Véase
+El instalador copia el pool y recarga `vigilar` y el generador bajo el
+candado. El tick siguiente ya puede usar el pool nuevo.
+
+#### Corte conjunto con la autoridad de coste
+
+La autoridad y el generador se instalan juntos. Sin comprobante vigente,
+Boat queda cerrado para los trenes.
+
+1. Copia [operador.example.json](operador.example.json) a
+   `~/.config/boat-pool/operador.json` con permisos `600` y declara los datos
+   reales con sus referencias. Incluye una garantía por cada VM viva.
+2. Drena escritores y vigías según «Actualización y recuperación» y ejecuta
+   el instalador. Sin autoridad inaugurada, cada pasada del generador sale con
+   75 y avisa `autoridad sin inaugurar`.
+3. Inaugura una sola vez con `boat-pool cobertura --inicio`. Comprueba
+   `resultado: publicado` en la salida y en `cobertura-estado.json`, y que
+   `pedir` concede.
+4. A partir de ahí el LaunchAgent renueva el comprobante. Mantén
+   `operador.json` al día: nuevas sesiones, movimientos, cotas del mes
+   siguiente y `vigente_hasta`. Véase
 [Instalar una versión nueva](../tren/README.md#instalar-una-versión-nueva).
 
 El LaunchAgent ejecuta `vigilar` al cargar y cada cinco minutos. Cada VM
