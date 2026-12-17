@@ -51,7 +51,9 @@ mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
 tarifa que Boat informa en `limites`. La autoridad y el generador rechazan una
 garantía con `factor` por encima de `FACTOR_MAX` = 4 o `cola_s` por encima de
 `COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 400 = 45 600 s, USD 0.456
-por petición (USD 0.228 con multiplicador 2). Además, el plazo que esa petición
+por petición (USD 0.228 con multiplicador 2). Sólo las VMs del pool envían
+expansiones, así que `FACTOR_MAX` acota sus garantías y no las de VMs ajenas
+(una xlarge informa 5.555555555555555). Además, el plazo que esa petición
 alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad
 deniega ese inventario como alargue sin expansión. La suma de
 reservas abiertas nunca supera el crédito incluido libre ni el margen que
@@ -136,7 +138,7 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
 - `garantias` por nombre de VM del pool: `id`, `tipo`, `factor` y `cola_s`.
   Es la garantía de expansión que usan arranques y renovaciones.
 - `politica` debe coincidir con `admission.POLICY`. Se admite consumo sólo
-  de incluidos con multiplicador entero acreditado, segundos completos y
+  de incluidos con multiplicador acreditado, segundos completos y
   horas con decimales convertidas a segundos con `Decimal`, sin cargos fijos
   extra. Los paquetes son prepago: su cargo está en `movimientos`, su saldo
   nunca cuenta como disponible y sólo puede bajar entre cortes.
@@ -217,6 +219,36 @@ queda en espera de capacidad incluso si se soltó antes del despacho.
 Un veredicto activo de sonda enferma permite probar otra VM cubierta
 antes de conceder. El cuerpo queda fijado desde la primera reserva.
 
+### Multiplicador y estados de Boat
+
+Boat informa `billingMultiplier` como entero (large: 2) o como float (small:
+0.5, xlarge: 5.555555555555555). El comprobante y el libro guardan el valor
+tal cual llega y sólo se opera con `admission.multiplier`. Esa función toma
+el texto decimal más corto del float (`repr`), lo redondea hacia arriba a
+millonésimas y lo devuelve como `Fraction`. Así 0.5 vale exactamente 1/2 y
+5.555555555555555 vale 5.555556, nunca menos que el 50/9 que cobra Boat. Un
+entero, un float no finito, un texto o un booleano no se aceptan. Los segundos
+ponderados (`weighted`) se redondean hacia arriba en cada tramo; los tramos por
+mes son diferencias de lo acumulado y suman el total. El exceso es como mucho
+un segundo ponderado por tramo. Una garantía o política cuyo multiplicador no
+es el mismo que el de Boat tras esa conversión se rechaza: 5.56 no es
+5.555555555555555, y 5.555556 sí.
+
+Cada estado de Boat pertenece a una clase, la misma para el generador, la
+autoridad y `vigilar` (`admission.LIVE`, `TRANSIT` y `OFF`):
+
+- **Vivo**: `ready`, `idle` y `running`.
+- **En transición**: `init`, `provisioning`, `provisioned`, `cloning`,
+  `resuming`, `archiving` y `stopping`, y también `error` y `cancelled`.
+  Facturan: entran como vivas.
+- **Detenido**: `archived` y `stopped`. No facturan; `stoppedAt` cierra la
+  sesión.
+
+Un estado desconocido falla cerrado: el generador no publica
+(`estado de Boat desconocido en …`), la autoridad pide otro corte entre cortes
+y deniega al publicar, y `vigilar` no apaga esa VM. Para el saldo cuenta como
+que factura.
+
 ### Generador del comprobante
 
 `boat-pool cobertura` arma el comprobante, lo valida con la misma
@@ -252,7 +284,12 @@ La declaración del operador contiene:
 - `garantias`, una vez por VM: por nombre para una VM del pool (`factor`,
   `cola_s`, `sin_pendientes: true`, `prueba`; `repo`, si figura, debe ser el
   del pool) y por ID para una VM ajena concreta (además `repo` y, si Boat no
-  los informa, `tipo` y `factor`).
+  los informa, `tipo` y `factor`). Una VM ajena siempre encendida, que Boat
+  informa sin `archiveAfter` ni `ttlSeconds`, declara además
+  `sin_plazo: true`. Cada corte la acredita hasta su `vigente_hasta` más
+  `cola_s`, y la fila lleva `sin_plazo: true`. Si Boat le pone plazo, la
+  autoridad deja de reconocer la fila y el corte siguiente la acredita con
+  su `archiveAfter`. Sin esa marca, una VM sin plazo no publica.
 - `politicas` opcional por productor de `externos`: `nombre` (expresión
   regular que debe casar con el nombre entero de la VM), `tope` de VM vivas a
   la vez, `repo`, `cola_s`, `sin_pendientes: true`, `prueba` y, si Boat no
@@ -299,6 +336,30 @@ salen con 75 sin escribir. Un corte en cualquier punto se recupera en la pasada
 siguiente: antes de publicar no cambia nada, entre publicar y conciliar el
 corte nuevo bloquea las plazas hasta el siguiente cruce, y tras conciliar
 sólo falta el estado. El LaunchAgent nunca usa `--inicio`.
+
+### Modo en seco
+
+`boat-pool cobertura --seco` hace la pasada completa sin publicar: lee Boat
+(sólo `GET`), el libro y `operador.json`, arma el candidato y lo valida con la
+misma `Authority.validate` sobre una copia del libro en memoria. No escribe
+comprobante, candidato, libro, estado ni avisos, y no toma candados: lee el
+libro sin `org.lock`, porque sólo se reemplaza de forma atómica, y no espera a
+otra pasada ni a `conciliar`. Funciona sin autoridad inaugurada (valida como
+`--inicio`) y con `operador.json` ausente o incompleto.
+
+Imprime un objeto JSON en la salida estándar y cada motivo de bloqueo en la de
+errores, con el prefijo `boat-pool: seco:`:
+
+```json
+{"resultado": "bloqueado", "motivos": ["falta autorizado en la declaración del operador",
+ "VM viva sin garantía declarada: …, ni política que la reclame"],
+ "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"]}
+```
+
+`motivos` lista cada campo de `operador.json` que falta o no cuadra, cada VM
+viva que no cubre, el rechazo de la autoridad o el déficit. Con
+`resultado: publicaria` añade `corte`, `vigente_hasta` y los nombres de las
+sesiones. Sale con 0 si publicaría y con 75 si no.
 
 ### Poda del libro
 
