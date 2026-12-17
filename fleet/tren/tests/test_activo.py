@@ -681,10 +681,15 @@ class ActivoTests(unittest.TestCase):
                 raise subprocess.TimeoutExpired(argv, 1)
             return original(argv, **kwargs)
         self.contexto.git.ejecutar = sin_lectura
+        with self.ledger() as ledger:
+            ack = ledger.outbox(REPO)[0]
         self.contexto.tick(3000)
         self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
         with self.ledger() as ledger:
-            self.assertEqual(ledger.outbox(REPO)[0]["estado"], "fallido")
+            self.assertEqual(ledger.outbox(REPO)[0], ack)
+            self.assertEqual(ack["estado"], "resultado")
+            self.assertEqual(ledger.db.execute(
+                "SELECT count(*) FROM events WHERE tipo='reconciliacion-incierta'").fetchone()[0], 1)
         self.contexto.git.ejecutar = original
         self.assert_aterrizado_una_vez()
 
@@ -782,7 +787,10 @@ for punto in ("paso-guardado", "antes-ejecutar", "efecto-ejecutado", "antes-regi
     for tipo in ("armar-candidato", "solicitar-ci", "iniciar-suite", "promover"):
         setattr(ActivoTests, "test_muerte_" + punto.replace("-", "_") + "_" + tipo.replace("-", "_"),
                 prueba_muerte(punto, tipo))
-for punto, tipo in (("antes-push", "promover"), ("durante-promover", "promover"),
+# antes-envio y envio-guardado rodean la marca durable del envío de N
+# (equivalente de test_muerte_antes_marca_push de Q).
+for punto, tipo in (("antes-push", "promover"), ("antes-envio", "promover"),
+                    ("envio-guardado", "promover"), ("durante-promover", "promover"),
                     ("tras-lanzar", "iniciar-suite"), ("publicacion-recibo", "iniciar-suite")):
     setattr(ActivoTests, "test_muerte_" + punto.replace("-", "_"), prueba_muerte(punto, tipo))
 

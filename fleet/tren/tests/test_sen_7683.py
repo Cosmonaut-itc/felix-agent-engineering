@@ -87,6 +87,47 @@ with open({str(self.log)!r}, 'a') as log:
         self.registro.guardar_paso(Estado(REPO, entradas, (tren,), pausa), (), 1)
         return tren
 
+    def test_r2_reintentar_liberacion_con_cuota(self):
+        from observador import LimiteGitHub
+        self.liberar_durante_pausa(LimiteGitHub('core', 600), 75)
+
+    def liberar_durante_pausa(self, fallo, codigo):
+        self.observador.config['recuperar_main'] = True
+        self.guardar(EsperandoCI(CANDIDATO, 100))
+        self.tick(100)
+        with patch.object(self.observador, 'observar', side_effect=fallo) as api:
+            self.assertEqual(self.intento_tick(220)[0], codigo)
+            self.cli('pausa', '--motivo', 'prueba', ahora=221)
+            self.escribir_pool(self.binario, 'sys.exit(1)')
+            self.tick(222)
+            self.assertEqual(self.fallos()[0]['comando'], 'liberar-reserva')
+            self.escribir_pool(self.binario)
+            for hora, activar in ((223, True), (340, False), (460, True)):
+                self.observador.config['recuperar_main'] = activar
+                self.assertEqual(self.intento_tick(hora)[0], codigo)
+                self.assertEqual(self.estado().pausa.motivo, 'manual')
+                self.assertEqual(api.call_count, 1)
+            self.assertEqual([a[0][0] for a in self.llamadas()], ['reservar'] + ['liberar-reserva'] * 4)
+            self.assertEqual(self.registro.recuperacion_main(REPO)['relecturas'], 0)
+
+    def test_r1_pausa_en_espera_libera_reserva(self):
+        from observador import FalloMain
+        self.observador.config['recuperar_main'] = True
+        self.guardar(EsperandoCI(CANDIDATO, 100))
+        self.tick(100)
+        with patch.object(self.observador, 'observar', side_effect=FalloMain('api-no-disponible')) as api:
+            self.tick(220)
+            self.cli('pausa', '--motivo', 'prueba', ahora=221)
+            self.tick(222)
+            self.assertEqual(api.call_count, 1)
+        self.assertEqual(self.estado().pausa.motivo, 'manual')
+        self.assertEqual([a[0][0] for a in self.llamadas()], ['reservar', 'liberar-reserva'])
+        self.assert_ultimo_estado_guardado()
+
+    def test_r2_reintentar_liberacion_durante_pausa(self):
+        from observador import FalloMain
+        self.liberar_durante_pausa(FalloMain("api-no-disponible"), 0)
+
     def guardar_lote_doble(self):
         segunda = entrega(2)
         self.registro.entregar(segunda, 2)
@@ -97,6 +138,11 @@ with open({str(self.log)!r}, 'a') as log:
     def guardar_promocion(self):
         B, C, arbol = CANDIDATO.B, CANDIDATO.C, CANDIDATO.arbol
         self.git.reconciliar = Mock(return_value=EnBase(B, C))
+        self.git.validar_almacen = Mock()
+        self.git.verificar = Mock()
+        self.git.traer = Mock(side_effect=lambda ref: ref)
+        self.git.texto = Mock(return_value="false")
+        self.git.git = Mock(return_value=SimpleNamespace(returncode=1))  # C no es ancestro.
         return self.guardar(Promoviendo(Certificado(C, arbol, 'suite.json', 'verde', B)))
 
     def estado(self):
@@ -678,6 +724,17 @@ with open({str(self.log)!r}, 'a') as log:
         filas = self.registro.db.execute(
             "SELECT payload FROM events WHERE repo=? AND tipo='relevo-boat-liberado'", (REPO,))
         self.assertEqual([json.loads(fila[0])['lote'] for fila in filas], [tren.id])
+
+    def test_vigencia_historia_incompleta_no_acredita_divergencia(self):
+        self.observador.config['recuperar_main'] = True
+        self.guardar_promocion()
+        self.tick(100)
+        self.git.texto.return_value = 'true'
+        self.git.reconciliar.return_value = EscritorExterno(CANDIDATO.B, CANDIDATO.C, 'f' * 40)
+        self.tick(220)
+        self.git.texto.assert_called_with('rev-parse', '--is-shallow-repository')
+        self.assertIsInstance(self.estado().trenes[0].fase, Promoviendo)
+        self.assertEqual(self.registro.recuperacion_main(REPO)['causa'], 'ascendencia-incierta')
 
     def test_reanudar_no_recrea_un_relevo_ya_liberado(self):
         pool, inicio = self.preparar_pool()

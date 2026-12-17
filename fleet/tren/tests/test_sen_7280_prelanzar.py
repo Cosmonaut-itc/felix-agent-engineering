@@ -334,6 +334,27 @@ class TickActivoTests(Productor, unittest.TestCase):
         self.hasta(Terminal)
         self.assertEqual(self.eventos('suite-prelanzada-sin-leer'), [])
 
+    def test_prelanzamiento_aplaza_lectura_main_sin_convertir_en_aviso(self):
+        from git_ops import FalloGit
+        self.contexto.config['recuperar_main'] = True
+        self.hasta(Armado)
+        leer = self.contexto.git.leer_ref
+
+        def remoto(ref):
+            if ref == 'refs/heads/main':
+                raise FalloGit('lectura-remota-fallida')
+            return leer(ref)
+
+        with patch.object(Jale, 'prelanzar', autospec=True,
+                          side_effect=lambda j, c, t: j.operador.main()) as lanzar, \
+             patch.object(self.contexto.git, 'leer_ref', side_effect=remoto):
+            salida = self.tick()
+            self.tick()
+            self.assertEqual(lanzar.call_count, 1)
+            self.assertEqual(salida['recuperacion_main']['origen'], 'operador')
+            self.assertFalse(self.eventos('prelanzamiento-fallido'))
+            self.assertFalse(self.invocaciones())
+
     def test_pre_lanzamiento_fallido_visible_y_ci_con_resultado(self):
         with patch.object(Jale, 'prelanzar', side_effect=OSError('/privado')):
             tren, resultado = self.hasta(EsperandoCI)

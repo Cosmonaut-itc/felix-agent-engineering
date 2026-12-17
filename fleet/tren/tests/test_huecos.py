@@ -134,7 +134,15 @@ class HuecosTests(unittest.TestCase):
         return envio["operacion"]
 
     def test_timeout_del_push_rechaza_el_hueco_y_acredita_sin_segundo_push(self):
+        self.transporte_vivo(False)
+
+    def test_transporte_vivo_con_recuperacion(self):
+        self.transporte_vivo(True)
+
+    def transporte_vivo(self, recuperar):
+        self.contexto.config["recuperar_main"] = recuperar
         cert = self.hasta_fase(Certificado).trenes[0].fase
+        self.comando(self.origen, "config", "core.logAllRefUpdates", "true")
         recibido, liberar = self.raiz / "push-recibido", self.raiz / "liberar-push"
         hook = self.origen / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\n"
@@ -180,6 +188,10 @@ class HuecosTests(unittest.TestCase):
                     self.assertEqual(self.envio_incierto(ledger), operacion)
                 self.assertIsNone(push_en_remoto.poll())
                 self.assertEqual(self.remoto(), self.B)
+                # Con recuperar_main, las relecturas reservadas no repiten el push.
+                for ahora in ((2003, 2123, 2363) if recuperar else ()):
+                    self.contexto.tick(ahora)
+                    self.assertEqual(self.remoto(), self.B)
         finally:
             liberar.touch()
             if push_en_remoto is not None:
@@ -189,20 +201,27 @@ class HuecosTests(unittest.TestCase):
         self.assertEqual(self.ejecutar_cli("hueco", 2003, "--motivo", "reserva"),
                          (2, {"error": "push-a-main-en-curso"}))
         with patch.object(git, "ejecutar", side_effect=timeout) as reconciliacion:
-            self.contexto.tick(2003)
+            self.contexto.tick(2843 if recuperar else 2003)
         intentos = [llamada.args[0] for llamada in transporte_git.call_args_list +
                     reconciliacion.call_args_list if "push" in llamada.args[0] and
                     llamada.args[0][-1].endswith(":refs/heads/main")]
         self.assertEqual(len(intentos), 1)
+        self.assertIn("--force-with-lease=refs/heads/main:" + self.B, intentos[0])
+        self.assertEqual(self.comando(self.origen, "reflog", "show", "--format=%H", "main"), cert.C)
+        avisos = [json.loads(p)["endpoint"] for p in self.lineas("posts.log")
+                  if json.loads(p)["payload"].get("state") == "success"]
+        self.assertEqual(len(avisos), len(self.miembros))
+        self.assertEqual(len(set(avisos)), len(self.miembros))
         self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
         with self.ledger() as ledger:
             self.assertEqual(ledger.outbox(REPO), [])
             self.assertFalse(obligaciones.pendientes(ledger.db, REPO))
             decision, = ledger.decisiones(REPO)
             self.assertEqual(decision, rechazada)
-        self.orden("hueco", 2004, "--motivo", "reserva")
-        self.contexto.tick(2005)
-        self.assertEqual(self.estado().hueco.hasta, 5605)
+        ahora = 2844 if recuperar else 2004
+        self.orden("hueco", ahora, "--motivo", "reserva")
+        self.contexto.tick(ahora + 1)
+        self.assertEqual(self.estado().hueco.hasta, ahora + 3601)
 
     def test_ack_perdido_se_reconcilia_antes_de_admitir_el_hueco(self):
         cert = self.hasta_fase(Certificado).trenes[0].fase

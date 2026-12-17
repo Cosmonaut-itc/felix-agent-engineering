@@ -87,6 +87,34 @@ class RecreacionCheckoutTests(unittest.TestCase):
         self.assertIn(ajeno, self.registrados())
         self.assertIn(self.operador.resolve(), self.registrados())
 
+    def test_main_inaccesible_difiere_recreacion_y_recupera_sin_pausa(self):
+        from git_ops import FalloGit
+        self.config['recuperar_main'] = True
+        shutil.rmtree(self.operador)
+        leer = self.contexto.git.leer_ref
+
+        def fallar(ref):
+            if ref == 'refs/heads/main':
+                raise FalloGit('lectura-remota-fallida')
+            return leer(ref)
+
+        with patch.object(self.contexto.git, 'leer_ref', side_effect=fallar):
+            for ahora in range(100, 1500, 120):
+                _, salida = self.contexto.tick(ahora)
+                if 'recuperacion_main' in salida:
+                    break
+            self.assertEqual(salida['recuperacion_main']['origen'], 'operador')
+            self.assertEqual(salida['recuperacion_main']['proxima'], ahora + 120)
+            self.contexto.tick(ahora + 119)
+            self.assertFalse(self.operador.exists())
+        for instante in range(ahora + 120, ahora + 1800, 120):
+            self.contexto.tick(instante)
+            if isinstance(self.estado().trenes[0].fase, Certificado):
+                break
+        self.assertIsInstance(self.estado().trenes[0].fase, Certificado)
+        self.assertIsNone(self.estado().pausa)
+        self.assert_recreado(True)
+
     def test_directorio_vacio_con_registro_se_recrea(self):
         shutil.rmtree(self.operador)
         self.operador.mkdir()

@@ -213,27 +213,14 @@ def ocupado(ruta):
     return salida.returncode != 1 or bool(salida.stdout or salida.stderr)
 
 
-def checkout_registrado(ruta, git):
-    try:
-        prefijo = "gitdir: "
-        gitfile = (ruta / ".git").read_text(encoding="utf-8").strip()
-        if not gitfile.startswith(prefijo):
-            return False
-        registro = Path(gitfile[len(prefijo):]).resolve()
-        return (registro.parent == git.ruta.resolve() / "worktrees"
-                and not (registro / "locked").exists()
-                and (registro / "HEAD").read_text().strip() == ruta.name
-                and Path((registro / "gitdir").read_text().strip()).resolve() == ruta / ".git")
-    except (OSError, ValueError):
-        return False
-
-
 def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
     worktrees = raiz / "worktrees"
     if worktrees.is_symlink():
         raise ValueError("worktrees enlazado")
     pendientes = worktrees / ".podando"
     almacen = clave(str(git.ruta.resolve()))
+    # Sólo validar la copia existente, incluso para recuperar una poda.
+    git.validar_almacen()
     for ruta in directorios(pendientes):
         marca = pendientes / (ruta.name + ".json")
         if not EN_PODA.fullmatch(ruta.name) or not marca.is_file():
@@ -261,7 +248,7 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
 
     for ruta in directorios(worktrees / almacen):
         metadatos = ruta.stat()
-        if not sha(ruta.name) or not checkout_registrado(ruta, git):
+        if not sha(ruta.name) or not git.checkout_registrado(ruta, para_poda=True):
             motivo = "dueno-desconocido"
         elif ruta.name in shas or referenciada(ruta, referencias):
             motivo = "referencia-viva"
@@ -281,6 +268,7 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
             continue
         destino = con_sufijo(pendientes / ruta.name, ahora, reservado=".json")
         marca = pendientes / (destino.name + ".json")
+        git.comprobar_copia()
         destino_seguro(raiz, destino)
         atomico(marca, json.dumps(almacen).encode("utf-8"))
         os.rename(ruta, destino)
@@ -362,7 +350,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
     config = raiz / "config.json"
     repos = json.loads(config.read_text(encoding="utf-8"))["repos"] if config.exists() else {}
     remotos = Counter(c.get("remoto") for c in repos.values())
-    almacenes = {r: GitTren(c["remoto"], ruta=raiz / "git" / (clave("git", c["remoto"]) + ".git"))
+    almacenes = {r: GitTren(c["remoto"])
                  for r, c in repos.items() if c.get("remoto") and remotos[c["remoto"]] == 1}
     conocidos = set()
     if (raiz / "ledger.sqlite3").is_file():

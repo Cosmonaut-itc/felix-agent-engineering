@@ -12,7 +12,7 @@ from unittest.mock import patch
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
 from dominio import Candidato
-from git_ops import ErrorGit, GitTren
+from git_ops import ErrorGit, FalloGit, GitTren
 from observador import configuracion
 
 
@@ -92,6 +92,37 @@ class RefsOrigenTests(unittest.TestCase):
         candidato = self.armar(git)
         self.assertEqual(self.comando(git.ruta, "for-each-ref", "--format=%(refname)"),
                          "refs/tren/candidatos/" + candidato.C)
+
+    def anterior(self):
+        git = GitTren(str(self.origen), refs_origen=True)
+        self.push(self.B, "refs/tags/base")
+        self.armar(git)
+        (git.ruta / "pao-tren").rename(self.raiz / "marca")
+        return git
+
+    def test_etiquetas_anteriores_al_desactivar_refs_origen(self):
+        git = self.anterior()
+        self.comando(git.ruta, "pack-refs", "--all")
+        nuevo = GitTren(str(self.origen))
+        nuevo.preparar()
+        self.assertEqual(nuevo.traer(self.avanzar_main()), self.comando(self.origen, "rev-parse", "main"))
+        GitTren(str(self.origen)).preparar()
+        self.assertEqual(self.comando(git.ruta, "rev-parse", TAG), self.lateral)
+
+    def test_etiqueta_adicional_en_copia_anterior(self):
+        git = self.anterior()
+        self.comando(git.ruta, "update-ref", "refs/tags/otra", self.lateral)
+        self.comando(git.ruta, "pack-refs", "--all")
+        with self.assertRaisesRegex(FalloGit, "almacen-ocupado"):
+            git.preparar()
+        self.assertFalse((git.ruta / "pao-tren").exists())
+
+    def test_etiqueta_anterior_sustituida(self):
+        git = self.anterior()
+        self.comando(git.ruta, "update-ref", TAG, self.B)
+        with self.assertRaisesRegex(FalloGit, "almacen-ocupado"):
+            git.preparar()
+        self.assertFalse((git.ruta / "pao-tren").exists())
 
     def test_rearmar_el_mismo_lote_converge(self):
         git = GitTren(str(self.origen), refs_origen=True)

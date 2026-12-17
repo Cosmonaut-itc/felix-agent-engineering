@@ -25,7 +25,199 @@ from git_ops import FalloGit
 from operador import FalloSnapshot, Snapshots, lanzamiento_activo
 
 
+def operador_del_corte(c, fallo=False):
+    c.hasito = seleccionar(c.config, c.git)
+    if fallo:
+        patch.object(c.git, "leer_ref", side_effect=FalloGit("lectura-remota-fallida")).start()
+
+
 class SnapshotTests(unittest.TestCase):
+    def test_operador_no_imputa_el_vencimiento(self):
+        from observador import LimiteGitHub
+        from test_recuperacion_main import corte_tick
+        c = self.contexto
+        c.config["recuperar_main"] = True
+        for hora in (100, 220, 340):
+            c.tick(hora)
+        corte_tick(self, 460, "lectura-guardada", preparar=(operador_del_corte, True))
+        self.assertTrue(self.estado().trenes[0].infraestructura_en_fase)
+        with patch.object(c.observador, "api", side_effect=LimiteGitHub("core", 7100)):
+            with self.assertRaises(LimiteGitHub):
+                c.tick(580)
+            self.assertEqual(c.tick(7099)[0], 75)
+        c.tick(7100)
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase, Terminal("RELEGADO"))
+        self.assertEqual([(e.relegaciones, e.ultimo_atasco) for e in estado.entradas], [(0, None)] * 3)
+        self.assertEqual(estado.relegaciones_sin_atribucion, ((1, 1), (2, 1), (3, 1)))
+        self.assertFalse(self.solicitudes())
+
+    def test_r1_fetch_pack_local_no_es_lectura_remota(self):
+        self.config['recuperar_main'] = True
+        with self.ledger() as ledger:
+            snapshots = Snapshots(ledger, activo.REPO, self.contexto.git, self.config)
+            comando = snapshots.comando_git
+            llamadas = []
+
+            def local(ruta, *args, **kwargs):
+                if args[0] == 'fetch-pack':
+                    llamadas.append(args)
+                    raise FalloSnapshot('fallo-local')
+                return comando(ruta, *args, **kwargs)
+
+            with patch.object(snapshots, 'comando_git', local):
+                with self.assertRaisesRegex(FalloSnapshot, 'sha-no-disponible'):
+                    snapshots.traer(self.operador, snapshots.main())
+            self.assertEqual(len(llamadas), 1)
+
+    def test_r1_fetch_de_nueva_punta_es_transitorio(self):
+        self.fetch_interrumpido()
+
+    def fetch_interrumpido(self):
+        c = self.contexto
+        c.config['recuperar_main'] = True
+        nuevo = self.version('siguiente', self.nuevo)
+        leer = c.git.leer_ref
+        texto = c.git.texto
+
+        def avanzar(ref):
+            if ref == 'refs/heads/main' and self.remoto() != nuevo:
+                self.push(nuevo, ref)
+            return leer(ref)
+
+        def fallo(*args, **kwargs):
+            if args[0] == 'fetch' and '--no-write-fetch-head' in args:
+                self.assertTrue(args[-1].startswith(nuevo + ':'))
+                raise FalloGit('git-no-disponible')
+            return texto(*args, **kwargs)
+
+        with patch.object(c.git, 'leer_ref', avanzar), patch.object(c.git, 'texto', fallo):
+            for hora in range(100, 1500, 120):
+                salida = c.tick(hora)[1]
+                if self.estado().pausa or 'recuperacion_main' in salida:
+                    break
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(salida['recuperacion_main']['origen'], 'operador')
+        self.assertEqual(salida['recuperacion_main']['proxima'], hora + 120)
+        return hora, nuevo
+
+    def test_r2_corte_tras_recuperar_objeto(self):
+        hora, nuevo = self.fetch_interrumpido()
+
+        def morir(punto, efecto):
+            if punto == 'paso-guardado':
+                self.assertEqual(len(self.solicitudes()), 1)
+                raise SystemExit
+
+        with self.assertRaises(SystemExit):
+            self.contexto.tick(hora + 120, morir)
+        with self.ledger() as ledger:
+            self.assertIsNone(ledger.recuperacion_main(activo.REPO))
+        self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+        for dh in (240, 360, 480, 840, 960, 1080):
+            self.assertNotIn('recuperacion_main', self.contexto.tick(hora + dh)[1])
+        primero, segundo = self.estado().trenes
+        self.assertEqual(primero.fase, Terminal('REARMAR'))
+        self.assertIsInstance(segundo.fase, EsperandoCI)
+        self.assertEqual(segundo.fase.candidato.B, nuevo)
+        self.assertEqual(len(self.solicitudes()), 2)
+
+    def test_r2_punta_sin_objeto_no_cierra_recuperacion(self):
+        hora, nuevo = self.fetch_interrumpido()
+        with patch.object(Snapshots, 'traer', side_effect=FalloSnapshot('fallo-local')) as traer:
+            self.contexto.tick(hora + 120)
+        self.assertEqual(traer.call_args.args[-1], nuevo)
+        self.assertFalse(self.solicitudes())
+        self.assert_recuperacion_pendiente(nuevo)
+
+    def retirar_generacion(self, corte, historica=False):
+        from test_recuperacion_main import corte_tick
+        hora, x = self.fetch_interrumpido()
+        if historica:
+            with self.ledger() as ledger:
+                espera = ledger.recuperacion_main(activo.REPO)
+                espera.pop('tren')
+                ledger.guardar_recuperacion(activo.REPO, espera)
+        y = self.version('otra', x)
+        self.push(y, 'refs/heads/main')
+        self.contexto.tick(hora + 120)
+        self.comprobar_snapshot(self.argv(), y)
+        self.assert_recuperacion_pendiente(x)
+        self.esperar(self.solicitudes()[0].parent / 'codigo.json')
+        esperar_coordinadores(self.contexto.hasito.estado)
+        self.contexto.tick(hora + 360)
+        self.assert_recuperacion_pendiente(x)
+        if corte:
+            corte_tick(self, hora + 840, 'paso-guardado', preparar=(operador_del_corte,))
+        else:
+            self.contexto.tick(hora + 840)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        with self.ledger() as ledger:
+            self.assertIsNone(ledger.recuperacion_main(activo.REPO))
+        for dh in range(960, 2401, 120):
+            self.assertNotIn('recuperacion_main', self.contexto.tick(hora + dh)[1])
+            esperar_coordinadores(self.contexto.hasito.estado)
+            if isinstance(self.estado().trenes[-1].fase, Certificado):
+                break
+        primero, segundo = self.estado().trenes
+        self.assertIsInstance(segundo.fase, Certificado)
+        self.assertEqual(segundo.fase.B, y)
+        self.assertEqual(len(self.solicitudes()), 2)
+        self.assertEqual(self.pushes_a_main(), 0)
+
+    def test_espera_historica_sin_tren(self):
+        self.retirar_generacion(True, historica=True)
+
+    def test_r3_rearmar(self):
+        self.retirar_generacion(False)
+
+    def test_r3_rearmar_con_corte(self):
+        self.retirar_generacion(True)
+
+    def test_r2_punta_sin_objeto_otra_generacion(self):
+        hora, nuevo = self.fetch_interrumpido()
+        otra = self.version('otra', nuevo)
+        self.push(otra, 'refs/heads/main')
+        self.contexto.tick(hora + 120)
+        self.comprobar_snapshot(self.argv(), otra)
+        self.assert_recuperacion_pendiente(nuevo)
+
+    def assert_recuperacion_pendiente(self, nuevo):
+        with self.ledger() as ledger:
+            registro = ledger.recuperacion_main(activo.REPO)
+            self.assertIsNotNone(registro)
+            self.assertEqual(registro['identidad'], nuevo)
+
+    def referencia_bloqueada(self, activar):
+        c = self.contexto
+        c.config['recuperar_main'] = activar
+        nuevo = self.version('siguiente', self.nuevo)
+        leer = c.git.leer_ref
+        bloqueo = c.git.ruta / 'refs' / 'pao-tren' / 'operador' / (nuevo + '.lock')
+
+        def avanzar(ref):
+            if ref == 'refs/heads/main' and self.remoto() != nuevo:
+                self.push(nuevo, ref)
+                bloqueo.parent.mkdir(parents=True, exist_ok=True)
+                bloqueo.touch()
+            return leer(ref)
+
+        with patch.object(c.git, 'leer_ref', avanzar):
+            for hora in range(100, 1500, 120):
+                salida = c.tick(hora)[1]
+                if self.estado().pausa or 'recuperacion_main' in salida:
+                    break
+        self.assertTrue(bloqueo.exists())
+        self.assertEqual(self.comando(c.git.ruta, 'cat-file', '-t', nuevo), 'commit')
+        self.assertNotIn('recuperacion_main', salida)
+        self.assertEqual(self.estado().pausa.detalle, 'checkout-operador:sha-no-disponible')
+
+    def test_r2_referencia_bloqueada(self):
+        self.referencia_bloqueada(False)
+
+    def test_r2_referencia_bloqueada_activa(self):
+        self.referencia_bloqueada(True)
+
     @patch("preaterrizaje.Previo.llamar", autospec=True, side_effect=lambda previo, registro, accion:
            "cancelado" if accion == "cancelar" else "seguir")
     def dos_salidas_sobre_un_pr(self, plan, codigo, _gancho):

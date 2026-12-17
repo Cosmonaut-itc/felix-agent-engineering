@@ -9,8 +9,11 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import uuid
 
-from dominio import Entrada, clave, datos, desde_datos, inicial
+from dominio import (Candidato, Completo, ConflictoCadena, Armado, Congelado, Incompleto,
+                     Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
+                     Entrada, Terminal, clave, datos, desde_datos, inicial)
 from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
 import obligaciones
@@ -22,6 +25,63 @@ from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
 EVENTO_ABSOLUCION = "intermitente-absuelto"
 EVENTO_JUICIO_AUTOMATICO = "juicio-automatico"
 VENTANA_ABSOLUCION_S = 7 * 86400
+
+
+CAMPOS_RESULTADO = ("candidato", "suite", "conflicto_cadena", "main", "tren_id",
+                    "intento_promocion", "rama_ocupada", "resultado_suite",
+                    "suite_intento", "repeticion", "reproduccion_id")
+CAMPOS_EFECTO = {
+    "armar-candidato": ("candidato", "conflicto_cadena"),
+    "armar-subconjunto": ("candidato", "conflicto_cadena", "reproduccion_id"),
+    "solicitar-ci": ("rama_ocupada",),
+    "iniciar-suite": ("suite", "resultado_suite", "ci_candidato", "ci_recibo"),
+    "reanudar-suite": ("suite", "resultado_suite", "suite_intento"),
+    "repetir": ("repeticion", "reproduccion_id", "suite_intento"),
+    "promover": ("main", "intento_promocion"),
+}
+CAMPOS_DETECCION = ("presupuesto_rojo", "origen_sha256")
+
+
+def observacion_ack(efecto, resultado, *, recibo=None):
+    """Sólo el ejecutor del efecto puede aportar estos campos a la vista fresca."""
+    obs = resultado["observacion"]
+    if recibo is not None and "ci_recibo" in obs:
+        obs = obs.copy()
+        if obs.pop("ci_recibo") != recibo:
+            raise ValueError("solicitud de CI discordante")
+    campos = set(CAMPOS_RESULTADO)
+    if efecto.tipo == "iniciar-suite" and "ci_recibo" in obs:
+        campos.update(("ci_candidato", "ci_recibo"))
+    if efecto.tipo in ("iniciar-suite", "reanudar-suite"):
+        # La detección de una suite sana o roja acompaña a su resultado.
+        campos.update(set(obs) & set(CAMPOS_DETECCION))
+    if (set(obs) != campos or obs["tren_id"] != efecto.datos[0]
+            or type(obs["intento_promocion"]) is not int or type(obs["suite_intento"]) is not int):
+        raise ValueError("identidad de resultado discordante")
+    vacia = Observacion(0, "", ())
+    propios = CAMPOS_EFECTO[efecto.tipo] + CAMPOS_DETECCION
+    for campo in campos - set(propios) - {"tren_id"}:
+        if obs[campo] != getattr(vacia, campo):
+            raise ValueError("resultado de otro efecto")
+    if efecto.tipo in ("iniciar-suite", "reanudar-suite"):
+        if (not isinstance(obs["suite"], str) or not obs["suite"]
+                or not isinstance(desde_datos(obs["resultado_suite"]), (Completo, Incompleto, RechazoLanzador))
+                or efecto.tipo == "reanudar-suite" and str(obs["suite_intento"]) != efecto.datos[1]):
+            raise ValueError("resultado de suite discordante")
+    if efecto.tipo in ("armar-subconjunto", "repetir") and obs["reproduccion_id"] != efecto.datos[1]:
+        raise ValueError("reproducción discordante")
+    if efecto.tipo == "repetir" and (str(obs["suite_intento"]) != efecto.datos[2] or
+            not isinstance(desde_datos(obs["repeticion"]), (Repeticion, Incompleto, RechazoLanzador))):
+        raise ValueError("repetición discordante")
+    if efecto.tipo in ("armar-candidato", "armar-subconjunto"):
+        candidato, conflicto = desde_datos(obs["candidato"]), desde_datos(obs["conflicto_cadena"])
+        if not (isinstance(candidato, Candidato) and conflicto is None or
+                candidato is None and isinstance(conflicto, ConflictoCadena)):
+            raise ValueError("armado discordante")
+    if efecto.tipo == "solicitar-ci" and obs["rama_ocupada"] is not None:
+        if not isinstance(desde_datos(obs["rama_ocupada"]), RamaOcupada):
+            raise ValueError("rama discordante")
+    return obs
 
 
 def directorio_estado():
@@ -261,6 +321,8 @@ class Ledger:
             archivo = leer_archivo(self.db, fila, plan)
             foto = plan["estado"]
             estado = desde_datos(estado_completo(foto, archivo) if historia else foto)
+            if not sombra and estado.pausa and not estado.tren_pausa:
+                estado = self.restaurar_intervencion(estado, fila["seq"], archivo)
         recibos = {e.entrega.recibo for e in estado.entradas}
         recibos.update(ident for campo, ident in archivo if campo == "entradas")
         nuevas = tuple(desde_datos(json.loads(payload)) for recibo, payload in self.db.execute(
@@ -307,11 +369,60 @@ class Ledger:
                     "tren": expediente.tren.id, "segundos": demora,
                     "en_plazo": 0 <= demora <= 300, "oferta": expediente.oferta})
 
+    def restaurar_intervencion(self, estado, techo, archivo):
+        # Un histórico sin dueño necesita la foto de origen de la intervención.
+        # El próximo guardado o latido conserva el resultado.
+        from juicios import politica
+        operacion = politica(estado.pausa).get("reanudar")
+        if operacion == "publicar":
+            fases, cierre = (Armado, EsperandoCI), Terminal("REARMAR")
+        elif estado.pausa.motivo == "infraestructura" and operacion == "promover":
+            fases, cierre = (Promoviendo,), Terminal("ATERRIZADO")
+        else:
+            return estado
+        if any(not isinstance(t.fase, Terminal) for t in estado.trenes):
+            return estado
+        propietario = None
+        for seq, instante, payload in self.db.execute(
+                "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
+                "AND seq<=? ORDER BY seq DESC", (estado.repo, techo)):
+            anterior = desde_datos(json.loads(payload)["estado"])
+            if anterior.pausa != estado.pausa:
+                break
+            vivo = next((t for t in anterior.trenes if isinstance(t.fase, fases)), None)
+            if vivo:
+                if propietario and propietario != vivo.id:
+                    break
+                propietario = vivo.id
+            if propietario:
+                aparicion = clave("pausa", estado.repo, seq), instante
+        if not propietario:
+            return estado
+        tren = next((t for t in estado.trenes if t.id == propietario), None)
+        if not tren and ("trenes", propietario) in archivo:
+            tren = desde_datos(json.loads(archivo["trenes", propietario][1]))
+            entradas = tuple(desde_datos(json.loads(archivo["entradas", r][1]))
+                             for r in tren.recibos if ("entradas", r) in archivo)
+            estado = replace(estado, trenes=estado.trenes + (tren,), entradas=estado.entradas + entradas)
+        if (tren and tren.fase == cierre and
+                set(tren.recibos) <= {e.entrega.recibo for e in estado.entradas}):
+            return replace(estado, tren_pausa=propietario, aparicion=aparicion)
+        return estado
+
+    def actualizar_proyeccion(self, repo, tren):
+        self.db.execute("INSERT INTO trains VALUES (?, ?, ?) ON CONFLICT(id) "
+                        "DO UPDATE SET payload=excluded.payload", (tren.id, repo, codificar(tren)))
+
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
-                     cierres_sin_relevo=(), reloj=None):
+                     cierres_sin_relevo=(), reloj=None, lecturas=None, cuota=None,
+                     cancelar_preparacion=False, reconciliacion=None):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
         with self.transaccion():
+            if reconciliacion:
+                self.evento(estado.repo, "promocion-reconciliada", ahora, reconciliacion)
+            if cancelar_preparacion:
+                obligaciones.invalidar(self.db, estado.repo)
             for lote, hasta in cierres_sin_relevo:
                 self.evento(estado.repo, "relevo-boat", ahora, {"lote": lote, "hasta": hasta})
             for tipo, motivo, hasta in vencimientos:
@@ -323,9 +434,7 @@ class Ledger:
             # entries es custodia inmutable: la sombra también la importa.
             # La continuación operativa completa vive sólo en su evento.
             for tren in estado.trenes:
-                self.db.execute("INSERT INTO trains VALUES (?, ?, ?) ON CONFLICT(id) "
-                                "DO UPDATE SET payload=excluded.payload",
-                                (tren.id, estado.repo, codificar(tren)))
+                self.actualizar_proyeccion(estado.repo, tren)
             for efecto in efectos:
                 if efecto.tipo == "registrar-absolucion":
                     self.evento(estado.repo, EVENTO_ABSOLUCION, ahora, json.loads(efecto.datos[1]))
@@ -382,6 +491,9 @@ class Ledger:
                         "inconcluso": expediente.inconcluso, "conjunto": expediente.conjunto,
                         "oferta": expediente.oferta,
                         "politica": expediente.politica, "sha256": expediente.sha256})
+                elif ack.rowcount != 1:
+                    # Un ACK sin resultado vigente no consume ni fecha nada.
+                    consumido = None
             if fallo_operador is not None:
                 efecto, detalle = fallo_operador
                 self._guardar_resultado(estado.repo, efecto, ahora,
@@ -409,6 +521,14 @@ class Ledger:
             if cancelados:
                 self.evento(estado.repo, "efectos-cancelados", ahora, {"claves": cancelados})
             obligaciones.consumir(self, estado, ahora, efectos)
+            if lecturas:
+                lecturas.confirmar(estado=estado, cerradas=cancelados)
+                if cuota:
+                    lecturas.cuota(cuota)
+            if estado.tren_pausa and estado.pausa and not estado.aparicion:
+                origen = self.origen_pausa(estado.repo, estado)
+                if origen[1] is not None:
+                    estado = replace(estado, aparicion=origen)
             guardar_foto(self.db, self.evento, estado, "operativo", ahora,
                          {"efectos": datos(efectos), "consumido": consumido}, pendientes)
 
@@ -486,6 +606,8 @@ class Ledger:
         estado = estado or self.estado(repo, operativo=True)
         if estado.pausa is None:
             return "", None
+        if estado.aparicion and estado.tren_pausa:
+            return estado.aparicion
         actual = firma_pausa(estado)
         identificador = clave("pausa-inicial", repo, datos(actual[0]))
         instante = None
@@ -526,6 +648,96 @@ class Ledger:
                                "ORDER BY rowid LIMIT 1", (repo,)).fetchone()
         return desde_datos(json.loads(fila[0])) if fila else None
 
+    def recuperacion_main(self, repo):
+        fila = self.db.execute("SELECT payload FROM recuperacion_main WHERE repo=?", (repo,)).fetchone()
+        return json.loads(fila[0]) if fila else None
+
+    def guardar_recuperacion(self, repo, registro):
+        if registro is None:
+            self.db.execute("DELETE FROM recuperacion_main WHERE repo=?", (repo,))
+        else:
+            self.db.execute("INSERT OR REPLACE INTO recuperacion_main VALUES (?, ?)",
+                            (repo, json.dumps(registro)))
+
+    def sustituir_lectura(self, repo, esperado, nuevo):
+        # La lectura y comparación se hacen con el escritor adquirido. Una
+        # reapertura idéntica en el mismo segundo también cambia de versión.
+        with nullcontext() if self.db.in_transaction else self.transaccion():
+            if self.recuperacion_main(repo) != esperado:
+                raise ValueError("versión de recuperación obsoleta")
+            if nuevo:
+                nuevo = dict(nuevo, version=uuid.uuid4().hex)
+            self.guardar_recuperacion(repo, nuevo)
+            return nuevo
+
+    def armado_valido(self, repo, tren_id, llave):
+        if llave == clave("armar", tren_id):
+            return True
+        ordenes = self.db.execute(
+            "SELECT id FROM decisions WHERE repo=? AND estado='aplicada' "
+            "AND json_extract(payload,'$.tren')=? AND json_extract(payload,'$.decision')='reanudar' "
+            "AND json_extract(payload,'$.pausa.motivo')='candidato-no-corresponde'", (repo, tren_id))
+        return any(llave == clave("armar-candidato", tren_id, orden[0]) for orden in ordenes)
+
+    def armados_resueltos(self, estado, claves):
+        if not claves:
+            return
+        repo = estado.repo
+        trenes = {t.id: t for t in estado.trenes}
+        entradas = {e.entrega.recibo: e.entrega for e in estado.entradas}
+        for llave in claves:
+            fila = self.db.execute(
+                "SELECT e.payload, o.estado, r.payload FROM effects e JOIN outbox o USING(clave) "
+                "LEFT JOIN effect_results r USING(clave) WHERE e.repo=? AND e.clave=?",
+                (repo, llave)).fetchone()
+            if not fila:
+                continue
+            efecto = desde_datos(json.loads(fila[0]))
+            if (efecto.tipo != "armar-candidato" or efecto.clave != llave or len(efecto.datos) != 1
+                    or not self.armado_valido(repo, efecto.datos[0], llave)):
+                continue
+            tren = trenes.get(efecto.datos[0])
+            if not tren:
+                continue
+            if fila[1] == "cancelado" and isinstance(tren.fase, Terminal):
+                yield llave
+            elif fila[1] in ("resultado", "completo") and fila[2]:
+                try:
+                    obs = json.loads(fila[2])["observacion"]
+                    if obs["tren_id"] != tren.id:
+                        continue
+                    candidato = desde_datos(obs.get("candidato"))
+                    conflicto = desde_datos(obs.get("conflicto_cadena"))
+                    miembros = tuple((entradas[r].pr, entradas[r].head) for r in tren.recibos)
+                    if (isinstance(conflicto, ConflictoCadena) and conflicto.pr in dict(miembros)
+                            or isinstance(candidato, Candidato) and isinstance(tren.fase, Congelado)
+                            and candidato.B == tren.fase.B and
+                            tuple((pr, h) for pr, h, _ in candidato.eslabones) == miembros):
+                        yield llave
+                except (KeyError, TypeError, ValueError):
+                    continue
+
+    def renovar_tick(self, estado, ahora):
+        # No proyectar efectos ni consumir resultados al informar vitalidad.
+        with nullcontext() if self.db.in_transaction else self.transaccion():
+            pendientes = [desde_datos(json.loads(f["payload"])) for f in self.outbox(estado.repo)]
+            guardar_foto(self.db, self.evento, estado, "operativo", ahora,
+                         {"efectos": datos(()), "consumido": None}, pendientes)
+
+    def reabrir_lectura(self, repo, ahora):
+        registro = self.recuperacion_main(repo)
+        from vigencia import necesidades
+        if (not registro or not registro["retenida"] or
+                any(n["causa"] == "identidad-discordante" for n in necesidades(registro))):
+            return False
+        anterior = registro.copy()
+        registro.update(retenida=False, proxima=max(ahora, registro.get("cuota_hasta", 0)),
+                        relecturas=0, salida="releer main")
+        with self.transaccion():
+            registro = self.sustituir_lectura(repo, anterior, registro)
+            self.evento(repo, "relectura-solicitada", ahora, registro)
+        return True
+
     def iniciar_efecto(self, repo, efecto, ahora, *, limpiar_resultado=False):
         # Durable antes del IO: tras una muerte se reconcilia antes del paso.
         with self.transaccion():
@@ -535,13 +747,19 @@ class Ledger:
             self.evento(repo, "efecto-iniciado", ahora, {"clave": efecto.clave})
 
     def registrar_efecto(self, repo, efecto, ahora, resultado, completo=False,
-                         sin_consumo=False):
+                         sin_consumo=False, *, lecturas=None, base_leida=False):
         """Feedback cierra directamente: no produce observación para el reductor."""
         with self.transaccion():
             self._guardar_resultado(repo, efecto, ahora, resultado, completo, sin_consumo)
+            if lecturas and efecto.tipo == "armar-candidato" and (completo or base_leida):
+                lecturas.confirmar(acreditadas={("armado", efecto.clave)})
 
     def _guardar_resultado(self, repo, efecto, ahora, resultado, completo=False,
                            sin_consumo=False):
+        if efecto.tipo == "promover":
+            previo = self.db.execute("SELECT estado FROM outbox WHERE clave=?", (efecto.clave,)).fetchone()
+            if previo and previo[0] in ("resultado", "completo", "cancelado"):
+                return
         self.db.execute("INSERT INTO effect_results VALUES (?, ?) ON CONFLICT(clave) "
                         "DO UPDATE SET payload=excluded.payload",
                         (efecto.clave, json.dumps(resultado, sort_keys=True)))

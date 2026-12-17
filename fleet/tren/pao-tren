@@ -88,6 +88,8 @@ def parser():
     estado = comandos.add_parser("estado")
     estado.add_argument("--repo", required=True, type=repositorio)
     estado.add_argument("--juicio", action="store_true")
+    releer = comandos.add_parser("releer-main", help="reabrir una lectura agotada para el próximo tick")
+    releer.add_argument("--repo", required=True, type=repositorio)
     juicio = comandos.add_parser("juicio")
     juicio.add_argument("--repo", required=True, type=repositorio)
     juicio.add_argument("--tren")
@@ -170,7 +172,7 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         from guardia import pasada
         reporte = pasada(args.repo, seco=args.seco)
         return (2 if "error" in reporte else 0), reporte
-    decide = args.comando in ("juicio", "pausa", "hueco")
+    decide = args.comando in ("juicio", "pausa", "hueco", "releer-main")
     if decide or args.comando == "tick" and not args.seco:
         inscripcion = activacion(args.repo)
         if inscripcion != "activo":
@@ -246,6 +248,10 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 if reloj_real:
                     ahora = time.time()
                 estado = ledger.estado(args.repo, operativo=True)
+                if args.comando == "releer-main":
+                    if not ledger.reabrir_lectura(args.repo, ahora):
+                        return 2, {"error": "sin lectura agotada recuperable"}
+                    return 0, {"recuperacion_main": ledger.recuperacion_main(args.repo)}
                 if args.comando == "juicio":
                     accion = args.decision
                 elif args.comando == "hueco":
@@ -323,6 +329,9 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                                                          doble_camino=modo(args.repo) == "sombra")),
                            "outbox": resumen_outbox(ledger, args.repo),
                            "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo)}
+                recuperacion = ledger.recuperacion_main(args.repo)
+                if recuperacion:
+                    resultado["recuperacion_main"] = recuperacion
                 eventos = ledger.leer_ultimos_eventos(args.repo)
                 if args.juicio:
                     from juicios import capturar_expediente, expediente
@@ -368,8 +377,14 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                         adaptador = seleccionar(config, git)
                 if isinstance(adaptador, Jale):
                     adaptador.limite_cancelacion = getattr(args, "limite_cancelacion", None)
-                return 0, tick(ledger, args.repo, observador, ahora, git, adaptador, frontera,
-                               escritor, reloj=time.time if reloj_real else None)
+                resultado = tick(ledger, args.repo, observador, ahora, git, adaptador, frontera,
+                                 escritor, reloj=time.time if reloj_real else None)
+                espera = resultado.get("recuperacion_main") or {}
+                if espera.get("cuota_hasta", 0) > ahora and not resultado["efectos"]:
+                    limite = LimiteGitHub(espera["recurso"], espera["cuota_hasta"])
+                    codigo, detalle = error_limite(limite)
+                    return codigo, {**resultado, **detalle}
+                return 0, resultado
             doble_camino = modo(args.repo) == "sombra"
             estado = ledger.estado(args.repo, sombra=True, doble_camino=doble_camino,
                                    historia=True)
@@ -506,6 +521,9 @@ def estado_para_espera(repo):
         ledger = Ledger.__new__(Ledger)
         ledger.db = db
         estado = ledger.estado(repo, operativo=True)
+        espera = ledger.recuperacion_main(repo)
+        if espera and (espera["retenida"] or time.time() < espera["proxima"]):
+            return None
         if estado.pausa is None and ledger.siguiente_decision(repo) is None:
             return estado
 
@@ -545,7 +563,7 @@ def encadenar(un_tick, huella, seguir, tope=ENCADENADOS, esperar=lambda: False,
     for restantes in range(tope - 1, -1, -1):
         codigo, resultado = un_tick()
         yield codigo, resultado
-        if codigo != 0:
+        if codigo != 0 or isinstance(resultado, dict) and "recuperacion_main" in resultado:
             return
         despues = huella()
         if antes is None or despues is None:
