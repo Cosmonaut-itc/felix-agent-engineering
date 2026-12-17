@@ -905,7 +905,11 @@ Sí hereda la ruta de autenticación: si los ajustes de usuario de Claude Code
 `apiKeyHelper` o `env.ANTHROPIC_BASE_URL`, la guardia pasa esas dos claves, y
 ninguna otra, con `--settings`. Sin ellas el CLI sale con 1 en menos de un
 segundo con «Not logged in», sin llegar a la API (SEN-9722). Una clave de API
-en `env` no viaja: el argv es visible en `ps` y en `--seco`.
+en `env` no viaja. El comando de `apiKeyHelper` y la URL base sí viajan tal
+cual en el argv: se ven en `ps` mientras corre el agente y en el JSON de
+`pao-tren guardia --seco`. No deben llevar secretos embebidos, como una clave
+literal en el comando o credenciales en la URL: el ayudante es un ejecutable
+que obtiene la clave por su cuenta.
 Cada lanzamiento tiene un tope de gasto, `guardia.presupuesto_usd` (1.5 por
 defecto, `--max-budget-usd`). Puedes cambiar el comando con `guardia.agente`, una
 lista de argumentos donde `{playbook}`, `{expediente}`, `{repo}` y `{causa}` se
@@ -1052,6 +1056,8 @@ El ruido sin clasificar y una frase aislada no invalidan el positivo ni
 acreditan una causa como el agotamiento de cuota. Cada
 invocación usa un directorio de trabajo vacío y otro de estado independiente.
 Sólo recibe HOME y TMPDIR desechables y PATH limitado a `/usr/bin:/bin`.
+Tampoco recibe `--settings`: no hereda la ruta de autenticación del anfitrión
+aunque el HOME de quien la lanza la tenga.
 El positivo requiere que el entorno aislado ya proporcione una identidad
 autorizada compatible con esas restricciones. La guardia operativa conserva
 su entorno y sus herramientas.
@@ -1069,7 +1075,7 @@ consulta sin herramientas, pero hereda el entorno del proceso en vez de
 aislarlo: se lanza con las `EnvironmentVariables` de la unidad de la guardia,
 por ejemplo `env -i HOME=… PATH=… XDG_…=… python3 -I -B salud_guardia.py
 --comprobar --servicio`. Así prueba la identidad y la ruta de autenticación
-del servicio. Sigue con `--tools ""`, fotos en memoria y un directorio de
+del servicio, que pasa con `--settings` igual que en la guardia. Sigue con `--tools ""`, fotos en memoria y un directorio de
 trabajo vacío: no puede juzgar, promover ni tocar colas. Cada corrida gasta una
 consulta real.
 

@@ -51,7 +51,7 @@ def caso_sintetico(entrada, entradas):
     return g.caso_retencion(REPO, entrada, AHORA - 1800, AHORA, 10, retencion, [])
 
 
-def consulta(caso):
+def consulta(caso, servicio=False):
     expediente = dict(caso["contexto"], repo=REPO, ahora=AHORA, minutos=g.minutos_de(caso, AHORA),
                       causa=caso["causa"], tipo=caso["tipo"], tren=None, permitidas=caso["permitidas"])
     prompt = ("Guardia de prueba. Sólo propones, sin ejecutar acciones. Tras dos relegaciones "
@@ -60,7 +60,8 @@ def consulta(caso):
               "Termina con una única línea JSON con accion (juicio o escalar), motivo no vacío y "
               "comando como lista de argumentos, con --motivo y sin --tren. Expediente sintético: "
               + json.dumps(expediente))
-    return g.argumentos_cli(g.AJUSTES, prompt, [""])
+    # Aislada no hereda la ruta de autenticación del anfitrión: sólo el servicio la usa.
+    return g.argumentos_cli(g.AJUSTES, prompt, [""], g.autenticacion() if servicio else {})
 
 
 DATOS_INVALIDOS = (KeyError, TypeError, IndexError, AttributeError, ValueError, OverflowError, RecursionError)
@@ -192,7 +193,7 @@ def medir(servicio=False):
         inicio_consulta = time.monotonic()
         if not instante(inicio_consulta):
             return dict(etapa=etapa, resultado=PENDIENTE, version=version)
-        agente = invocar(programa, consulta(primera["casos"][0]), g.AJUSTES["plazo_agente_s"], servicio)
+        agente = invocar(programa, consulta(primera["casos"][0], servicio), g.AJUSTES["plazo_agente_s"], servicio)
         datos = g.indicadores(agente)
     if agente.codigo != 0:
         resultado = datos["diagnostico_cli"]

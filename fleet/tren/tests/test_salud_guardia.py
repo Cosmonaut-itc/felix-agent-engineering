@@ -402,6 +402,48 @@ else:
             self.assertEqual(sorted(p.relative_to(hogar) for p in hogar.rglob("*")), antes)
             self.assertEqual(sorted(p.name for p in raiz.iterdir()), ["bin", "hogar"])
 
+    def test_ruta_de_autenticacion_del_padre_solo_en_modo_servicio(self):
+        # La sonda aislada no hereda la identidad del anfitrión aunque su HOME la tenga (SEN-9722).
+        with tempfile.TemporaryDirectory() as directorio:
+            raiz = Path(directorio)
+            hogar = raiz / "hogar"
+            (hogar / ".claude").mkdir(parents=True)
+            ruta = {"apiKeyHelper": "/marca/ayudante", "env": {"ANTHROPIC_BASE_URL": "http://marca.invalid:1"}}
+            (hogar / ".claude/settings.json").write_text(json.dumps(
+                dict(ruta, model="x", env=dict(ruta["env"], ANTHROPIC_API_KEY="SECRETO"))))
+            antes = sorted(p.relative_to(hogar) for p in hogar.rglob("*"))
+            registro = raiz / "argv.jsonl"
+            doble = raiz / "bin" / "claude"
+            doble.parent.mkdir()
+            with os.fdopen(os.open(doble, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), "w") as archivo:
+                archivo.write(f"""#!{sys.executable} -B
+import json, sys
+if sys.argv[1:] == ['--version']:
+    print('1.2.3')
+else:
+    with open({str(registro)!r}, 'a') as salida:
+        salida.write(json.dumps(sys.argv[1:]) + '\\n')
+    print({respuesta()!r})
+""")
+            def argv(settings):
+                return ["-p", s.consulta(s.lectura()["casos"][0])[2], "--model", "claude-sonnet-5-5",
+                        "--effort", "medium", "--output-format", "json", "--max-budget-usd", "1.5",
+                        "--safe-mode", "--setting-sources", "project", *settings,
+                        "--no-session-persistence", "--tools", "", "--permission-mode", "dontAsk",
+                        "--disable-slash-commands", "--strict-mcp-config"]
+            env = dict(PATH=str(doble.parent), HOME=str(hogar))
+            for modo, esperado in ((["--comprobar"], argv([])),
+                                   (["--comprobar", "--servicio"],
+                                    argv(["--settings", json.dumps(ruta, sort_keys=True)]))):
+                with self.subTest(modo=modo):
+                    registro.unlink(missing_ok=True)
+                    proceso = subprocess.run([sys.executable, "-I", "-B", s.__file__, *modo], env=env,
+                                             cwd=raiz, capture_output=True, timeout=10)
+                    self.assertEqual((proceso.returncode, proceso.stderr), (0, b""), proceso.stdout)
+                    self.assertEqual([json.loads(linea) for linea in registro.read_text().splitlines()],
+                                     [esperado])
+            self.assertEqual(sorted(p.relative_to(hogar) for p in hogar.rglob("*")), antes)
+
     def test_seleccion_y_errores_locales(self):
         self.consultar(g.ResultadoAgente("proceso", 0, respuesta()))
         self.which.assert_called_once_with()

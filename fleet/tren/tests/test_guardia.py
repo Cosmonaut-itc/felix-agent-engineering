@@ -1586,9 +1586,14 @@ class AgenteTests(GuardiaBase):
         self.assertNotRegex(" ".join(argv), "SECRETO|PRIVADO|Bash\\(\\*\\)|opus|Stop")
 
     def test_sin_ruta_de_autenticacion_legible_no_agrega_ajustes(self):
+        # Cada subcaso tumba una guarda: el anidamiento sin RecursionError, el blanco sin strip y el
+        # número sin isinstance lanzarían o pasarían `--settings`.
         for contenido in (None, "{", "[]", {"apiKeyHelper": 7, "env": "x"}, {"apiKeyHelper": " ", "env": {}},
-                          {"env": {"ANTHROPIC_BASE_URL": ""}}, {"permissions": {"allow": ["Bash(*)"]}}):
-            with self.subTest(contenido=contenido), patch.dict(os.environ):
+                          {"env": {"ANTHROPIC_BASE_URL": ""}}, {"permissions": {"allow": ["Bash(*)"]}},
+                          "[" * 200000 + "]" * 200000, {"env": {"ANTHROPIC_BASE_URL": " "}},
+                          {"env": {"ANTHROPIC_BASE_URL": 7}}):
+            with self.subTest(contenido=contenido[:20] if isinstance(contenido, str) else contenido), \
+                    patch.dict(os.environ):
                 os.environ.pop("CLAUDE_CONFIG_DIR", None)
                 if contenido is not None:
                     self.ajustes_usuario(contenido)

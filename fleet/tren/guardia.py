@@ -533,7 +533,7 @@ def agente_defecto(config, cfg):
               '{"accion": "juicio" o "escalar", "motivo": "...", "comando": [...]}.')
     return argumentos_cli(cfg, prompt, [
         "Bash", "--allowedTools", ",".join(permisos),
-        "--disallowedTools", "Bash(* --output*),Bash(* --no-index*)"])
+        "--disallowedTools", "Bash(* --output*),Bash(* --no-index*)"], autenticacion())
 
 
 def autenticacion():
@@ -562,8 +562,8 @@ def autenticacion():
     return ruta
 
 
-def argumentos_cli(cfg, prompt, herramientas):
-    ruta = autenticacion()
+def argumentos_cli(cfg, prompt, herramientas, ruta):
+    """`ruta` es la de `autenticacion()` o `{}`: quien llama decide si el agente recibe identidad."""
     return ["claude", "-p", prompt,
             "--model", cfg["modelo"], "--effort", "medium", "--output-format", "json",
             "--max-budget-usd", str(cfg["presupuesto_usd"]),
