@@ -14,7 +14,7 @@ from uuid import uuid4
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, EnBase, EscritorExterno,
                      EsperaPrevia, Incierto, Terminal, VentanaAutorizada,
                      admision_entrada, clave)
-from git_ops import FalloGit, entorno, sha
+from git_ops import FalloGit, entorno, rechazo_push, sha
 from operador import FalloSnapshot
 import obligaciones
 
@@ -212,18 +212,12 @@ class Envio:
     def retornar(self, resultado):
         # Sólo una respuesta porcelain de la ref exacta prueba el rechazo.
         estado = "incierto"
-        if resultado is not None:
-            if resultado.returncode == 0:
-                estado = "aceptado"
-            elif any(linea.startswith("!\t" + self.efecto_ref() + "\t[" + motivo + "]")
-                     for linea in resultado.stdout.splitlines()
-                     for motivo in ("rejected", "remote rejected")):
-                estado = "rechazado"
+        if resultado is not None and resultado.returncode == 0:
+            estado = "aceptado"
+        elif rechazo_push(resultado, self.tren.fase.certificado.C):
+            estado = "rechazado"
         self.marcar(estado)
         self.previo.frontera("envio-terminado", self.efecto)
-
-    def efecto_ref(self):
-        return self.tren.fase.certificado.C + ":refs/heads/main"
 
 
 def punta_sin_verificar(lectura):

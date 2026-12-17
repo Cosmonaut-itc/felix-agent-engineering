@@ -37,6 +37,11 @@ cli = importlib.util.module_from_spec(spec)
 loader.exec_module(cli)
 
 
+def rechazo_servidor(argv):
+    return subprocess.CompletedProcess(argv, 1,
+        "!\t" + argv[-1] + "\t[remote rejected] (pre-receive hook declined)\n", "")
+
+
 class Contexto:
     """Transporte git real; GitHub de sólo lectura y coordinador idempotente falsos."""
     def __init__(self, ruta, muerte=""):
@@ -165,7 +170,7 @@ class Contexto:
             self.git_texto(self.config["remoto"], "update-ref", "refs/heads/main",
                            (self.raiz / "escritor").read_text())
         if main_push and (self.raiz / "rechazar-push").exists():
-            return subprocess.CompletedProcess(argv, 1, "!\t" + argv[-1] + "\t[remote rejected] (declined)\n", "")
+            return rechazo_servidor(argv)
         resultado = subprocess.run(argv, **kwargs)
         if "push" in argv:
             self.log("pushes.log", argv[-1])

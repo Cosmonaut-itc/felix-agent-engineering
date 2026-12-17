@@ -54,6 +54,16 @@ class Publicado:
     C: str
 
 
+def rechazo_push(resultado, C):
+    """Único lector del rechazo: la fila porcelain de la actualización exacta."""
+    if resultado is None or resultado.returncode == 0:
+        return False
+    filas = [f for f in (resultado.stdout or "").splitlines() if "\t" in f]
+    return len(filas) == 1 and any(
+        filas[0].startswith("!\t" + C + ":refs/heads/main\t[" + motivo + "]")
+        for motivo in ("rejected", "remote rejected"))
+
+
 class FalloGit(Exception):
     """Sólo lleva un código público, nunca comandos o credenciales."""
 
