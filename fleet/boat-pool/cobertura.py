@@ -13,9 +13,9 @@ from datetime import datetime, timezone
 
 import budget
 from admission import POLICY, Deficit, Denied, digest
-from authority import INVALID, new_book, read
+from authority import COLA_MAX, FACTOR_MAX, INVALID, new_book, read
 from boat_api import BoatError
-from pool import READY, STOPPED, Unavailable, atomic_json, epoch, lock, stamp
+from pool import STOPPED, Unavailable, atomic_json, epoch, lock, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -71,7 +71,39 @@ def operator_data(auth, cutoff):
         except (KeyError, TypeError, re.error):
             raise Rejected('política de ' + owner + ' sin criterio de nombre válido') from None
         whole(policy.get('tope'), 'tope de la política de ' + owner + ' inválido')
+        need(type(policy.get('factor')) is int and policy['factor'] > 0,
+             'multiplicador de la política de ' + owner + ' inválido')
+        whole(policy.get('cola_s'), 'cola_s de la política de ' + owner + ' inválida')
+        need(isinstance(policy.get('tipo', ''), str), 'tipo de la política de ' + owner + ' inválido')
     return data, until
+
+
+def cycle_plan(operator, limits):
+    """El plan pagado declarado cubre el ciclo que informa Boat. Si no, el motivo dice qué editar."""
+    end, begin = limits.get('subscriptionCurrentPeriodEnd'), limits.get('subscriptionCurrentPeriodStart')
+    try:
+        budget.instant(end)
+    except INVALID:
+        return  # Sin fin de ciclo legible: lo rechaza la lectura de límites, con su motivo.
+
+    def covers(row):
+        try:
+            return (row['tipo'] == 'plan' and row['estado'] == 'pagado'
+                    and budget.instant(row['hasta']) == budget.instant(end)
+                    and (begin is None or budget.instant(row['desde']) == budget.instant(begin)))
+        except INVALID:
+            return False
+    need(any(covers(row) for row in operator['movimientos'] if isinstance(row, dict)),
+         f'la declaración no trae el plan pagado del ciclo que informa Boat (fin {end}); si Boat cambió de '
+         'ciclo, añade a movimientos de operador.json el plan del ciclo nuevo (tipo plan, estado pagado, '
+         'desde y hasta) y la pasada siguiente publica')
+
+
+def published_policies(operator):
+    """Lo que la autoridad necesita para contar entre cortes una VM nueva de un productor."""
+    return {owner: dict({key: policy[key] for key in ('nombre', 'tope', 'factor', 'cola_s')},
+                        **({'tipo': policy['tipo']} if 'tipo' in policy else {}))
+            for owner, policy in operator.get('politicas', {}).items()}
 
 
 def policy_of(operator, name):
@@ -134,7 +166,7 @@ def live_rows(pool, operator, observed, book, cutoff):
         identifier, name, state = vm.get('id'), vm.get('name'), vm.get('state')
         if state in STOPPED:
             continue
-        need(state in READY, f'{name} ({identifier}) en estado {state}; reintenta cuando sea estable')
+        # Una VM en arranque o en parada ya factura: entra como viva, con su garantía o su política.
         declared, owner = guarantee_of(pool, operator, vm)
         repo = declared.get('repo')
         need(isinstance(repo, str), f'repo de {name} ausente')
@@ -234,8 +266,11 @@ def guarantees(pool, operator, cutoff):
             identifier, _, _ = vm.registration(cutoff)
         except (Unavailable, OSError, KeyError, TypeError, ValueError, OverflowError):
             raise Rejected(f'{name} sin registro en el pool') from None
-        result[name] = dict(id=identifier, tipo=vm.tipo, factor=whole(row.get('factor'), f'factor de {name} inválido'),
-                            cola_s=whole(row.get('cola_s'), f'cola_s de {name} inválida'))
+        factor = whole(row.get('factor'), f'factor de {name} inválido')
+        tail = whole(row.get('cola_s'), f'cola_s de {name} inválida')
+        need(0 < factor <= FACTOR_MAX, f'factor de {name} fuera de 1..{FACTOR_MAX}')
+        need(tail <= COLA_MAX, f'cola_s de {name} por encima de {COLA_MAX} s')
+        result[name] = dict(id=identifier, tipo=vm.tipo, factor=factor, cola_s=tail)
     return result
 
 
@@ -274,6 +309,7 @@ def build(pool, initial):
     cutoff = int(pool.now())
     need(not book or cutoff > book['cutoff'], 'corte no posterior al asentado; reintenta')
     operator, operator_until = operator_data(auth, cutoff)
+    cycle_plan(operator, limits)
     try:
         cycle_end = epoch(limits['subscriptionCurrentPeriodEnd'])
     except (KeyError, TypeError, ValueError, OverflowError):
@@ -293,6 +329,8 @@ def build(pool, initial):
                 **{name: operator[name] for name in FIELDS})
     if 'renovacion' in operator:
         data['renovacion'] = operator['renovacion']
+    if operator.get('politicas'):
+        data['politicas'] = published_policies(operator)
     return data, book, (limits, observed)
 
 
@@ -307,7 +345,7 @@ def rehearse(pool, data, book, sample):
     except Deficit as error:
         return error
     except (Denied,) + INVALID as error:
-        raise Rejected('el candidato no pasa la autoridad: ' + str(error)) from None
+        raise Rejected('el candidato no pasa la autoridad: ' + (str(error) or type(error).__name__)) from None
     return None
 
 

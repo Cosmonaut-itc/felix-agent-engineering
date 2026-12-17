@@ -64,7 +64,7 @@ class Generator(unittest.TestCase):
         self.raw = self.raw if raw is None else raw
         limits = copy.deepcopy(self.ledger.data['limites']) if limits is None else limits
         remaining = self.raw - consumed
-        limits.update(subscriptionRemainingSeconds=remaining, planIncluded=dict(vmHoursRemaining=remaining // 3600))
+        fixture.at_remaining(limits, remaining)
         self.h.api.now, self.h.api.limits = at, limits
         (self.home / 'clock').write_text(str(at))
         pool.atomic_json(self.home / 'limits', limits)
@@ -186,10 +186,9 @@ class Generator(unittest.TestCase):
             ('fin del ciclo', lambda: self.clock(NOW + 200, consumed=400, limits={})),
             ('no pasa la autoridad', lambda: self.clock(NOW + 200, consumed=-100)),
             ('no pasa la autoridad', lambda: self.clock(
-                NOW + 200, consumed=400, limits=dict(self.ledger.data['limites'], packBalanceDollars=5))),
+                NOW + 200, consumed=400, limits=dict(self.ledger.data['limites'], creditSecondsPerDollar=0))),
             ('multiplicador de vm-pruebas', boat(billingMultiplier=3)),
             ('no pasa la autoridad', boat(archiveAfter=pool.stamp(NOW + 9100))),
-            ('en estado provisioning', boat(state='provisioning')),
             ('sin archiveAfter', boat(archiveAfter=None)),
         ]
         for fragment, apply in cases:

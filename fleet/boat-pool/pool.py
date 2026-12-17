@@ -1488,7 +1488,14 @@ class Pool:
                 remove(path)
 
     def fund(self, vm, info, action, duration, request):
-        """Reserva el plazo de un arriendo. Renueva el TTL y pide otro corte si hace falta."""
+        """Reserva el plazo de un arriendo. Renueva el TTL y pide otro corte si hace falta, una vez."""
+        try:
+            return self.fund_once(vm, info, action, duration, request)
+        except Refresh:
+            self.refresh_coverage()
+        return self.fund_once(vm, self.sandbox_info(vm), action, duration, request)
+
+    def fund_once(self, vm, info, action, duration, request):
         try:
             remaining = epoch(info['archiveAfter']) - self.now()
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -1496,11 +1503,6 @@ class Pool:
         if remaining <= duration + LOCK_WAIT:
             self.renew_vm(vm, info)
             info = self.sandbox_info(vm)
-        try:
-            return self.authority.reserve(vm, info, action, duration, request), info
-        except Refresh:
-            self.refresh_coverage()
-        info = self.sandbox_info(vm)
         return self.authority.reserve(vm, info, action, duration, request), info
 
     def refresh_coverage(self):

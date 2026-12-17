@@ -1,8 +1,11 @@
 """Contabilidad pura. Tiempo Unix UTC entero, segundos ponderados y microdólares."""
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
 import json
+import math
+import re
 
 import budget
 
@@ -13,7 +16,28 @@ PRODUCERS = {'altas', 'renovaciones', 'ci', 'alineacion', 'legado', 'otros'}
 POLICY = dict(unidad='segundos_ponderados', moneda='microUSD', hora_s=3600,
               minimo_s=1, redondeo_s=1, cargos_fijos=0, paquetes=False,
               consumo='fuente-exclusiva', imputacion='mes-UTC', redondeo_usd='techo-micro',
-              horas='enteras-truncadas')
+              horas='decimales-a-segundos')
+# Hechos contractuales de /limits: topes, ciclo, tarifa, plan, paquetes
+# contratados y configuración del monedero. Cambiar uno entre cortes es Denied.
+CONTRACT = (
+    ('subscriptionCurrentPeriodStart',), ('subscriptionCurrentPeriodEnd',), ('subscriptionQuotaSeconds',),
+    ('subscriptionStatus',), ('subscriptionCancelAtPeriodEnd',), ('hasSubscription',), ('billingStatus',),
+    ('creditSecondsPerDollar',), ('overagePrices',), ('unlimited',),
+    ('sandboxPlanDollars',), ('sandboxPlanKey',), ('activeSandboxPlanKey',), ('accountPlan',), ('plan',),
+    ('planName',), ('scheduledPlanKey',), ('planIncluded', 'vmHours'), ('planIncluded', 'periodEnd'),
+    ('creditPurchasedSeconds',),
+    ('keepGoing', 'enabled'), ('keepGoing', 'mode'), ('keepGoing', 'capDollars'),
+    ('maxActiveSandboxes',), ('maxCreationRequestsPerDay',), ('maxCreationRequestsPerMinute',),
+    ('startLimits',), ('startLimitsWithWallet',), ('currentLimits',),
+    ('starts', 'day', 'limit'), ('starts', 'hour', 'limit'), ('starts', 'minute', 'limit'), ('starts', 'unlimited'),
+)
+# Saldos prepagados que el pool nunca cuenta como disponibles: sólo pueden bajar.
+# Su cargo ya es un movimiento `paquete` del operador.
+PREPAID = (('packBalanceSeconds',), ('packBalanceHours',), ('packBalanceDollars',),
+           ('creditBalanceSeconds',), ('creditBalanceHours',))
+# Estados de Boat en los que la VM ya no factura.
+OFF = ('archived', 'stopped')
+MISSING = object()
 
 
 def require(ok, reason='evidencia incoherente'):
@@ -46,6 +70,32 @@ def digest(data):
 
 def amount(value):
     return budget.seconds(value)
+
+
+def quantity(value):
+    """Cantidad no negativa de Boat: entero, float finito o texto decimal, como Decimal exacto."""
+    if isinstance(value, float):
+        budget.require(math.isfinite(value) and value >= 0)
+        return Decimal(repr(value))
+    budget.require(not isinstance(value, bool))
+    return budget.money(value)
+
+
+def hours(value):
+    """Horas de Boat, enteras o con decimales, en segundos exactos y la resolución del dato.
+
+    Boat informa horas redondeadas a centésimas (18 s) y el doble, truncadas a
+    la hora. La resolución sale de los decimales del dato, nunca más fina que
+    una centésima: un float largo (193200 / 3600) se compara a 36 s.
+    """
+    number = quantity(value)
+    exponent = min(max(number.as_tuple().exponent, -2), 0)
+    return number * 3600, 3600 * Decimal(10) ** exponent
+
+
+def same_hours(value, seconds, reason):
+    exact, step = hours(value)
+    require(abs(exact - amount(seconds)) <= step, reason)
 
 
 def usd(value):
@@ -215,22 +265,32 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
                 wallet=cash, starts=remaining, allocations=allocations)
 
 
-def physical_inventory(data, observed, covered=None):
-    """Una fila por VM viva, antes de elegir un destino. Sólo incluidos.
+def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
+    """Una fila por VM viva del corte, antes de elegir un destino. Sólo incluidos.
 
-    `covered` da, por VM, el mayor archiveAfter que explica una expansión con
-    reserva abierta. Esa VM puede ir por delante del corte hasta el siguiente.
+    Al publicar, toda VM que factura está en el corte, en cualquier estado que
+    no sea de parada. Entre cortes (`between`), un hecho físico que el corte no
+    explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva o
+    una ajena que cambió. Una VM nueva que reclama una política con plaza se
+    cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
+    (`ours`) que no cuadra con el corte, como un alargue sin expansión: sigue
+    siendo Denied. `covered` da, por VM, el mayor archiveAfter que explica una
+    expansión con reserva abierta.
     """
     covered = covered or {}
     sessions = {}
+    newcomers = []
     for vm in observed:
-        if vm['state'] in ('archived', 'stopped'):
+        state = vm['state']
+        if state in OFF:
             continue
-        require(vm['state'] in ('ready', 'idle', 'running'), 'estado físico sin acreditar')
         key = vm['id']
-        if key not in data['sesiones'] and key in covered:
+        if key not in data['sesiones']:
+            if between and key in covered:
+                continue
+            require(between, 'falta sesión viva')
+            newcomers.append(vm)
             continue
-        require(key in data['sesiones'], 'falta sesión viva')
         row = data['sesiones'][key]
         budget.identifier(row['prueba'])
         budget.identifier(row['repo'])
@@ -238,21 +298,86 @@ def physical_inventory(data, observed, covered=None):
         budget.identifier(row['nombre'])
         require(row.get('fuente') == 'incluidos', 'fuente física incompatible')
         s = Session(key, row['generacion'], row['inicio'], row['fin'], row['factor'], row['fuente'])
+        # En arranque o en parada, la misma sesión conserva identidad y plazo.
+        # Parar y volver a arrancar cambia archiveAfter: no cuadra con el corte.
         deadline = amount(row['servicio_hasta'])
-        after = budget.instant(vm['archiveAfter']).timestamp()
-        require(row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
+        try:
+            after = budget.instant(vm['archiveAfter']).timestamp()
+        except (KeyError, ValueError):
+            after = None
+        if not (after is not None and row['nombre'] == vm['name'] and row['creada'] == vm['createdAt']
                 and budget.instant(vm['createdAt']).timestamp() <= s.start <= data['corte'] < deadline
                 and (after == deadline or deadline < after <= covered.get(key, deadline))
                 and deadline + amount(row['cola_s']) <= s.end
                 and row['tipo'] == vm.get('type', row['tipo'])
                 and amount(vm.get('billingMultiplier', s.factor)) == s.factor
-                and row['sin_pendientes'] is True, 'inventario físico incompatible')
+                and row['sin_pendientes'] is True):
+            if between and key not in ours:
+                raise Refresh('VM ajena cambió desde el corte')
+            raise Denied('inventario físico incompatible')
         require(s.key not in sessions, 'sesión duplicada')
         sessions[s.key] = s
+    if newcomers:
+        claim(data, newcomers, observed)
     if len(sessions) != len(data['sesiones']):
         # Una VM del corte que ya no está viva sólo reduce gasto.
         raise Refresh('sesiones sin correspondencia física')
     return sessions
+
+
+def claim(data, newcomers, observed):
+    """VM nuevas entre cortes: cada una dentro de la cota de la política que la reclama, o Refresh.
+
+    La cota es la del corte: como mucho `tope` VM vivas del productor y, en
+    segundos ponderados, lo ya incluido más el peor caso de cada nueva
+    (archiveAfter + cola) dentro de `externos.<productor>.incluidos`, que la
+    proyección ya resta del crédito libre.
+    """
+    policies = data.get('politicas', {})
+    live = {vm['id'] for vm in observed if vm['state'] not in OFF}
+    ids = {digest([vm, row['generacion']]): vm for vm, row in data['sesiones'].items()}
+    count, seconds = {}, {}
+    for owner, bound in data['externos'].items():
+        rows = bound.get('incluye', [])
+        count[owner] = sum(1 for row in rows if ids.get(row['session']) in live)
+        seconds[owner] = sum(amount(row['segundos']) for row in rows)
+    cutoff = amount(data['corte'])
+    for vm in newcomers:
+        name = vm.get('name')
+        owners = [owner for owner, policy in sorted(policies.items())
+                  if isinstance(name, str) and re.fullmatch(policy['nombre'], name)]
+        if len(owners) != 1:
+            raise Refresh('VM viva sin sesión en el corte ni política que la reclame')
+        owner, = owners
+        policy = policies[owner]
+        try:
+            after = int(budget.instant(vm['archiveAfter']).timestamp())
+        except (KeyError, ValueError, TypeError):
+            raise Refresh('VM nueva sin plazo de Boat') from None
+        factor = vm.get('billingMultiplier', policy['factor'])
+        if factor != policy['factor'] or vm.get('type', policy.get('tipo')) != policy.get('tipo', vm.get('type')):
+            raise Refresh('VM nueva distinta de su política')
+        count[owner] = count.get(owner, 0) + 1
+        seconds[owner] = seconds.get(owner, 0) + (max(after, cutoff) + policy['cola_s'] - cutoff) * factor
+        bound = data['externos'].get(owner, {}).get('incluidos', 0)
+        if count[owner] > policy['tope'] or seconds[owner] > amount(bound):
+            raise Refresh('VM nueva por encima de la cota de su política')
+
+
+def check_policies(data):
+    """Política por productor publicada en el corte: criterio de nombre, tope, multiplicador y cola."""
+    policies = data.get('politicas', {})
+    require(isinstance(policies, dict) and set(policies) <= PRODUCERS, 'política incompatible')
+    for policy in policies.values():
+        require(isinstance(policy['nombre'], str) and isinstance(policy.get('tipo', ''), str),
+                'política incompatible')
+        try:
+            re.compile(policy['nombre'])
+        except re.error:
+            raise Denied('política incompatible') from None
+        for field in ('tope', 'factor', 'cola_s'):
+            amount(policy[field])
+        require(0 < policy['factor'] <= 86400, 'política incompatible')
 
 
 def separate_external(data, live, current):
@@ -274,37 +399,73 @@ def separate_external(data, live, current):
     return assigned
 
 
-def moved(cut, live, path):
-    for key in path[:-1]:
-        cut, live = cut[key], live[key]
-    return amount(cut.pop(path[-1])), amount(live.pop(path[-1]))
+def at(data, path):
+    for key in path:
+        if not isinstance(data, dict) or key not in data:
+            return MISSING
+        data = data[key]
+    return data
+
+
+def same(old, new):
+    return (old is MISSING) == (new is MISSING) and (old is MISSING or canonical(old) == canonical(new))
+
+
+def drop(old, new, reason, *, bound=None):
+    """Un saldo que sólo baja; con `bound` (saldos en dólares), a lo sumo esos microdólares."""
+    if old is MISSING and new is MISSING:
+        return
+    require(old is not MISSING and new is not MISSING, reason)
+    fall = quantity(old) - quantity(new)
+    require(fall >= 0 and (bound is None or fall * MICRO <= bound), reason)
 
 
 def check_limits(data, limits, now, reserved):
-    """Límites vivos frente a los del corte: sólo pueden moverse en el sentido del consumo.
+    """Límites vivos frente a los del corte, campo a campo según su clase.
 
-    Todo lo que no está en MOVING debe seguir igual: topes, ciclo, tarifa,
-    plan, paquetes y monedero. El saldo incluido y los arranques sólo bajan, y
-    a lo sumo lo que el propio corte y las reservas abiertas ya cubren.
+    Contractuales (CONTRACT): iguales al corte o Denied. Dinero que se mueve por
+    consumo: el saldo incluido sólo baja, y a lo sumo lo que las sesiones del
+    corte, las cotas externas y las reservas abiertas ya cubren; las horas del
+    plan cuadran con ese saldo; el monedero baja a lo sumo los débitos externos
+    autorizados; los saldos prepagados (PREPAID) sólo bajan; lo gastado con
+    keepGoing sube a lo sumo la factura externa. Todo lo demás es volátil y no
+    bloquea: contadores de arranques, ocupación y cualquier campo que Boat añada.
     """
-    cut, live = json.loads(canonical(data['limites'])), json.loads(canonical(limits))
-    remaining = moved(cut, live, ('subscriptionRemainingSeconds',))
-    starts = moved(cut, live, ('starts', 'day', 'remaining'))
-    for path in (('planIncluded', 'vmHoursRemaining'), ('last24hUsageSeconds',)):
-        moved(cut, live, path)
-    require(canonical(cut) == canonical(live), 'límites cambiaron fuera del consumo')
+    cut = data['limites']
+    for path in CONTRACT:
+        require(same(at(cut, path), at(limits, path)), 'límites cambiaron fuera del consumo')
+    before, after = amount(cut['subscriptionRemainingSeconds']), amount(limits['subscriptionRemainingSeconds'])
     cutoff = amount(data['corte'])
     seconds = sum(amount(row['factor']) * max(0, min(int(now), amount(row['fin'])) - cutoff)
                   for row in data['sesiones'].values())
     seconds += sum(amount(bound['incluidos']) for bound in data['externos'].values())
-    require(remaining[1] <= remaining[0] <= remaining[1] + seconds + amount(reserved[0]),
+    require(after <= before <= after + seconds + amount(reserved),
             'saldo incluido sin explicar por consumo')
-    launches = sum(amount(bound['arranques']) for bound in data['externos'].values())
-    require(starts[1] <= starts[0] <= starts[1] + launches + amount(reserved[1]),
-            'arranques sin explicar por consumo')
+    for side, remaining in ((cut, before), (limits, after)):
+        same_hours(side['planIncluded']['vmHoursRemaining'], remaining,
+                   'horas del plan incompatibles con el saldo incluido')
+    external = data['externos'].values()
+    drop(at(cut, ('wallet', 'balanceDollars')), at(limits, ('wallet', 'balanceDollars')),
+         'saldo del monedero sin explicar por consumo', bound=sum(amount(b['debito']) for b in external))
+    for path in PREPAID:
+        drop(at(cut, path), at(limits, path), 'saldo prepagado sin explicar por consumo')
+    # keepGoing.usedDollars sube con el gasto: se comprueba como un saldo al revés.
+    drop(at(limits, ('keepGoing', 'usedDollars')), at(cut, ('keepGoing', 'usedDollars')),
+         'gasto de keepGoing sin explicar por consumo', bound=sum(amount(b['factura']) for b in external))
 
 
-def check_cut(data, org, limits, thresholds, now, previous, reserved=(0, 0)):
+def plan_cycle(data, cycle):
+    """Inicio del ciclo: el de Boat si lo informa; si no, el del plan pagado declarado con el mismo fin."""
+    if cycle['desde'] is None:
+        starts = {budget.instant(row['desde']) for row in data['movimientos']
+                  if row.get('tipo') == 'plan' and row.get('estado') == 'pagado'
+                  and budget.instant(row['hasta']) == cycle['hasta']}
+        require(len(starts) == 1, 'ciclo de Boat sin plan pagado declarado')
+        cycle['desde'], = starts
+    return cycle
+
+
+def check_cut(data, org, limits, thresholds, now, previous, reserved=0):
     require(data['version'] == 2 and type(data['version']) is int and data['org'] == org)
     require(canonical(data['politica']) == canonical(POLICY), 'tarifa no admitida')
     cutoff = amount(data['corte'])
@@ -317,14 +478,15 @@ def check_cut(data, org, limits, thresholds, now, previous, reserved=(0, 0)):
     require(isinstance(data['sesiones'], dict) and isinstance(data['liquidaciones'], list))
     for name in ('facturacion', 'garantia', 'derechos', 'drenaje'):
         budget.identifier(data['fuentes'][name])
-    cycle, _, _ = budget.limits(limits, utc(cutoff))
+    # Lo contractual primero: si cambió, ése es el motivo y no un ciclo sin plan.
+    check_limits(data, limits, now, reserved)
+    budget.limits(limits, utc(cutoff))
+    cycle = plan_cycle(data, budget.limits(data['limites'], utc(cutoff))[0])
     begin = int(cycle['desde'].timestamp())
     end = int(cycle['hasta'].timestamp())
     require(begin <= cutoff <= now < end and end - begin <= 31 * 86400)
     require(cycle['desde'].microsecond == cycle['hasta'].microsecond == 0)
-    require(cycle['paquetes_disponibles_usd'] == 0, 'paquetes sin equivalencia')
-    check_limits(data, limits, now, (amount(reserved[0]), amount(reserved[1]) + amount(thresholds['reserva_arranques'])))
-    require(amount(limits['planIncluded']['vmHoursRemaining']) == cycle['restantes_s'] // 3600)
+    check_policies(data)
     start_month = utc(cutoff).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     budget.charges(data, start_month, utc(cutoff), cycle)
     charges = obligations(previous, data['movimientos'] + data['futuros'], cutoff)

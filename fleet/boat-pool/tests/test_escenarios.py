@@ -176,7 +176,7 @@ class Expansiones(Escenario):
         self.passed(1100)
         self.assertEqual(self.book()['expansions'], {})
 
-    def test_emisor_muerto_sin_cambio_en_boat_libera(self):
+    def test_emisor_muerto_sin_cambio_en_boat_libera_tras_el_peor_caso(self):
         self.inaugurate(raw=231400)
         self.passed(200)
         p, vm = self.authority_pool()
@@ -184,7 +184,20 @@ class Expansiones(Escenario):
         p.authority.expansion(vm, 'renew', 9000)
         self.assertEqual(len(self.book()['expansions']), 1)
         with patch.object(authority, 'pid_alive', return_value=False):
+            # La muerte del emisor no basta: la petición pudo salir y Boat aplicarla tarde.
             self.passed(260)
+            item, = self.book()['expansions'].values()
+            self.assertEqual(item['muerto'], NOW + 260)
+            self.passed(5000)
+            self.assertEqual(len(self.book()['expansions']), 1)
+            # Boat archiva la VM en su plazo viejo; la reserva sigue hasta el peor caso.
+            self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 9000))
+            end = 260 + authority.APPLY_MARGIN + 9000 + 100
+            self.clock(NOW + end - 1, consumed=2 * 9000)
+            self.passed()
+            self.assertEqual(len(self.book()['expansions']), 1)
+            self.clock(NOW + end, consumed=2 * 9000)
+            self.passed()
         self.assertEqual(self.book()['expansions'], {})
 
     def test_alargue_sin_expansion_no_pasa(self):
@@ -228,14 +241,22 @@ class Limites(Escenario):
         cut = self.h.api.limits
         raised = json.loads(json.dumps(cut))
         raised['subscriptionRemainingSeconds'] += 1
-        starts = json.loads(json.dumps(cut))
-        starts['starts']['day']['remaining'] += 1
+        packs = dict(json.loads(json.dumps(cut)), packBalanceSeconds=cut['packBalanceSeconds'] + 1)
+        wallet = dict(json.loads(json.dumps(cut)), wallet=dict(balanceDollars=cut['wallet']['balanceDollars'] + 1))
         plan = dict(json.loads(json.dumps(cut)), sandboxPlanDollars=200)
         cycle = dict(json.loads(json.dumps(cut)), subscriptionCurrentPeriodEnd='2026-12-02T00:00:00Z')
+        rate = dict(json.loads(json.dumps(cut)), creditSecondsPerDollar=cut['creditSecondsPerDollar'] - 1)
+        cap = dict(json.loads(json.dumps(cut)), maxActiveSandboxes=cut['maxActiveSandboxes'] + 1)
+        tariff = json.loads(json.dumps(cut))
+        tariff['overagePrices']['vmHourDollars'] += 0.01
         cases = [(raised, 'saldo incluido sin explicar por consumo'),
-                 (starts, 'arranques sin explicar por consumo'),
+                 (packs, 'saldo prepagado sin explicar por consumo'),
+                 (wallet, 'saldo del monedero sin explicar por consumo'),
                  (plan, 'límites cambiaron fuera del consumo'),
-                 (cycle, 'límites cambiaron fuera del consumo')]
+                 (cycle, 'límites cambiaron fuera del consumo'),
+                 (rate, 'límites cambiaron fuera del consumo'),
+                 (cap, 'límites cambiaron fuera del consumo'),
+                 (tariff, 'límites cambiaron fuera del consumo')]
         for i, (changed, fragment) in enumerate(cases):
             with self.subTest(fragment=fragment, cambio=changed):
                 # Cada caso parte de un corte nuevo: el rechazo deja el libro pendiente de conciliar.
@@ -250,8 +271,9 @@ class Limites(Escenario):
                 self.assertEqual(code, 75)
                 self.assertIn(fragment, err)
         # El consumo que el corte ya cubre sí pasa.
-        self.passed(700)
-        self.at(760)
+        end = 260 + 100 * len(cases)
+        self.passed(end)
+        self.at(end + 60)
         code, _, err = self.pedir('consumo')
         self.assertEqual(code, 0, err)
 
@@ -468,8 +490,9 @@ class Sesenta(Escenario):
             limits = json.loads(json.dumps(self.ledger.data['limites']))
             remaining = 3000000 - state['consumed']
             begin, end = state['cycle']
-            limits.update(subscriptionCurrentPeriodStart=pool.stamp(begin), subscriptionCurrentPeriodEnd=pool.stamp(end),
-                          subscriptionRemainingSeconds=remaining, planIncluded=dict(vmHoursRemaining=remaining // 3600))
+            limits.update(subscriptionCurrentPeriodEnd=pool.stamp(end))
+            limits['planIncluded']['periodEnd'] = pool.stamp(end)
+            fixture.at_remaining(limits, remaining)
             self.h.api.limits = limits
             pool.atomic_json(self.home / 'limits', limits)
             code, status, err = self.inside('cobertura', *args)

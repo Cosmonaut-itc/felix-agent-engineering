@@ -39,11 +39,82 @@ FAKE_ID = fake_id('abcd2345')
 NOW = datetime(2026, 11, 23, 12, tzinfo=timezone.utc).timestamp()
 MONTH = '2026-11-01T00:00:00Z'
 MOCK_KEY = 'boat_demo_local'
-LIMITS = {
-    'starts': {'day': {'remaining': 100}},
-    'planIncluded': {'vmHoursRemaining': 48},
-    'wallet': {'balanceDollars': 10},
-}
+def plan_hours(seconds):
+    """Horas como las informa Boat: float redondeado a centésimas (18 s)."""
+    return round(seconds / 3600, 2)
+
+
+def boat_limits(*, quota=10500000, remaining=48 * 3600, end='2026-12-01T00:00:00Z', rate=100000, plan=100,
+                last24h=1000, wallet=10, day=100, packs=1250000):
+    """La forma completa del /limits real de Boat, con valores sintéticos.
+
+    Los tipos son los de una lectura real: horas y dólares en float, segundos
+    en int. No trae subscriptionCurrentPeriodStart, como Boat.
+    """
+    pack_usd = packs / rate
+    return {
+        'accessTier': 'pago', 'accountPlan': 'equipo', 'activeSandboxPlanKey': 'plan-prueba',
+        'activeSandboxes': 1, 'activeStates': ['init', 'provisioning', 'ready', 'idle', 'running'],
+        'billingStatus': 'active', 'blockedReason': None, 'canStart': True, 'checkoutRequired': False,
+        'contactMessage': 'contacto de prueba',
+        'creditBalanceHours': plan_hours(packs), 'creditBalanceSeconds': packs,
+        'creditPurchasedSeconds': 2 * packs, 'creditSecondsPerDollar': rate, 'creditUsedSeconds': packs,
+        'currentLimits': {'activeSandboxes': 10, 'creationRatePerMinute': 12, 'creationRequestsPerDay': 200,
+                          'creationRequestsPerHour': 60},
+        'features': [{'available': True, 'kept': True, 'key': 'instantaneas', 'label': 'Instantáneas',
+                      'minPlanDollars': 0, 'newAccountMinPlanDollars': 0}],
+        'giftLimit': None, 'hasPaymentHistory': True, 'hasSeatPlan': False, 'hasSubscription': True,
+        'keepGoing': {'available': True, 'capDollars': 80, 'capReached': False, 'command': 'boat keep-going',
+                      'enabled': False, 'enabledAt': None, 'mode': 'manual', 'summary': ['resumen'],
+                      'terms': 'condiciones', 'usedDollars': 0, 'usedUnits': 0},
+        'last24hUsageSeconds': last24h, 'liveUsageSeconds': 0,
+        'machineTypes': [{'available': True, 'reason': None, 'type': 'large'}],
+        'maxActiveSandboxes': 10, 'maxCreationRequestsPerDay': 200, 'maxCreationRequestsPerMinute': 12,
+        'nextStartDollars': 0,
+        'overagePrices': {'savedSnapshotDayDollars': 0.05,
+                          'startBrackets': [{'aboveMultiple': 1, 'dollars': 0.01, 'upToMultiple': 1.5}],
+                          'startLimitMultiplier': 2, 'startMinuteLimitMultiplier': 2, 'vmHourDollars': 0.18},
+        'packBalanceDollars': pack_usd, 'packBalanceHours': plan_hours(packs), 'packBalanceSeconds': packs,
+        'plan': None,
+        'planIncluded': {'periodEnd': end, 'vmHours': plan_hours(quota), 'vmHoursRemaining': plan_hours(remaining)},
+        'planName': None, 'planNudge': None, 'sandboxPlanDollars': plan, 'sandboxPlanKey': 'plan-prueba',
+        'sandboxPlanTiers': [{'displayPrice': '$100', 'dollars': 100, 'includedSeconds': quota, 'key': 'plan-prueba',
+                              'maxActiveSandboxes': 10, 'purchasable': True, 'startsPerDay': 200,
+                              'startsPerHour': 60, 'startsPerMinute': 12}],
+        'scheduledPlanKey': None, 'serviceAccount': False,
+        'standardLimits': {'activeSandboxes': 10, 'creationRatePerMinute': 12, 'creationRequestsPerDay': 200,
+                           'creationRequestsPerHour': 60},
+        'startBlockedReason': None,
+        'startLimits': {'perDay': 200, 'perHour': 60, 'perMinute': 12},
+        'startLimitsWithWallet': {'perDay': 400, 'perHour': 120, 'perMinute': 24},
+        'startWindowFull': None,
+        'starts': {'day': {'limit': 200, 'remaining': day, 'used': 200 - day},
+                   'hour': {'limit': 60, 'remaining': 60, 'used': 0},
+                   'minute': {'limit': 12, 'remaining': 12, 'used': 0}, 'unlimited': False},
+        'subscriptionCancelAtPeriodEnd': False, 'subscriptionCurrentPeriodEnd': end,
+        'subscriptionQuotaSeconds': quota, 'subscriptionRemainingSeconds': remaining,
+        'subscriptionStatus': 'active', 'subscriptionTrialEndsAt': None, 'teamId': 'equipo-prueba',
+        'teamRole': 'owner', 'trialComputeCapSeconds': None, 'trialComputeUsedSeconds': None,
+        'trialLimits': {'activeSandboxes': 1, 'creationRatePerMinute': 1, 'creationRequestsPerDay': 10,
+                        'creationRequestsPerHour': 5},
+        'trialLine': None, 'unlimited': False,
+        'upgradeEffects': {'endTrialOrFirstPayment': {'activeSandboxes': 10, 'creationRequestsPerDay': 200,
+                                                      'note': 'nota'},
+                           'startTrial': {'activeSandboxes': 1, 'canCreate': True, 'creationRequestsPerDay': 10,
+                                          'note': 'nota'}},
+        'wallet': {'balanceDollars': wallet},
+    }
+
+
+def at_remaining(limits, remaining):
+    """Cambia en su sitio el saldo incluido; las horas del plan lo acompañan."""
+    limits['subscriptionRemainingSeconds'] = remaining
+    limits.setdefault('planIncluded', {})['vmHoursRemaining'] = plan_hours(remaining)
+    return limits
+
+
+LIMITS = boat_limits()
+LIMITS['planIncluded']['vmHoursRemaining'] = 48
 RESERVATION_VM = {
     'lugares': 2, 'peso_clase': {'contract': 2, 'e2e': 2},
     'paralelismo_clase': {'contract': 6, 'e2e': 4},

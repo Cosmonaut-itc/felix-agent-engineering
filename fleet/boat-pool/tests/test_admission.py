@@ -62,11 +62,10 @@ def movement(key, kind, dollars, status='pagado', when=NOW):
 def proof(config, generation):
     begin, end = '2026-11-01T00:00:00Z', '2026-12-01T00:00:00Z'
     plan = dict(movement('plan', 'plan', 100), desde=begin, hasta=end)
-    limits = dict(subscriptionQuotaSeconds=10500000, subscriptionRemainingSeconds=193200,
-                  subscriptionCurrentPeriodStart=begin, subscriptionCurrentPeriodEnd=end,
-                  creditSecondsPerDollar=100000, sandboxPlanDollars=100, last24hUsageSeconds=1000,
-                  packBalanceDollars=0, wallet=dict(balanceDollars=14.5),
-                  planIncluded=dict(vmHoursRemaining=53), starts=dict(day=dict(remaining=101)))
+    # La forma real de /limits: sin inicio de ciclo, horas en float y paquetes
+    # prepagados con saldo; el inicio sale del plan pagado declarado.
+    limits = fixture.boat_limits(quota=10500000, remaining=193200, end=end, rate=100000, plan=100,
+                                 last24h=1000, wallet=14.5, day=101, packs=1000000)
     data = dict(version=2, instalacion=generation, config=rules.digest(config), revision=0,
                 corte=NOW, vigente_hasta=NOW + 900, org=config['org'], moneda='USD', completa=True,
                 fuentes=dict(facturacion='a', garantia='b', derechos='c', drenaje='d'),
@@ -124,8 +123,7 @@ def sleep(seconds):
             # Las VM vivas consumen mientras el proceso espera.
             limits = json.loads((home / 'limits').read_text())
             remaining = limits['subscriptionRemainingSeconds'] - int(rate.read_text()) * step
-            limits.update(subscriptionRemainingSeconds=remaining,
-                          planIncluded=dict(vmHoursRemaining=remaining // 3600))
+            limits = test_pool.at_remaining(limits, remaining)
             (home / 'limits').write_text(json.dumps(limits))
             double.limits = limits
     else:
@@ -234,7 +232,7 @@ class Ledger(unittest.TestCase):
     def pair(self, raw):
         self.h.api.sandbox('bx_abcdefgh', state='ready')
         self.data['sesiones']['bx_abcdefgh'] = self.second
-        self.data['limites'].update(subscriptionRemainingSeconds=raw, planIncluded=dict(vmHoursRemaining=raw//3600))
+        self.data['limites'] = fixture.at_remaining(self.data['limites'], raw)
         self.save()
 
     def test_union_desde_el_corte(self):
@@ -268,7 +266,7 @@ class Ledger(unittest.TestCase):
         self.save()
         self.cli('conciliar', expected=75)
         self.assertEqual(self.book()['revision'], 2)
-        self.data['limites'].update(subscriptionRemainingSeconds=192800, planIncluded=dict(vmHoursRemaining=53))
+        self.data['limites'] = fixture.at_remaining(self.data['limites'], 192800)
         self.save()
         self.cli('conciliar')
         self.assertEqual(self.book()['revision'], 3)
@@ -548,7 +546,7 @@ class Ledger(unittest.TestCase):
         self.h.api.sandbox('bx_abcdefgh', state='archived', stoppedAt=pool.stamp(NOW+300))
         self.advance(300)
         self.data['sesiones'].pop('bx_abcdefgh')
-        self.data['limites']['subscriptionRemainingSeconds'] = 192400
+        fixture.at_remaining(self.data['limites'], 192400)
         for row in self.data['liquidaciones']:
             row['id'] += '-final'
             if row['session'] == rules.digest(['bx_abcdefgh', 'g1']):
@@ -697,7 +695,7 @@ class Ledger(unittest.TestCase):
         self.data.update(corte=NOW + elapsed, vigente_hasta=NOW + elapsed + 900,
                          revision=self.book()['revision'], liquidaciones=rows)
         raw -= len(rows) * elapsed * 2
-        self.data['limites'].update(subscriptionRemainingSeconds=raw, planIncluded=dict(vmHoursRemaining=raw//3600))
+        self.data['limites'] = fixture.at_remaining(self.data['limites'], raw)
         self.save()
 
     def test_corte_concurrente(self):
@@ -795,7 +793,7 @@ class Ledger(unittest.TestCase):
         self.activate()
         self.cli(*self.args)
         self.data.update(corte=NOW + 2000, vigente_hasta=NOW + 2600, revision=1)
-        self.data['limites'].update(subscriptionRemainingSeconds=189200, planIncluded=dict(vmHoursRemaining=52))
+        self.data['limites'] = fixture.at_remaining(self.data['limites'], 189200)
         key, = self.book()['sessions']
         self.data['liquidaciones'] = [dict(id='parcial', session=key, through=NOW + 2000, seconds=4000,
                                            closed=False, proof='uso')]

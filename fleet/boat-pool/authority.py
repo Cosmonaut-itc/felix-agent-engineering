@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import budget
 from admission import MICRO, Deficit, Denied, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import month, physical_inventory, project, require, separate_external, utc
+from admission import month, physical_inventory, project, quantity, require, separate_external, utc
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
 from pool import remove
 
@@ -21,6 +21,13 @@ VERSION = 2
 EXPANSION_WINDOW = 60
 # Lo liquidado, cerrado o soltado hace más de esto se resume en `pruned`.
 RETENTION = 6 * 3600
+# Cotas de la garantía de expansión. El peor caso de una petición es
+# FACTOR_MAX × (TTL_MAX + COLA_MAX) segundos ponderados.
+COLA_MAX = 600
+FACTOR_MAX = 4
+# Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
+# pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
+APPLY_MARGIN = 600
 
 
 def read(path):
@@ -186,8 +193,8 @@ def check_guarantees(data, vms):
     require(isinstance(guarantees, dict))
     for name, row in guarantees.items():
         vm = vms.get(name)
-        require(vm is not None and row['tipo'] == vm.tipo and 0 < amount(row['factor']) <= 86400
-                and amount(row['cola_s']) <= 86400, 'garantía de expansión incompatible')
+        require(vm is not None and row['tipo'] == vm.tipo and 0 < amount(row['factor']) <= FACTOR_MAX
+                and amount(row['cola_s']) <= COLA_MAX, 'garantía de expansión incompatible')
         budget.identifier(row['id'])
 
 
@@ -355,11 +362,13 @@ class Authority:
             require(book['generation'] == generation
                     and book['proof'] == digest(data), 'conciliación pendiente')
         self.settle_expansions(book, observed)
-        open_ = self.unabsorbed(book, data)
-        reserved = (sum(e['seconds'] for e in open_), sum(e['starts'] for e in open_))
+        reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
         check_guarantees(data, self.pool.vms)
-        live = physical_inventory(data, observed, None if publish else self.covered(book))
+        ours = {row['id'] for row in data['garantias'].values()}
+        ours |= {key for key, row in data['sesiones'].items() if row.get('nombre') in self.pool.vms}
+        live = physical_inventory(data, observed, None if publish else self.covered(book),
+                                  between=not publish, ours=ours)
         if publish:
             self.apply_releases(book)
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
@@ -400,7 +409,15 @@ class Authority:
         return result
 
     def settle_expansions(self, book, observed):
-        """Libera una reserva sólo con hechos de Boat: efecto terminado o emisor que ya no puede enviar."""
+        """Libera una reserva sólo con hechos de Boat: efecto terminado o peor caso que ya no puede ocurrir.
+
+        Una pendiente pasa a respondida cuando Boat muestra su efecto. Si no lo
+        muestra, no basta con que su emisor haya muerto: sigue contada hasta que
+        pasa el peor caso de una petición enviada, a más tardar, cuando se vio
+        muerto el proceso (`muerto`): APPLY_MARGIN para que Boat la aplique, su
+        TTL y la cola de su garantía. Un emisor vivo, o de otro host, la
+        mantiene abierta. Una VM que Boat ya no lista no puede recibirla.
+        """
         vms = {vm.get('id'): vm for vm in observed}
         now = int(self.pool.now())
         expansions = book['expansions']
@@ -414,7 +431,9 @@ class Authority:
                 shown = live and (item['action'] == 'resume' or
                                   (after is not None and after >= item['creada'] + item['ttl']))
                 if not shown:
-                    del expansions[key]
+                    dead = item.setdefault('muerto', now)
+                    if vm is None or now >= dead + APPLY_MARGIN + item['ttl'] + item.get('cola_s', 86400):
+                        del expansions[key]
                     continue
                 item.update(state='respondida', respondida=now, hasta=int(after) if after else now + item['ttl'])
             if vm is None or (not live and vm.get('stoppedAt')
@@ -448,22 +467,28 @@ class Authority:
                     'VM sin garantía de expansión')
             require(info.get('state') in (READY if action == 'renew' else STOPPED), 'estado sin expansión')
             self.require_no_stop(book, vm.id)
-            seconds = amount(guarantee['factor']) * (ttl + amount(guarantee['cola_s']))
+            tail = amount(guarantee['cola_s'])
+            seconds = amount(guarantee['factor']) * (ttl + tail)
             rate = budget.seconds(limits['creditSecondsPerDollar'])
             micro = (seconds * MICRO + rate - 1) // rate
             starts = int(action == 'resume')
+            if starts:
+                # Los arranques son volátiles entre cortes: el de este POST se mide con lo vivo.
+                require(quantity(limits.get('nextStartDollars', 0)) == 0, 'arranque con coste en Boat')
             open_ = self.unabsorbed(book, data)
             projection = book['projection']
             free = min(int(v) for v in projection['cycles'].values()) - sum(e['seconds'] for e in open_)
             cap = min(projection['months'].values()) - sum(e['micro'] for e in open_)
-            launches = projection['starts'] - sum(e['starts'] for e in open_)
+            live_starts = amount(limits['starts']['day']['remaining']) - amount(self.pool.thresholds['reserva_arranques'])
+            launches = min(projection['starts'], live_starts) - sum(e['starts'] for e in open_)
             require(free >= seconds, 'reserva insuficiente: crédito incluido')
             require(cap >= micro, 'reserva insuficiente: tope mensual')
             require(launches >= starts, 'reserva insuficiente: arranques')
             now = int(self.pool.now())
             key = uuid4().hex
             book['expansions'][key] = dict(
-                vm=vm.id, name=vm.name, action=action, ttl=ttl, seconds=seconds, micro=micro, starts=starts,
+                vm=vm.id, name=vm.name, action=action, ttl=ttl, cola_s=tail, seconds=seconds, micro=micro,
+                starts=starts,
                 creada=now, plazo=now + EXPANSION_WINDOW, host=self.pool.host, pid=os.getpid(),
                 state='pendiente', respondida=None, hasta=None)
             self.commit(book)
@@ -556,7 +581,8 @@ class Authority:
                     'identidad de apagado sin acreditar')
             row = data['sesiones'][vm.id]
             covered = self.covered(book)
-            live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}), [info], covered)
+            live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}, externos={}), [info],
+                                      covered, between=True, ours={vm.id})
             require(row['repo'] == vm.repo and row['tipo'] == vm.tipo
                     and self.pool.now() < max(row['servicio_hasta'], covered.get(vm.id, 0)),
                     'registro de apagado incompatible')
@@ -615,6 +641,8 @@ class Authority:
                     return False
                 if vm.id not in data['sesiones'] and vm.id in covered:
                     raise Refresh('VM encendida por una expansión posterior al corte')
+                if info['state'] not in READY:
+                    raise Refresh('VM en transición')
                 bound = data['sesiones'][vm.id]
                 s = Session(vm.id, bound['generacion'], bound['inicio'], bound['fin'], bound['factor'])
                 deadline = amount(bound['servicio_hasta'])
