@@ -539,6 +539,68 @@ acquire_lock() {
     trap 'exit 143' TERM
 }
 
+# The train installs by fast-forwarding this checkout, so the merge waits for the
+# train's program lock (held by every live tick) and for Jale coordinators and
+# Boat pool waits, which run outside the tick. Same gap test as instalar-paquete.sh.
+# shellcheck disable=SC2329
+tren_gap() {
+    local ps_bin=${PAO_TREN_PS:-ps} pool=${PAO_TREN_ESPERA_POOL:-$HOME/.local/state/boat-pool/espera}
+    if LC_ALL=C "$ps_bin" -axo pid=,command= 2>/dev/null | LC_ALL=C grep -a 'ejecucion_jale\.py' | LC_ALL=C grep -qav grep; then
+        printf 'coordinador de Jale abierto'; return 1
+    fi
+    if [ -n "$(ls -A "$pool" 2>/dev/null)" ]; then printf 'espera del pool de Boat abierta'; return 1; fi
+    return 0
+}
+
+# shellcheck disable=SC2329
+merge_under_lock() {
+    local motivo
+    if ! motivo=$(tren_gap); then printf '%s\n' "$motivo" > "$STATE/merge.defer"; return 0; fi
+    "$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main > "$STATE/merge.out" 2>&1
+    printf '%s\n' "$?" > "$STATE/merge.rc"
+}
+
+# Fast-forwards the checkout. Sets output; returns 0 merged (or nothing to merge), 1 merge
+# refused (output holds the reason), 3 deferred (output holds the reason, retried next pass).
+advance_checkout() {
+    local tren=${PAO_TREN:-$PAO_ROOT/fleet/tren/pao-tren} ledger rc motivo
+    ledger=${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/ledger.sqlite3
+    if ! "$GIT_BIN" -C "$PAO_ROOT" merge-base --is-ancestor HEAD origin/main 2>/dev/null \
+        || [ "$("$GIT_BIN" -C "$PAO_ROOT" rev-parse HEAD)" = "$("$GIT_BIN" -C "$PAO_ROOT" rev-parse origin/main)" ]; then
+        # Nothing to install (up to date) or no straight line (the merge reports it): no lock needed.
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+        return 0
+    fi
+    if [ ! -f "$tren" ] || [ ! -f "$ledger" ] || ! command -v python3 > /dev/null 2>&1; then
+        # No train here (or it never ran): there is no tick to exclude.
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+        output="sin pao-tren o sin ledger: avanza sin candado${output:+ $output}"
+        return 0
+    fi
+    rm -f "$STATE/merge.rc" "$STATE/merge.out" "$STATE/merge.defer"
+    export GIT_BIN PAO_ROOT STATE PAO_TREN_PS PAO_TREN_ESPERA_POOL
+    export -f merge_under_lock tren_gap
+    "$tren" candado -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
+    rc=$?
+    export -nf merge_under_lock tren_gap
+    if [ -f "$STATE/merge.rc" ]; then
+        output=$(cat "$STATE/merge.out" 2>/dev/null)
+        [ "$(cat "$STATE/merge.rc")" = 0 ] && return 0
+        return 1
+    fi
+    if [ -f "$STATE/merge.defer" ]; then
+        motivo=$(cat "$STATE/merge.defer")
+    elif [ "$rc" = 75 ]; then motivo='candado del tren ocupado (tick abierto)'
+    else
+        # The lock tool itself failed (rc 2 without ledger, a broken python): do not freeze updates behind it.
+        output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1) || return 1
+        output="candado del tren no disponible (rc $rc): avanza sin candado${output:+ $output}"
+        return 0
+    fi
+    output="aplazado: $motivo"
+    return 3
+}
+
 update() {
     local result before after output branch last
     acquire_lock
@@ -551,9 +613,12 @@ update() {
     if output=$("$GIT_BIN" -C "$PAO_ROOT" fetch origin 2>&1); then
         date +%s > "$STATE/last-fetch"
         if [ "$branch" = main ]; then
-            if ! output=$("$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore origin/main 2>&1); then
-                PAO_UPDATE_ERROR="$output $("$GIT_BIN" -C "$PAO_ROOT" status --short) $("$GIT_BIN" -C "$PAO_ROOT" diff --name-only HEAD origin/main)"
-            fi
+            advance_checkout
+            case $? in
+                0) ;;
+                3) PAO_UPDATE_WARN=$output ;;
+                *) PAO_UPDATE_ERROR="$output $("$GIT_BIN" -C "$PAO_ROOT" status --short) $("$GIT_BIN" -C "$PAO_ROOT" diff --name-only HEAD origin/main)" ;;
+            esac
         else PAO_UPDATE_WARN="rama $branch: no se hace merge"; fi
     else
         # A laptop offline at login is routine; a day without a fetch is not.
