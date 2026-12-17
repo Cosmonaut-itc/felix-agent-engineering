@@ -335,6 +335,105 @@ Por causa informa episodios, minutos y quién resolvió cada uno:
 - `tick`: la pausa se fue sola.
 - `abierta`: sigue vigente; sus minutos llegan hasta `--hasta`.
 
+### Consultar una noche
+
+```sh
+pao-tren noche --noche 2025-12-15
+pao-tren noche --desde 2025-12-15T23:00:00-06:00 --hasta 2025-12-16T07:00:00-06:00
+pao-tren noche --desde 2025-12-16T05:00:00Z --repo example/project --pr 42
+pao-tren noche --cambios-desde "$cursor"
+pao-tren noche --lectura "$cursor" --evidencia "$id"
+```
+
+La fecha local abre a las 23 y cierra a las 07 del día siguiente en
+`America/Mexico_City`. Los extremos explícitos requieren zona. Se incluye
+`desde` y se excluye `hasta`, limitado al instante de lectura. Los instantes
+del JSON son segundos Unix. Se puede repetir `--repo` con nombres del registro.
+`--pr` requiere un único repo y conserva el contexto del lote compartido.
+Sólo los inscritos activos aportan tiempos y casos. Sombra y ambigüedad
+aparecen por separado en `repos`.
+
+Conserva el `cursor` de la respuesta y el `id` de cada caso para abrir su
+cronología del ledger en otro proceso. El cursor fija filtros y ventana.
+Sin `--hasta`, cada lectura avanza hasta ahora. Una noche o intervalo con fin
+explícito deja de avanzar al llegar al cierre, pero admite eventos tardíos.
+`--cambios-desde` devuelve las altas, actualizaciones y resoluciones, incluso
+altas ya cerradas entre lecturas. Omite el mero paso del tiempo y conserva
+los totales completos. Usa el nuevo cursor para continuar. Para cambiar filtros
+o ante error de cursor (código 2), repite la consulta inicial. El cursor
+contiene huellas para detectar cambios del historial y corrupción accidental.
+La consulta vuelve a comprobar la inscripción y reconstruye la evidencia.
+El primer carácter del cursor usa `+` si la codificación anterior producía
+`-`. Para leer uno antiguo que empiece por guion usa `--cambios-desde="$cursor"`
+o `--lectura="$cursor"` junto con `--evidencia "$id"`.
+
+Cada aviso registrado cuenta como novedad aunque vuelva a fallar en el mismo
+instante. Si hay varios entre lecturas, se devuelve un solo caso. La cronología
+los distingue por secuencia. La verificación de un juicio o su aviso puede
+llegar tras la admisión. Si ya viste la resolución, recibes una actualización
+del mismo expediente y se conserva la hora de cierre.
+
+`carril_s` suma las uniones de pausas de cada repo. `reloj_s` cuenta sólo una
+vez el solapamiento entre repos. Las retenciones individuales y el seguimiento
+de recibos tras una relegación se miden aparte. Una extensión manual conserva
+el inicio. Una nueva aparición recibe otro identificador. El lote se representa
+por una huella. La causa omite los detalles privados. El responsable y la
+acción orientan según la política. Una autorización del head pendiente se
+distingue de un juicio registrado. Un aviso nunca acredita resolución.
+
+Si el operador aparta un lote en el mismo paso, `tipo: seguimiento` empieza
+al liberar los recibos y aporta cero segundos de carril. Si ya había una
+pausa, el seguimiento continúa en su expediente. Se comprueban el lote
+anterior, sus recibos, la base, el efecto y el evento de la misma operación.
+Las pausas manuales y de etapa 1 conservan las retenciones sólo mientras
+la admisión de cada recibo siga pendiente o falte evidencia de su cierre.
+
+Una autorización registrada para ese PR y head pide confirmar la admisión
+en el siguiente tick. Una ventana vencida requiere renovar la autorización
+y reanudar. La consulta sólo muestra los hechos registrados y nunca concede
+permisos. La observación incompleta deja `parcial` en el intervalo afectado.
+Al recuperar una foto válida, la acción vuelve a reflejar la evidencia actual.
+
+Un dato desconocido aparece como `null`. El origen es la primera foto de la
+aparición conservada. Si falta el comienzo, la edad es un mínimo observado.
+Los tiempos abiertos llegan al corte, incluso si falta evidencia para cerrar.
+Comprueba `parcial`, `ultimo_tick` y `operador` antes de interpretar un cero.
+`sin_latido_s` suma tramos observables que exceden los 900 segundos de vigencia
+del tick. La última pasada de guardia es independiente. Si el archivo actual
+es incompatible, posterior o se podó, quedan los hechos atribuibles del
+ledger. Se distinguen el primer fallo con reintento y el segundo proceso
+del agente de los reenvíos de aviso. Un proceso que agota su plazo cuenta
+como lanzamiento. Un error al iniciarlo no lo acredita. Una clave de retención
+redondeada al mismo segundo puede ser ambigua. El informe omite las
+atribuciones dudosas.
+Un aviso terminal de la guardia deja el juicio pendiente a cargo de la sesión.
+
+Una respuesta válida acredita un lanzamiento incluso si se rechaza el juicio
+o el agente pide escalar. El contador del agente reconstruido del ledger es
+un mínimo si faltan eventos. Un juicio puede reintentarse con la misma
+propuesta. Sólo el archivo compatible acredita su contador, una reserva aún
+sin registrar y, en algunos casos, la detección y la próxima pasada.
+El cursor separa la huella del ledger de la de esos datos adicionales.
+Perder la copia o adelantar la pasada fuera del corte no genera un cambio.
+La consulta inicial muestra lo aún observable. Un aviso nuevo o un cambio
+del contador de juicio en una copia compatible sí puede generar una actualización.
+
+Si falla la escritura del aviso en el ledger, una copia compatible puede
+acreditar un reenvío posterior al fallo. La cronología sigue mostrando sólo
+el registro durable. Sin la copia se pierde el detalle exclusivo de esa pasada.
+La lectura reconoce la firma única de los cursores antiguos cuando la vista
+coincide. Si falta la copia necesaria para reproducirla o la firma anterior
+no distingue los fallos que sólo constan en ella, puede aparecer una
+actualización al cambiar de versión.
+
+La consulta abre el ledger en modo de medición, sin candado de escritura,
+envíos ni registro de lecturas. Tanto la lectura inicial como los cambios y
+la evidencia recorren por tramos el prefijo histórico de los repos elegidos.
+El coste depende de las filas, el tamaño de las fotos reconstruidas y los casos
+abiertos. Se conservan las apariciones abiertas y las de la ventana. El cursor
+crece con el número de casos. Para acotar una lectura muy grande (cursor de
+más de 120 000 caracteres), reduce el intervalo o filtra por repo.
+
 ### Resumen diario
 
 ```sh
@@ -897,12 +996,74 @@ y la fase observada (lanzamiento, proceso, plazo o respuesta). La duración no
 indica si el proceso llegó a deliberar. Sólo el estado y el JSONL locales
 guardan los indicadores de recorte y una frase de una lista fija reconocida en
 los primeros 8 KiB de stderr, o `no clasificado` si el texto es desconocido.
-Si el proceso sale con código 1 y stderr vacío, la guardia busca esa misma
-lista en los primeros 8 KiB de `result` sólo si stdout es un objeto JSON con
-`is_error: true`. Guarda la categoría reconocida en `error_cli` en la evidencia
-local. Ese dato tampoco acredita que se haya contactado al proveedor.
+Si stdout es un objeto JSON con `is_error: true`, la guardia clasifica
+`result` por separado. Si supera 8 KiB en UTF-8, registra `result_truncado`
+en privado y deja el diagnóstico indeterminado. Guarda la categoría en
+`error_cli` aunque haya ruido en stderr. El campo local `diagnostico_cli`
+distingue ausencia del ejecutable, fallo de lanzamiento, plazo del supervisor,
+salida 1 sin explicación e indicios de cuota, tasa o presupuesto. Señales
+contradictorias o canales recortados dejan el diagnóstico de la salida
+indeterminado. Las frases son indicios. Para atribuir un fallo al proveedor
+hace falta evidencia independiente de la respuesta y de su significado.
 La guardia drena ambos canales hasta el cierre o el plazo. Rechaza stdout
 mayor de 1 MiB o con UTF-8 inválido, aunque incluya una propuesta válida.
+
+**Salud de la consulta.** Para probar el contrato con dobles en el host de
+pruebas, usar `python3 -I -m unittest discover -s fleet/tren/tests -p 'test*guardia.py' -v`.
+La sonda crea dos fotos en memoria de un PR retenido tras dos relegaciones y
+una entrega correctiva posterior a la última relegación. La racha pertenece
+al PR y puede ser anterior al recibo. Antes de consultar comprueba el tick,
+los vínculos, la cronología y la autorización de reanudar ese PR. Una pausa,
+decisión pendiente o evidencia incompleta bloquean la consulta.
+La sonda exige una única propuesta JSON final, admite narrativa previa y
+bloques Markdown y descarta el comando y el resumen. Rechaza propuestas
+múltiples, claves duplicadas y texto posterior. También rechaza números no
+finitos y sustitutos Unicode aislados en cualquier clave o valor del
+envoltorio o la propuesta. Cada JSON admite hasta 128 niveles de objetos y
+listas, incluida la raíz. El servicio conserva la búsqueda de la última
+línea que empieza con `{`. El éxito exige que la segunda
+foto confirme la decisión. Un head nuevo con el recibo antiguo rechazado
+demuestra cambio de episodio. Si falta ese recibo, la evidencia es insuficiente.
+La sonda también comprueba secuencia y origen como defensa ante datos
+incoherentes. Estas comprobaciones adicionales no cambian la política del servicio.
+
+Una **consulta real** requiere autorización y aislamiento externo previo.
+Ejecutar `python3 -I -B /sonda/salud_guardia.py --comprobar` desde un directorio
+desechable dentro de ese entorno. Montar sólo la sonda, sus módulos y el CLI
+verificado con sus dependencias. Usar un PATH controlado, directorios de usuario
+y estado desechables, sin checkouts, ledger, comandos operativos, notificaciones,
+sockets de control ni acceso a archivos reales. Las políticas y los hooks
+administrados pueden seguir activos en modo seguro. Omitir la consulta si no
+puede garantizarse la separación.
+
+La sonda selecciona la primera entrada presente del PATH de confianza una
+sola vez. Si carece de permiso de ejecución o falta su intérprete, informa
+`lanzamiento` sin probar otra ruta. Sólo informa `ausente` si no encuentra
+ninguna entrada. Con código cero, dos indicios distintos en stderr o el
+recorte de ese canal dejan el resultado `indeterminado` aunque la versión
+o la propuesta sean válidas. En la fase de versión esto evita la consulta.
+El ruido sin clasificar y una frase aislada no invalidan el positivo ni
+acreditan una causa como el agotamiento de cuota. Cada
+invocación usa un directorio de trabajo vacío y otro de estado independiente.
+Sólo recibe HOME y TMPDIR desechables y PATH limitado a `/usr/bin:/bin`.
+El positivo requiere que el entorno aislado ya proporcione una identidad
+autorizada compatible con esas restricciones. La guardia operativa conserva
+su entorno y sus herramientas.
+
+Primero comprobar sin identidad ni red. Registrar la salida observada sin
+presuponer el código. Para el positivo permitir sólo la conexión necesaria al
+proveedor y una identidad ya autorizada. La sonda verifica la versión en 10 s
+y hace como máximo una consulta con los valores predeterminados de la guardia
+(900 s, 1,50 USD), entrada cerrada y `--tools ""`. Emite sólo indicadores,
+versión y duración. Sale con 0 sólo para `vigente`, con 1 ante fallo o
+escalada y con 2 ante argumentos incorrectos.
+
+El resultado acredita únicamente el contexto ensayado. Para confirmar la
+recuperación del servicio hay que observar la misma versión, identidad,
+configuración y perfil operativo con Bash bajo aislamiento equivalente,
+con archivos sintéticos de lectura y sin facultad de actuar. Esa comparación
+queda fuera de la sonda. Un fallo actual tampoco explica por sí solo salidas
+históricas sin evidencia de los canales.
 
 **Seguimiento.** En el JSON de versión 1, `cerrado` marca el fin de la actuación.
 El bloqueo conserva su propio `seguimiento` (abierto, relegado o resuelto),
@@ -1148,8 +1309,23 @@ copia automáticamente.
 Sin prueba de llegada ni terminación se requiere que el
 responsable autorizado del repositorio concilie con el proveedor. El tick
 carece de una orden para dar por terminado un transporte remoto incierto.
-Ni un juicio ni el paso del tiempo otorgan esa facultad. Este límite también
-afecta a los intentos históricos en ejecución sin exclusión heredada.
+Ni un juicio ni el paso del tiempo otorgan esa facultad.
+
+Un intento en ejecución que deja una versión previa sin exclusión heredada,
+por ejemplo un envío en vuelo cuando el checkout avanza y el diario migra, se
+importa como incierto con origen `version-previa`. Esa versión ejecutaba Git
+dentro de su tick, con el candado del repo tomado y sin pasarlo a Git. Por eso,
+con el candado readquirido, el tick busca entre los procesos vivos cualquiera que
+nombre el remoto, el git-dir del ejecutor junto a `push`, o C. Si encuentra uno,
+o no puede leer la lista de procesos, el intento sigue retenido sin segundo
+envío. `estado` lo muestra en `envios_retenidos` con el motivo
+`emisor-previo-activo` o `emisor-previo-no-verificable`. Si no queda ninguno y
+main sigue en B, el intento concluye como no llegado. Se escribe el evento
+`envio-previo-no-llegado` una sola vez, y el lote se rearma por la vía ordinaria,
+con otra generación, otro candidato y otro certificado, sin reutilizar C. Si
+C ya llegó, se reconoce una vez como cualquier llegada. Un servidor remoto que
+aplicara la actualización después del fin de los procesos locales chocaría con
+la concesión del siguiente envío, y su llegada se leería como escritor externo.
 Para escalar el caso, conservar la clave del efecto, la operación si existe,
 el repositorio, la ref, B y C. Pedir al proveedor el resultado definitivo
 de esa actualización y la evidencia de recepción y término. Si C llegó,

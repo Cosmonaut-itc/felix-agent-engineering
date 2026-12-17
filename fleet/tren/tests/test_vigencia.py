@@ -284,7 +284,7 @@ class VigenciaTests(unittest.TestCase):
     def test_inspeccion_de_historico_sin_materializar_marca(self):
         # Q leía la marca histórica con identidad_promocion y ledger.promocion.
         # En N la migración siembra `importar` y leer el estado no escribe marca:
-        # el efecto que quedó ejecutando pasa a envío incierto, sin reenvío ciego.
+        # el efecto que quedó ejecutando pasa a envío heredado, sin reenvío ciego.
         self.hasta_fase(Certificado)
         recuperacion.corte_tick(self, 2000, "antes-ejecutar", "promover")
         with self.ledger() as ledger:
@@ -294,10 +294,11 @@ class VigenciaTests(unittest.TestCase):
             ledger.estado(activo.REPO)
             self.assertEqual(marcas_envio.vigentes(ledger, activo.REPO), {})
             self.assertEqual(marcas_envio.estados(ledger, activo.REPO), antes)
-        self.contexto.tick(2120)
+        # Bajo O el emisor previo ya terminó y C no está en main: no-llegado, sin reenvío.
+        recuperacion.no_llegado(self, tren.fase.certificado.C, lambda: self.contexto.tick(2120))
         self.assertEqual(self.remoto(), self.B)
         with self.ledger() as ledger:
-            self.assertEqual(marcas_envio.vigentes(ledger, activo.REPO)[tren.id]["estado"], "incierto")
+            self.assertEqual(marcas_envio.estados(ledger, activo.REPO, tren.id)[-1], "no-llegado")
 
     def test_muerte_tras_fallo_de_armado(self):
         c = self.contexto

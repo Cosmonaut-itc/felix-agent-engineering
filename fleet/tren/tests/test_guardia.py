@@ -1660,6 +1660,26 @@ class AgenteTests(GuardiaBase):
                 self.assertNotIn("PRIVADO", str((reporte, evento, linea, self.estado_guardia())))
                 self.assertEqual(self.juicios, [])
 
+    def test_recorte_result_privado(self):
+        salida = json.dumps({"is_error": True, "result": "quota exceeded " + "x"*8192 + " PRIVADO rate limit"})
+        self.respuesta = guardia.ResultadoAgente("proceso", 1, salida)
+        reporte = self.pasar(self.pausar(25))
+        linea, = self.registro_local()
+        self.assertEqual(linea["diagnostico_cli"], "indeterminado")
+        self.assertTrue(linea["result_truncado"])
+        self.assertNotIn("result_truncado", str((self.eventos(), reporte, self.avisos)))
+        self.assertNotIn("PRIVADO", str((linea, self.estado_guardia(), self.eventos(), reporte)))
+
+    def test_aviso_no_oculta_error_cli(self):
+        salida = json.dumps({"is_error": True, "result": "unknown option PRIVADO"})
+        self.respuesta = guardia.ResultadoAgente("proceso", 1, salida, "no clasificado")
+        reporte = self.pasar(self.pausar(25))
+        linea, = self.registro_local()
+        self.assertEqual(linea.get("error_cli"), "unknown option")
+        self.assertEqual(linea["stderr"], "no clasificado")
+        self.assertNotIn("unknown option", str((reporte, self.eventos(), self.avisos)))
+        self.assertNotIn("PRIVADO", str((linea, self.estado_guardia())))
+
     def test_salida_inmediata_uno_no_presupone_fase_interna(self):
         resultado = guardia.lanzar_agente(
             [sys.executable, "-c", "import sys; sys.stderr.write('PRIVADO'); sys.exit(1)"], 5, self.raiz)

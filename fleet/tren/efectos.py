@@ -288,7 +288,7 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 cancelar()
                 raise
 
-        pendiente = previo and previo.incierto(cert.B, cert.C)
+        pendiente = previo and previo.retenido(cert.B, cert.C)
         marca = previo.envios.get(tren.id) if previo else None
         terminado = (marca and marca["clave"] == efecto.clave and marca["intento"] == fase.intentos and
                      marca["estado"] in ("rechazado", "aceptado"))

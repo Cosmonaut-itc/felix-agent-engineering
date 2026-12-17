@@ -301,7 +301,8 @@ class Conciliacion(unittest.TestCase):
                 self.assertIsInstance(a.estado().trenes[-1].fase, Promoviendo)
                 y = c.B
                 if destino == "sucesor":
-                    y = a.comando(a.origen, "commit-tree", c.arbol, "-p", c.C, "-m", "posterior")
+                    y = a.comando(a.origen, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                  "commit-tree", c.arbol, "-p", c.C, "-m", "posterior")
                 a.comando(a.origen, "update-ref", "refs/heads/main", y, c.C)
                 a.reiniciar()
                 if destino == "sucesor":

@@ -72,6 +72,20 @@ def retenida(caso, tick):
     return resultado
 
 
+def no_llegado(caso, C, tick=None):
+    """Bajo O (SEN-9725) el envío heredado sin emisor vivo y sin C en main es
+    `no-llegado`: el tren se rearma, el aviso sale una vez y C no se reenvía."""
+    enviados = [p for p in caso.lineas('pushes.log') if p == C + ':refs/heads/main']
+    resultado = tick() if tick else None
+    caso.assertEqual([p for p in caso.lineas('pushes.log') if p == C + ':refs/heads/main'], enviados)
+    caso.assertNotIn(C, caso.comando(caso.origen, 'reflog', 'show', '--format=%H', 'main').split())
+    caso.assertEqual(caso.estado().trenes[0].fase, Terminal('REARMAR'))
+    with caso.ledger() as ledger:
+        caso.assertEqual(ledger.db.execute(
+            "SELECT count(*) FROM events WHERE tipo='envio-previo-no-llegado'").fetchone()[0], 1)
+    return resultado
+
+
 class RecuperacionTests(unittest.TestCase):
     def test_vigencia_preparado_cerrado(self):
         from dominio import Rechazado
@@ -708,22 +722,30 @@ class RecuperacionTests(unittest.TestCase):
         with self.ledger() as ledger:
             marcas_envio.como_historico(ledger, activo.REPO)
         (self.raiz / 'rechazar-push').rename(self.raiz / 'aceptar')
-        retenida(self, lambda: self.contexto.tick(2240))
+        C = self.estado().trenes[0].fase.certificado.C
+        no_llegado(self, C, lambda: self.contexto.tick(2240))
         self.assertEqual(self.remoto(), self.B)
+        return C
 
     def test_vigencia_antecedente_aterrizado(self):
-        self.test_anterior_ambiguo_bloquea_incluso_otra_clave_preparada()
-        tren = self.estado().trenes[0]
-        self.comando(self.fuente, 'fetch', str(self.origen), tren.fase.certificado.C)
-        self.push(tren.fase.certificado.C, 'refs/heads/main')
+        C = self.test_anterior_ambiguo_bloquea_incluso_otra_clave_preparada()
+        self.comando(self.fuente, 'fetch', str(self.origen), C)
+        self.push(C, 'refs/heads/main')
         with self.ledger() as ledger:
             llave = marcas_envio.promovidas(ledger, activo.REPO)[-1]
-        self.contexto.tick(2360)
-        self.assertEqual(self.estado().trenes[0].fase, Terminal('ATERRIZADO'))
+        # Q: el antecedente aterrizaba y cancelaba la clave preparada. Bajo O el
+        # emisor previo ya se acreditó terminado y el tren quedó en REARMAR; que
+        # C llegue después por otro escritor no reabre el tren ni provoca otro
+        # envío, y la clave preparada no se confirma.
+        for hora in (2360, 2480, 2600):
+            self.contexto.tick(hora)
+        self.assertEqual(self.estado().trenes[0].fase, Terminal('REARMAR'))
+        self.assertEqual(self.remoto(), C)
+        self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
         comprobar_ack(self, llave, 0)
         with self.ledger() as ledger:
-            self.assertEqual(ledger.db.execute("SELECT estado FROM outbox WHERE clave=?", (llave,)).fetchone()[0],
-                             "cancelado")
+            self.assertNotEqual(ledger.db.execute("SELECT estado FROM outbox WHERE clave=?",
+                                                  (llave,)).fetchone()[0], "completo")
 
     def test_historico_iniciado_sin_marca_ni_ack(self):
         self.hasta_fase(Certificado)
@@ -736,8 +758,9 @@ class RecuperacionTests(unittest.TestCase):
             self.contexto.tick(2000, caer)
         with self.ledger() as ledger:
             marcas_envio.como_historico(ledger, activo.REPO)
+        C = self.estado().trenes[0].fase.certificado.C
         for hora in (2001, 2121, 2361):
-            retenida(self, lambda: self.contexto.tick(hora))
+            no_llegado(self, C, lambda: self.contexto.tick(hora))
         self.assertEqual(self.remoto(), self.B)
         self.assertFalse(any(p.endswith(':refs/heads/main') for p in self.lineas('pushes.log')))
 

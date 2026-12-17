@@ -7,6 +7,10 @@ from dominio import (Certificado, Efecto, EsperandoCI, Motivo, Promoviendo, Rech
                      datos, lectura_ci, liberar_particiones, recibo_ci)
 
 
+# Marca de un intento en ejecución importado de un escritor sin el protocolo de envío.
+ORIGEN_PREVIO = "version-previa"
+
+
 def instalar(db):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='obligaciones'").fetchone():
         db.execute("CREATE TABLE obligaciones (repo TEXT, tipo TEXT, identidad TEXT, "
@@ -206,8 +210,10 @@ class Hechos:
             efecto = efecto_promover(tren.id, tren.fase.intentos)
             fila = next((f for f in self.ledger.outbox(self.repo) if f["clave"] == efecto.clave), None)
             if fila and fila["estado"] == "ejecutando":
+                # Sin flock heredado, sólo Previo puede acreditar después que
+                # el emisor anterior terminó; hasta entonces no hay otro envío.
                 nuevos["envio", tren.id] = dict(clave=efecto.clave, intento=tren.fase.intentos,
-                    estado="incierto", B=cert.B, C=cert.C, local=False)
+                    estado="incierto", B=cert.B, C=cert.C, local=False, origen=ORIGEN_PREVIO)
         if not nuevos and not importar and not (cancelar and vinculada and self.ledger.db.execute(
                 "SELECT 1 FROM pre_aterrizajes WHERE repo=? AND pendiente=1", (self.repo,)).fetchone()):
             return

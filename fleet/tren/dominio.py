@@ -172,6 +172,13 @@ class EnBase:
 
 
 @dataclass(frozen=True)
+class NoLlegado:
+    """Main sigue en B y se acreditó el fin del emisor previo sin respuesta."""
+    B: str
+    C: str
+
+
+@dataclass(frozen=True)
 class EscritorExterno:
     B: str
     C: str
@@ -207,7 +214,7 @@ class Incierto:
     motivo: str
 
 
-Reconciliacion = Union[Aterrizado, EnBase, EscritorExterno, Incierto,
+Reconciliacion = Union[Aterrizado, EnBase, NoLlegado, EscritorExterno, Incierto,
                        EsperaPrevia, BloqueoPrevia]
 
 
@@ -674,7 +681,7 @@ def cerrar_barrera(estado, tren, observacion, lectura, caducidades):
     cert = tren.fase.certificado
     if (lectura.B, lectura.C) != (cert.B, cert.C):
         return estado, ()
-    if not isinstance(lectura, (EnBase, EscritorExterno)):
+    if not isinstance(lectura, (EnBase, NoLlegado, EscritorExterno)):
         return aterrizaje(estado, tren, replace(observacion, main=lectura,
             tren_id=tren.id, intento_promocion=tren.fase.intentos))
     anterior = estado
@@ -779,6 +786,9 @@ def aterrizaje(estado, tren, observacion):
             if observacion.sin_envio:
                 return estado, ()
             fase = replace(fase, reintento_pendiente=True)
+        elif isinstance(lectura, NoLlegado):
+            # Sin reutilizar C ni su certificado: otra generación sobre main.
+            return rearmar(estado, tren, temprano=True), ()
         elif isinstance(lectura, EscritorExterno):
             return pausar_externo(rearmar(estado, tren), estado, tren,
                                   Pausa("escritor-externo", main=lectura.main)), ()
@@ -1963,7 +1973,7 @@ def reducir(estado, observacion):
 
 # Tagged encoding keeps the SQLite/event contract explicit and round-trippable.
 _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada, Atasco,
-          Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, EscritorExterno,
+          Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, NoLlegado, EscritorExterno,
           Incierto, EsperaPrevia, BloqueoPrevia, VentanaAutorizada, Fallo, Completo, Incompleto, RechazoLanzador, Atribucion, Congelado,
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
           Promoviendo, Terminal, Expediente, Tren, Estado, Efecto, Intento, UnidadRepetida,

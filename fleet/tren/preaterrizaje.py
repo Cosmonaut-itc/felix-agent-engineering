@@ -12,7 +12,7 @@ import time
 from uuid import uuid4
 
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, EnBase, EscritorExterno,
-                     EsperaPrevia, Incierto, Terminal, VentanaAutorizada,
+                     EsperaPrevia, Incierto, NoLlegado, Terminal, VentanaAutorizada,
                      admision_entrada, clave)
 from git_ops import FalloGit, LecturaMain, entorno, rechazo_push, sha, verificar_publicado
 from operador import FalloSnapshot
@@ -220,6 +220,43 @@ class Envio:
         self.previo.frontera("envio-terminado", self.efecto)
 
 
+def procesos():
+    """(pid, argv) de todos los procesos visibles; OSError si no puede leerse completo."""
+    ps = "/bin/ps" if os.path.exists("/bin/ps") else "ps"
+    try:
+        salida = subprocess.run([ps, "-A", "-ww", "-o", "pid=", "-o", "args="], capture_output=True,
+                                text=True, timeout=30, check=True, env=entorno()).stdout
+    except (subprocess.SubprocessError, UnicodeError) as exc:
+        raise OSError("procesos-ilegibles") from exc
+    lista = []
+    for linea in salida.splitlines():
+        pid, _, args = linea.strip().partition(" ")
+        if pid.isdigit():
+            lista.append((int(pid), args.strip()))
+    # Una lista que no se ve a sí misma no acredita la ausencia de nadie.
+    if os.getpid() not in {pid for pid, _ in lista}:
+        raise OSError("procesos-incompletos")
+    return lista
+
+
+def resumen_envios(ledger, repo):
+    """Envíos a main sin cierre, con el motivo que impide otro intento."""
+    if not ledger.db.execute("SELECT 1 FROM sqlite_master WHERE name='obligaciones'").fetchone():
+        return []
+    resumen = []
+    for tren, payload in ledger.db.execute("SELECT identidad, payload FROM obligaciones "
+                                           "WHERE repo=? AND tipo='envio' ORDER BY identidad", (repo,)):
+        m = json.loads(payload)
+        if m.get("estado") not in ("posible", "incierto", "no-llegado"):
+            continue
+        motivo = m.get("motivo") or ("emisor-previo-sin-acreditar" if m.get("origen") == obligaciones.ORIGEN_PREVIO
+                                     else "transporte-sin-respuesta")
+        resumen.append(dict(tren=tren, clave=m.get("clave"), intento=m.get("intento"),
+                            estado=m["estado"], B=m.get("B"), C=m.get("C"),
+                            origen=m.get("origen", "tick"), motivo=motivo))
+    return resumen
+
+
 def punta_sin_verificar(lectura):
     return isinstance(lectura, Incierto) and lectura.motivo in (
         "ascendencia-incierta", "movimiento-no-verificado")
@@ -251,9 +288,12 @@ class Previo:
         # puede morir y el reinicio de la cuota debe quedar durable.
         self.al_cuota = None
         self.apertura = None
+        self.procesos = procesos
+        self.ahora = None
 
-    def recuperar_envios(self, repo, filas):
+    def recuperar_envios(self, repo, filas, ahora=None):
         self.repo = repo
+        self.ahora = ahora if ahora is not None else self.ahora
         self.hechos = filas
         self.envios = {ident: v for (tipo, ident), v in filas.items() if tipo == "envio"}
         for marca in self.envios.values():
@@ -265,6 +305,74 @@ class Previo:
     def incierto(self, B, C):
         return any(m["estado"] in ("posible", "incierto") and (m["B"], m["C"]) == (B, C)
                    for m in self.envios.values())
+
+    def no_llegado(self, B, C):
+        """El emisor previo terminó y C no llegó: ese intento no se repite."""
+        return any(m["estado"] == "no-llegado" and (m["B"], m["C"]) == (B, C)
+                   for m in self.envios.values())
+
+    def heredado(self, B, C):
+        return any(m.get("origen") == obligaciones.ORIGEN_PREVIO and m["estado"] == "incierto"
+                   and (m["B"], m["C"]) == (B, C) for m in self.envios.values())
+
+    def retenido(self, B, C):
+        return self.incierto(B, C) or self.no_llegado(B, C)
+
+    def emisor_previo(self, marca):
+        """None si se acredita que el envío heredado ya no puede llegar; si no, el motivo.
+
+        El escritor previo tenía el flock del carril durante todo su tick y
+        esperaba a git sin entregárselo. Tenerlo ahora acredita que ese tick
+        soltó el carril, pero no que acabaran git ni sus descendientes. Por eso
+        también se exige que ningún proceso nombre el almacén con push, el
+        remoto o C.
+        """
+        if self.ledger.fd_candado is None:
+            return "emisor-previo-sin-candado"
+        try:
+            lista = self.procesos()
+        except OSError:
+            return "emisor-previo-no-verificable"
+        almacen = "--git-dir=" + str(self.git.ruta)
+        remotos = {str(self.git.remoto)}
+        if os.path.isabs(self.git.remoto):
+            remotos.add(os.path.realpath(self.git.remoto))
+        propio = os.getpid()
+        for pid, args in lista:
+            if pid == propio:
+                continue
+            if ((almacen in args and "push" in args.split()) or marca["C"] in args
+                    or any(r in args for r in remotos)):
+                return "emisor-previo-activo"
+        return None
+
+    def acreditar_fin_previo(self, B, C, main):
+        """Bajo el flock del tick, con main sin C: cierra o explica el intento heredado."""
+        if not self.heredado(B, C):
+            return
+        tren, marca = next((t, m) for t, m in self.envios.items()
+                           if m.get("origen") == obligaciones.ORIGEN_PREVIO
+                           and m["estado"] == "incierto" and (m["B"], m["C"]) == (B, C))
+        motivo = self.emisor_previo(marca)
+        if motivo is None:
+            nueva = dict(marca, estado="no-llegado", motivo="envio-previo-no-llegado", main=main)
+        elif marca.get("motivo") != motivo:
+            nueva = dict(marca, motivo=motivo)
+        else:
+            return
+        ahora = self.ahora if self.ahora is not None else self.reloj()
+        with self.ledger.transaccion():
+            fila = self.ledger.db.execute("SELECT payload FROM obligaciones WHERE repo=? AND tipo='envio' "
+                                          "AND identidad=?", (self.repo, tren)).fetchone()
+            if not fila or json.loads(fila[0]) != marca:
+                return
+            obligaciones.guardar(self.ledger, self.repo, "envio", tren, nueva, ahora)
+            if motivo is None:
+                # El aviso sale una vez: la marca deja de estar incierta en este COMMIT.
+                self.ledger.evento(self.repo, "envio-previo-no-llegado", ahora, dict(
+                    tren=tren, clave=marca["clave"], intento=marca["intento"], B=B, C=C, main=main))
+        self.envios[tren] = nueva
+        self.hechos["envio", tren] = nueva
 
     def llamar(self, registro, accion):
         restante = PRESUPUESTO_IO_S - self.io_s
@@ -331,7 +439,11 @@ class Previo:
                 isinstance(lectura, Aterrizado) and lectura.arbol != arbol):
             return Incierto(B, C, "identidad-discordante")
         if self.incierto(B, C) and isinstance(lectura, EnBase):
+            self.acreditar_fin_previo(B, C, B)
+        if self.incierto(B, C) and isinstance(lectura, EnBase):
             return Incierto(B, C, "transporte-pendiente")
+        if self.no_llegado(B, C) and isinstance(lectura, EnBase):
+            return NoLlegado(B, C)
         if isinstance(lectura, EnBase) and any(
                 m["estado"] == "aceptado" and (m["B"], m["C"]) == (B, C)
                 for m in self.envios.values()):
@@ -364,9 +476,12 @@ class Previo:
                     return Aterrizado(B, C, arbol)
                 # Un límite superficial puede ocultar el camino de main a C,
                 # incluso cuando el servidor rechazó nuestro propio envío.
-                if (contiene == 1 and not self.incierto(B, C) and
+                if (contiene == 1 and (not self.incierto(B, C) or self.heredado(B, C)) and
                         self.git.texto("rev-parse", "--is-shallow-repository") == "false"):
-                    return lectura
+                    if self.incierto(B, C):
+                        self.acreditar_fin_previo(B, C, lectura.main)
+                    if not self.incierto(B, C):
+                        return lectura
             except (FalloGit, UnicodeError):
                 pass
             return Incierto(B, C, "ascendencia-incierta")
@@ -386,11 +501,11 @@ class Previo:
         self.cancelaciones.add(solicitud["id"])
         B, C = solicitud["B"], solicitud["C"]
         lectura = self.reconciliar(B, C, registro["arbol"], registro["heads"], lectura)
-        if self.al_reconciliar and isinstance(lectura, (EnBase, EscritorExterno, Aterrizado)):
+        if self.al_reconciliar and isinstance(lectura, (EnBase, NoLlegado, EscritorExterno, Aterrizado)):
             self.al_reconciliar(solicitud["id"], registro.get("apertura", 0))
         if isinstance(lectura, Aterrizado):
             return self.terminar(registro)
-        if not isinstance(lectura, (EnBase, EscritorExterno)):
+        if not isinstance(lectura, (EnBase, NoLlegado, EscritorExterno)):
             self.guardar_cancelacion(registro, "reconciliacion-incierta")
             if (self.config.get("recuperar_main") and isinstance(lectura, Incierto)
                     and lectura.motivo != "transporte-pendiente"):
