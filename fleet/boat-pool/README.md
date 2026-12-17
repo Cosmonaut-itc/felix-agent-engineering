@@ -30,18 +30,30 @@ renovación es una **expansión acotada**:
 - La petición lleva un plazo local de 60 s que se comprueba justo antes de
   enviar. Vencido, no se envía y la reserva se suelta.
 - La reserva se libera sólo con hechos de Boat: la VM parada o archivada con
-  `stoppedAt` posterior a la respuesta, la VM ausente, o un emisor de este
-  host cuyo proceso ya no existe y cuyo cambio Boat no muestra. Una reserva
+  `stoppedAt` posterior a la respuesta, o la VM ausente. Una reserva
   respondida cuyo plazo ya está dentro de la sesión del corte sigue abierta,
   pero no se resta dos veces del crédito libre.
+- Que el emisor muera no basta: la petición pudo salir y Boat aplicarla
+  después. Una reserva pendiente de un emisor de este host cuyo proceso ya no
+  existe, y cuyo efecto Boat no muestra, sigue contada hasta que el peor caso
+  ya no puede ocurrir: `muerto + APPLY_MARGIN + TTL + cola_s`, donde `muerto`
+  es la primera pasada que vio el proceso terminado y `APPLY_MARGIN` = 600 s
+  el plazo que se da a Boat para aplicar una petición ya enviada. Si en ese
+  tiempo Boat muestra el plazo nuevo, la reserva pasa a respondida y sigue
+  hasta la parada.
 - Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
   por petición pendiente, contado en el libro.
 
 **Riesgo residual.** Lo único que puede escapar a la proyección es una
-petición pendiente que Boat aplica tarde. Por petición cuesta como mucho
-`factor × (TTL_MAX + cola_s) / creditSecondsPerDollar` USD, con la tarifa que
-Boat informa en `limites`. Con multiplicador 2, `cola_s` 600 y 100 000 s por
-USD son 22 800 s, unos USD 0.23 (USD 0.46 con multiplicador 4). La suma de
+petición de un emisor muerto que Boat aplica más de `APPLY_MARGIN` (600 s)
+después de que una pasada viera muerto al emisor. Por petición cuesta como
+mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
+tarifa que Boat informa en `limites`. La autoridad y el generador rechazan una
+garantía con `factor` por encima de `FACTOR_MAX` = 4 o `cola_s` por encima de
+`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 400 = 45 600 s, USD 0.456
+por petición (USD 0.228 con multiplicador 2). Además, el plazo que esa petición
+alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad
+deniega ese inventario como alargue sin expansión. La suma de
 reservas abiertas nunca supera el crédito incluido libre ni el margen que
 deja el tope de USD 250 por mes de toda la organización, del que salen todas
 las reservas. Una fila o un lote sólo reserva capacidad. Cada VM necesita
@@ -101,19 +113,35 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   `instalacion` de `active.json`, `config` de pool.json, `corte`, `vigente_hasta`
   (máximo 900 s, menor si vence una fuente), `completa`, `drenado` y
   `fuentes` para facturación, derechos, garantía y drenaje. Incluye la respuesta
-  completa `limites` al mismo corte. Entre cortes los límites vivos sólo
-  pueden moverse en el sentido del consumo: bajan el saldo incluido
-  (`subscriptionRemainingSeconds`, `planIncluded.vmHoursRemaining`) y los
-  arranques del día, y cambia `last24hUsageSeconds`. La bajada no puede
-  pasar de lo que ya cubren las sesiones del corte hasta ahora, las cotas
-  `incluidos` y `arranques` de los productores externos y las reservas
-  abiertas. Un cambio de topes, ciclo, tarifa, plan, paquetes o monedero, o
-  una subida de lo disponible, exige otro cruce.
+  completa `limites` al mismo corte. Entre cortes cada campo de los límites
+  vivos se trata según su clase (`admission.CONTRACT`, `admission.PREPAID` y
+  `check_limits`):
+  - **Contractuales**: topes de sandboxes y arranques (`maxActiveSandboxes`,
+    `startLimits*`, `currentLimits`, `starts.*.limit`), ciclo, cuota, tarifa
+    (`creditSecondsPerDollar`, `overagePrices`), plan, compras de crédito y
+    configuración del monedero (`keepGoing.enabled`, `mode`, `capDollars`).
+    Si cambian, la autoridad deniega y exige otro cruce.
+  - **Dinero que se mueve por consumo**: el saldo incluido
+    (`subscriptionRemainingSeconds`) sólo baja, y a lo sumo lo que cubren las
+    sesiones del corte hasta ahora, las cotas `incluidos` de los productores
+    y las reservas abiertas; `planIncluded.vmHoursRemaining` cuadra con él
+    dentro de su resolución; el monedero baja a lo sumo los débitos externos;
+    los saldos prepagados de paquetes y crédito sólo bajan; lo gastado con
+    `keepGoing` sube a lo sumo la factura externa. Si no, deniega.
+  - **Volátiles**: contadores de arranques (`starts.*.remaining`, `used`),
+    `activeSandboxes`, `canStart`, `liveUsageSeconds`, `last24hUsageSeconds`,
+    `nextStartDollars` y cualquier campo que Boat añada. Nunca bloquean. Un
+    arranque comprueba en vivo los arranques del día y que
+    `nextStartDollars` sea 0.
 - `garantias` por nombre de VM del pool: `id`, `tipo`, `factor` y `cola_s`.
   Es la garantía de expansión que usan arranques y renovaciones.
 - `politica` debe coincidir con `admission.POLICY`. Se admite consumo sólo
-  de incluidos con multiplicador entero acreditado, segundos completos,
-  horas enteras truncadas, sin paquetes disponibles ni cargos fijos extra.
+  de incluidos con multiplicador entero acreditado, segundos completos y
+  horas con decimales convertidas a segundos con `Decimal`, sin cargos fijos
+  extra. Los paquetes son prepago: su cargo está en `movimientos`, su saldo
+  nunca cuenta como disponible y sólo puede bajar entre cortes.
+  Boat no informa el inicio del ciclo: sale del plan pagado declarado cuyo
+  `hasta` es el fin de ciclo de Boat.
   Una sesión nueva debe caber en un mes y un ciclo acreditados. Si atraviesa
   un límite espera al corte siguiente. El modelo de simulación también
   permite ensayar otras fuentes y particiones sin habilitarlas.
@@ -197,7 +225,8 @@ publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
 
 - **Boat**: `limites` completos, inventario de la organización, y por VM viva
   nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
-  (`servicio_hasta`). Un `stoppedAt` de una VM detenida o archivada fija el
+  (`servicio_hasta`). Una VM en transición (arrancando o parando) entra
+  como viva. Un `stoppedAt` de una VM detenida o archivada fija el
   cierre de su generación.
 - **Estado local**: `revision` y sesiones del libro, `instalacion` de
   `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
@@ -215,7 +244,9 @@ La declaración del operador contiene:
 - `completa` y `drenado` en `true`, y las cuatro referencias de `fuentes`.
 - `saldo_inicial`, `movimientos`, `futuros`, `renovacion` si el ciclo vence
   dentro del mes y `autorizado`, según el contrato v2. Son los únicos datos
-  que cambian cada ciclo.
+  que cambian cada ciclo. Si Boat informa un ciclo cuyo plan pagado no está
+  declarado, el generador rechaza con un motivo que dice qué movimiento
+  añadir; la pasada siguiente a la edición publica.
 - `externos` con los seis productores. En `incluye` basta listar el ID de VM
   o la huella de sesión. El generador calcula cada tramo desde el corte.
 - `garantias`, una vez por VM: por nombre para una VM del pool (`factor`,
@@ -230,6 +261,11 @@ La declaración del operador contiene:
   `incluidos` del productor debe cubrir `tope × factor × (TTL + cola_s)`.
   Una VM viva que no casa con ninguna garantía ni política, que casa con
   dos políticas o que supera el tope sigue bloqueando la publicación.
+  Entre cortes, una VM que aparece y casa con una política se cuenta dentro
+  de su tope y de `incluidos` con su peor caso (`archiveAfter + cola_s`), sin
+  otro corte. Si no cabe o no casa, la autoridad pide otro corte (Refresh):
+  `pedir` hace una pasada síncrona y reintenta una vez, y `vigilar` mantiene
+  la VM cubierta. Nunca bloquea el libro.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política
   que Boat deja de listar se cierra sola con lo ya liquidado.
