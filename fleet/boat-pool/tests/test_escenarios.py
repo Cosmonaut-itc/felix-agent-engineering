@@ -1,0 +1,568 @@
+"""Contrato v2: las tres relajaciones acotadas de la autoridad y la operación sin editar al operador.
+
+Boat doble, reloj controlado y entrada instalada. Cada relajación trae su
+prueba negativa: TTL por encima del máximo, reserva insuficiente, límites que
+suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la poda.
+"""
+from datetime import datetime, timezone
+import json
+import unittest
+from unittest.mock import patch
+
+import test_cobertura as base
+import test_pool as fixture
+import admission as rules
+import authority
+
+pool = fixture.pool
+NAME, VM, NOW = fixture.NAME, fixture.FAKE_ID, int(fixture.NOW)
+DOS = 'bx_abcdefgh'
+CI = dict(nombre='ci-job-[0-9]+', tope=2, repo='ejemplo/ci', factor=2, cola_s=100,
+          prueba='garantia-ci', sin_pendientes=True)
+AJENA = dict(nombre='ajena', tope=1, repo='otro/repo', factor=2, cola_s=100,
+             prueba='garantia-ajena', sin_pendientes=True)
+
+
+class Escenario(base.Generator):
+    # Consumo por segundo: el de la VM del pool viva (multiplicador 2).
+    rate = 2
+
+    def at(self, t, raw=None, **limits):
+        """Reloj en NOW+t con consumo holgado: nunca menos que lo que las sesiones vivas gastan."""
+        self.clock(NOW + t, raw=raw, consumed=self.rate * t, **limits)
+
+    def tick(self, t):
+        self.h.api.now = NOW + t
+        (self.home / 'clock').write_text(str(NOW + t))
+
+    def sync(self):
+        """Lo que un proceso instalado avanzó: reloj y límites."""
+        self.h.api.now = int((self.home / 'clock').read_text())
+        self.h.api.limits = pool.read_json(self.home / 'limits')
+
+    def cli(self, *args):
+        proc = self.ledger.start(*args)
+        out, err = proc.communicate(timeout=20)
+        return proc.returncode, out.strip(), err.strip()
+
+    def pedir(self, run, repo=fixture.REPO):
+        return self.cli('pedir', '--repo', repo, '--corrida', run, '--clase', 'contract')
+
+    def inside(self, *args):
+        code, out, err = self.h.run_cli(*args)
+        return code, (json.loads(out) if out.strip().startswith('{') else out), err
+
+    def passed(self, t=None):
+        if t is not None:
+            self.at(t)
+        code, status, err = self.inside('cobertura')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(status['resultado'], 'publicado')
+        return status
+
+    def calls(self):
+        path = self.home / 'calls-'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def vm(self, identifier=VM):
+        return pool.read_json(self.h.api.path)[identifier]
+
+    def with_policies(self, raw, **policies):
+        self.operator['politicas'] = policies
+        for owner, policy in policies.items():
+            bound = self.operator['externos'][owner]
+            bound['incluidos'] = max(bound['incluidos'], policy['tope'] * policy['factor'] * 9100)
+        self.declare()
+        return raw
+
+    def authority_pool(self):
+        p = pool.Pool(pool.read_json(self.h.config_file), self.h.state, boat_factory=self.h.api.factory,
+                      now=lambda: self.h.api.now, sleep=self.h.api.sleep, notify=self.h.notices.append,
+                      wake_launcher=lambda *_: None, probe_runner=self.h.fake_probe)
+        vm = p.vms[NAME]
+        vm.id, vm.prepared, vm.apt = vm.registration(self.h.api.now)
+        return p, vm
+
+    def renew(self, vm, p, seconds):
+        return lambda: p.boat.renew_lifetime(vm, seconds)
+
+
+class Expansiones(Escenario):
+    """Relajación 1: POST/PATCH con TTL acotado y el peor caso reservado antes de enviar."""
+
+    def roomy(self):
+        """Con un cargo del mes de USD 36.80 en vez de 136.80: margen para un TTL máximo bajo el tope de USD 250."""
+        for row in self.operator['movimientos']:
+            if row['id'] == 'b':
+                row['usd'] = '36.80'
+        self.declare()
+
+    def test_tope_mensual_de_sen(self):
+        # El mes ya lleva USD 249.80 de cargos: no cabe el peor caso de un TTL máximo.
+        self.inaugurate(raw=231400)
+        self.passed(200)
+        p, vm = self.authority_pool()
+        with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: tope mensual'):
+            p.authority.expansion(vm, 'renew', pool.TTL_MAX)
+        self.assertEqual(self.book()['expansions'], {})
+
+    def test_ttl_por_encima_del_maximo(self):
+        self.roomy()
+        self.inaugurate(raw=231400)
+        self.passed(200)
+        p, vm = self.authority_pool()
+        with self.assertRaisesRegex(rules.Denied, 'por encima del máximo de 10800 s'):
+            p.authority.expansion(vm, 'renew', pool.TTL_MAX + 1)
+        self.assertEqual(self.book()['expansions'], {})
+        ticket = p.authority.expansion(vm, 'renew', pool.TTL_MAX)
+        item, = self.book()['expansions'].values()
+        self.assertEqual((item['seconds'], item['state']), (2 * (pool.TTL_MAX + 100), 'pendiente'))
+        self.assertEqual(ticket.send(self.renew(vm, p, pool.TTL_MAX))['archiveAfter'],
+                         pool.stamp(NOW + 200 + pool.TTL_MAX))
+
+    def test_reserva_insuficiente_no_envia(self):
+        self.inaugurate()
+        self.passed(200)
+        free = min(self.book()['projection']['cycles'].values())
+        p, vm = self.authority_pool()
+        ttl = free // 2 - 100 + 1
+        before = len(self.h.api.calls)
+        with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
+            p.authority.expansion(vm, 'renew', ttl)
+        self.assertFalse([c for c in self.h.api.calls[before:] if c[0] in ('POST', 'PATCH')])
+        self.assertEqual(self.book()['expansions'], {})
+
+    def test_emisor_suspendido_sigue_contado_y_no_envia_tarde(self):
+        self.inaugurate()
+        self.passed(200)
+        free = min(self.book()['projection']['cycles'].values())
+        p, vm = self.authority_pool()
+        ttl = free // 2 - 100
+        first = p.authority.expansion(vm, 'renew', ttl // 2)
+        # Mientras el emisor está suspendido su reserva cuenta: no cabe otra igual.
+        with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente'):
+            p.authority.expansion(vm, 'renew', ttl)
+        # Una pasada no la libera: el proceso vive y Boat no muestra el cambio.
+        self.passed(230)
+        self.assertEqual([e['state'] for e in self.book()['expansions'].values()], ['pendiente'])
+        self.h.api.now = first.deadline
+        sent = []
+        with self.assertRaisesRegex(rules.Denied, 'plazo local de la expansión vencido'):
+            first.send(lambda: sent.append(1))
+        self.assertEqual((sent, self.book()['expansions']), ([], {}))
+
+    def test_envio_que_llega_tarde_queda_reservado_hasta_la_parada(self):
+        self.roomy()
+        self.inaugurate(raw=231400)
+        self.passed(200)
+        p, vm = self.authority_pool()
+        ticket = p.authority.expansion(vm, 'renew', pool.TTL_MAX)
+
+        def suspended_after_check():
+            # El emisor pasó el plazo local y quedó suspendido con la petición en vuelo.
+            self.h.api.now += 600
+            with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente'):
+                p.authority.expansion(vm, 'renew', pool.TTL_MAX)
+            return p.boat.renew_lifetime(vm, pool.TTL_MAX)
+        ticket.send(suspended_after_check)
+        item, = self.book()['expansions'].values()
+        self.assertEqual((item['state'], item['hasta']), ('respondida', NOW + 800 + pool.TTL_MAX))
+        # El corte siguiente proyecta el plazo nuevo: la reserva sigue abierta, sin restarse dos veces.
+        self.passed(900)
+        self.assertEqual(len(self.book()['expansions']), 1)
+        self.assertEqual(self.published()['sesiones'][VM]['fin'], NOW + 800 + pool.TTL_MAX + 100)
+        # Boat demuestra el fin del efecto: parada con stoppedAt posterior a la respuesta.
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 1000))
+        self.passed(1100)
+        self.assertEqual(self.book()['expansions'], {})
+
+    def test_emisor_muerto_sin_cambio_en_boat_libera_tras_el_peor_caso(self):
+        self.inaugurate(raw=231400)
+        self.passed(200)
+        p, vm = self.authority_pool()
+        # Un plazo que Boat todavía no muestra: archiveAfter < creada + ttl.
+        p.authority.expansion(vm, 'renew', 9000)
+        self.assertEqual(len(self.book()['expansions']), 1)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            # La muerte del emisor no basta: la petición pudo salir y Boat aplicarla tarde.
+            self.passed(260)
+            item, = self.book()['expansions'].values()
+            self.assertEqual(item['muerto'], NOW + 260)
+            self.passed(5000)
+            self.assertEqual(len(self.book()['expansions']), 1)
+            # Boat archiva la VM en su plazo viejo; la reserva sigue hasta el peor caso.
+            self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 9000))
+            end = 260 + authority.APPLY_MARGIN + 9000 + 100
+            self.clock(NOW + end - 1, consumed=2 * 9000)
+            self.passed()
+            self.assertEqual(len(self.book()['expansions']), 1)
+            self.clock(NOW + end, consumed=2 * 9000)
+            self.passed()
+        self.assertEqual(self.book()['expansions'], {})
+
+    def test_alargue_sin_expansion_no_pasa(self):
+        self.inaugurate()
+        self.h.api.sandbox(VM, archiveAfter=pool.stamp(NOW + 9100))
+        self.at(200)
+        self.rejected('plazo alargado sin expansión del libro')
+
+
+class Limites(Escenario):
+    """Relajación 2: límites monótonos en el sentido del consumo."""
+
+    def ci_activity(self, t, extra=600):
+        limits = json.loads(json.dumps(self.h.api.limits))
+        limits['last24hUsageSeconds'] += extra
+        self.at(t, limits=limits)
+
+    def test_e06_actividad_ci_no_cierra_pedir(self):
+        self.inaugurate()
+        self.passed(200)
+        self.ci_activity(260)
+        code, _, err = self.pedir('tras-actividad-ci')
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.book()['blocked'])
+
+    def test_e06b_vigilar_no_apaga_vm_cubierta(self):
+        self.h.config['vms'][0]['inactividad_min'] = None
+        self.h.save()
+        self.inaugurate()
+        self.passed(200)
+        self.ci_activity(300)
+        code, _, err = self.inside('vigilar')
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(('POST', '/sandboxes/' + VM + '/stop', None), self.h.api.calls)
+        self.assertEqual(self.vm()['state'], 'ready')
+        self.assertFalse(self.book()['blocked'])
+
+    def test_limites_que_suben_lo_disponible(self):
+        self.inaugurate()
+        self.passed(200)
+        cut = self.h.api.limits
+        raised = json.loads(json.dumps(cut))
+        raised['subscriptionRemainingSeconds'] += 1
+        packs = dict(json.loads(json.dumps(cut)), packBalanceSeconds=cut['packBalanceSeconds'] + 1)
+        wallet = dict(json.loads(json.dumps(cut)), wallet=dict(balanceDollars=cut['wallet']['balanceDollars'] + 1))
+        plan = dict(json.loads(json.dumps(cut)), sandboxPlanDollars=200)
+        cycle = dict(json.loads(json.dumps(cut)), subscriptionCurrentPeriodEnd='2026-12-02T00:00:00Z')
+        rate = dict(json.loads(json.dumps(cut)), creditSecondsPerDollar=cut['creditSecondsPerDollar'] - 1)
+        cap = dict(json.loads(json.dumps(cut)), maxActiveSandboxes=cut['maxActiveSandboxes'] + 1)
+        tariff = json.loads(json.dumps(cut))
+        tariff['overagePrices']['vmHourDollars'] += 0.01
+        cases = [(raised, 'saldo incluido sin explicar por consumo'),
+                 (packs, 'saldo prepagado sin explicar por consumo'),
+                 (wallet, 'saldo del monedero sin explicar por consumo'),
+                 (plan, 'límites cambiaron fuera del consumo'),
+                 (cycle, 'límites cambiaron fuera del consumo'),
+                 (rate, 'límites cambiaron fuera del consumo'),
+                 (cap, 'límites cambiaron fuera del consumo'),
+                 (tariff, 'límites cambiaron fuera del consumo')]
+        for i, (changed, fragment) in enumerate(cases):
+            with self.subTest(fragment=fragment, cambio=changed):
+                # Cada caso parte de un corte nuevo: el rechazo deja el libro pendiente de conciliar.
+                t = 260 + 100 * i
+                self.passed(t)
+                limits = json.loads(json.dumps(self.h.api.limits))
+                limits.update({k: v for k, v in changed.items() if v != cut[k]})
+                self.tick(t + 30)
+                self.h.api.limits = limits
+                pool.atomic_json(self.home / 'limits', limits)
+                code, _, err = self.pedir('sube-' + str(len(fragment)))
+                self.assertEqual(code, 75)
+                self.assertIn(fragment, err)
+        # El consumo que el corte ya cubre sí pasa.
+        end = 260 + 100 * len(cases)
+        self.passed(end)
+        self.at(end + 60)
+        code, _, err = self.pedir('consumo')
+        self.assertEqual(code, 0, err)
+
+
+class Medianoche(Escenario):
+    """A-03: el corte de las 00:00 no deja a vigilar ni a pedir con el comprobante vencido."""
+
+    def start_near(self, before):
+        start = base.MIDNIGHT - 300
+        self.shift(start)
+        self.inaugurate(at=start)
+        self.clock(base.MIDNIGHT - before, consumed=2 * (300 - before))
+
+    def test_e03_pasada_anclada_a_medianoche(self):
+        self.h.config['vms'][0]['inactividad_min'] = None
+        self.h.save()
+        self.start_near(120)
+        # El doble consume lo que gasta la VM mientras la pasada espera.
+        (self.home / 'consumo').write_text('2')
+        status, _ = self.generate()
+        self.assertEqual((status['corte'], status['vigente_hasta']), (base.MIDNIGHT + 1, base.MIDNIGHT + 901))
+        self.sync()
+        self.tick(30 + base.MIDNIGHT - NOW)
+        code, _, err = self.inside('vigilar')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.vm()['state'], 'ready')
+        self.assertNotIn(('POST', '/sandboxes/' + VM + '/stop', None), self.h.api.calls)
+        self.assertFalse(self.book()['blocked'])
+        self.assertTrue(self.grant()['arriendo'])
+
+    def test_e03b_vigilar_y_pedir_con_corte_vencido(self):
+        self.h.config['vms'][0]['inactividad_min'] = None
+        self.h.save()
+        self.start_near(300)
+        # Ninguna pasada en los últimos 240 s: a las 00:00:30 el corte venció.
+        self.clock(base.MIDNIGHT + 30, consumed=660)
+        code, _, err = self.inside('vigilar')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.vm()['state'], 'ready')
+        self.assertFalse(self.book()['blocked'])
+        # pedir corta por su cuenta y concede.
+        code, _, err = self.pedir('medianoche')
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.published()['corte'], base.MIDNIGHT + 30)
+
+
+class Operacion(Escenario):
+    """A-01, A-05/B-02 y pedir: un día sin editar operador.json tras la declaración inicial."""
+    # Holgado: hasta cinco sesiones vivas de multiplicador 2 a la vez.
+    rate = 10
+
+    def test_e05_dia_sin_editar_al_operador(self):
+        raw = self.with_policies(600000, ci=CI, otros=AJENA)
+        self.inaugurate(raw=raw)
+        declared = self.operator_file.read_bytes()
+        self.passed(180)
+        # 1. pedir enciende una VM del pool apagada: POST con TTL acotado y reserva.
+        self.at(200)
+        code, _, err = self.pedir('encender', repo='ejemplo/dos')
+        self.assertEqual(code, 0, err)
+        self.assertIn('POST /sandboxes/' + DOS + '/resume', self.calls())
+        self.assertEqual(self.vm(DOS)['ttlSeconds'], 9000)
+        self.assertIn(DOS, self.published()['sesiones'])
+        reservation, = self.book()['expansions'].values()
+        self.assertEqual((reservation['vm'], reservation['action'], reservation['state']),
+                         (DOS, 'resume', 'respondida'))
+        self.passed(360)
+        # 2. pedir renueva la VM viva cuando le quedan menos de dos horas.
+        self.passed(1900)
+        self.at(2000)
+        code, out, err = self.pedir('renovar')
+        self.assertEqual(code, 0, err)
+        token = json.loads(out)['arriendo']
+        self.assertIn('PATCH /sandboxes/' + VM, self.calls())
+        self.assertEqual(self.vm()['archiveAfter'], pool.stamp(NOW + 2000 + 9000))
+        self.passed(2180)
+        self.assertEqual(self.published()['sesiones'][VM]['fin'], NOW + 2000 + 9100)
+        # 3. La VM para y vuelve a encenderse fuera del pool: sesión nueva, sin editar nada.
+        old = self.published()['sesiones'][VM]['generacion']
+        self.tick(2400)
+        self.assertEqual(self.cli('soltar', token)[0], 0)
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 2500))
+        self.passed(2600)
+        self.tick(2800)
+        self.h.api.sandbox(VM, state='ready', stoppedAt=None, archiveAfter=pool.stamp(NOW + 2800 + 9000))
+        self.passed(2900)
+        row = self.published()['sesiones'][VM]
+        self.assertNotEqual(row['generacion'], old)
+        self.assertTrue(NOW + 2500 <= row['inicio'] <= NOW + 2800)
+        # 4. Una VM ajena viva: la política de su productor la incluye sola.
+        self.tick(3000)
+        self.h.api.sandbox(base.ALIEN, name='ajena', type='large', billingMultiplier=2)
+        self.passed(3100)
+        key = rules.digest([base.ALIEN, self.published()['sesiones'][base.ALIEN]['generacion']])
+        self.assertEqual([r['session'] for r in self.published()['externos']['otros']['incluye']], [key])
+        self.assertEqual(self.published()['sesiones'][base.ALIEN]['repo'], 'otro/repo')
+        self.assertEqual(self.operator_file.read_bytes(), declared)
+        self.at(3200)
+        code, _, err = self.pedir('al-final')
+        self.assertEqual(code, 0, err)
+
+    def test_e07_sandboxes_de_ci_por_politica(self):
+        raw = self.with_policies(600000, ci=CI)
+        self.inaugurate(raw=raw)
+        for i in range(1, 7):
+            t = 180 * i
+            if i > 1:
+                self.h.api.sandbox('bx_ci%05d' % (i - 1), state='archived', stoppedAt=pool.stamp(NOW + t - 30))
+            self.tick(t - 60)
+            self.h.api.sandbox('bx_ci%05d' % i, name='ci-job-%d' % i, type='large', billingMultiplier=2)
+            status = self.passed(t)
+            included = self.published()['externos']['ci']['incluye']
+            self.assertEqual(len(included), 1, status)
+        self.at(1100)
+        code, _, err = self.pedir('con-ci')
+        self.assertEqual(code, 0, err)
+        # Por encima del tope de la política: no publica.
+        self.tick(1150)
+        for i in (7, 8):
+            self.h.api.sandbox('bx_ci%05d' % i, name='ci-job-%d' % i, type='large', billingMultiplier=2)
+        self.at(1200)
+        self.rejected('por encima de su tope de 2')
+        # Una VM viva que ninguna política reclama sigue bloqueando la publicación.
+        self.h.api.sandbox('bx_ci00008', state='archived', stoppedAt=pool.stamp(NOW + 1160))
+        self.h.api.sandbox('bx_intrusa1', name='intrusa', type='large', billingMultiplier=2)
+        self.at(1260)
+        self.rejected('VM viva sin garantía declarada: intrusa (bx_intrusa1), ni política que la reclame')
+
+
+class Poda(Escenario):
+    """Relajación 3: el libro resume lo asentado fuera de la retención."""
+
+    def closed_session(self):
+        self.inaugurate()
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 100))
+        self.clock(NOW + 200, consumed=200)
+        self.passed()
+        book = self.book()
+        self.assertEqual(len(book['receipts']), 1)
+        return book
+
+    def check_pruned(self):
+        book = self.book()
+        self.assertEqual((book['sessions'], book['settled'], book['inventory'], book['receipts']), ({}, {}, {}, {}))
+        self.assertEqual((book['pruned']['segundos'], book['pruned']['recibos']), (200, 1))
+        self.assertEqual(book['pruned']['cerradas'], {VM: NOW + 100})
+        return book
+
+    def test_poda_tras_la_retencion(self):
+        self.closed_session()
+        self.clock(NOW + 100 + authority.RETENTION - 60, consumed=200)
+        self.passed()
+        self.assertEqual(len(self.book()['sessions']), 1)
+        self.clock(NOW + 100 + authority.RETENTION + 60, consumed=200)
+        self.passed()
+        self.check_pruned()
+        # Una sesión nueva de la misma VM no puede empezar antes de la cerrada.
+        self.tick(authority.RETENTION + 200)
+        self.h.api.sandbox(VM, state='ready', stoppedAt=None, archiveAfter=pool.stamp(NOW + 30000))
+        self.clock(NOW + authority.RETENTION + 300, consumed=400)
+        self.passed()
+        self.assertGreaterEqual(self.published()['sesiones'][VM]['inicio'], NOW + 100)
+
+    def cut_while_pruning(self, name):
+        self.closed_session()
+        before = self.book()
+        original = authority.atomic_json
+
+        def cut(path, value):
+            if path.name == name:
+                raise base.Cut
+            original(path, value)
+        self.clock(NOW + 100 + authority.RETENTION + 60, consumed=200)
+        with patch.object(authority, 'atomic_json', cut), self.assertRaises(base.Cut):
+            self.h.run_cli('cobertura')
+        # El libro se recupera entero: antes o después de la poda, nunca a medias.
+        self.clock(NOW + 100 + authority.RETENTION + 120, consumed=200)
+        self.passed()
+        self.assertGreater(self.check_pruned()['revision'], before['revision'])
+
+    def test_corte_en_mitad_de_la_poda_antes_de_la_intencion(self):
+        self.cut_while_pruning('intent.json')
+
+    def test_corte_en_mitad_de_la_poda_antes_del_libro(self):
+        self.cut_while_pruning('book.json')
+
+    def test_corte_en_mitad_de_la_poda_antes_de_la_cabeza(self):
+        self.cut_while_pruning('head.json')
+
+
+class Sesenta(Escenario):
+    """60 días con sesiones diarias de la VM del pool y del CI: el libro no crece sin cota."""
+
+    def test_sesenta_dias_libro_acotado(self):
+        start = int(datetime(2026, 11, 2, tzinfo=timezone.utc).timestamp())
+        december = int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp())
+        january = int(datetime(2027, 1, 1, tzinfo=timezone.utc).timestamp())
+        state = dict(cycle=(int(datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp()), december),
+                     consumed=0, last=start, sizes=[], receipts=[])
+
+        def billing(begin, end):
+            # Facturación del ciclo: lo único que el operador renueva, sin tocar VM ni sesiones.
+            plan = dict(id='plan-%d' % begin, tipo='plan', estado='pagado', usd=100, monedero=0,
+                        fecha=pool.stamp(begin), desde=pool.stamp(begin), hasta=pool.stamp(end))
+            self.operator.update(saldo_inicial='14.5', movimientos=[plan], futuros=[])
+            self.declare()
+
+        def cut(t, live=False, *args):
+            # Consumo holgado mientras hay sesiones vivas: VM del pool y dos del CI.
+            state['consumed'] += 10 * (t - state['last']) if live else 0
+            state['last'] = t
+            self.h.api.now = t
+            (self.home / 'clock').write_text(str(t))
+            limits = json.loads(json.dumps(self.ledger.data['limites']))
+            remaining = 3000000 - state['consumed']
+            begin, end = state['cycle']
+            limits.update(subscriptionCurrentPeriodEnd=pool.stamp(end))
+            limits['planIncluded']['periodEnd'] = pool.stamp(end)
+            fixture.at_remaining(limits, remaining)
+            self.h.api.limits = limits
+            pool.atomic_json(self.home / 'limits', limits)
+            code, status, err = self.inside('cobertura', *args)
+            self.assertEqual(code, 0, (t - start, err))
+            book = self.book()
+            state['sizes'][-1] = max(state['sizes'][-1], len(json.dumps(book)))
+            state['receipts'][-1] = max(state['receipts'][-1], len(book['receipts']))
+
+        self.operator['vigente_hasta'] = start + 90 * 86400
+        for bound in self.operator['externos'].values():
+            bound.update(desde=start, hasta=start + 90 * 86400)
+        self.with_policies(0, ci=CI)
+        billing(*state['cycle'])
+        self.h.api.now = start
+        self.h.api.sandbox(VM, createdAt=pool.stamp(start - 86400), state='archived',
+                           stoppedAt=pool.stamp(start - 60), archiveAfter=pool.stamp(start - 60))
+        state['sizes'].append(0)
+        state['receipts'].append(0)
+        cut(start, False, '--inicio')
+        ci = 0
+        for day in range(60):
+            day_start = start + day * 86400
+            state['sizes'].append(0)
+            state['receipts'].append(0)
+            if day_start >= state['cycle'][1]:
+                state.update(cycle=(december, january), consumed=0)
+                billing(december, january)
+                cut(day_start + 60)
+            # La VM del pool: una sesión por día, encendida fuera del pool.
+            on = day_start + 9 * 3600
+            self.h.api.now = on
+            self.h.api.sandbox(VM, state='ready', stoppedAt=None, archiveAfter=pool.stamp(on + 7200))
+            state['last'] = on
+            for k in range(1, 7):
+                cut(on + 600 * k, True)
+            # CI: dos sandboxes por día; paran y Boat deja de listarlos a los dos días.
+            self.h.api.now = on + 3700
+            for _ in range(2):
+                ci += 1
+                self.h.api.sandbox('bx_ci%05d' % ci, name='ci-job-%d' % ci, type='large', billingMultiplier=2,
+                                   archiveAfter=pool.stamp(on + 3700 + 3600))
+            cut(on + 3800, True)
+            for k in (ci - 1, ci):
+                self.h.api.sandbox('bx_ci%05d' % k, state='archived', stoppedAt=pool.stamp(on + 4400))
+            self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(on + 4500))
+            cut(on + 4600, True)
+            vms = pool.read_json(self.h.api.path)
+            for k in (ci - 5, ci - 4):
+                vms.pop('bx_ci%05d' % k, None)
+            pool.atomic_json(self.h.api.path, vms)
+            cut(day_start + 20 * 3600)
+        sizes, receipts = state['sizes'], state['receipts']
+        # Estado estable: las semanas finales no superan la primera más un margen fijo.
+        self.assertLess(max(sizes[40:]), max(sizes[3:10]) + 2048, sizes)
+        self.assertLessEqual(max(receipts), 16, receipts)
+        self.assertLess(max(sizes), 64 * 1024, sizes)
+        book = self.book()
+        self.assertEqual(book['sessions'], {})
+        self.assertLessEqual(len(book['pruned']['cerradas']), 7)
+        self.assertGreater(book['pruned']['recibos'], 60 * 6)
+        self.assertEqual(book['cycle']['desde'], december)
+
+
+def load_tests(loader, tests, pattern):
+    """Sólo las pruebas propias de cada clase: las del generador ya corren en test_cobertura."""
+    suite = unittest.TestSuite()
+    for cls in (Expansiones, Limites, Medianoche, Operacion, Poda, Sesenta):
+        suite.addTests(cls(name) for name in loader.getTestCaseNames(cls) if name in vars(cls))
+    return suite
+
+
+if __name__ == '__main__':
+    unittest.main()

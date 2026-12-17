@@ -1,8 +1,426 @@
 # Pool de VMs de Boat
 
 `boat-pool` concede lugares en VMs preparadas por los lanzadores de los
-repositorios. Reanuda las VMs cuando hace falta y un LaunchAgent las apaga
-cuando llevan el tiempo de inactividad configurado.
+repositorios. Sólo admite sesiones ya encendidas y con cierre facturable
+acreditado. Un LaunchAgent reduce la exposición cuando quedan ociosas.
+
+## Cobertura económica
+
+El pool impone un tope de USD 250 por mes UTC, incluida la cuota. Reserva
+la sesión física entera antes de una sonda, preparación, arriendo o protección.
+Cuenta una sola vez los intervalos compartidos, incluidos sus huecos. Cada
+ID y generación conserva su obligación aunque cambie el registro, se pierda
+la respuesta, se suelte el lugar o la VM aparezca detenida. Una cuota de
+USD 100 que da USD 105 de uso sólo suma USD 100 a la factura.
+
+La API actual acepta TTL relativos. Un emisor suspendido podría enviar el
+POST o PATCH mucho después del plazo local. Por eso cada arranque o
+renovación es una **expansión acotada**:
+
+- El TTL relativo no pasa de `TTL_MAX` = 3 h (10 800 s). Cubre la suite más
+  larga (`SUITE_MAX`, 2 h) más la inactividad habitual de 30 min (9 000 s de
+  auto-stop). Con una pasada del generador cada 180 s y de `vigilar` cada
+  300 s, una VM sin inactividad que se renueva al quedar menos de 2 h
+  (`RENEW_BEFORE`) tiene más de 20 ocasiones antes de vencer. El arriendo de
+  `pedir` dura como mucho 3 600 s y la sonda 600 s.
+- Antes de enviar, el libro reserva el peor caso
+  `factor × (TTL + cola_s)` segundos ponderados contra el crédito incluido
+  libre de la proyección, y su equivalente en microUSD contra el margen del
+  tope mensual. Un arranque reserva además un arranque diario.
+- La petición lleva un plazo local de 60 s que se comprueba justo antes de
+  enviar. Vencido, no se envía y la reserva se suelta.
+- La reserva se libera sólo con hechos de Boat: la VM parada o archivada con
+  `stoppedAt` posterior a la respuesta, o la VM ausente. Una reserva
+  respondida cuyo plazo ya está dentro de la sesión del corte sigue abierta,
+  pero no se resta dos veces del crédito libre.
+- Que el emisor muera no basta: la petición pudo salir y Boat aplicarla
+  después. Una reserva pendiente de un emisor de este host cuyo proceso ya no
+  existe, y cuyo efecto Boat no muestra, sigue contada hasta que el peor caso
+  ya no puede ocurrir: `muerto + APPLY_MARGIN + TTL + cola_s`, donde `muerto`
+  es la primera pasada que vio el proceso terminado y `APPLY_MARGIN` = 600 s
+  el plazo que se da a Boat para aplicar una petición ya enviada. Si en ese
+  tiempo Boat muestra el plazo nuevo, la reserva pasa a respondida y sigue
+  hasta la parada.
+- Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
+  por petición pendiente, contado en el libro.
+
+**Riesgo residual.** Una VM ajena sin plazo (`sin_plazo`) se proyecta en
+cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
+60 + 600 + 10 800 + 600 = 12 060 s es lo más lejos que llega el gasto de una
+expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
+`TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
+acaba antes y niega una expansión que pase de ese fin, así que ninguna
+expansión cuenta con crédito que la VM sin plazo ya gasta. Lo único que
+puede escapar a la proyección es una
+petición de un emisor muerto que Boat aplica más de `APPLY_MARGIN` (600 s)
+después de que una pasada viera muerto al emisor. Por petición cuesta como
+mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
+tarifa que Boat informa en `limites`. La autoridad y el generador rechazan una
+garantía con `factor` por encima de `FACTOR_MAX` = 4 o `cola_s` por encima de
+`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 400 = 45 600 s, USD 0.456
+por petición (USD 0.228 con multiplicador 2). Sólo las VMs del pool envían
+expansiones, así que `FACTOR_MAX` acota sus garantías y no las de VMs ajenas
+(una xlarge informa 5.555555555555555). Además, el plazo que esa petición
+alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad
+deniega ese inventario como alargue sin expansión. La suma de
+reservas abiertas nunca supera el crédito incluido libre ni el margen que
+deja el tope de USD 250 por mes de toda la organización, del que salen todas
+las reservas. Una fila o un lote sólo reserva capacidad. Cada VM necesita
+cobertura propia para mantenerse activa.
+
+### Actualización y recuperación
+
+1. Drena los escritores, despertares y vigías anteriores. Inventaría también
+   sesiones sin arriendo, efectos en vuelo y productores ajenos. Acredita un
+   único host, cuenta local y organización. Altas y TTL directos de clientes,
+   runners, CI, alineación, otros hosts y operaciones manuales eluden este
+   candado. Si carecen de cotas vinculantes, deja el gasto cerrado.
+2. Instala desde una sola revisión. Se comprueban las importaciones de un
+   paquete privado completo y se sustituye el enlace de entrada bajo el
+   candado de la organización. Conserva el libro y la generación activa en
+   `$XDG_STATE_HOME/boat-authority` (por omisión
+   `~/.local/state/boat-authority`). La autoridad usa las mismas raíces XDG
+   que el pool: `operador.json`, `cobertura.json` y `activated.json` en
+   `$XDG_CONFIG_HOME/boat-pool`, y el libro en `$XDG_STATE_HOME`. Una corrida
+   con raíces XDG aparte no lee ni escribe las reales. `install.sh` anota las
+   raíces en `release.json`; con otras, la instalación es divergente y la
+   puerta queda cerrada, así que un XDG distinto sólo sirve para consultas
+   independientes. Mantén las rutas y el usuario
+   estables. El candado sólo coordina procesos cooperantes del mismo host.
+3. Publica por reemplazo atómico el comprobante privado
+   `~/.config/boat-pool/cobertura.json`. Ejecuta `boat-pool conciliar --inicio`
+   sólo al inaugurar una autoridad sin historia. Para los demás cortes,
+   incluida una actualización, usa `boat-pool conciliar`. Si cambió la
+   revisión vuelve a preparar el cruce. La salida informa el saldo posterior.
+   `presupuesto` sigue siendo una consulta independiente. El
+   [generador](#generador-del-comprobante) hace este paso y el cruce.
+4. Repite una inicialización interrumpida con el comprobante original vigente.
+   Si vence después de asentar la revisión 1, conserva el libro, su cabecera
+   y la marca provisional. Publica un comprobante fresco contra la revisión 1
+   con un corte posterior y todos los prefijos. Ejecuta `boat-pool conciliar`
+   sin `--inicio`. Sólo esta conciliación puede completar la marca pendiente
+   con una prueba nueva. Bajo el candado se valida el cruce, se completa la
+   marca y se asienta la revisión 2. Si se interrumpe, vuelve a consultar la
+   revisión antes de repetir. Si falta únicamente la proyección
+   de un arriendo, el libro mantiene ocupada la plaza y permite reconstruirla.
+   Una liberación deja una marca independiente incluso si falta el libro.
+   Si falta el libro o su cabecera, conserva las copias,
+   detén las admisiones y reconcilia contra los productores antes de restaurar
+   la última revisión íntegra. Nunca borres las marcas para reinicializar ni
+   vuelvas a una versión que ignore el libro. El protocolo recupera escrituras
+   interrumpidas mediante una intención sincronizada. No detecta la restauración
+   conjunta de todos los archivos a un punto anterior. Requiere almacenamiento
+   local fiable, reloj UTC fiable y protección externa frente a esa restauración.
+
+### Contrato privado v2
+
+El ejemplo reproducible es `proof` en [las pruebas](tests/test_admission.py).
+El operador custodia los comprobantes originales y sólo publica datos
+verificados. Una referencia de prueba identifica el documento vinculante
+del productor. El programa comprueba estructura, cruce y vigencia, sin
+autenticar firmas externas. Una petición de trabajo carece de autoridad para
+aportar esos datos. Usa segundos Unix UTC enteros salvo las fechas ISO de
+movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
+`admission.digest`.
+
+- `version=2`, `org`, `moneda=USD`, `revision` del libro (cero al inicio),
+  `instalacion` de `active.json`, `config` de pool.json, `corte`, `vigente_hasta`
+  (máximo 900 s, menor si vence una fuente), `completa`, `drenado` y
+  `fuentes` para facturación, derechos, garantía y drenaje. Incluye la respuesta
+  completa `limites` al mismo corte. Entre cortes cada campo de los límites
+  vivos se trata según su clase (`admission.CONTRACT`, `admission.PREPAID` y
+  `check_limits`):
+  - **Contractuales**: topes de sandboxes y arranques (`maxActiveSandboxes`,
+    `startLimits*`, `currentLimits`, `starts.*.limit`), ciclo, cuota, tarifa
+    (`creditSecondsPerDollar`, `overagePrices`), plan, compras de crédito y
+    configuración del monedero (`keepGoing.enabled`, `mode`, `capDollars`).
+    Si cambian, la autoridad deniega y exige otro cruce.
+  - **Dinero que se mueve por consumo**: el saldo incluido
+    (`subscriptionRemainingSeconds`) sólo baja, y a lo sumo lo que cubren las
+    sesiones del corte hasta ahora, las cotas `incluidos` de los productores
+    y las reservas abiertas; `planIncluded.vmHoursRemaining` cuadra con él
+    dentro de su resolución; el monedero baja a lo sumo los débitos externos;
+    los saldos prepagados de paquetes y crédito sólo bajan; lo gastado con
+    `keepGoing` sube a lo sumo la factura externa. Si no, deniega.
+  - **Volátiles**: contadores de arranques (`starts.*.remaining`, `used`),
+    `activeSandboxes`, `canStart`, `liveUsageSeconds`, `last24hUsageSeconds`,
+    `nextStartDollars` y cualquier campo que Boat añada. Nunca bloquean. Un
+    arranque comprueba en vivo los arranques del día y que
+    `nextStartDollars` sea 0.
+- `garantias` por nombre de VM del pool: `id`, `tipo`, `factor` y `cola_s`.
+  Es la garantía de expansión que usan arranques y renovaciones.
+- `politica` debe coincidir con `admission.POLICY`. Se admite consumo sólo
+  de incluidos con multiplicador acreditado, segundos completos y
+  horas con decimales convertidas a segundos con `Decimal`, sin cargos fijos
+  extra. Los paquetes son prepago: su cargo está en `movimientos`, su saldo
+  nunca cuenta como disponible y sólo puede bajar entre cortes.
+  Boat no informa el inicio del ciclo: sale del plan pagado declarado cuyo
+  `hasta` es el fin de ciclo de Boat.
+  Una sesión nueva debe caber en un mes y un ciclo acreditados. Si atraviesa
+  un límite espera al corte siguiente. El modelo de simulación también
+  permite ensayar otras fuentes y particiones sin habilitarlas.
+- `saldo_inicial` y `movimientos` usan el contrato de presupuesto. Agrega
+  `futuros` pendientes, incluso `renovacion` por ID si vence el ciclo dentro
+  del mes. La fecha fija el mes de imputación. Si es incierta cubre todos
+  los meses posibles externamente. Un pago sustituye al pendiente por ID.
+  La desaparición de una fila conserva su obligación.
+- Cada entrada de `externos` cubre desde antes del corte hasta el fin del mes
+  y del ciclo, incluidos huecos de publicación, emisiones tardías e inactividad
+  previa a cualquier protección. Declara `prueba`, `desde`, `hasta`, máximos
+  independientes de `factura` y `debito` en microUSD, `incluidos` ponderados y
+  `arranques` diarios. `autorizado` limita los débitos externos y el piso del
+  monedero es al menos USD 10. No se compra ni recarga.
+- El inventario de la organización debe coincidir con todas las sesiones vivas
+  del comprobante, aunque nadie haya pedido una plaza. Las máquinas archivadas
+  o detenidas salen del inventario vivo. Salir no liquida la generación.
+  Por ID en `sesiones` acredita `fuente=incluidos`, generación, identidad, tipo, inicio más
+  temprano, factor y `servicio_hasta` absoluto coincidente con `archiveAfter`.
+  `fin` cubre además `cola_s` hasta el cese de facturación. La prueba
+  independiente debe excluir aplicaciones tardías y cubrir preparación,
+  transferencia, espera, ejecución, recolección, cancelación y cierre incluso
+  si el emisor se suspende. Un TTL observado por sí solo es insuficiente.
+- Se consideran disjuntas las cotas exteriores y las sesiones. Para declarar
+  una parte común usa `incluye` en la cota del productor. Cada fila lleva
+  `session` (huella del par ID y generación), `desde` igual al corte, `hasta`
+  igual al fin y `segundos` ponderados de ese intervalo. La cota debe cubrir
+  esa suma y sólo puede incluir cada sesión una vez. Un importe agregado
+  sigue restando íntegro. Un débito exterior también debe estar cubierto
+  por la cota de factura del mismo productor.
+- `liquidaciones` conserva por sesión la última fila acumulada con ID propio,
+  clave de sesión del libro, fin de prefijo `through`, consumo ponderado
+  `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
+  hasta el corte o el cierre físico definitivo sin emisor pendiente. Repetir
+  la fila conserva la liquidación. Desde el primer corte la suma de los
+  prefijos de todas las sesiones dentro del ciclo debe caber en la cuota
+  menos el saldo restante, en segundos ponderados. Al renovar se cuentan
+  sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
+  reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
+
+Una orden de parada queda pendiente en el libro antes del envío. Tras un
+corte o una respuesta perdida, ni el paso del tiempo ni observar READY
+permiten repetirla o cargar esa VM. Acredita el cese sin aplicaciones
+pendientes, liquida el prefijo y publica la generación siguiente. El emisor
+debe incluir la inactividad anterior al primer pedido. Dos sesiones de
+18 200 segundos requieren 36 400 desde el corte inicial. Con 37 600 libres
+quedan 1 200 también tras imputar 400 segundos a cada una.
+
+Si el cruce es coherente pero falta crédito, margen mensual, saldo sobre el
+piso, autorización de débito o arranques tras descontar la reserva diaria y
+las obligaciones externas, `conciliar` devuelve 75 y asienta la deuda sin
+saldo utilizable. Esto incluye `--inicio`, que deja la revisión 1 bloqueada.
+Repetir el inicio con la misma prueba vigente sólo completa una marca
+pendiente y sigue devolviendo 75. Prepara un corte posterior sobre la
+revisión asentada y usa `conciliar` sin `--inicio`. Si la prueba está vencida,
+incompleta o contradice el inventario o los consumos, el cruce se rechaza
+sin asentar esa revisión.
+
+Tanto en déficit como tras reinstalar, la entrada activa puede apagar
+una VM sin arriendos cuando
+coinciden registro, sesión, proveedor y comprobante asentado. Conserva
+ese comprobante hasta confirmar la parada o completar otro cruce. Si falta
+ocupación fiable o cambió la generación, restaura la evidencia antes de
+apagar. El vigía conserva la deuda de las archivadas sin renovar su plazo
+ni despertarlas por un lote.
+
+Ante `puerta` (75), espera la conciliación o usa el destino compatible que
+determine el lanzador antes del despacho. Repite con la misma corrida y
+cuerpo para recuperar el arriendo vivo. Tras soltar o vencer, el propietario
+debe confirmar el cierre del trabajo anterior y asignar otra identidad.
+Una repetición idéntica tras soltar recibe `sin_lugar` (75). El trabajo
+queda en espera de capacidad incluso si se soltó antes del despacho.
+Un veredicto activo de sonda enferma permite probar otra VM cubierta
+antes de conceder. El cuerpo queda fijado desde la primera reserva.
+
+### Multiplicador y estados de Boat
+
+Boat informa `billingMultiplier` como entero (large: 2) o como float (small:
+0.5, xlarge: 5.555555555555555). El comprobante y el libro guardan el valor
+tal cual llega y sólo se opera con `admission.multiplier`. Esa función toma
+el texto decimal más corto del float (`repr`), lo redondea hacia arriba a
+millonésimas y lo devuelve como `Fraction`. Así 0.5 vale exactamente 1/2 y
+5.555555555555555 vale 5.555556, nunca menos que el 50/9 que cobra Boat. Un
+entero, un float no finito, un texto o un booleano no se aceptan. Los segundos
+ponderados (`weighted`) se redondean hacia arriba en cada tramo; los tramos por
+mes son diferencias de lo acumulado y suman el total. El exceso es como mucho
+un segundo ponderado por tramo. Una garantía o política cuyo multiplicador no
+es el mismo que el de Boat tras esa conversión se rechaza: 5.56 no es
+5.555555555555555, y 5.555556 sí.
+
+Cada estado de Boat pertenece a una clase, la misma para el generador, la
+autoridad y `vigilar` (`admission.LIVE`, `TRANSIT` y `OFF`):
+
+- **Vivo**: `ready`, `idle` y `running`.
+- **En transición**: `init`, `provisioning`, `provisioned`, `cloning`,
+  `resuming`, `archiving` y `stopping`, y también `error` y `cancelled`.
+  Facturan: entran como vivas.
+- **Detenido**: `archived` y `stopped`. No facturan; `stoppedAt` cierra la
+  sesión.
+
+Un estado desconocido falla cerrado: el generador no publica
+(`estado de Boat desconocido en …`), la autoridad pide otro corte entre cortes
+y deniega al publicar, y `vigilar` no apaga esa VM. Para el saldo cuenta como
+que factura.
+
+### Generador del comprobante
+
+`boat-pool cobertura` arma el comprobante, lo valida con la misma
+`Authority.validate` que usa `conciliar` sobre una copia del libro, lo
+publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
+
+- **Boat**: `limites` completos, inventario de la organización, y por VM viva
+  nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
+  (`servicio_hasta`). Una VM en transición (arrancando o parando) entra
+  como viva. Un `stoppedAt` de una VM detenida o archivada fija el
+  cierre de su generación.
+- **Estado local**: `revision` y sesiones del libro, `instalacion` de
+  `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
+  liquidaciones cerradas se repiten tal cual. Cada sesión viva iniciada antes
+  del corte lleva su prefijo hasta el corte con el multiplicador acreditado.
+- **Operador**: todo lo que Boat no informa, en `~/.config/boat-pool/operador.json`
+  (fuera del repositorio, sólo legible por su dueño). Parte de
+  [operador.example.json](operador.example.json).
+
+La declaración del operador contiene:
+
+- `version=2`, `org` y `vigente_hasta` (Unix UTC). Hasta ese instante el
+  operador responde de los movimientos y de las cotas. El comprobante nunca
+  vence después.
+- `completa` y `drenado` en `true`, y las cuatro referencias de `fuentes`.
+- `saldo_inicial`, `movimientos`, `futuros`, `renovacion` si el ciclo vence
+  dentro del mes y `autorizado`, según el contrato v2. Son los únicos datos
+  que cambian cada ciclo. Si Boat informa un ciclo cuyo plan pagado no está
+  declarado, el generador rechaza con un motivo que dice qué movimiento
+  añadir; la pasada siguiente a la edición publica.
+- `externos` con los seis productores. En `incluye` basta listar el ID de VM
+  o la huella de sesión. El generador calcula cada tramo desde el corte.
+- `garantias`, una vez por VM: por nombre para una VM del pool (`factor`,
+  `cola_s`, `sin_pendientes: true`, `prueba`; `repo`, si figura, debe ser el
+  del pool) y por ID para una VM ajena concreta (además `repo` y, si Boat no
+  los informa, `tipo` y `factor`). Una VM ajena siempre encendida, que Boat
+  informa sin `archiveAfter` ni `ttlSeconds`, declara además
+  `sin_plazo: true`. Cada corte la acredita hasta su `vigente_hasta`
+  (`servicio_hasta`) y la proyecta hasta `vigente_hasta + HORIZON + cola_s`
+  (ver el riesgo residual); la fila lleva `sin_plazo: true`. Si Boat le pone
+  plazo, la autoridad deja de reconocer la fila y el corte siguiente la
+  acredita con su `archiveAfter`. Sin esa marca, una VM sin plazo no publica.
+  Una sesión dura como mucho 31 días (`SESSION_MAX`). Una VM ajena encendida
+  más tiempo se parte sola en tramos: cuando el fin del tramo vivo pasaría de
+  31 días desde su inicio, el corte cierra ese tramo en el corte (o en su fin
+  acreditado, si hubo un hueco entre cortes) y abre otro que empieza ahí, con
+  una generación nueva. Lo liquidado hasta el corte queda en el tramo cerrado
+  y lo demás en el nuevo: ni se cobra dos veces ni queda tiempo sin cobrar.
+  Al inaugurar, una VM ajena encendida hace más de 31 días entra con un tramo
+  de 31 días que acaba en su fin acreditado; lo anterior ya está en el saldo
+  de Boat. `inicio` (Unix UTC, no anterior a `createdAt`) es opcional y sólo
+  adelanta el inicio de la primera sesión. Una VM del pool no se parte: una
+  sesión suya de más de 31 días no publica y el motivo lo dice.
+- `politicas` opcional por productor de `externos`: `nombre` (expresión
+  regular que debe casar con el nombre entero de la VM), `tope` de VM vivas a
+  la vez, `repo`, `cola_s`, `sin_pendientes: true`, `prueba` y, si Boat no
+  lo informa, `factor`. Cada VM viva que casa entra sola en
+  `externos.<productor>.incluye`, sin conocer su ID de antemano. La cota
+  `incluidos` del productor debe cubrir `tope × factor × (TTL + cola_s)`.
+  Una VM viva que no casa con ninguna garantía ni política, que casa con
+  dos políticas o que supera el tope sigue bloqueando la publicación.
+  Entre cortes, una VM que aparece y casa con una política se cuenta dentro
+  de su tope y de `incluidos` con su peor caso (`archiveAfter + cola_s`), sin
+  otro corte. Si no cabe o no casa, la autoridad pide otro corte (Refresh):
+  `pedir` hace una pasada síncrona y reintenta una vez, y `vigilar` mantiene
+  la VM cubierta. Nunca bloquea el libro.
+- `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
+  cuando una VM sin política ya no aparece en Boat. Una VM de una política
+  que Boat deja de listar se cierra sola con lo ya liquidado. Una sesión viva
+  no se cierra a mano: un cierre declarado de una sesión viva no publica, y
+  el motivo pide quitarlo. Las de más de 31 días se parten solas en tramos.
+
+Boat informa `createdAt`, `archiveAfter` y `stoppedAt` con milisegundos
+(`2030-01-02T03:04:05.203Z`). Generador y autoridad los pasan a segundos
+enteros con una sola función, `budget.boat_second`, que redondea en contra del
+gasto: el inicio (`createdAt`) hacia abajo y el plazo y la parada
+(`archiveAfter`, `stoppedAt`) hacia arriba. El fin del ciclo de `/limits`
+redondea hacia abajo, así el comprobante vence antes. Una parada en el mismo
+segundo del corte, que hacia arriba caería después, espera a la pasada
+siguiente.
+
+La generación de cada sesión sale de los hechos de Boat: huella de ID,
+`createdAt` e inicio. Mientras la sesión sigue viva se conservan generación e
+inicio, y una renovación sólo alarga su fin. En una VM del pool el alargue
+exige una expansión del libro que lo explique. Una sesión nueva empieza en el
+mayor de `createdAt`, el corte asentado, el `stoppedAt` de la sesión anterior
+y el último cierre resumido de esa VM. Una sesión nueva de la misma VM no
+pide editar `operador.json`.
+
+Si falta una fuente, vence, contradice a Boat o al libro, o el candidato no
+pasa la autoridad, el generador no toca el comprobante y sale con 75. El
+comprobante anterior vence solo. Un déficit coherente sí se publica para
+asentar la deuda, también sale con 75 y no abre plazas. Si `conciliar`
+rechaza el corte ya publicado, el generador restituye el anterior mientras
+siga asentado y reintenta hasta tres veces. Cada pasada deja el resultado,
+el motivo y la condición de reintento en
+`~/.local/state/boat-pool/cobertura-estado.json`. Cada motivo nuevo se avisa
+una vez en `avisos.log` y por notificación.
+
+El LaunchAgent `local.pao.boat-cobertura` ejecuta `boat-pool cobertura` al
+cargar y cada 180 s. El comprobante vale hasta 900 s y nunca pasa del fin del
+día UTC, del ciclo ni de la declaración. Una pasada que termina a menos de
+240 s de la medianoche UTC espera sin el candado y corta otra vez en 00:00:01.
+Si aun así el comprobante vence, `vigilar` mantiene la VM cubierta hasta el
+corte siguiente y `pedir` hace una pasada síncrona y reintenta. El generador y `conciliar` comparten el
+candado `cobertura.lock`. Otra pasada o una conciliación manual en curso
+salen con 75 sin escribir. Un corte en cualquier punto se recupera en la pasada
+siguiente: antes de publicar no cambia nada, entre publicar y conciliar el
+corte nuevo bloquea las plazas hasta el siguiente cruce, y tras conciliar
+sólo falta el estado. El LaunchAgent nunca usa `--inicio`.
+
+### Modo en seco
+
+`boat-pool cobertura --seco` hace la pasada completa sin publicar: lee Boat
+(sólo `GET`), el libro y `operador.json`, arma el candidato y lo valida con la
+misma `Authority.validate` sobre una copia del libro en memoria. No escribe
+comprobante, candidato, libro, estado ni avisos, y no toma candados: lee el
+libro sin `org.lock`, porque sólo se reemplaza de forma atómica, y no espera a
+otra pasada ni a `conciliar`. Funciona sin autoridad inaugurada (valida como
+`--inicio`) y con `operador.json` ausente o incompleto.
+
+Imprime un objeto JSON en la salida estándar y cada motivo de bloqueo en la de
+errores, con el prefijo `boat-pool: seco:`. Da dos veredictos separados:
+
+- `resultado`: `publicaria` si el candidato pasa la autoridad, o `bloqueado`
+  con cada motivo en `motivos`.
+- `instalacion`: el estado del paquete que corre, que no cambia el veredicto
+  del candidato. `conforme` si es la instalación activa; `pendiente` si aún
+  no está instalado (faltan `release.json`, `active.json` o el enlace
+  `~/.local/bin/boat-pool`), como al probar desde el checkout antes del
+  corte; `divergente` si está instalado y no cuadra. Fuera de `conforme`
+  añade `instalacion_motivo` y una línea `boat-pool: seco: instalación …`.
+
+Antes de instalar, desde el checkout:
+
+```json
+{"resultado": "publicaria", "motivos": [], "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"],
+ "instalacion": "pendiente", "instalacion_motivo": "faltan …/release.json",
+ "corte": 1893553200, "vigente_hasta": 1893554100, "sesiones": ["…"]}
+```
+
+`motivos` lista cada campo de `operador.json` que falta o no cuadra, cada VM
+viva que no cubre, el rechazo de la autoridad o el déficit. Cada rechazo de la
+autoridad nombra la VM, la regla y el valor. Con `resultado: publicaria`
+añade `corte`, `vigente_hasta` y los nombres de las sesiones. Sale con 0 si
+publicaría y la instalación es `conforme` o `pendiente`, y con 75 si no.
+
+### Poda del libro
+
+El libro (`book.json`, versión 2) tiene un límite de 4 MiB. Cada conciliación
+resume, en el mismo commit atómico, lo que ya no puede cambiar: sesiones
+cerradas cuyo cierre quedó más de 6 h (`RETENTION`) antes del corte, con sus
+recibos, inventario, efectos, operaciones y peticiones, operaciones cuyo
+arriendo venció antes de ese horizonte y cargos pagados de meses anteriores.
+En su lugar quedan en `pruned` los agregados que usan las comprobaciones:
+segundos cerrados del ciclo vigente, último cierre por VM que Boat aún lista,
+y el número y la huella encadenada de los recibos resumidos. Un corte en
+mitad de la poda se recupera con la intención sincronizada: el libro queda
+entero antes o después de la poda. Con N sesiones vivas el libro guarda como
+mucho las sesiones y recibos de las últimas 6 h, de modo que no crece sin cota.
 
 ## Instalación en la MacBook
 
@@ -12,7 +430,8 @@ Copia [pool.example.json](pool.example.json) a
 reservados del inventario privado. Los bloqueos permanentes se escriben
 como cadena y los temporales como un objeto con `id` y `hasta` en UTC.
 El instalador copia el programa a `~/.local/lib/boat-pool`, lo enlaza en
-`~/.local/bin/boat-pool` y carga el LaunchAgent en la sesión gráfica.
+`~/.local/bin/boat-pool` y carga en la sesión gráfica los LaunchAgents de
+`vigilar` y del generador. Descarga el generador antes de cambiar el enlace.
 
 ```sh
 fleet/boat-pool/install.sh
@@ -29,13 +448,38 @@ pao-tren candado -- sh -c '
 ' sh "$checkout" "$sha"
 ```
 
-El instalador copia el pool y recarga `vigilar` bajo el candado. El tick
-siguiente ya puede usar el pool nuevo. Véase
+El instalador copia el pool y recarga `vigilar` y el generador bajo el
+candado. El tick siguiente ya puede usar el pool nuevo.
+
+#### Corte conjunto con la autoridad de coste
+
+La autoridad y el generador se instalan juntos. Sin comprobante vigente,
+Boat queda cerrado para los trenes.
+
+1. Copia [operador.example.json](operador.example.json) a
+   `~/.config/boat-pool/operador.json` con permisos `600` y declara los datos
+   reales con sus referencias. Incluye una garantía por cada VM viva.
+2. Drena escritores y vigías según «Actualización y recuperación» y ejecuta
+   el instalador. Sin autoridad inaugurada, cada pasada del generador sale con
+   75 y avisa `autoridad sin inaugurar`.
+3. Inaugura una sola vez con `boat-pool cobertura --inicio`. Comprueba
+   `resultado: publicado` en la salida y en `cobertura-estado.json`, y que
+   `pedir` concede.
+4. A partir de ahí el LaunchAgent renueva el comprobante. En `operador.json`
+   sólo cambian cada ciclo la facturación (`saldo_inicial`, `movimientos`,
+   `futuros`, `renovacion`), las cotas del mes siguiente y `vigente_hasta`.
+   Sesiones nuevas, VMs del CI y otros productores con política no piden
+   ediciones.
+
+El contrato v2 no lee comprobantes, declaraciones ni libros v1. El corte
+conjunto drena escritores y vigías, instala, reemplaza `operador.json` por
+su forma v2, archiva el libro v1 y vuelve a inaugurar con
+`boat-pool cobertura --inicio`. Véase
 [Instalar una versión nueva](../tren/README.md#instalar-una-versión-nueva).
 
 El LaunchAgent ejecuta `vigilar` al cargar y cada cinco minutos. Cada VM
 puede indicar su propio `inactividad_min` o usar el valor global. Con
-`inactividad_min: null`, `vigilar` conserva la VM encendida.
+`inactividad_min: null`, `vigilar` exige igualmente cobertura para conservarla encendida.
 El estado y los avisos quedan en `~/.local/state/boat-pool`. Para los comandos
 interactivos también se admiten `XDG_STATE_HOME` y `XDG_CONFIG_HOME`.
 El LaunchAgent usa los valores del entorno de launchd.
@@ -140,8 +584,9 @@ de log. El stderr del agente queda en `launchd.err.log`.
   prioridad sobre `tren`, `suite` y `otra` una vez que terminan los arriendos
   vigentes.
 - `latido ARRIENDO [--ttl S]` renueva el arriendo desde el momento actual.
-  El lanzador lo llama cada `ttl/3`. Si sale 69, el lanzador termina la
-  corrida e informa la pérdida del arriendo.
+  El lanzador lo llama cada `ttl/3`. Sólo renueva hasta el máximo absoluto
+  financiado. El 69 indica pérdida del arriendo. Antes del envío se concilia
+  la reserva. Tras despachar, Jale continúa consultando la carga original.
 - `soltar ARRIENDO` libera el lugar y se puede repetir.
 - `reservar --repo R --lote ID --clases C1,C2 --ttl S` anuncia un lote del tren
   al formarlo, antes del CI. Repetirlo con el mismo repo y lote reemplaza
@@ -232,8 +677,9 @@ directorio de estado al acabar de preparar. El registro v1 contiene
 ID devueltos por Boat. Cada lanzador decide cómo tratar una revisión del
 runner distinta de la que necesita.
 
-`vigilar` amplía a siete días el TTL de Boat para VMs con `inactividad_min: null`
-si `archiveAfter` queda a menos de 48 horas.
+`vigilar` renueva a `TTL_MAX` (3 h) el TTL de Boat para VMs cubiertas con
+`inactividad_min: null` si `archiveAfter` queda a menos de 2 horas, siempre
+como expansión acotada.
 Con inactividad configurada, la creación y la reanudación fijan el plazo
 de auto-stop de una VM ociosa. `vigilar` conserva ese plazo y apaga la VM
 si no puede acotarlo. En el peor caso son unas 2.5 horas por VM con

@@ -42,6 +42,233 @@ def guardar(ruta, valor):
         os.close(descriptor)
 
 
+def par_unico(lineas):
+    ids = [l[9:] for l in lineas if l.startswith('PUEUE_ID=')]
+    refs = [l[10:] for l in lineas if l.startswith('PUEUE_REF=')]
+    if (len(ids) != 1 or len(refs) != 1 or not re.fullmatch('[0-9]+', ids[0])
+            or not re.fullmatch('job-[A-Za-z0-9]{8}', refs[0])):
+        return None
+    i = lineas.index('PUEUE_ID=' + ids[0])
+    if lineas[i+1:i+2] == ['PUEUE_REF=' + refs[0]]:
+        return ids[0], refs[0]
+
+
+def tope_confirmado(rapida, primera, sha, modo, filtros):
+    if (rapida[-9:-5] != ['PUEUE_RECEIPT=1', 'PUEUE_STATE=Done', 'PUEUE_EXIT=124', 'PUEUE_CORTE=tope']
+            or rapida[-5] not in ('PUEUE_LIMITE_S=600', 'PUEUE_LIMITE_S=600.0')
+            or rapida[-4:] != ['PUEUE_GRUPO=rapidas', 'PUEUE_CANCEL_ORIGIN=',
+                               'PUEUE_CANCEL_ACCEPTED_AT=', 'PUEUE_CANCEL_METADATA_ERROR=']):
+        return False
+    cuerpo = rapida[:-9]
+    if cuerpo and cuerpo[-1].startswith('PUEUE_EXECUTION='):
+        cuerpo.pop()
+    anuncio = 'Pueue: tarea ' + primera[0]
+    inicio = rapida.index('PUEUE_REF=' + primera[1]) + 1
+    if (cuerpo[-1:] != [anuncio + ' fallida'] or anuncio + ' estado=Done' not in cuerpo[inicio:-1]
+            or any(l.startswith(('PUEUE_', 'RECIBO')) and
+                   not l.startswith(('PUEUE_ID=', 'PUEUE_REF=', 'PUEUE_REENGANCHE=')) for l in cuerpo)):
+        return False
+    # Al recibir TERM la carga puede imprimir su propio 143 antes del 124
+    # del supervisor. Sólo ese cierre sin recibo pertenece al tramo cortado.
+    resumen = [l for l in cuerpo if l.startswith(('RESULT ', 'EXIT='))]
+    if not resumen:
+        return True
+    if len(resumen) != 2 or resumen[1] != 'EXIT=143' or cuerpo.index(resumen[0])+1 != cuerpo.index(resumen[1]):
+        return False
+    campos = resumen[0].split()[1:]
+    datos = dict(c.partition('=')[::2] for c in campos)
+    return (len(datos) == len(campos) and datos.get('exit') == '143'
+            and datos.get('requested') == datos.get('ref') == sha and datos.get('executed') in (sha, '-')
+            and (modo is None or datos.get('mode') == modo)
+            and (filtros is None or datos.get('filters') == ','.join(filtros)))
+
+
+def tramo_final(lineas, commit=None, modo=None, filtros=None):
+    """Aísla la normal sólo tras un tope confirmado y una segunda publicación vinculada."""
+    marcas = [i for i, l in enumerate(lineas) if l.startswith('REMOTE_RUN_RELEVO:')]
+    if not marcas:
+        return None if any(l.startswith(('PUEUE_CORTE=tope', 'CARRIL_RAPIDO_EXCEDIDO:')) for l in lineas) else lineas
+    if len(marcas) != 1:
+        return None
+    i = marcas[0]
+    enlace = re.fullmatch(r'REMOTE_RUN_RELEVO: tope de rapidas \(10 min\); reencolo en normal sobre ([0-9a-f]{40})',
+                          lineas[i])
+    if not enlace or commit is not None and enlace[1] != commit:
+        return None
+    rapida, normal = lineas[:i], lineas[i+1:]
+    primera, segunda = par_unico(rapida), par_unico(normal)
+    if not primera or not segunda or primera[0] == segunda[0] or primera[1] == segunda[1]:
+        return None
+    sha = enlace[1]
+    cabeceras = []
+    for tramo, (tarea, _), carril in ((rapida, primera, 'rapido'), (normal, segunda, 'normal')):
+        alta = tramo.index('PUEUE_ID=' + tarea)
+        refs = [l for l in tramo if l.startswith('ref=')]
+        if (len(refs) != 1 or refs[0] not in tramo[:alta] or
+                not re.fullmatch(f'ref={sha} sha={sha} script=[0-9a-f]{{12}}', refs[0]) or
+                any(l.startswith('PUEUE_REENGANCHE=') and l != 'PUEUE_REENGANCHE=' + tarea for l in tramo) or
+                any(l.startswith('carril=') and l != 'carril=' + carril for l in tramo) or
+                any(l.startswith('Pueue: tarea ') and not l.startswith('Pueue: tarea ' + tarea + ' ')
+                    for l in tramo if ' estado=Done' in l or l.endswith(' fallida'))):
+            return None
+        cabeceras.append(refs[0])
+    if cabeceras[0] != cabeceras[1] or any(l.startswith('PUEUE_CORTE=tope') for l in normal):
+        return None
+    if tope_confirmado(rapida, primera, sha, modo, filtros):
+        return normal
+
+
+def publicacion(lineas):
+    return par_unico(tramo_final(lineas) or [])
+
+
+def pie(lineas):
+    """Campos finales obligatorios de pueue_poll para Done sin corte ni cancelación."""
+    if lineas[-6:] != ['PUEUE_CORTE=', 'PUEUE_LIMITE_S=', 'PUEUE_GRUPO=', 'PUEUE_CANCEL_ORIGIN=',
+                       'PUEUE_CANCEL_ACCEPTED_AT=', 'PUEUE_CANCEL_METADATA_ERROR=']:
+        return None
+    if lineas[-8:-7] != ['PUEUE_STATE=Done'] or not re.fullmatch('PUEUE_EXIT=[0-9]{1,3}', lineas[-7]):
+        return None
+    return int(lineas[-7].split('=')[1])
+
+
+def consulta_desk(argv, intencion):
+    if not intencion['desktop'] or not intencion['runner']:
+        return None
+    texto = Path(argv[3]).read_text(errors='replace')
+    lineas = texto.splitlines()
+    if not texto.endswith('\n') and lineas and lineas[-1].startswith('PUEUE_REF='):
+        return None
+    tramo = tramo_final(lineas, argv[5], argv[4], argv[6:])
+    par = par_unico(tramo or [])
+    if not par:
+        return None
+    i = lineas.index('PUEUE_ID=' + par[0])
+    refs = [l for l in tramo[:tramo.index('PUEUE_ID=' + par[0])] if l.startswith('ref=')]
+    if len(refs) == 1 and (' sha=' + argv[5] + ' script=') in refs[0]:
+        return par, lineas[:i+2]
+    return None
+
+
+def consultar(registro, argv, intencion, entorno, salida):
+    """Consulta interna de run-suite.sh. Nunca invocar run-remote para recuperar Desk."""
+    vinculada = consulta_desk(argv, intencion)
+    if not vinculada or destino(argv, json.loads((registro / 'entorno.json').read_text()),
+                                intencion['clave']) != intencion:
+        return 75
+    tarea, cabecera = vinculada
+    runner = Path(argv[1]).with_name('run-suite.sh').read_bytes()
+    if hashlib.sha256(runner).hexdigest() != intencion['runner']:
+        return 75
+    orden = 'set -- --pueue-poll %s %s\n' % tarea
+    respuesta = subprocess.run([intencion['ssh'], '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15',
+                                '--', intencion['desktop'], 'wsl -d Ubuntu -- timeout 30s bash -s'],
+                               input=orden.encode() + runner, stdout=subprocess.PIPE, stderr=salida,
+                               env=entorno, timeout=50)
+    if respuesta.returncode:
+        return respuesta.returncode if respuesta.returncode in SALIDAS_TRANSPORTE | {64} else 75
+    lineas = respuesta.stdout.decode(errors='replace').splitlines()
+    codigo = pie(lineas)
+    if codigo is None or codigo > 255 or not respuesta.stdout.endswith(b'\n'):
+        return 75
+    # Conserva el encabezado que liga el resultado al intento, nunca el log incompleto.
+    cabecera.append('Pueue: tarea ' + tarea[0] + ' estado=Done')
+    log = Path(argv[3])
+    temporal = registro / 'consulta.tmp'
+    with temporal.open('wb') as f:
+        f.write(('\n'.join(cabecera) + '\n').encode() + respuesta.stdout)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporal, log)
+    return codigo
+
+
+def identidad_boat(argv, variables):
+    identidad = dict(owner='pao-tren', mode=argv[4], sha=argv[5], filters=argv[6:],
+                     repetition=variables['SEN_RUN_ID'])
+    cuerpo = json.dumps(identidad, sort_keys=True, separators=(',', ':'))
+    return identidad, 'jale-' + hashlib.sha256(cuerpo.encode()).hexdigest()[:40]
+
+
+def estado_boat(registro, argv, variables, raiz):
+    """Lee el estado del dueño, ligado al cuerpo completo de esta corrida."""
+    identidad, corrida = identidad_boat(argv, variables)
+    carpeta = Path(raiz) / 'runs' / corrida
+    peticion = json.loads((carpeta / 'request.json').read_text())
+    if (variables['SEN_RUN_OWNER'] != identidad['owner'] or variables.get('SEN_E2E_FRAGMENTO')
+            or any(peticion[k] != v for k, v in identidad.items()) or 'fragmento' in peticion):
+        return None
+    if peticion['environment'] != {'TURBO_FORCE': 'true'} or not peticion['runner_revision']:
+        return None
+    documento = carpeta / 'state.json'
+    estado = json.loads(documento.read_text()) if documento.exists() else {'phase': 'new'}
+    fase = estado['phase']
+    if fase == 'desk':
+        lineas = Path(argv[3]).read_text(errors='replace').splitlines()
+        if any(l.startswith('HOST=desktop fallback=') and
+               l.endswith(' run_id=' + corrida) for l in lineas):
+            return 'desk'
+        return None
+    pendiente = registro / 'corrida.log.boat-pendiente'
+    if pendiente.exists():
+        valor = json.loads(pendiente.read_text())
+        if valor['run_id'] != corrida or valor['status'] != 'pending':
+            return None
+        if fase == 'desconocida' and estado.get('cause') and estado.get('en'):
+            return 'terminal'
+        if (fase == 'new' and valor['cause'].startswith('capacidad-agotada: ')
+                and not any((carpeta / f).exists() for f in ('vm.json', 'arriendo.json', 'receipt.json',
+                                                            'result.json', 'desktop.log'))):
+            return 'sin-despacho'
+    if fase == 'dispatched':
+        recibo = carpeta / 'receipt.json'
+        if recibo.is_file():
+            prueba = json.loads(recibo.read_text())
+            huella = hashlib.sha256(json.dumps(peticion, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            if prueba.get('run_id') != corrida or prueba.get('digest') != huella:
+                return None
+            if prueba.get('phase') == 'interrupted' and prueba.get('dispatched') is True:
+                return 'terminal'
+        if (carpeta / 'vm.json').is_file() and json.loads((carpeta / 'vm.json').read_text()).get('id'):
+            return 'consulta'
+    return None
+
+
+def destino(argv, variables, clave):
+    raiz = os.environ.get('SEN_BOAT_STATE', str(Path.home() / '.local/state/jale/boat'))
+    runner = Path(argv[1]).with_name('run-suite.sh')
+    return dict(args=argv[2:], clave=clave, raiz=str(Path(raiz).resolve()),
+                desktop=os.environ.get('DESKTOP'), ssh=os.environ.get('SSH') or 'ssh',
+                runner=hashlib.sha256(runner.read_bytes()).hexdigest() if runner.is_file() else None,
+                launcher=hashlib.sha256(Path(argv[1]).read_bytes()).hexdigest() if argv[2] == 'boat' else None,
+                entorno={k: v for k, v in variables.items() if k != 'SEN_BOAT_ESPERAR'})
+
+
+def recuperacion(registro):
+    try:
+        argv = json.loads((registro / 'solicitud.json').read_text())
+        variables = json.loads((registro / 'entorno.json').read_text())
+        clave = clave_iniciada(json.loads((registro / 'iniciado.json').read_text()))
+        intencion = json.loads((registro / 'destino.json').read_text())
+        if not clave or destino(argv, variables, clave) != intencion:
+            return None
+        if argv[2] == 'boat':
+            estado = estado_boat(registro, argv, variables, intencion['raiz'])
+            if estado != 'desk':
+                return estado
+        elif argv[2] not in ('desktop', 'auto'):
+            return None
+        if consulta_desk(argv, intencion):
+            return 'desk'
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def esperar_prueba(registro):
+    guardar(registro / 'espera.json', 'Esperar un terminal del mismo intento y destino, sin volver a enviar')
+    guardar(registro / 'codigo.json', 75)
+
+
 def ejecutar(registro, argv, entorno, salida):
     pedido = registro / CANCELAR
     if pedido.exists():
@@ -75,15 +302,18 @@ def coordinar(registro, descriptor=None):
         entorno_guardado = registro / 'entorno.json'
         variables = json.loads(entorno_guardado.read_text()) if entorno_guardado.exists() else {}
         iniciado = registro / 'iniciado.json'
+        argv = json.loads((registro / 'solicitud.json').read_text())
+        modo = None
         if iniciado.exists():
             clave = clave_iniciada(json.loads(iniciado.read_text()))
-            # Los registros anteriores no acreditan deduplicación del lanzador.
-            if clave is None:
+            modo = recuperacion(registro)
+            if modo not in ('consulta', 'sin-despacho', 'desk'):
+                esperar_prueba(registro)
                 return
         else:
             clave = variables.get('SEN_RUN_ID') or clave_registro(registro)
+            guardar(registro / 'destino.json', destino(argv, variables, clave))
             guardar(iniciado, {'clave': clave})
-        argv = json.loads((registro / 'solicitud.json').read_text())
         entorno = dict(os.environ, REMOTE_RUN_CLAVE=clave)
         for nombre, valor in variables.items():
             if valor is None:
@@ -93,11 +323,19 @@ def coordinar(registro, descriptor=None):
         try:
             with (registro / 'coordinador.log').open('a') as salida:
                 for _ in range(INTENTOS_TRANSPORTE):
-                    codigo = ejecutar(registro, argv, entorno, salida)
+                    if modo == 'desk':
+                        intencion = json.loads((registro / 'destino.json').read_text())
+                        codigo = consultar(registro, argv, intencion, entorno, salida)
+                    else:
+                        codigo = ejecutar(registro, argv, entorno, salida)
                     if codigo not in SALIDAS_TRANSPORTE or (registro / CANCELAR).exists():
                         break
-        except (OSError, subprocess.SubprocessError):
-            codigo = None
+                    modo = recuperacion(registro)
+                    if modo not in ('consulta', 'desk'):
+                        guardar(registro / 'espera.json', 'Esperar un terminal del mismo intento y destino, sin volver a enviar')
+                        break
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            codigo = 75 if modo == 'desk' else None
         guardar(registro / 'codigo.json', codigo)
 
 

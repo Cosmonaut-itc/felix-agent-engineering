@@ -86,6 +86,7 @@ class Productor:
     def preparar_productor(self):
         productor = self.raiz / 'productor.py'
         productor.write_text(jale.PRODUCTOR)
+        jale.instalar_sondeo(self)
         self.lanzador = self.raiz / 'run-remote.sh'
         self.lanzador.write_text('#!/bin/bash\nexec ' + shlex.join(
             [sys.executable, str(productor), str(self.raiz)]) + ' "$@"\n')
