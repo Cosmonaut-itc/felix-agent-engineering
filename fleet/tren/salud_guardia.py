@@ -1,4 +1,10 @@
-"""Sonda sin herramientas. Requiere aislamiento externo incluso para --version."""
+"""Sonda sin herramientas. `--comprobar` requiere aislamiento externo incluso para --version.
+
+`--comprobar --servicio` hereda el entorno del proceso, que debe ser el de la unidad de la
+guardia: misma identidad y misma ruta de autenticación que el servicio. Sigue sin herramientas
+(`--tools ""`), con fotos en memoria y un directorio de trabajo vacío: no puede juzgar,
+promover ni tocar colas.
+"""
 from dataclasses import replace
 import json
 import math
@@ -142,9 +148,9 @@ def evaluar(salida, primera):
     return juicio
 
 
-def invocar(programa, argv, plazo):
+def invocar(programa, argv, plazo, servicio=False):
     with tempfile.TemporaryDirectory() as trabajo, tempfile.TemporaryDirectory() as estado:
-        env = {"HOME": estado, "TMPDIR": estado, "PATH": "/usr/bin:/bin"}
+        env = None if servicio else {"HOME": estado, "TMPDIR": estado, "PATH": "/usr/bin:/bin"}
         return g.lanzar_agente([programa, *argv[1:]], plazo, trabajo, env=env)
 
 
@@ -164,7 +170,7 @@ def diagnostico_dudoso(datos):
     return datos["stderr_truncado"] or datos["stderr"] == "indeterminado"
 
 
-def medir():
+def medir(servicio=False):
     primera = lectura()
     motivo = bloqueo(primera, AHORA, inicial=True)
     if motivo:
@@ -173,7 +179,7 @@ def medir():
     if not programa:
         return dict(etapa="version", resultado="ausente", version=None)
     version = None
-    agente = invocar(programa, ["claude", "--version"], 10)
+    agente = invocar(programa, ["claude", "--version"], 10, servicio)
     datos = g.indicadores(agente)
     patron = re.fullmatch(r"([0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4})(?: \(Claude Code\))?\n?", agente.salida)
     etapa = "version"
@@ -186,7 +192,7 @@ def medir():
         inicio_consulta = time.monotonic()
         if not instante(inicio_consulta):
             return dict(etapa=etapa, resultado=PENDIENTE, version=version)
-        agente = invocar(programa, consulta(primera["casos"][0]), g.AJUSTES["plazo_agente_s"])
+        agente = invocar(programa, consulta(primera["casos"][0]), g.AJUSTES["plazo_agente_s"], servicio)
         datos = g.indicadores(agente)
     if agente.codigo != 0:
         resultado = datos["diagnostico_cli"]
@@ -202,12 +208,12 @@ def medir():
     return dict(datos, etapa=etapa, resultado=resultado, version=version)
 
 
-def comprobar():
+def comprobar(servicio=False):
     inicio = time.monotonic()
     if not instante(inicio):
         return dict(etapa="inicio", resultado=PENDIENTE, version=None, duracion_s=None)
     try:
-        informe = medir()
+        informe = medir(servicio)
     except (OSError, RuntimeError, ValueError):
         informe = dict(etapa="inicio", resultado="lanzamiento", version=None)
     duracion = time.monotonic() - inicio
@@ -217,8 +223,8 @@ def comprobar():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--comprobar"]:
+    if sys.argv[1:] not in (["--comprobar"], ["--comprobar", "--servicio"]):
         raise SystemExit(2)
-    informe = comprobar()
+    informe = comprobar(servicio=sys.argv[2:] == ["--servicio"])
     print(json.dumps(informe, sort_keys=True))
     raise SystemExit(0 if informe["resultado"] == "vigente" else 1)

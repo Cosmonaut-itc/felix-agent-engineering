@@ -27,6 +27,13 @@ class Salud(unittest.TestCase):
         seleccion = patch.object(s, "seleccionar_cli", return_value="/doble/claude")
         self.which = seleccion.start()
         self.addCleanup(seleccion.stop)
+        # La ruta de autenticación sale de los ajustes del HOME que corre la sonda: uno vacío.
+        hogar = tempfile.TemporaryDirectory()
+        self.addCleanup(hogar.cleanup)
+        entorno = patch.dict(os.environ, HOME=hogar.name)
+        entorno.start()
+        self.addCleanup(entorno.stop)
+        os.environ.pop("CLAUDE_CONFIG_DIR", None)
 
     def consultar(self, agente, segunda=None):
         with ExitStack() as pila:
@@ -351,6 +358,49 @@ else:
                 self.assertEqual(json.loads(stdout)["resultado"], "vigente")
             self.assertEqual(list(hogar.iterdir()), [])
             self.assertEqual(set(raiz.iterdir()), {doble, hogar})
+
+    def test_servicio_hereda_entorno_y_ruta_de_autenticacion_sin_herramientas(self):
+        with tempfile.TemporaryDirectory() as directorio:
+            raiz = Path(directorio)
+            hogar = raiz / "hogar"
+            (hogar / ".claude").mkdir(parents=True)
+            ruta = {"apiKeyHelper": "ayudante key", "env": {"ANTHROPIC_BASE_URL": "http://proxy.invalid:1"}}
+            (hogar / ".claude/settings.json").write_text(json.dumps(
+                dict(ruta, permissions={"allow": ["Bash(*)"]}, env=dict(ruta["env"], ANTHROPIC_API_KEY="SECRETO"))))
+            antes = sorted(p.relative_to(hogar) for p in hogar.rglob("*"))
+            doble = raiz / "bin" / "claude"
+            doble.parent.mkdir()
+            with os.fdopen(os.open(doble, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o700), "w") as archivo:
+                archivo.write(f"""#!{sys.executable} -B
+import json, os, sys
+from pathlib import Path
+assert sys.stdin.read() == ''
+assert os.environ['HOME'] == {str(hogar)!r} and os.environ['SERVICIO'] == 'unidad'
+assert os.environ['PATH'] == {str(doble.parent)!r}
+assert Path.cwd().resolve() not in (Path({str(hogar)!r}).resolve(), Path({directorio!r}).resolve())
+assert not os.listdir()
+if sys.argv[1:] == ['--version']:
+    print('1.2.3')
+else:
+    argv = sys.argv[1:]
+    assert argv[argv.index('--tools') + 1] == '' and '--allowedTools' not in argv and 'Bash' not in argv
+    assert argv[argv.index('--setting-sources') + 1] == 'project' and '--safe-mode' in argv
+    assert json.loads(argv[argv.index('--settings') + 1]) == {ruta!r}
+    assert 'SECRETO' not in str(argv)
+    print({respuesta()!r})
+""")
+            env = dict(PATH=str(doble.parent), HOME=str(hogar), SERVICIO="unidad")
+            for argv, codigo in (([], 2), (["--servicio"], 2), (["--comprobar", "--servicio", "x"], 2),
+                                 (["--servicio", "--comprobar"], 2), (["--comprobar", "--servicio"], 0)):
+                with self.subTest(argv=argv):
+                    proceso = subprocess.run([sys.executable, "-I", "-B", s.__file__, *argv], env=env,
+                                             cwd=raiz, capture_output=True, timeout=10)
+                    self.assertEqual((proceso.returncode, proceso.stderr), (codigo, b""), proceso.stdout)
+            informe = json.loads(proceso.stdout)
+            self.assertEqual((informe["resultado"], informe["version"], informe["etapa"]), ("vigente", "1.2.3", "consulta"))
+            self.assertNotRegex(proceso.stdout.decode(), "SECRETO|proxy|ayudante|/|--")
+            self.assertEqual(sorted(p.relative_to(hogar) for p in hogar.rglob("*")), antes)
+            self.assertEqual(sorted(p.name for p in raiz.iterdir()), ["bin", "hogar"])
 
     def test_seleccion_y_errores_locales(self):
         self.consultar(g.ResultadoAgente("proceso", 0, respuesta()))

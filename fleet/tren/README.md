@@ -900,6 +900,12 @@ transacción abierta, y crece con el historial. No lleva `sqlite3`:
 con `-nonce` y un `.nonce` en el archivo el modo seguro se apaga y `.shell` ejecuta
 cualquier cosa. Lo que necesita del ledger viaja en el expediente. Arranca con `--safe-mode` y `--setting-sources project`: no hereda el
 `CLAUDE.md`, la memoria, los hooks, los plugins ni los permisos del usuario.
+Sí hereda la ruta de autenticación: si los ajustes de usuario de Claude Code
+(`$CLAUDE_CONFIG_DIR/settings.json`, o `~/.claude/settings.json`) traen
+`apiKeyHelper` o `env.ANTHROPIC_BASE_URL`, la guardia pasa esas dos claves, y
+ninguna otra, con `--settings`. Sin ellas el CLI sale con 1 en menos de un
+segundo con «Not logged in», sin llegar a la API (SEN-9722). Una clave de API
+en `env` no viaja: el argv es visible en `ps` y en `--seco`.
 Cada lanzamiento tiene un tope de gasto, `guardia.presupuesto_usd` (1.5 por
 defecto, `--max-budget-usd`). Puedes cambiar el comando con `guardia.agente`, una
 lista de argumentos donde `{playbook}`, `{expediente}`, `{repo}` y `{causa}` se
@@ -999,7 +1005,9 @@ Si stdout es un objeto JSON con `is_error: true`, la guardia clasifica
 en privado y deja el diagnóstico indeterminado. Guarda la categoría en
 `error_cli` aunque haya ruido en stderr. El campo local `diagnostico_cli`
 distingue ausencia del ejecutable, fallo de lanzamiento, plazo del supervisor,
-salida 1 sin explicación e indicios de cuota, tasa o presupuesto. Señales
+salida 1 sin explicación, indicios de cuota, tasa o presupuesto y fallos de
+autenticación (`not logged in`, `authentication required`, token OAuth vencido
+o revocado, `apiKeyHelper`, `unable to connect to api`). Señales
 contradictorias o canales recortados dejan el diagnóstico de la salida
 indeterminado. Las frases son indicios. Para atribuir un fallo al proveedor
 hace falta evidencia independiente de la respuesta y de su significado.
@@ -1055,6 +1063,15 @@ y hace como máximo una consulta con los valores predeterminados de la guardia
 (900 s, 1,50 USD), entrada cerrada y `--tools ""`. Emite sólo indicadores,
 versión y duración. Sale con 0 sólo para `vigente`, con 1 ante fallo o
 escalada y con 2 ante argumentos incorrectos.
+
+**Salud en el entorno del servicio.** `--comprobar --servicio` hace la misma
+consulta sin herramientas, pero hereda el entorno del proceso en vez de
+aislarlo: se lanza con las `EnvironmentVariables` de la unidad de la guardia,
+por ejemplo `env -i HOME=… PATH=… XDG_…=… python3 -I -B salud_guardia.py
+--comprobar --servicio`. Así prueba la identidad y la ruta de autenticación
+del servicio. Sigue con `--tools ""`, fotos en memoria y un directorio de
+trabajo vacío: no puede juzgar, promover ni tocar colas. Cada corrida gasta una
+consulta real.
 
 El resultado acredita únicamente el contexto ensayado. Para confirmar la
 recuperación del servicio hay que observar la misma versión, identidad,

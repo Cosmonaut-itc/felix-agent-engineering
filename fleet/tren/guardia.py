@@ -536,11 +536,39 @@ def agente_defecto(config, cfg):
         "--disallowedTools", "Bash(* --output*),Bash(* --no-index*)"])
 
 
+def autenticacion():
+    """La ruta de autenticación de los ajustes de usuario de Claude Code, y nada más.
+
+    `--setting-sources project` deja fuera los ajustes de usuario y con ellos `apiKeyHelper` y
+    `ANTHROPIC_BASE_URL`. Sin esa ruta el CLI sale con 1 en menos de un segundo con «Not logged
+    in», sin llegar a la API: así terminaron todos los lanzamientos desde la primera guardia
+    (SEN-9722). Se copian sólo esas dos claves; ni permisos, ni hooks, ni secretos.
+    """
+    carpeta = os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude"
+    try:
+        usuario = json.loads((Path(carpeta) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(usuario, dict):
+        return {}
+    ruta = {}
+    ayudante = usuario.get("apiKeyHelper")
+    if isinstance(ayudante, str) and ayudante.strip():
+        ruta["apiKeyHelper"] = ayudante
+    entorno = usuario.get("env")
+    base = entorno.get("ANTHROPIC_BASE_URL") if isinstance(entorno, dict) else None
+    if isinstance(base, str) and base.strip():
+        ruta["env"] = {"ANTHROPIC_BASE_URL": base}
+    return ruta
+
+
 def argumentos_cli(cfg, prompt, herramientas):
+    ruta = autenticacion()
     return ["claude", "-p", prompt,
             "--model", cfg["modelo"], "--effort", "medium", "--output-format", "json",
             "--max-budget-usd", str(cfg["presupuesto_usd"]),
             "--safe-mode", "--setting-sources", "project",
+            *(["--settings", json.dumps(ruta, sort_keys=True)] if ruta else []),
             "--no-session-persistence", "--tools", *herramientas,
             "--permission-mode", "dontAsk", "--disable-slash-commands", "--strict-mcp-config"]
 
@@ -572,8 +600,9 @@ def diagnostico(datos, desconocido="no clasificado"):
     # Sólo frases constantes, nunca argumentos, rutas ni fragmentos contiguos.
     texto = datos.lower()
     frases = (b"permission denied", b"unknown option", b"invalid api key", b"not logged in",
-              b"authentication failed", b"connection refused", b"timed out",
-              b"no such file or directory", b"command not found")
+              b"authentication failed", b"authentication required", b"oauth token has expired",
+              b"oauth token revoked", b"apikeyhelper", b"unable to connect to api",
+              b"connection refused", b"timed out", b"no such file or directory", b"command not found")
     indicios = {frase.decode() for frase in frases if frase in texto}
     for categoria, patrones in (("indicio-cuota", (b"quota exceeded", b"insufficient quota",
                                                   b"credit balance is too low")),
