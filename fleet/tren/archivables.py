@@ -126,7 +126,8 @@ def cierres(eventos, pendientes):
 
 def referencias_vivas(raiz, db, trenes, carpetas, efectos, repo):
     """Rutas originales y SHAs que todavía puede abrir el tren."""
-    vivos = {tren for tren, fase in trenes.items() if fase["_tipo"] != "Terminal"}
+    vivos = {tren for tren, fase in trenes.items() if fase["_tipo"] != "Terminal"
+             or fase.get("resultado") == "APARTADO"}
     rutas = {ruta for ruta, tren in carpetas.items() if tren in vivos}
     shas = set()
     datos = [trenes[tren] for tren in vivos]

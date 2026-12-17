@@ -10,6 +10,7 @@ import unittest
 
 import test_activo as activo
 import test_juicio as juicios
+import test_obligaciones as obligaciones
 from adaptadores.hasito import Hasito
 from adaptadores.jale import Jale
 from atribucion import Absolucion, Plan, planificar
@@ -195,6 +196,9 @@ class IntermitentesTests(TrenIntermitentes, unittest.TestCase):
 
     def test_caso_2_certifica_si_github_conserva_la_base_anterior(self):
         self.absuelve_caso_2(base_vieja=True)
+        pushes = activo.ActivoTests.lineas(self, "pushes.log")
+        self.assertEqual([p for p in pushes if p.endswith(":refs/heads/main")],
+                         [self.remoto() + ":refs/heads/main"])
 
     def test_caso_1_pausa_con_base_mixta(self):
         self.pausa_original({UNIDAD: (PASA, MIXTO)})
@@ -703,3 +707,59 @@ class ArchivoNuevoConRenombreEnMainTests(RenombreEnMain, unittest.TestCase):
         self.assertEqual(self.remoto(), candidato.C)
         self.assertEqual(len(self.eventos()), 1)
         self.verificar_repeticiones(candidato.C)
+
+
+class PuntaPRTests(unittest.TestCase):
+    def test_conflicto_solo_en_la_base_actual(self):
+        with obligaciones.escenario() as a:
+            viejo = a.B
+            a.B = a.commit({"comun": "base\n", "nuevo-9": "ajeno\n"}, (viejo,))
+            a.push(a.B, "refs/heads/main")
+            a.agregar(9, padre=viejo)
+            with obligaciones.respuestas(a, lambda i, pr: pr["base"].update(sha=viejo)):
+                obs = a.ctx.observador.observar(a.estado(), 100)
+            vista, = [v for v in obs.prs if v.pr == 9]
+            self.assertTrue(vista.completa)
+            self.assertTrue(vista.conflicto)
+            self.assertEqual(vista.base_dependencias, a.B)
+
+    def test_punta_del_pr_y_cobertura_de_la_base_vigente(self):
+        for custodia in (False, True):
+            posiciones = (1, 2, 3, 4) if custodia else (1, 2)
+            pares = ("entre-pares",) if custodia else ()
+            for caso in (*posiciones, *pares, "ajena", "apto", "declaracion", "estable"):
+                with self.subTest(custodia=custodia, caso=caso), obligaciones.escenario() as a:
+                    anterior = a.B
+                    a.B = a.commit({"comun": "base\n", "otra": "avance\n"}, (anterior,))
+                    a.comando(a.origen, "config", "core.logAllRefUpdates", "false")
+                    a.push(a.B, "refs/heads/main")
+                    a.comando(a.origen, "config", "core.logAllRefUpdates", "true")
+                    a.ctx.config["base"] = a.B
+                    cert = obligaciones.certificado(a, custodia)
+                    self.assertEqual(cert.B, a.B)
+                    apto = a.raiz / "apto-9.json"
+                    doc = json.loads(apto.read_text())
+                    a.ctx.observador.paralelas = 8 if custodia else 1
+                    if caso == "apto":
+                        doc["base"] = anterior
+                    if caso == "declaracion":
+                        doc["dependencias"] = dict(doc["dependencias"], base=anterior)
+                    apto.write_text(json.dumps(doc))
+
+                    def punta(i, pr):
+                        if caso == "ajena":
+                            pr["base"]["sha"] = a.miembros[0][1]
+                        elif i != caso and (caso != "entre-pares" or i <= 2):
+                            pr["base"]["sha"] = anterior
+
+                    with obligaciones.respuestas(a, punta) as lecturas:
+                        a.ctx.tick(520)
+                    esperadas = {"ajena": 1, "entre-pares": 3, 3: 3, 4: 4, "estable": len(posiciones)}
+                    self.assertEqual(len(lecturas), esperadas.get(caso, 2))
+                    if caso == "estable":
+                        a.comprobar_envios(1)
+                        self.assertEqual(a.remoto(), cert.C)
+                    else:
+                        a.comprobar_envios(0)
+                        self.assertEqual(a.remoto(), cert.B)
+                    self.assertFalse(a.avisos("avisar-caducidad"))

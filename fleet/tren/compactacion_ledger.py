@@ -5,8 +5,8 @@ from hashlib import sha256
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from almacenamiento_eventos import conectar_ledger, crear_eventos
-from ledger import Ledger, candado_programa, directorio_estado, lectura_medicion
+from almacenamiento_eventos import conectar_ledger, crear_eventos, formato
+from ledger import Ledger, actualizar_escritor, candado_programa, directorio_estado, lectura_medicion
 
 
 # sqlite3 empezó a exportar los códigos de SQLite en Python 3.11.
@@ -19,7 +19,7 @@ class LedgerOcupado(Exception):
 
 def estimar(db):
     """Cuenta bytes lógicos de payload; conserva sólo huellas y secuencias en memoria."""
-    if db.execute("PRAGMA user_version").fetchone()[0] in (3, Ledger.VERSION):
+    if formato(db.execute("PRAGMA user_version").fetchone()[0]) in (3, 4):
         filas = db.execute("SELECT count(*) FROM event_rows").fetchone()[0]
         distintos, bytes_unicos, bytes_comprimidos = db.execute(
             "SELECT count(*), coalesce(sum(tamano), 0), coalesce(sum(length(payload)), 0) "
@@ -54,6 +54,7 @@ def convertir(db):
     with db:
         db.execute("BEGIN IMMEDIATE")
         version, = db.execute("PRAGMA user_version").fetchone()
+        version = formato(version)
         if version not in (1, 2):
             raise ValueError("la conversión de eventos requiere formato 1 o 2")
         tabla = "events" if version == 1 else "event_rows"
@@ -90,7 +91,7 @@ def convertir(db):
             db.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'event_rows', ? "
                        "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='event_rows')",
                        secuencia)
-        db.execute(f"PRAGMA user_version={Ledger.VERSION}")
+        actualizar_escritor(db, 4)
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("VACUUM")
 
@@ -126,8 +127,8 @@ def compactar(seco=False):
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
-                if version == 3:
-                    db.execute(f"PRAGMA user_version={Ledger.VERSION}")
+                if formato(version) in (3, 4):
+                    actualizar_escritor(db, version)
                     db.execute("COMMIT")
                     return 0, {"estado": "compactado"}
                 db.execute("COMMIT")

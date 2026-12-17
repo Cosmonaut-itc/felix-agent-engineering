@@ -22,8 +22,8 @@ exit 2: entrada/error o tick activo sin inscripción activa (no abre el ledger).
 durable de decisiones con su resultado; véase U15 al final.
 
 Estado: `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ledger.sqlite3`. Un
-ledger nuevo nace en el formato 4. Tras instalar este paquete, la primera
-apertura mediante `Ledger` (por ejemplo, en un tick) eleva el formato 3 a 4
+ledger nuevo nace en el formato físico 4 con versión de escritor 24. La primera
+apertura mediante `Ledger` o compactación eleva el formato 3 a 4
 sin reescribir eventos. Los formatos 1 y 2 siguen guardando fotos enteras
 hasta que se convierten con `ledger compactar`.
 Se conserva todo: requests, entries, trains, effects, events y outbox. Cada
@@ -31,12 +31,117 @@ entrega `(repo, PR, head)` tiene un recibo determinista. Repetirla conserva el
 recibo y no escribe otro evento; cambiar sus referencias produce conflicto.
 Un head nuevo exige otra entrega. Las rutas relativas se fijan al entregar.
 
+### Apartar un diagnóstico
+
+La opción booleana por repositorio `apartar_diagnosticos` está apagada por
+defecto. Sólo durante el paso que agota el presupuesto de una unidad o deja
+inconclusa su confirmación en candidato o base puede cerrarse la ocupación
+del carril. Se exige el resultado definitivo, el origen rojo intacto, las
+mismas reglas de diagnóstico y ausencia de promoción, preparaciones abiertas,
+adelantos inciertos, ventanas y decisiones pendientes. Una pausa ya guardada
+sigue necesitando su resolución ordinaria.
+
+`APARTADO` indica fin de ocupación. Su `expediente` conserva el diagnóstico sin
+veredicto, el tren original y las fechas anteriores a la pausa. Sus recibos,
+evidencias y snapshots siguen protegidos tras desactivar la opción. Todos los
+heads de esos PR quedan retenidos. No hay reingreso automático. Resolver los
+fallos exige además acreditar la cobertura pendiente y revalidar los recibos.
+Otra base requiere nuevo armado, CI, suite y certificado.
+
+Mientras haya apartados, el APTO vigente de cada PR que quiera avanzar debe
+declarar sus dependencias directas completas. Por ejemplo, para una única
+dependencia del PR 42, el objeto APTO incluye estos campos adicionales al
+veredicto y los hallazgos.
+
+```json
+{
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "veredicto": "APTO",
+  "hallazgos_abiertos": 0,
+  "dependencias": {
+    "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "completa": true,
+    "directas": [[42, "cccccccccccccccccccccccccccccccccccccccc"]]
+  }
+}
+```
+
+Una lista vacía declara que no hay dependencias. El observador vuelve a
+comprobar la cadena de entregas sobre la misma base y contrasta ascendencia,
+rutas y fusión con todos los apartados, también antes del push. Se retiene
+ante ciclos, identidades ausentes, evidencia incompleta o límites de lectura
+(64 dependencias por declaración, 64 niveles y 4096 commits por historia).
+La declaración tiene la misma fuente de confianza que el APTO. En cada
+enlace, si el APTO también indica una base fuera de `dependencias`, ambas
+deben coincidir con la vigente para acreditar la cadena.
+
+La falta de independencia acreditada retiene una entrega. Si la vista ya
+acredita otro head, el cierre del PR o un destino distinto de `main`, el
+recibo caduca aunque falte la declaración. Volver a apuntar a `main` o
+restaurar el APTO no rehabilita ese recibo. Si una promoción pudo cerrar el
+PR, primero se reconcilia la escritura.
+
+Quien emite el APTO debe revisar las relaciones semánticas y las entregas
+vigentes para el head y la base concretos. Si no puede enumerar todas las
+dependencias, omite la declaración o indica `completa: false`. Git sólo
+comprueba ascendencia y conflictos. Las reglas de aprobación siguen vigentes.
+
+Para renovar sin cambiar el recibo, desde la primera entrega guarda el APTO
+en una ruta privada estable por repositorio, PR y head. Usa la misma ruta
+absoluta aunque cambie main.
+
+```sh
+pao-tren entregar --repo "$repo" --pr "$pr" --head "$head" \
+  --apto "$directorio/$head.json" --dirigida "$dirigida"
+```
+
+Al avanzar main vuelve a comprobar el dictamen y las aristas de cada head
+sobre la nueva base. Escribe el JSON completo en otro archivo del mismo
+directorio y reemplaza el original mediante rename atómico. El observador
+relee esa ruta. Cambiar la referencia del recibo está prohibido. Un APTO
+en línea permanece fijo y no se puede convertir en referencia para ese
+mismo recibo. Si falta cobertura, el afectado espera y su próxima generación
+debe volver a pasar las barreras. Cuando la generación anterior ya pudo
+pedir CI, la siguiente usa una rama numerada propia aunque C se repita.
+Perder la cobertura no cuenta como rojo. Renovar la declaración sobre otra
+base deja obsoletos también la suite y el diagnóstico de la anterior.
+Una promoción iniciada se reconcilia antes de resolverla.
+
+El panel muestra primero a los miembros apartados en la espera, como
+`retenido` por `custodia`. La espera admite hasta 50 filas en total.
+El expediente completo permanece en el ledger. En la misma foto de cierre
+se vuelve a evaluar la independencia de la cola.
+
+La acreditación limita cada observación a 32 apartados, 256 vistas, 512
+consultas locales distintas, 16384 rutas protegidas y 4096 rutas propias por
+head. Una consulta puede ejecutar varios comandos Git. Al agotar un límite,
+la independencia que falte por demostrar queda desconocida. Las rutas
+mutables se verifican de nuevo y el control final comparte el presupuesto
+de transporte de la observación.
+
+El resultado rojo conserva `detectado` y fija el presupuesto de diagnóstico
+con el coste sano configurado o el de la foto. El cierre contrasta ese
+presupuesto y la política con el diario, incluido el paralelismo de las
+repeticiones. Un diario anterior sin esa evidencia impide apartar.
+
+El único evento `diagnostico-apartado` guarda el instante del diagnóstico
+inconcluso, junto con el ACK y el expediente en la transacción que libera
+el carril. Sólo
+después del commit se toma la cota superior de liberación y se registra
+`liberacion-confirmada` por tren. Si el ejecutor muere entre ambos commits,
+el plazo queda desconocido. No se repite el cierre. La oferta distingue
+`elegible`, `sin-elegibles` y `cobertura-insuficiente`. La muestra se toma
+al observar la cola. Las entregas posteriores se evalúan en el siguiente. La meta de
+300 s aplica con trabajo elegible. El primer armado independiente aceptado genera
+`avance-independiente` desde el mismo origen. Sin encadenar, tres intervalos
+de 120 s desde el rojo hasta consumir las repeticiones ya suman 360 s.
+
 ### Fotos del estado
 
 Las fotos de `operativo`, `sombra` y `sombra-doble-camino` retiran los
 lotes terminales y las entradas cerradas o rechazadas cuando su fila ya era
 igual en la última foto del carril y en una anterior al corte de 24 horas.
-La regla también incluye las entradas asignadas a cualquier lote terminal.
+La regla excluye los lotes en custodia con resultado `APARTADO` y sus entradas.
 La foto conserva los recibos de los lotes visibles, las referencias de efectos
 pendientes y el último rearme durante una pausa por escritor externo.
 
@@ -619,12 +724,31 @@ Si comprimir no reduce el tamaño, guarda los bytes originales. La vista
 `payload` y devuelve cada payload con su tipo original de SQLite
 (`TEXT` o `BLOB`). La CLI de macOS, `/usr/bin/sqlite3`, puede leer la
 vista. Otra `sqlite3` del PATH puede no traer `sqlar_uncompress`.
-Las conexiones con las funciones de SQLar admiten los INSERT habituales.
+SQLar permite insertar eventos administrativos. Para confirmar una foto
+operativa la conexión también debe acreditar la versión del escritor.
 Los informes históricos conservan todos los ticks y sus secuencias.
 
 Después de actualizar el programa, usa estas órdenes para convertir un
-ledger del formato 1 o 2 al formato 4. En formato 3, la orden sólo eleva
-la versión. El primer tick también puede aplicar esa subida.
+ledger del formato 1 o 2 al formato 4. Los formatos 3 y 4 ya tienen los
+eventos comprimidos y admiten la actualización sin recodificar la historia.
+
+La versión de escritor y la representación física se distinguen en
+`user_version`. El primer escritor actualiza 1 y 11 a 21, 2 y 12 a 22,
+y 3, 4 y 14 a 24.
+La unidad identifica el formato físico. Los lectores actuales siguen leyendo
+los formatos anteriores. Sólo la conversión explícita de fotos de tipo 1 o 2 a 24
+sustituye las fotos enteras. La actualización crea en una transacción de
+escritura el índice de eventos por repo, tipo y secuencia, y la tabla de
+obligaciones por repo, tipo e identidad. Ambas vías instalan los disparadores
+y marcan las promociones pendientes de importación antes de publicar la
+versión, incluso si se compacta antes de abrir el primer tick. Crear el índice requiere recorrer
+los eventos una vez y aumenta el espacio de la base.
+
+Cada promoción histórica se interpreta una sola vez bajo el candado del
+repo. Se contrasta el certificado con el intento, el último evento de la clave
+y su resultado. Un intento en ejecución puede tener un resultado anterior.
+Mientras falte prueba de terminación se conserva como incierto. Una lectura
+que sólo estuvo en memoria antes de la caída carece de efecto durable.
 
 ```sh
 pao-tren ledger compactar --seco
@@ -666,9 +790,14 @@ terminar la orden, y un `ledger.sqlite3-journal` junto al original.
 No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
-La conversión es irreversible. Al abrir un ledger en formato 4 con una
-versión anterior del programa, SQLite se cierra con
-`versión de ledger no soportada`, tanto al leer como en un tick.
+La actualización del escritor es irreversible. Los binarios anteriores
+rechazan 21, 22 y 24 con `versión de ledger no soportada`. Los disparadores
+de SQLite exigen la función que registra la conexión de `Ledger` al iniciar o
+confirmar efectos y al guardar una foto operativa, incluso sin tren ni efectos.
+Así se protege también frente a conexiones abiertas antes del cambio. La
+lectura y los eventos administrativos siguen disponibles. La comprobación
+de compatibilidad presupone escritores de confianza con SQLite que expone
+`pragma_function_list`.
 
 ### Instalar un paquete
 
@@ -701,7 +830,7 @@ comprobación previa fallida, sin cambios; 3 instalación a medias: el
 checkout ya se movió o un `instalar.py` falló. La línea
 `A_MEDIAS tren=<sha> antes=<sha> paso=<paso> faltan=<repos>` dice qué repos
 quedaron sin reinstalar. Se repara volviendo a correr el guion con el mismo
-SHA. Una vez que el ledger pasa al formato 4, volver a un SHA anterior
+SHA. Una vez actualizado el escritor del ledger, volver a un SHA incompatible
 falla con `versión de ledger no soportada`. No reinstala el pool de Boat ni compara
 `pool.py`: esa parte era de un paquete concreto y su instalación sigue siendo
 la de `fleet/boat-pool/install.sh`.
@@ -1130,7 +1259,7 @@ ref y C esperado; el reductor pausa `rama-tren-ocupada`. Esto solicita CI sin
 declararlo verde. No abre PR ni corre suite. Devuelve
 `Ejecucion(observacion, completo)`: sólo `completo=True` permite confirmar el
 outbox al guardar la observación. Una promoción `Incierto` queda pendiente
-para repetir el mismo intento. Los demás errores de armado o publicación
+de conciliación. Los demás errores de armado o publicación
 quedan tipados en `EfectoFallido.resultado`, sin confirmar outbox.
 El tick activo serializa el ejecutor con el candado del carril.
 El reductor incorpora el candidato o la pausa por conflicto/rama ocupada aun
@@ -1150,16 +1279,75 @@ certificado y cada head ancestro de C. `Observacion.main` lleva ese resultado
 ligado a B, C, tren e intento; `Observacion.base` sigue siendo la base para
 congelar lotes, no evidencia de promoción.
 
-Con main en B hay hasta tres intentos totales, claves estables por intento;
-antes de cada reintento se readmiten los miembros. Un rechazo caduca y pausa;
-una retención conserva `reintento_pendiente` sin gastar otro intento. Al
+El escritor registra la posibilidad de transporte antes de invocar Git.
+Cada operación tiene un identificador propio bajo la clave estable del intento.
+Después de confirmar vuelve a comprobar la operación, el intento en ejecución,
+la preparación, el vencimiento del gancho, la ventana y la configuración de
+gancho y permisos que el tick tiene en memoria. Los cambios en disco se
+observan al cargar configuración. En las lecturas del PR y su refresco se
+contrasta el nombre del repositorio de destino y, cuando se aportan, sus
+identificadores `id` y `node_id` entre respuestas y recibos. La ausencia de un
+identificador opcional no contradice otro presente. El origen puede ser un fork.
+Git hereda el descriptor del candado del repo. El cierre del último descriptor
+libera el carril, incluso si el proceso del tick muere primero. Para un origen
+local por ruta absoluta se limita Git al protocolo de archivos. Tras una caída
+en esa frontera, readquirir el candado acredita el fin del escritor local.
+
+La respuesta porcelain de rechazo sólo vale para la ref e intento exactos.
+Una desconexión ambigua o una marca de posible envío remoto sin respuesta
+impiden repetir el envío y cancelar la preparación, aunque main siga en B.
+El tick sigue conciliando. Si se acredita C o un sucesor que lo contiene,
+confirma el éxito. Otro actor puede haber incorporado C incluso si el servidor
+rechazó el envío del tren. Una negativa de ascendencia sólo demuestra
+divergencia con historia completa. Si la copia es superficial o Git no puede
+comprobarlo, se conservan el intento, la preparación y las decisiones pendientes
+hasta poder verificar la llegada o la divergencia. El tick no profundiza la
+copia automáticamente.
+
+Sin prueba de llegada ni terminación se requiere que el
+responsable autorizado del repositorio concilie con el proveedor. El tick
+carece de una orden para dar por terminado un transporte remoto incierto.
+Ni un juicio ni el paso del tiempo otorgan esa facultad.
+
+Un intento en ejecución que deja una versión previa sin exclusión heredada,
+por ejemplo un envío en vuelo cuando el checkout avanza y el diario migra, se
+importa como incierto con origen `version-previa`. Esa versión ejecutaba Git
+dentro de su tick, con el candado del repo tomado y sin pasarlo a Git. Por eso,
+con el candado readquirido, el tick busca entre los procesos vivos cualquiera que
+nombre el remoto, el git-dir del ejecutor junto a `push`, o C. Si encuentra uno,
+o no puede leer la lista de procesos, el intento sigue retenido sin segundo
+envío. `estado` lo muestra en `envios_retenidos` con el motivo
+`emisor-previo-activo` o `emisor-previo-no-verificable`. Si no queda ninguno y
+main sigue en B, el intento concluye como no llegado. Se escribe el evento
+`envio-previo-no-llegado` una sola vez, y el lote se rearma por la vía ordinaria,
+con otra generación, otro candidato y otro certificado, sin reutilizar C. Si
+C ya llegó, se reconoce una vez como cualquier llegada. Un servidor remoto que
+aplicara la actualización después del fin de los procesos locales chocaría con
+la concesión del siguiente envío, y su llegada se leería como escritor externo.
+Para escalar el caso, conservar la clave del efecto, la operación si existe,
+el repositorio, la ref, B y C. Pedir al proveedor el resultado definitivo
+de esa actualización y la evidencia de recepción y término. Si C llegó,
+el tick verifica el árbol y la ascendencia antes de reconocerla una vez.
+Si el proveedor acredita un rechazo sin que lo haya registrado el tren,
+conservar la evidencia y solicitar una intervención autorizada específica.
+No editar la base ni forzar otra publicación para desbloquear el carril.
+
+Con main en B y transporte terminado hay hasta tres intentos totales,
+con claves estables por intento. Antes de cada reintento se readmiten los
+miembros. Una retención conserva `reintento_pendiente` sin gastar otro intento. Al
 recuperarse la admisión, una lectura fresca basta para emitir el reintento.
 Después de tres intentos pausa `promocion-rechazada`. El ejecutor aplica la
 misma admisión antes de empujar: si no admite, sólo reconcilia, de modo que
 un ACK perdido todavía puede terminar `ATERRIZADO` con los PR ya cerrados.
+Si el servidor rechazó el intento exacto, Git confirma B y cambió un head,
+el tren conserva la pausa `head-cambiado-en-tren` antes de otro intento.
+El operador puede abortar o expulsar al miembro en esa misma generación.
+La falta de cobertura del nuevo head ante un lote apartado conserva esta
+pausa, incluso al desactivar la opción. Un rojo simultáneo queda pendiente
+para el juicio.
 Una lectura incierta conserva el estado.
-Otro SHA termina `REARMAR`, devuelve los miembros a la fila sin cambiar sus
-fechas FIFO y pausa `escritor-externo` con el SHA observado. Al reanudar, el
+Una punta ajena que excluye C termina en `REARMAR`, devuelve los miembros
+a la fila sin cambiar sus fechas FIFO y pausa `escritor-externo` con el SHA observado. Al reanudar, el
 reductor congela sobre la base nueva. La reconciliación de Promoviendo corre
 antes de readmitir PR, pues GitHub puede haberlos cerrado tras aterrizar.
 Si vuelve a una B ya usada con los mismos recibos, el id incorpora la primera
@@ -1182,8 +1370,10 @@ el candado tomado, sin red); si falló antes de lanzar, como cuando `disponer`
 no transfiere C, el tren se rearma. Sin esa consulta, como en Hasito, un `fallido`
 sigue contando. Cuando cuenta, el tren sigue por la suite y la promoción, que pausa
 `escritor-externo`. Un tren en `Corriendo` o `Diagnosticando` tampoco se
-rearma por este camino. La misma regla rige al ejecutar la outbox: al
-recuperar tras una muerte, al levantar una pausa o al resolver un juicio,
+rearma por este camino. Sin apartados, el rearme por B obsoleta prevalece
+sobre la ocupación de la rama de CI anterior y deja intacta la ref ajena.
+Con custodia vigente se conserva la pausa por ocupación, incluso al apagar
+la opción. Al recuperar tras una muerte, al levantar una pausa o al resolver un juicio,
 `solicitar-ci` e `iniciar-suite` de un tren con la B atrás de main esperan
 sin publicar ni lanzar, y el paso siguiente rearma el tren.
 
@@ -1369,12 +1559,13 @@ mismos nombre/evidencia para reenganchar su coordinador idempotente. Esto
 requiere ese contrato del lanzador: no se puede garantizar una sola suite
 con un lanzador que cree otro trabajo al recibir el mismo identificador.
 Promover primero reconcilia: `main == C` verifica árbol/ancestros y confirma
-sin otro push; `main == B` permite el CAS; otro SHA pausa por escritor externo.
+sin otro push. `main == B` permite el CAS. Ante otro SHA se comprueba si
+contiene C antes de pausar por escritor externo.
 Una lectura incierta conserva el intento. La pausa impide despachar efectos
 de git/suite; permite despachar feedback.
 También se relee main al consumir un resultado de promoción ya guardado:
 un ACK antiguo no oculta un escritor externo entre dos ticks.
-Si la lectura previa al IO es incierta, se conserva el contrato U2: se puede
+Si falla la lectura inicial de main sin constancia de otra punta, se puede
 intentar el CAS protegido por lease y sólo su reconciliación decide el resultado.
 
 Los efectos sin ejecutor (`caduca` y feedback futuro) quedan pendientes y
@@ -1454,7 +1645,7 @@ posterior requiere otra entrega, pues GitHub no ofrece un CAS del head para
 crear statuses. No se modifican las reglas del reductor: APTO retirado,
 dirigida roja o CI pendiente son retenciones, no `Rechazado`, y hoy no emiten
 `avisar-caducidad`. La emisión existente cubre head cambiado y rechazos como
-PR cerrado/base distinta dentro de un tren.
+PR cerrado/base distinta, incluso para entregas que esperan su primer tren.
 
 El comentario contiene el marcador oculto `<!-- pao-tren/efecto:<clave> -->`.
 Antes de cada POST se buscan todas las páginas de comentarios del PR con
@@ -1832,6 +2023,35 @@ tick sin empujar ni gastar un intento CAS. Si había una preparación del
 gancho, registra su cancelación y abre un plazo nuevo para el gancho cuando
 el CI vuelva a verde y se confirme la cancelación.
 
+El permiso positivo sólo sirve para ese intento. Cada respuesta del PR exige
+número, identificador, repositorio de destino, estado, rama y SHA coherentes.
+Un fork puede cambiar el repositorio de origen. Se comprueban los controles
+en ambas respuestas del par ordinario y, con custodia, también en el par del
+refresco. Si cambian el riesgo, la cobertura, la fusión, el permiso de viajar
+en lote o la ventana, se necesita otra evaluación suficiente. El CAS protege
+la base del envío. GitHub aún puede cambiar el PR después de la última lectura.
+
+El PR puede seguir indicando una punta anterior de `main` si se mantiene
+estable durante las lecturas y Git acredita que es antecesora de la punta
+vigente. El tren comprueba la fusión sobre la base vigente. Cuando el APTO
+o su declaración de dependencias indican una base, debe ser esa misma base.
+
+El dueño del ledger recoge las negativas acreditadas, también cuando otra
+lectura falla por cuota. Guarda el rechazo por recibo y el rojo por solicitud
+del tren con las marcas de reincidencia originales. Acumula el reloj de CI
+pendiente y su suspensión por ilegibilidad antes de cancelar una preparación.
+La sustitución por `ci-nuevo` retira el resultado de la solicitud anterior
+observado al tramitar esa orden. Un rojo ya registrado antes de la orden
+conserva su autoridad, aunque coincidan los instantes del reloj.
+
+Una promoción abierta condiciona sólo los rechazos de sus miembros. La
+llegada acreditada de C prevalece incluso si lo incorporó otro actor. Al
+descartarla se resuelven tanto el rojo como los rechazos. El paso guarda
+la foto, los avisos, la resolución del juicio, los efectos consumidos o
+retirados y la extinción de las obligaciones en la misma transacción.
+La pausa manual conserva su vencimiento. Un movimiento de main queda
+pendiente de conciliación y puede requerir intervención al levantarla.
+
 `GitHubGit.ci` devuelve `ResultadoCI(estado, rojos)`: tres valores y los
 nombres de checks/statuses rojos, ordenados y sin duplicados. La admisión
 sigue exigiendo verde en cada head. La solicitud 0 consulta el CI por SHA de
@@ -1895,6 +2115,21 @@ La sombra y `tick --seco` mantienen su lectura histórica: únicamente
 `success` es verde, cualquier otra conclusión retiene.
 
 La tabla `SALIDAS_CI` y `avanzar_ci` modelan la salida de `EsperandoCI`:
+
+El rojo acreditado de la solicitud vigente prevalece sobre el verde con
+que se inició la suite, también al recogerla fuera de plazo o tras un
+reinicio. Cerrar por ese rojo deja sin consumir el resultado de producto.
+Si la rama de CI está ocupada, la pausa conserva las marcas del lote
+aunque caduque un miembro. En ese caso `abortar` cierra la publicación
+como `ABORTADO`, conserva los rechazos y exige una nueva referencia
+para los miembros que vuelvan a la fila. Si ya había un rojo propio,
+esos miembros conservan el turno y reciben la marca del primer rojo o
+la partición que corresponda al lote original, incluso cuando sólo el
+miembro rechazado estaba marcado. El aborto no atribuye el fallo a nadie.
+Al expulsar por juicio con un rojo pendiente, sólo el expulsado recibe la
+devolución del juicio. En el mismo paso se aplica el rojo del lote original
+a los recibos que siguen en la fila, con referencia nueva y sin reagrupar
+antes de decidir la partición.
 
 - **Verde:** mantiene el camino existente de suite y promoción de C.
 - **Primer rojo, con uno o más miembros:** si ninguna entrega del lote tiene
@@ -2205,6 +2440,11 @@ cambiar B, cambiar o retirar el gancho, ante un fallo del gancho o un CAS
 rechazado. `esperar` conserva la operación mientras el lote y su admisión,
 base, ventana y configuración sigan vigentes. La cancelación utiliza el
 comando y plazo guardados, aunque ya no estén en la configuración.
+
+El paso que confirma una pausa guarda en la misma transacción el deber
+de cancelar cada apertura pendiente del repositorio. La conciliación y
+la llamada al gancho ocurren fuera de esa transacción. Ni levantar la
+pausa ni dejarla vencer permite reutilizar la apertura.
 
 Antes de cancelar se reconcilia: sólo se cancela con no aterrizaje acreditado;
 si main es ajeno se trae y comprueba que no contiene C. Si lo contiene, se

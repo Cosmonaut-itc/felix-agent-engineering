@@ -114,7 +114,8 @@ class Contexto:
             if cambio.exists() and pr == 1:
                 head = "a" * 40
             merged = self.git_texto(self.config["remoto"], "merge-base", head, main) == head
-            valor = {"head": {"sha": head}, "base": {"ref": "main", "sha": main},
+            valor = {"number": pr, "id": 9000 + pr, "head": {"sha": head},
+                     "base": {"ref": "main", "sha": main, "repo": {"full_name": REPO}},
                      "state": "closed" if merged else "open", "merged": merged,
                      "changed_files": 1, "labels": [], "mergeable": True}
             if (self.raiz / ("pr-cerrado-" + str(pr))).exists():
@@ -164,7 +165,7 @@ class Contexto:
             self.git_texto(self.config["remoto"], "update-ref", "refs/heads/main",
                            (self.raiz / "escritor").read_text())
         if main_push and (self.raiz / "rechazar-push").exists():
-            return subprocess.CompletedProcess(argv, 1, "", "rechazado")
+            return subprocess.CompletedProcess(argv, 1, "!\t" + argv[-1] + "\t[remote rejected] (declined)\n", "")
         resultado = subprocess.run(argv, **kwargs)
         if "push" in argv:
             self.log("pushes.log", argv[-1])

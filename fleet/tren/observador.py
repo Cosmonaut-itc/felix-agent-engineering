@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 from functools import partial
 import json
 from pathlib import Path
+from threading import Lock
 import re
 import subprocess
 import time
@@ -29,7 +30,7 @@ STATUS_CI = {"success": "verde", "failure": "rojo", "error": "pendiente",
 # Tiempo total de fetch de una observación activa, sumado sobre toda la cola:
 # una caída del remoto no suma un timeout por PR bajo el candado del carril.
 PRESUPUESTO_TRANSPORTE_S = 120
-ERRORES_LECTURA = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+ERRORES_LECTURA = (AttributeError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 SIN_LEER = object()
 
 
@@ -38,6 +39,8 @@ class LimiteGitHub(Exception):
         super().__init__(recurso, reinicio)
         self.recurso = recurso
         self.reinicio = reinicio
+        self.rojos = ()
+        self.solicitud = None
 
 
 def segundos(valor):
@@ -109,6 +112,8 @@ def configuracion(ruta, repo):
         raise ValueError("política de piloto inválida")
     if not isinstance(config.get("alto_riesgo_en_lote", False), bool):
         raise ValueError("alto_riesgo_en_lote debe ser booleano")
+    if not isinstance(config.get("apartar_diagnosticos", False), bool):
+        raise ValueError("apartar_diagnosticos debe ser booleano")
     if not isinstance(config.get("refs_origen", False), bool):
         raise ValueError("refs_origen debe ser booleano")
     from operador import checkout_configurado
@@ -127,6 +132,41 @@ def sha(valor):
     return isinstance(valor, str) and re.fullmatch(r"[0-9a-f]{40}", valor) is not None
 
 
+def rama_valida(rama):
+    # Reglas de refs/heads sin consultar Git durante la relectura.
+    return (isinstance(rama, str) and not rama.startswith("-") and rama != "@" and not rama.endswith(".")
+            and ".." not in rama and "@{" not in rama
+            and not re.search(r"[\x00-\x20\x7f~^:?*\[\\]", rama)
+            and all(p and not p.startswith(".") and not p.endswith(".lock")
+                    for p in rama.split("/")))
+
+
+def identidad_pr(payload, repo, pr, anterior=None):
+    base = payload["base"]
+    nombre = base["repo"]["full_name"]
+    numero, identificador = payload["number"], payload["id"]
+    estado = payload["state"]
+    merged = payload.get("merged", False)
+    if (type(numero) is not int or numero != pr or numero <= 0
+            or type(identificador) is not int or identificador <= 0
+            or anterior is not None and identificador != anterior
+            or not isinstance(nombre, str) or nombre.lower() != repo.lower()
+            or estado not in ("open", "closed") or type(merged) is not bool
+            or merged and estado != "closed" or not rama_valida(base["ref"])
+            or not sha(base["sha"]) or not sha(payload["head"]["sha"])):
+        raise ValueError("identidad de PR incierta")
+    return identificador
+
+
+def controles_pr(payload):
+    etiquetas = payload["labels"]
+    total = payload["changed_files"]
+    if (type(total) is not int or total < 0 or not isinstance(etiquetas, list)
+            or any(not isinstance(e["name"], str) or not e["name"].strip() for e in etiquetas)):
+        raise ValueError("controles inválidos")
+    return total, {e["name"] for e in etiquetas}, payload.get("mergeable")
+
+
 class GitHubGit:
     def __init__(self, config, ejecutar=None, sombra=False, activo=False, almacen=None,
                  paralelas=1, cache=None):
@@ -140,11 +180,16 @@ class GitHubGit:
         self.almacen = almacen
         self.paralelas = paralelas
         self.cache = cache
-        self._autorizados_observacion = SIN_LEER
+        self._contexto_observacion = (SIN_LEER, None)
         self.reloj = time.monotonic
         self.reiniciar_transporte()
 
     def reiniciar_transporte(self):
+        self.identidades = {}
+        self.destino = {}
+        self.parciales = {}
+        self._controles = {}
+        self.mutex = Lock()
         self.preparado = False
         self.transporte_s = 0.0
         self.caido = False
@@ -320,20 +365,47 @@ class GitHubGit:
             # al recurso check-suite. No inferir una ref a partir del SHA.
             paginas_suites = self.api(
                 "repos/{}/commits/{}/check-suites?per_page=100".format(repo, head), True)
-            suites = {s["id"] for p in paginas_suites for s in p["check_suites"]
-                      if s["head_sha"] == head and s["head_branch"] == rama}
+            ramas = {}
+            for pagina in paginas_suites:
+                for suite in pagina["check_suites"]:
+                    numero = suite["id"]
+                    origen = (suite["head_sha"], suite["head_branch"])
+                    if (type(numero) is not int or numero <= 0
+                            or ramas.setdefault(numero, origen) != origen):
+                        raise ValueError("suite contradictoria")
+            suites = {n for n, origen in ramas.items() if origen == (head, rama)}
         # A re-run leaves the superseded run (often cancelled) on the same head;
         # only the newest run per check name decides.
-        checks = {}
-        for c in sorted((c for pagina in paginas for c in pagina["check_runs"]),
-                        key=lambda c: c["id"]):
+        checks, por_id = {}, {}
+        for c in (c for pagina in paginas for c in pagina["check_runs"]):
+            if suites is not None:
+                numero = (c.get("check_suite") or {}).get("id")
+                if c.get("head_sha") != head or type(numero) is not int or numero not in suites:
+                    continue
+            if (c.get("head_sha", head) != head or type(c["id"]) is not int
+                    or not isinstance(c["name"], str) or not c["name"].strip()):
+                raise ValueError("check inválido")
             if not self.sombra and c["name"] == "pao-tren/resultado":
                 continue
-            if suites is not None and (c.get("head_sha") != head or
-                    (c.get("check_suite") or {}).get("id") not in suites):
-                continue
-            checks[c["name"]] = c
-        paginas_status = self.api("repos/{}/commits/{}/statuses?per_page=100".format(repo, head), True)
+            if por_id.setdefault(c["id"], c) != c:
+                raise ValueError("check contradictorio")
+            anterior = checks.get(c["name"])
+            if anterior is None or anterior["id"] < c["id"]:
+                checks[c["name"]] = c
+        try:
+            paginas_status = self.api("repos/{}/commits/{}/statuses?per_page=100".format(repo, head), True)
+        except (LimiteGitHub, *ERRORES_LECTURA) as exc:
+            # Sólo los checks ya concluyentes. Un failure de Actions
+            # todavía requiere acreditar que se llegó a ejecutar el job.
+            rojos = tuple(sorted(n for n, c in checks.items()
+                if c.get("status") == "completed" and (c.get("conclusion") == "timed_out" or
+                    c.get("conclusion") == "failure" and
+                    (c.get("app") or {}).get("slug") != "github-actions")))
+            if isinstance(exc, LimiteGitHub):
+                exc.rojos = rojos
+            elif rojos and self.activo and not self.sombra:
+                return ResultadoCI("rojo", rojos)
+            raise
         statuses = [s for pagina in paginas_status for s in pagina]
         # Status API returns newest first. A newer pending status supersedes green.
         ultimos = {}
@@ -346,6 +418,9 @@ class GitHubGit:
             # --seco sin doble camino conserva la exclusión de este contexto.
             if not self.sombra and status["context"] == "pao-tren/resultado":
                 continue
+            if (not isinstance(status["context"], str) or not status["context"].strip()
+                    or status.get("sha", head) != head):
+                raise ValueError("status inválido")
             ultimos.setdefault(status["context"], status["state"])
         esperados = self.config.get("checks_esperados")
         faltan = esperados is not None and any(n not in checks for n in esperados)
@@ -361,16 +436,28 @@ class GitHubGit:
         valores = {n: CONCLUSIONES_CI.get(c.get("conclusion"), "pendiente")
                    if c["status"] == "completed" else "pendiente"
                    for n, c in checks.items()}
-        for n, c in checks.items():
-            if (valores[n] == "rojo" and c.get("conclusion") == "failure" and
-                    (c.get("app") or {}).get("slug") == "github-actions"):
-                valores[n] = self.fallo_actions(repo, head, c)
         # Un status identifica C por SHA. Sólo los checks deciden el rojo de la ref.
         estados = ({n: STATUS_CI.get(s, "pendiente") for n, s in ultimos.items()}
                    if rama is None else
                    {n: "pendiente" for n, s in ultimos.items() if s != "success"})
-        rojos = tuple(sorted({n for n, v in list(valores.items()) + list(estados.items())
-                              if v == "rojo"}))
+        # Ningún failure de Actions es concluyente antes de acreditar su job,
+        # tampoco los que siguen a la consulta que agota la cuota.
+        jobs = [n for n, c in checks.items() if valores[n] == "rojo" and
+                c.get("conclusion") == "failure" and (c.get("app") or {}).get("slug") == "github-actions"]
+        for n in jobs:
+            valores[n] = None
+
+        def concluyentes():
+            return tuple(sorted({n for grupo in (valores, estados)
+                                 for n, v in grupo.items() if v == "rojo"}))
+
+        try:
+            for n in jobs:
+                valores[n] = self.fallo_actions(repo, head, checks[n])
+        except LimiteGitHub as exc:
+            exc.rojos = concluyentes()
+            raise
+        rojos = concluyentes()
         # Un esperado ausente impide verde, pero no oculta un rojo presente.
         if rojos:
             return ResultadoCI("rojo", rojos)
@@ -400,36 +487,54 @@ class GitHubGit:
     def vista(self, entrega):
         vista, cerrar = self._leer_vista(entrega)
         if cerrar is not None:
-            vista, releer = cerrar(self._autorizados_observacion)
+            vista, releer = cerrar(*self._contexto_observacion)
             if releer is not None:
                 return releer()
         return vista
 
+    def _identificar(self, payload, repo, pr):
+        with self.mutex:
+            identificador = identidad_pr(payload, repo, pr, self.identidades.get(pr))
+            destino = payload["base"]["repo"]
+            for k in ("id", "node_id"):
+                if k not in destino:
+                    continue
+                valor = destino[k]
+                if ((k == "id" and (type(valor) is not int or valor <= 0)) or
+                        (k == "node_id" and (not isinstance(valor, str) or not valor.strip())) or
+                        self.destino.get(k, valor) != valor):
+                    raise ValueError("identidad de destino incierta")
+            self.destino.update({k: destino[k] for k in ("id", "node_id") if k in destino})
+            self.identidades[pr] = identificador
+
     def _leer_vista(self, entrega, paralela=False):
         repo, pr = entrega.repo, entrega.pr
         payload = self.api("repos/{}/pulls/{}".format(repo, pr))
+        self._identificar(payload, repo, pr)
         head = payload["head"]["sha"]
-        if not sha(head):
-            raise ValueError("head inválido")
         vista = VistaPR(pr, head, base=payload["base"]["ref"],
                         abierto=payload["state"] == "open", recibo=entrega.recibo,
                         mergeado=payload.get("merged") is True)
         if head != entrega.head or vista.base != "main" or not vista.abierto:
-            return vista, None
+            return self._negativa(vista), None
         try:
             archivos = self.api("repos/{}/pulls/{}/files?per_page=100".format(repo, pr), True)
             nombres = [a["filename"] for pagina in archivos for a in pagina]
             # GitHub caps this endpoint at 3000; never classify a truncated PR.
-            if len(nombres) != payload["changed_files"]:
+            if (len(nombres) != payload["changed_files"] or len(nombres) != len(set(nombres))
+                    or not all(isinstance(n, str) and n for n in nombres)):
                 raise ValueError("archivos incompletos")
             apto = self.evidencia(entrega.apto, repo, pr)
             dirigida = self.evidencia(entrega.dirigida, repo, pr)
             if not isinstance(apto, dict) or not isinstance(dirigida, dict):
                 raise ValueError("evidencia debe ser objeto JSON")
-            etiquetas = {l["name"] for l in payload["labels"]}
-            base = payload["base"]["sha"]
-            if not sha(base):
-                raise ValueError("base inválida")
+            punta = payload["base"]["sha"]
+            controles = controles_pr(payload)
+            _, etiquetas, _ = controles
+            firma = (punta, controles)
+            with self.mutex:
+                if self._controles.setdefault(entrega.recibo, firma) != firma:
+                    raise ValueError("controles cambiaron entre observaciones")
         except (FalloGit, *ERRORES_LECTURA):
             return replace(vista, completa=False), None
 
@@ -440,14 +545,19 @@ class GitHubGit:
             except (FalloGit, *ERRORES_LECTURA):
                 # El cierre aún debe pasar por Git, como cuando el fallo se lee en serie.
                 ci = None
-        return vista, partial(self._cerrar_vista, vista, repo, payload, base, archivos,
+        return vista, partial(self._cerrar_vista, vista, repo, payload, punta, archivos,
                               nombres, etiquetas, apto, dirigida, ci)
 
-    def _cerrar_vista(self, vista, repo, payload, base, archivos, nombres, etiquetas,
-                      apto, dirigida, ci, autorizados):
+    def _cerrar_vista(self, vista, repo, payload, punta, archivos, nombres, etiquetas,
+                      apto, dirigida, ci, autorizados, principal):
         pr, head = vista.pr, vista.head
         try:
+            # GitHub puede conservar una punta anterior en el PR. Verificar
+            # su ascendencia y calcular la fusión y la cobertura sobre main.
+            base = principal or punta
             leer = self.lector(pr, base, head)
+            if punta != base and leer("merge-base", punta, base) != punta:
+                raise ValueError("punta ajena a main")
             ancestro = leer("merge-base", base, head)
             if not sha(ancestro):
                 raise ValueError("ancestro inválido")
@@ -466,13 +576,21 @@ class GitHubGit:
             # Un renombre también saca el archivo de su ruta anterior.
             anteriores = [a["previous_filename"] for pagina in archivos for a in pagina
                           if a.get("status") == "renamed"]
+            if any(not isinstance(n, str) or not n for n in anteriores):
+                raise ValueError("renombre incompleto")
             categorias = categorias_sensibles(nombres + anteriores, self.config)
             if ci is SIN_LEER:
                 ci = self.ci(repo, head).estado
             if ci is None:
                 return replace(vista, completa=False), None
+            from apartados import declaracion
+            deps = declaracion(apto, head, base)
+            cobertura = apto.get("dependencias")
+            base_valida = (apto.get("base", base) == base and
+                           (not isinstance(cobertura, dict) or cobertura.get("base", base) == base))
             vista = replace(vista,
-                apto=apto.get("veredicto") == "APTO" and apto.get("head") == head,
+                dependencias=deps, base_dependencias=base if deps is not None else "",
+                apto=base_valida and apto.get("veredicto") == "APTO" and apto.get("head") == head,
                 hallazgos=apto.get("hallazgos_abiertos")
                 if type(apto.get("hallazgos_abiertos")) is int else None,
                 dirigida=dirigida.get("head") == head and dirigida.get("resultado") == "limpio",
@@ -486,18 +604,28 @@ class GitHubGit:
                 verificado=apto.get("verificado") == "Verificado" and apto.get("head") == head,
                 autorizado=head in autorizados,
                 ventana=autorizados.get(head) if self.activo else None)
-            return vista, partial(self._releer_vista, vista, repo, base, payload["state"])
+            return vista, partial(self._releer_vista, vista, repo, punta, payload)
         except (FalloGit, *ERRORES_LECTURA):
             return replace(vista, completa=False), None
 
-    def _releer_vista(self, vista, repo, base, estado):
-        # Después de las demás lecturas y de merge-tree, comprueba si hubo un push.
+    def _negativa(self, vista):
+        # Sólo memoria en los lectores. El dueño recoge también el trabajo
+        # concluido por otros hilos si una consulta interrumpe la observación.
+        vista = replace(vista, completa=False)
+        with self.mutex:
+            self.parciales[vista.recibo] = vista
+        return vista
+
+    def _releer_vista(self, vista, repo, punta, primera):
         try:
             final = self.api("repos/{}/pulls/{}".format(repo, vista.pr))
-            if final["head"]["sha"] != vista.head:
-                return replace(vista, head=final["head"]["sha"], completa=False)
-            if (final["base"]["sha"] != base or final["base"]["ref"] != vista.base
-                    or final["state"] != estado):
+            self._identificar(final, repo, vista.pr)
+            head, destino, estado = final["head"]["sha"], final["base"], final["state"]
+            if head != vista.head or destino["ref"] != vista.base or estado == "closed":
+                return self._negativa(VistaPR(vista.pr, head, base=destino["ref"],
+                    abierto=estado == "open", recibo=vista.recibo, mergeado=final.get("merged") is True))
+            if (destino["sha"] != punta or controles_pr(final) != controles_pr(primera)
+                    or final.get("mergeable") is not primera.get("mergeable")):
                 return replace(vista, completa=False)
             return vista
         except (FalloGit, *ERRORES_LECTURA):
@@ -531,6 +659,10 @@ class GitHubGit:
         _, _, rama = recibo_ci(tren).partition(":tren/")
         try:
             ci = self.ci(estado.repo, commit, "tren/" + rama) if rama else self.ci(estado.repo, commit)
+        except LimiteGitHub as exc:
+            if exc.rojos:
+                exc.solicitud = recibo_ci(tren)
+            raise
         except ERRORES_LECTURA:
             ci = ResultadoCI("ilegible")
         if ci.ilegible:
@@ -539,10 +671,15 @@ class GitHubGit:
             ci = ResultadoCI("infraestructura")
         return tren, ci
 
-    def observar(self, estado, ahora):
+    def refrescar(self, estado, ahora):
+        return self.observar(estado, ahora, conservar_transporte=True)
+
+    def observar(self, estado, ahora, *, conservar_transporte=False):
         # El bare se valida y el presupuesto de fetch corre una vez por
         # observación, no por PR: el tick siguiente reintenta desde cero.
-        self.reiniciar_transporte()
+        if not conservar_transporte:
+            self.reiniciar_transporte()
+        self.parciales = {}
         repo = estado.repo
         rama = self.api("repos/{}/git/ref/heads/main".format(repo))
         base = rama["object"]["sha"]
@@ -565,7 +702,7 @@ class GitHubGit:
         if self.paralelas > 1:
             with ThreadPoolExecutor(max_workers=self.paralelas) as pool:
                 lecturas = list(pool.map(self._leer_entrega, entregas))
-                cierres = [cerrar(autorizados) if cerrar is not None else (vista, None)
+                cierres = [cerrar(autorizados, base) if cerrar is not None else (vista, None)
                            for vista, cerrar in lecturas]
                 relecturas = [pool.submit(releer) if releer is not None else None
                               for _, releer in cierres]
@@ -574,7 +711,7 @@ class GitHubGit:
         else:
             vistas = []
             # El camino serial sigue pasando por el método público vista.
-            self._autorizados_observacion = autorizados
+            self._contexto_observacion = (autorizados, base)
             try:
                 for entrega in entregas:
                     try:
@@ -582,7 +719,7 @@ class GitHubGit:
                     except ERRORES_LECTURA:
                         vistas.append(self._vista_incompleta(entrega))
             finally:
-                self._autorizados_observacion = SIN_LEER
+                self._contexto_observacion = (SIN_LEER, None)
         observacion = Observacion(ahora, base, tuple(vistas),
                                  self.config.get("excluir_alto_riesgo", True),
                                  costo_suite_sana_s=self.config.get("costo_suite_sana_s", 0)
@@ -602,6 +739,8 @@ class GitHubGit:
                     except FalloGit:
                         archivos = None
                     observacion = replace(observacion, archivos_lote=archivos)
+            from apartados import acreditar
+            observacion = acreditar(estado, observacion, self.almacen)
         return observacion
 
 

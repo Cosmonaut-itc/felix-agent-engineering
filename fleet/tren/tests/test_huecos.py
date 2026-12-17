@@ -9,7 +9,9 @@ import unittest
 from unittest.mock import patch
 
 import test_activo as activo
-from dominio import Certificado, Corriendo, Decision, Pausa, Promoviendo, Terminal, datos
+import obligaciones
+from dominio import (Certificado, Corriendo, Decision, Pausa, Promoviendo, Terminal, datos,
+                     efecto_promover)
 from test_u18 import AHORA
 from test_u18_injerto import ContextoInjerto
 
@@ -121,6 +123,16 @@ class HuecosTests(unittest.TestCase):
         self.assertEqual(self.remoto(), cert.C)
         self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
 
+    def envio_incierto(self, ledger):
+        tren, = ledger.estado(REPO).trenes
+        self.assertEqual(tren.fase.intentos, 1)
+        fila, = ledger.outbox(REPO)
+        self.assertEqual(fila["estado"], "fallido")
+        self.assertEqual(fila["clave"], efecto_promover(tren.id, 1).clave)
+        envio = obligaciones.pendientes(ledger.db, REPO)["envio", tren.id]
+        self.assertEqual((envio["clave"], envio["estado"]), (fila["clave"], "incierto"))
+        return envio["operacion"]
+
     def test_timeout_del_push_rechaza_el_hueco_y_acredita_sin_segundo_push(self):
         cert = self.hasta_fase(Certificado).trenes[0].fase
         recibido, liberar = self.raiz / "push-recibido", self.raiz / "liberar-push"
@@ -154,7 +166,7 @@ class HuecosTests(unittest.TestCase):
                 self.assertEqual(self.ejecutar_cli("hueco", 2001, "--motivo", "reserva"),
                                  (2, {"error": "push-a-main-en-curso"}))
                 with self.ledger() as ledger:
-                    self.assertEqual(ledger.outbox(REPO)[0]["estado"], "resultado")
+                    operacion = self.envio_incierto(ledger)
                     self.assertEqual(ledger.decisiones(REPO), [])
                     ledger.registrar_decision(Decision(
                         "pendiente-antes-de-instalar", REPO, None, "abrir-hueco", None,
@@ -165,13 +177,17 @@ class HuecosTests(unittest.TestCase):
                     rechazada = ledger.decisiones(REPO)[0]
                     self.assertEqual(rechazada["estado"], "rechazada")
                     self.assertEqual(rechazada["resultado"]["motivo"], "push-a-main-en-curso")
-                    self.assertEqual(ledger.outbox(REPO)[0]["estado"], "resultado")
+                    self.assertEqual(self.envio_incierto(ledger), operacion)
+                self.assertIsNone(push_en_remoto.poll())
+                self.assertEqual(self.remoto(), self.B)
         finally:
             liberar.touch()
             if push_en_remoto is not None:
                 _, error = push_en_remoto.communicate(timeout=30)
         self.assertEqual(push_en_remoto.returncode, 0, error)
         self.assertEqual(self.remoto(), cert.C)
+        self.assertEqual(self.ejecutar_cli("hueco", 2003, "--motivo", "reserva"),
+                         (2, {"error": "push-a-main-en-curso"}))
         with patch.object(git, "ejecutar", side_effect=timeout) as reconciliacion:
             self.contexto.tick(2003)
         intentos = [llamada.args[0] for llamada in transporte_git.call_args_list +
@@ -179,6 +195,11 @@ class HuecosTests(unittest.TestCase):
                     llamada.args[0][-1].endswith(":refs/heads/main")]
         self.assertEqual(len(intentos), 1)
         self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
+        with self.ledger() as ledger:
+            self.assertEqual(ledger.outbox(REPO), [])
+            self.assertFalse(obligaciones.pendientes(ledger.db, REPO))
+            decision, = ledger.decisiones(REPO)
+            self.assertEqual(decision, rechazada)
         self.orden("hueco", 2004, "--motivo", "reserva")
         self.contexto.tick(2005)
         self.assertEqual(self.estado().hueco.hasta, 5605)
@@ -284,7 +305,7 @@ class HuecosTests(unittest.TestCase):
     def pushes_main(self):
         return [p for p in self.lineas("pushes.log") if p.endswith(":refs/heads/main")]
 
-    def test_tres_rechazos_de_escritura_pausan_y_siguen_rechazando_el_hueco(self):
+    def test_salida_128_sin_respuesta_no_autoriza_otro_envio(self):
         self.hasta_fase(Certificado)
         transporte = self.contexto.git.ejecutar
         errores = []
@@ -298,12 +319,40 @@ class HuecosTests(unittest.TestCase):
             errores.append(resultado.returncode)
             return resultado
 
-        with patch.object(self.contexto.git, "ejecutar", side_effect=denegar):
-            for ahora in range(3000, 3005):
+        for ahora in range(3000, 3005):
+            self.contexto = activo.Contexto(self.ruta_contexto)
+            with patch.object(self.contexto.git, "ejecutar", side_effect=denegar):
                 self.contexto.tick(ahora)
+            with self.ledger() as ledger:
+                actual = self.envio_incierto(ledger)
+                if ahora == 3000:
+                    operacion = actual
+                self.assertEqual(actual, operacion)
+        self.assertEqual(self.remoto(), self.B)
+        self.assertEqual(errores, [128])
+        self.assertIsNone(self.estado().pausa)
+        self.assertEqual(self.ejecutar_cli("hueco", 3005, "--motivo", "reserva"),
+                         (2, {"error": "push-a-main-en-curso"}))
+
+    def test_tres_rechazos_de_escritura_pausan_y_siguen_rechazando_el_hueco(self):
+        tren, = self.hasta_fase(Certificado).trenes
+        cert = tren.fase
+        hook = self.origen / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\ncat >> ../rechazos\nexit 1\n")
+        hook.chmod(0o755)
+        for ahora in range(3000, 3005):
+            activo.Contexto(self.ruta_contexto).tick(ahora)
+            intento = min(ahora - 2999, 3)
+            self.assertEqual(self.estado().trenes[0].fase.intentos, intento)
+            self.assertEqual(self.lineas("rechazos"),
+                             [f"{cert.B} {cert.C} refs/heads/main"] * intento)
+            self.assertEqual(self.estado().pausa is None, ahora < 3003)
+        rechazos = [e for _, e in self.vencimientos("obligacion")
+                    if e["tipo"] == "envio" and e["estado"] == "rechazado"]
+        self.assertEqual([(e["intento"], e["clave"]) for e in rechazos],
+                         [(i, efecto_promover(tren.id, i).clave) for i in (1, 2, 3)])
         estado = self.estado()
         self.assertEqual(self.remoto(), self.B)
-        self.assertEqual(errores, [128, 128, 128])
         self.assertIsInstance(estado.trenes[0].fase, Promoviendo)
         self.assertEqual(estado.trenes[0].fase.intentos, 3)
         self.assertEqual(estado.pausa, Pausa("promocion-rechazada"))
