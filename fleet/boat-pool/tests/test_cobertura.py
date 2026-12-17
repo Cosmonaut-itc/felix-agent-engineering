@@ -149,12 +149,12 @@ class Generator(unittest.TestCase):
         self.clock(NOW + 200, consumed=400)
         sandbox = pool.read_json(self.h.api.path)[VM]
         boat = lambda **fields: lambda: self.h.api.sandbox(VM, **fields)
-        operator = self.operator
-        session = operator['sesiones'][VM]
+        operator = lambda: self.operator
+        session = lambda: self.operator['sesiones'][VM]
 
         def change(target, key, value):
             def apply():
-                target[key] = value
+                target()[key] = value
                 self.declare()
             return apply
 
@@ -166,7 +166,7 @@ class Generator(unittest.TestCase):
             ('fuentes del operador', change(operator, 'fuentes', {})),
             ('no pasa la autoridad', change(operator, 'saldo_inicial', '15')),
             ('no pasa la autoridad', change(operator, 'externos',
-                                            {k: v for k, v in operator['externos'].items() if k != 'ci'})),
+                                            {k: v for k, v in self.operator['externos'].items() if k != 'ci'})),
             ('sin garantía declarada', change(operator, 'sesiones', {})),
             ('sin garantía de cierre', change(session, 'sin_pendientes', False)),
             # Otra generación con la VM viva exige cerrar antes la asentada.
@@ -185,8 +185,7 @@ class Generator(unittest.TestCase):
             with self.subTest(fragment=fragment):
                 apply()
                 self.rejected(fragment)
-                self.operator = operator = declaration(self.ledger.data)
-                session = operator['sesiones'][VM]
+                self.operator = declaration(self.ledger.data)
                 self.declare()
                 self.h.api.sandbox(VM, **sandbox)
                 self.clock(NOW + 200, consumed=400)
