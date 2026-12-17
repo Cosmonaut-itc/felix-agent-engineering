@@ -16,8 +16,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from sqlar import registrar_sqlar
 import test_aterrizaje as fixtures
+from sqlar import registrar_sqlar  # noqa: E402  (test_aterrizaje pone el tren en sys.path)
 
 RAIZ = Path(__file__).resolve().parents[1]
 REPOSITORIO = RAIZ.parents[1]
