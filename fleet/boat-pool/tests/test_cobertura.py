@@ -23,15 +23,26 @@ class Cut(BaseException):
 
 
 def declaration(data):
-    """Sólo lo que Boat no informa. El resto lo lee el generador."""
+    """Sólo lo que Boat no informa, una vez por VM del pool. El resto lo lee el generador."""
     result = {key: copy.deepcopy(data[key])
               for key in ('fuentes', 'saldo_inicial', 'movimientos', 'futuros', 'autorizado', 'externos')}
-    result['garantias'] = {}
-    result.update(version=1, org=data['org'], vigente_hasta=NOW + 30 * 86400, completa=True, drenado=True,
-                  sesiones={vm: {key: row[key] for key in ('generacion', 'inicio', 'cola_s', 'prueba',
-                                                           'sin_pendientes')}
-                            for vm, row in data['sesiones'].items()})
+    result.update(version=2, org=data['org'], vigente_hasta=NOW + 30 * 86400, completa=True, drenado=True,
+                  garantias={name: dict(factor=2, cola_s=100, prueba='fin-externo', sin_pendientes=True)
+                             for name in (NAME, 'vm-dos')})
     return result
+
+
+def generation(identifier, created, start):
+    return 'boat-' + rules.digest([identifier, created, start])[:24]
+
+
+def reference(data):
+    """El comprobante de referencia con la generación que deriva el generador de los hechos de Boat."""
+    for identifier, row in data['sesiones'].items():
+        row['generacion'] = generation(identifier, row['creada'], row['inicio'])
+    data['garantias'] = {NAME: dict(id=VM, tipo='large', factor=2, cola_s=100),
+                         'vm-dos': dict(id='bx_abcdefgh', tipo='large', factor=2, cola_s=100)}
+    return data
 
 
 class Generator(unittest.TestCase):
@@ -42,6 +53,7 @@ class Generator(unittest.TestCase):
         self.h, self.home, self.root, self.proof = ledger.h, ledger.home, ledger.root, ledger.file
         self.operator_file = self.proof.with_name('operador.json')
         self.status_file = self.h.state / 'cobertura-estado.json'
+        reference(ledger.data)
         self.operator = declaration(ledger.data)
         self.raw = 193200
         # Nadie escribe el comprobante salvo el generador.
@@ -151,7 +163,7 @@ class Generator(unittest.TestCase):
         sandbox = pool.read_json(self.h.api.path)[VM]
         boat = lambda **fields: lambda: self.h.api.sandbox(VM, **fields)
         operator = lambda: self.operator
-        session = lambda: self.operator['sesiones'][VM]
+        session = lambda: self.operator['garantias'][NAME]
 
         def change(target, key, value):
             def apply():
@@ -168,16 +180,14 @@ class Generator(unittest.TestCase):
             ('no pasa la autoridad', change(operator, 'saldo_inicial', '15')),
             ('no pasa la autoridad', change(operator, 'externos',
                                             {k: v for k, v in self.operator['externos'].items() if k != 'ci'})),
-            ('sin garantía declarada', change(operator, 'sesiones', {})),
+            ('sin garantía declarada', change(operator, 'garantias', {})),
             ('sin garantía de cierre', change(session, 'sin_pendientes', False)),
-            # Otra generación con la VM viva exige cerrar antes la asentada.
-            ('sin cierre', change(session, 'generacion', 'g2')),
-            ('no pasa la autoridad', change(session, 'inicio', NOW + 100)),
+            ('distinto del declarado', change(session, 'factor', 3)),
             ('fin del ciclo', lambda: self.clock(NOW + 200, consumed=400, limits={})),
             ('no pasa la autoridad', lambda: self.clock(NOW + 200, consumed=-100)),
             ('no pasa la autoridad', lambda: self.clock(
                 NOW + 200, consumed=400, limits=dict(self.ledger.data['limites'], packBalanceDollars=5))),
-            ('no pasa la autoridad', boat(billingMultiplier=3)),
+            ('multiplicador de vm-pruebas', boat(billingMultiplier=3)),
             ('no pasa la autoridad', boat(archiveAfter=pool.stamp(NOW + 9100))),
             ('en estado provisioning', boat(state='provisioning')),
             ('sin archiveAfter', boat(archiveAfter=None)),
@@ -230,8 +240,8 @@ class Generator(unittest.TestCase):
         self.h.api.sandbox(ALIEN, name='ajena', type='large', billingMultiplier=2)
         self.clock(NOW + 200, consumed=400)
         self.rejected('VM viva sin garantía declarada: ajena')
-        alien = dict(generacion='a1', inicio=NOW + 200, cola_s=100, prueba='fin-ajena', sin_pendientes=True)
-        self.operator['sesiones'][ALIEN] = alien
+        alien = dict(cola_s=100, prueba='fin-ajena', sin_pendientes=True)
+        self.operator['garantias'][ALIEN] = alien
         self.declare()
         self.rejected('repo de ajena')
         alien['repo'] = 'otro/repo'
@@ -244,14 +254,14 @@ class Generator(unittest.TestCase):
 
     def test_repo_declarado_distinto_del_pool(self):
         self.inaugurate()
-        self.operator['sesiones'][VM]['repo'] = 'otro/repo'
+        self.operator['garantias'][NAME]['repo'] = 'otro/repo'
         self.declare()
         self.clock(NOW + 200, consumed=400)
-        self.rejected('repo de vm-pruebas')
+        self.rejected('repo de vm-pruebas distinto del pool')
 
     def test_cierre_por_parada_en_boat(self):
         self.inaugurate()
-        key = rules.digest([VM, 'g1'])
+        key = rules.digest([VM, self.ledger.data['sesiones'][VM]['generacion']])
         self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 100))
         self.clock(NOW + 200, consumed=200)
         status, _ = self.generate()
@@ -265,7 +275,7 @@ class Generator(unittest.TestCase):
 
     def test_cierre_de_vm_borrada_exige_declaracion(self):
         self.inaugurate()
-        key = rules.digest([VM, 'g1'])
+        key = rules.digest([VM, self.ledger.data['sesiones'][VM]['generacion']])
         vms = pool.read_json(self.h.api.path)
         vms.pop(VM)
         pool.atomic_json(self.h.api.path, vms)
@@ -371,8 +381,8 @@ class Generator(unittest.TestCase):
     def shift(self, at, service=9000):
         self.h.api.now = at
         self.h.api.sandbox(VM, createdAt=pool.stamp(at), archiveAfter=pool.stamp(at + service))
-        self.operator['sesiones'][VM]['inicio'] = at
-        self.ledger.data['sesiones'][VM].update(inicio=at, servicio_hasta=at + service)
+        self.ledger.data['sesiones'][VM].update(inicio=at, servicio_hasta=at + service, creada=pool.stamp(at))
+        reference(self.ledger.data)
 
     def test_cambio_de_dia_utc(self):
         start = MIDNIGHT - 300
@@ -399,7 +409,7 @@ class Generator(unittest.TestCase):
         example = json.loads((fixture.ROOT / 'operador.example.json').read_text())
         self.assertEqual(set(example['externos']), rules.PRODUCERS)
         self.assertEqual(set(example['fuentes']), {'facturacion', 'garantia', 'derechos', 'drenaje'})
-        for name in cobertura.FIELDS + ('vigente_hasta', 'completa', 'drenado', 'sesiones'):
+        for name in cobertura.FIELDS + ('vigente_hasta', 'completa', 'drenado', 'garantias', 'politicas'):
             self.assertIn(name, example)
 
     def test_vigencia_del_operador_acota(self):
