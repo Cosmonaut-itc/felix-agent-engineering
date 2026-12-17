@@ -241,7 +241,13 @@ class Expansion:
 
 
 class Pending(Denied):
-    """Paquete sin instalar: faltan release.json, active.json o el enlace. Para la puerta es Denied."""
+    """Paquete sin instalar: faltan release.json, active.json o el enlace. Para la puerta es Denied.
+
+    El motivo dice qué falta, sin la cola de Denied: conciliar no lo arregla, instalar sí.
+    """
+
+    def __init__(self, reason):
+        RuntimeError.__init__(self, reason)
 
 
 class Authority:
@@ -266,7 +272,7 @@ class Authority:
         missing = [str(path) for path in (self.directory / 'release.json', self.root / 'active.json', entry)
                    if not path.exists()]
         if missing:
-            raise Pending('instalación pendiente: faltan ' + ', '.join(missing))
+            raise Pending('faltan ' + ', '.join(missing))
         manifest = read(self.directory / 'release.json')
         checks = (
             (entry.resolve(strict=True) == self.directory / 'boat-pool', 'el enlace no apunta a este paquete'),

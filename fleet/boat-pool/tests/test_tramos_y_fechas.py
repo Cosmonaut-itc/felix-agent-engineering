@@ -254,7 +254,7 @@ class FormaReal(real.Real):
         self.assertEqual(proc.returncode, 0, err)
         self.assertEqual((result['resultado'], result['motivos'], result['instalacion']),
                          ('publicaria', [], 'pendiente'))
-        self.assertIn('release.json', result['instalacion_motivo'])
+        self.assertEqual(result['instalacion_motivo'], 'faltan ' + str(fixture.ROOT.resolve() / 'release.json'))
         self.assertEqual(sorted(result['sesiones']), ['ci-plataforma-154000001', 'siempre-encendida'])
         self.assertEqual(err.splitlines(), ['boat-pool: seco: instalación pendiente: ' + result['instalacion_motivo']])
         self.assertEqual([real.tree_digest(root) for root in roots], before)

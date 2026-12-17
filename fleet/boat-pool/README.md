@@ -398,7 +398,7 @@ Antes de instalar, desde el checkout:
 
 ```json
 {"resultado": "publicaria", "motivos": [], "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"],
- "instalacion": "pendiente", "instalacion_motivo": "instalación pendiente: faltan …/release.json, …",
+ "instalacion": "pendiente", "instalacion_motivo": "faltan …/release.json",
  "corte": 1797499225, "vigente_hasta": 1797500125, "sesiones": ["…"]}
 ```
 
