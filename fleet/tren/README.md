@@ -1920,7 +1920,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `necesita-juicio` | `incompleto-invalido`, `resultado-desconocido`, `verde-incoherente` | `absolver`: suite nueva sobre C. `expulsar`: devolver un miembro. `abortar`. |
 | `necesita-juicio` | `subconjunto-no-corresponde`, `conflicto-en-subconjunto`, `repeticion-no-corresponde`, `origen-distinto` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
 | `necesita-juicio` | `presupuesto-agotado-en-reanudacion`, `suite-incompleta`, `tamano-de-lote-no-soportado`, `sin-costo-de-suite-sana` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
-| `necesita-juicio` | `sin-duracion:<unidad>`, `presupuesto-agotado:<unidad>`, `confirmacion-candidato:<unidad>`, `definicion-distinta:<unidad>`, `confirmacion-base:<unidad>`, `reproduccion-incierta:<unidad>` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. |
+| `necesita-juicio` | `sin-duracion:<unidad>`, `presupuesto-agotado:<unidad>`, `confirmacion-candidato:<unidad>`, `caso-no-ejecutado:<unidad>`, `definicion-distinta:<unidad>`, `confirmacion-base:<unidad>`, `reproduccion-incierta:<unidad>` | `absolver`, `expulsar`, `abortar`, con los mismos efectos. La guardia no delega `caso-no-ejecutado`: no tiene precedentes en su playbook. |
 | `necesita-juicio` | `intermitente-reincidente:<unidad>` | La unidad ya tiene dos absoluciones automáticas en siete días para este repo. `absolver` exige una suite nueva sobre C. También admite `expulsar` y `abortar`. |
 | `manual` | motivo humano | Continúa desde la fase guardada al vencer o con `pausa --levantar`. |
 
@@ -1932,8 +1932,15 @@ identidad de cada caso que falló en la suite y su resultado en cada repetición
 de C y de B, con un pase para cada caso en los cuatro intentos. Jale lo acredita
 con el campo `casos` del recibo. En Hasito, el tren acredita un intento `pasa`
 con testigo `junit` para un caso de pytest sólo si el recibo declara
-`cobertura.protocolo: "pytest-fases"`. Si Hasito deja de declararlo, el tren
-vuelve a pausar en `confirmacion-candidato`.
+`cobertura.protocolo: "pytest-fases"`. Acredita un intento `pasa` con testigo
+`bun-junit` para un archivo bun (una unidad sin `::`) sólo si declara
+`cobertura.protocolo: "bun-casos"` y su `cobertura.contexto`, cuando existe, es
+`completa`; con `aislada` no acredita. Una cobertura `junit` sin protocolo no
+acredita. Si Hasito deja de declarar el protocolo, el tren pausa.
+Cuando C y B pasan estable con la misma definición pero algún intento no
+ejecutó el caso, la pausa es `caso-no-ejecutado:<unidad>`; sigue siendo
+`confirmacion-candidato` cuando C no pasa estable, B no pasa estable, la
+definición difiere o la unidad sólo identifica el check.
 Para el caso 2, el adaptador debe declarar que la firma del recibo distingue
 fallos distintos del mismo caso. Ningún adaptador habilita hoy el caso 2.
 Las firmas de Hasito y Jale pueden coincidir para errores

@@ -27,6 +27,7 @@ from git_ops import Publicado
 B, C, T = "b" * 40, "c" * 40, "d" * 40
 F = Fallo("tests/test_producto.py::test_caso[a, b=1]", "AssertionError: valor", "solo-candidato",
           "prueba", "validar", "parte-1", 10)
+BUN = replace(F, unidad="packages/web/src/producto.test.ts", firma="producto devuelve 422")
 CANDIDATO = Candidato(B, tuple((i, str(i) * 40, str(i + 3) * 40) for i in (1, 2, 3)), C, T)
 
 
@@ -60,10 +61,12 @@ def suite_cortada_fixture():
 
 
 def repeticion_fixture(origen, commit, candidato=CANDIDATO, fallo=F, valores=("falla", "falla"),
-                       *, testigo="junit", protocolo=None):
+                       *, testigo="junit", protocolo=None, contexto=None):
     cobertura = dict(pedidos=2, observados=2, testigo=testigo, completa=True)
     if protocolo is not None:
         cobertura["protocolo"] = protocolo
+    if contexto is not None:
+        cobertura["contexto"] = contexto
     return dict(esquema="suite-repeticion@1", sha=commit,
         origen=dict(ruta=str(origen), sha256=hashlib.sha256(Path(origen).read_bytes()).hexdigest(),
                     sha=candidato.C, base=candidato.B), veces=2, nombre="diag-fixture", veredicto=
@@ -455,7 +458,7 @@ class HasitoTests(Aislado):
         return estado, efectos, llegada.observacion
 
     def diagnosticar(self, funcion, restantes=(), suite=None, *, fallo=F, testigo="junit",
-                     protocolo=None):
+                     protocolo=None, contexto=None):
         estado, efectos, obs = self.iniciar(restantes=restantes, suite=suite)
         original = estado
         solicitudes = []
@@ -465,7 +468,7 @@ class HasitoTests(Aislado):
             objetivo = "C" if commit == C else "B" if commit == B else self.git.commits[commit]
             solicitudes.append(objetivo)
             return repeticion_fixture(origen, commit, fallo=fallo, valores=funcion(objetivo),
-                                      testigo=testigo, protocolo=protocolo)
+                                      testigo=testigo, protocolo=protocolo, contexto=contexto)
         self.runner.responder = responder
         for _ in range(40):
             if estado.pausa or isinstance(estado.trenes[0].fase, (Certificado, Terminal)):
@@ -613,20 +616,32 @@ class HasitoTests(Aislado):
         self.assertEqual(len(self.runner.llamadas), 3)
 
     def verificar_pausa_sin_pases_acreditados(self, testigo, fallo, en_c, acreditados,
-                                             *, protocolo=None):
+                                             *, protocolo=None, contexto=None,
+                                             motivo="caso-no-ejecutado"):
         self.obs = replace(self.obs, archivos_lote=("producto.py",))
         estado, efectos, solicitudes = self.diagnosticar(
             lambda objetivo: en_c if objetivo == "C" else ("pasa", "pasa"),
             suite=suite_fixture(fallos=(fallo,)), fallo=fallo, testigo=testigo,
-            protocolo=protocolo)
+            protocolo=protocolo, contexto=contexto)
         self.assertEqual(solicitudes, ["C", "B"])
         self.assertIsNotNone(estado.pausa)
         self.assertEqual(estado.pausa.motivo, "necesita-juicio")
-        self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + fallo.unidad)
+        self.assertEqual(estado.pausa.detalle, motivo + ":" + fallo.unidad)
         self.assertEqual(efectos, ())
         evidencias = estado.trenes[0].fase.evidencias
         self.assertEqual(tuple(i.caso_ejecutado for e in evidencias
                                for i in e.resultado.unidades[0].intentos), acreditados)
+
+    def verificar_absolucion_bun(self, **cobertura):
+        self.obs = replace(self.obs, archivos_lote=("producto.test.ts",))
+        estado, efectos, solicitudes = self.diagnosticar(
+            lambda _: ("pasa", "pasa"), suite=suite_fixture(fallos=(BUN,)), fallo=BUN,
+            testigo="bun-junit", **cobertura)
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertIsNone(estado.pausa)
+        self.assertIsInstance(estado.trenes[0].fase, Certificado)
+        self.assertEqual([e.tipo for e in efectos], ["registrar-absolucion"])
+        self.assertEqual(json.loads(efectos[0].datos[1])["unidad"], BUN.unidad)
 
     def test_testigo_codigo_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
@@ -648,15 +663,60 @@ class HasitoTests(Aislado):
             "junit", archivo, ("pasa", "pasa"), (False, False, False, False),
             protocolo="pytest-fases")
 
+    def test_cuatro_pases_bun_casos_absuelven_y_certifican_la_suite(self):
+        self.verificar_absolucion_bun(protocolo="bun-casos")
+
+    def test_bun_casos_con_contexto_completo_absuelve(self):
+        self.verificar_absolucion_bun(protocolo="bun-casos", contexto="completa")
+
+    def test_bun_casos_con_contexto_aislado_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos", contexto="aislada")
+
+    def test_bun_junit_sin_protocolo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False))
+
+    def test_bun_junit_con_contexto_pero_sin_protocolo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            contexto="completa")
+
+    def test_bun_casos_con_testigo_junit_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos")
+
+    def test_bun_casos_con_testigo_codigo_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "codigo", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos")
+
+    def test_bun_casos_de_un_caso_pytest_conserva_la_pausa(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", F, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="bun-casos")
+
+    def test_pytest_fases_no_acredita_una_unidad_de_archivo_bun(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("pasa", "pasa"), (False, False, False, False),
+            protocolo="pytest-fases")
+
+    def test_bun_casos_con_candidato_intermitente_sigue_sin_confirmar(self):
+        self.verificar_pausa_sin_pases_acreditados(
+            "bun-junit", BUN, ("falla", "pasa"), (False, True, True, True),
+            protocolo="bun-casos", motivo="confirmacion-candidato")
+
     def test_intento_omitido_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
             "junit", F, ("pasa", "omitida"), (True, False, True, True),
-            protocolo="pytest-fases")
+            protocolo="pytest-fases", motivo="confirmacion-candidato")
 
     def test_intento_ausente_conserva_la_pausa(self):
         self.verificar_pausa_sin_pases_acreditados(
             "junit", F, ("pasa", "ausente"), (True, False, True, True),
-            protocolo="pytest-fases")
+            protocolo="pytest-fases", motivo="confirmacion-candidato")
 
     def test_interaccion_ab_devuelve_a_ambos_y_c_sobrevive(self):
         estado, efectos, solicitudes = self.diagnosticar(lambda objetivo:
