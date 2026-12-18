@@ -568,8 +568,6 @@ class Observacion:
     origen_sha256: str = ""
     presupuesto_rojo: Optional[float] = None
     rechazos: Tuple[Tuple[str, Rechazado], ...] = ()
-    # El ejecutor activo aporta procedencia. La sombra conserva su protocolo.
-    sin_envio: bool = False
     # Rechazos de envío del lote, derivados del historial de la obligación.
     rechazos_push: Optional[int] = None
 
@@ -782,9 +780,6 @@ def aterrizaje(estado, tren, observacion):
                 estado = cambiar_plazo_ci_promocion(estado, tren, None)
             return pausar_previa(estado, lectura.motivo), ()
         elif isinstance(lectura, EnBase):
-            # Sin envío probado, EnBase no gasta el intento.
-            if observacion.sin_envio:
-                return estado, ()
             fase = replace(fase, reintento_pendiente=True)
         elif isinstance(lectura, NoLlegado):
             # Sin reutilizar C ni su certificado: otra generación sobre main.
@@ -1724,7 +1719,7 @@ def reducir(estado, observacion):
     fusionados = {v.recibo or str(v.pr) for v in observacion.prs if v.mergeado and not v.abierto}
     promociones_pausadas = {t.id for t in activos
                            if estado.pausa and isinstance(t.fase, Promoviendo)
-                           and ((not t.fase.reintento_pendiente and not observacion.sin_envio)
+                           and (not t.fase.reintento_pendiente
                                 or any(r in fusionados for r in t.recibos))}
     en_vuelo = {t.id: t for t in activos if not isinstance(t.fase, Promoviendo)}
     esperando_ci = {t.id for t in activos if isinstance(t.fase, EsperandoCI)}
@@ -2026,9 +2021,8 @@ def datos(valor):
                        and not (f.name == "tren_externo" and valor.tren_externo is None)
                        and not (isinstance(valor, UnidadRepetida) and f.name == "existe"
                                 and valor.existe)
-                       and not (isinstance(valor, Observacion) and (
-                           f.name == "sin_envio" and not valor.sin_envio or
-                           f.name == "rechazos_push" and valor.rechazos_push is None))
+                       and not (isinstance(valor, Observacion) and
+                                f.name == "rechazos_push" and valor.rechazos_push is None)
                        and not (f.name in ("hasta", "hueco", "minutos", "tren_pausa", "pausa_diferida", "aparicion")
                                 and getattr(valor, f.name) is None)})
     if isinstance(valor, tuple):
