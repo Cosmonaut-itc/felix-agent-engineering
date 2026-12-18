@@ -6,10 +6,13 @@ from sqlar import _sqlar_uncompress, registrar_sqlar
 
 
 # El dígito bajo conserva el formato físico. Un escritor anterior rechaza
-# las versiones con obligaciones incluso si la política está apagada. La
-# decena 3 añade la recuperación de main: un escritor v2 tampoco la abre.
-VERSION_ESCRITOR = 30
+# las versiones con obligaciones incluso si la política está apagada.
+VERSION_ESCRITOR = 20
 VERSION_ACTUAL = VERSION_ESCRITOR + 4
+# La decena 3 marca un ledger con la recuperación de main encendida en algún
+# repo: un escritor v2 no lo abre. Sólo la sube un tick con recuperar_main y
+# sólo la baja `pao-tren bajar-recuperacion`.
+VERSION_ESCRITOR_V3 = 30
 
 
 def formato(version):

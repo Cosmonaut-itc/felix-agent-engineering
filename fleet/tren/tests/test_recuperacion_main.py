@@ -175,6 +175,7 @@ class RecuperacionTests(unittest.TestCase):
             inicial = espera_lectura(100, None, primero, 'lectura-remota-fallida', self.B)
             reserva = espera_lectura(220, inicial, segundo, 'lectura-remota-fallida', self.B)
             with self.ledger() as ledger:
+                ledger.fijar_recuperacion(activo.REPO, True)
                 ledger.guardar_recuperacion(activo.REPO, reserva)
                 from operativo import Lecturas
                 anterior = Lecturas(ledger, activo.REPO, 220)

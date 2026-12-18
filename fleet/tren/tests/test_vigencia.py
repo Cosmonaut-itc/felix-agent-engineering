@@ -734,6 +734,7 @@ class PausasTests(ContextoR1):
         from git_ops import LecturaMain
         self.assertTrue(hasattr(operativo, "Lecturas"))
         with self.ledger() as ledger:
+            ledger.fijar_recuperacion(activo.REPO, True)
             fallo = LecturaMain("base", "lectura-remota-fallida", self.B)
             operativo.Lecturas(ledger, activo.REPO, 100).fallar(fallo)
             actual = operativo.Lecturas(ledger, activo.REPO, 220)

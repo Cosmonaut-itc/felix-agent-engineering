@@ -38,6 +38,8 @@ class ReanudacionTests(unittest.TestCase):
 
     def adulterar(self, campo, cantidad):
         c = self.contexto
+        # La prevalidación del ACK y su espera rigen sólo con la opción (FA-04).
+        c.config['recuperar_main'] = True
         self.hasta_fase(Certificado)
         hook = self.origen / 'hooks/pre-receive'
         hook.write_text('#!/bin/sh\nexit 1\n')
@@ -110,6 +112,7 @@ class ReanudacionTests(unittest.TestCase):
 
     def test_ack_ajeno_al_armado(self):
         c = self.contexto
+        c.config['recuperar_main'] = True  # La prevalidación rige sólo con la opción.
         c.tick(100)
         with self.ledger() as ledger:
             fila, = [f for f in ledger.outbox(REPO) if f['estado'] == 'resultado']

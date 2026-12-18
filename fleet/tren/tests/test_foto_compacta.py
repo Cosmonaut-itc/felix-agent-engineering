@@ -54,7 +54,7 @@ class FotoCompactaTests(Aislado):
         ledger.guardar_paso(estado, (), ORIGEN)
         ledger.guardar_paso(estado, (), CUT + 1)
         self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
-        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], Ledger.VERSION)
+        self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 24)
 
     def test_ledger_v3_se_actualiza_antes_de_guardar_una_foto_compacta(self):
         estado = cerrados(1)
@@ -69,7 +69,7 @@ class FotoCompactaTests(Aislado):
         self.assertEqual(ruta.read_bytes(), antes)
 
         with closing(Ledger()) as ledger:
-            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], Ledger.VERSION)
+            self.assertEqual(ledger.db.execute("PRAGMA user_version").fetchone()[0], 24)
             ledger.guardar_paso(estado, (), CUT + 1)
             self.assertTrue(json.loads(payload(ledger))["foto_compacta"])
             self.assertEqual(ledger.estado(REPO, historia=True), estado)
@@ -84,7 +84,7 @@ class FotoCompactaTests(Aislado):
         estimacion = compactar(seco=True)
         self.assertEqual(compactar(), (0, {"estado": "compactado"}))
         with lectura_medicion() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], Ledger.VERSION)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 24)
             self.assertEqual(list(db.iterdump()), tablas)
         self.assertEqual(compactar(seco=True), estimacion)
         self.assertEqual(compactar(), (0, {"estado": "ya-compactado"}))

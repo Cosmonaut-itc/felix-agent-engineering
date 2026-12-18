@@ -793,7 +793,8 @@ No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
 La actualización del escritor es irreversible. Los binarios anteriores
-rechazan 21, 22 y 24 con `versión de ledger no soportada`. Los disparadores
+rechazan 21, 22 y 24 con `versión de ledger no soportada`. La decena 3, que
+sólo sube `recuperar_main`, sí se baja: véase «Lectura y recuperación de main». Los disparadores
 de SQLite exigen la función que registra la conexión de `Ledger` al iniciar o
 confirmar efectos y al guardar una foto operativa, incluso sin tren ni efectos.
 Así se protege también frente a conexiones abiertas antes del cambio. La
@@ -1658,6 +1659,29 @@ intentar el CAS protegido por lease y sólo su reconciliación decide el resulta
 ### Lectura y recuperación de main
 
 `recuperar_main` es un booleano opcional por repositorio, apagado por defecto.
+Con la opción apagada el ledger se queda en el escritor 24 de main. El primer
+tick de un repo con la opción encendida sube el ledger compartido al escritor
+v3 (31, 32 o 34 según el formato físico), crea `recuperacion_main` y
+`recuperacion_repos` y exige `escritor_tren_v3` en sus disparadores. Desde
+ese momento el escritor de main rechaza el ledger con `versión de ledger no
+soportada`. Apagar la opción no baja la versión.
+
+**Antes de revertir a un programa sin `recuperar_main` es obligatorio bajar el
+ledger:**
+
+```sh
+pao-tren ledger bajar-recuperacion
+```
+
+La orden toma `programa.lock` en exclusivo. Rechaza la bajada con salida 2 y
+el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
+dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
+resolverlas. También la rechaza si el ledger no está en el formato físico 4.
+Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
+main no lee. No borra eventos: cada fila conserva su secuencia, tipo e instante.
+Después borra las dos tablas de la recuperación y vuelve al escritor 24 con
+los disparadores de main. Sobre un ledger que ya está en 24 no hace nada y sale
+con 0.
 Al habilitarlo, `estado` y el tick muestran `recuperacion_main` ante un fallo
 de API, referencia Git, lectura del operador o promoción incierta. El primer
 tick admisible tras cada espera de 120, 240 y 480 segundos hace la relectura.

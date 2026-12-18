@@ -17,7 +17,6 @@ import unittest
 from unittest.mock import patch
 
 import test_aterrizaje as fixtures
-from almacenamiento_eventos import VERSION_ACTUAL  # noqa: E402
 from sqlar import registrar_sqlar  # noqa: E402  (test_aterrizaje pone el tren en sys.path)
 
 RAIZ = Path(__file__).resolve().parents[1]
@@ -221,7 +220,7 @@ class RelevoEnvioPrevio(unittest.TestCase):
     def migrar(self):
         self.avanzar()
         self.estado()
-        self.assertEqual(self.version_diario(), VERSION_ACTUAL)
+        self.assertEqual(self.version_diario(), 24)
 
     def tren_promovido(self, estado):
         return next(t for t in estado["estado"]["trenes"] if t["recibos"])

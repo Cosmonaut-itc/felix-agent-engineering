@@ -14,7 +14,7 @@ import uuid
 from dominio import (Candidato, Completo, ConflictoCadena, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
                      Entrada, Terminal, clave, datos, desde_datos, inicial)
-from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, formato, conectar_ledger,
+from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, VERSION_ESCRITOR_V3, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
 import obligaciones
 from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
@@ -25,6 +25,8 @@ from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
 EVENTO_ABSOLUCION = "intermitente-absuelto"
 EVENTO_JUICIO_AUTOMATICO = "juicio-automatico"
 VENTANA_ABSOLUCION_S = 7 * 86400
+# Campos de Estado que sólo escribe el escritor v3. main no los lee.
+CAMPOS_SOLO_V3 = ("tren_pausa", "pausa_diferida", "aparicion")
 
 
 CAMPOS_RESULTADO = ("candidato", "suite", "conflicto_cadena", "main", "tren_id",
@@ -171,27 +173,38 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
         yield handle.fileno()
 
 
-def actualizar_escritor(db, version):
-    """Bajo la misma transacción que crea o convierte el almacenamiento."""
+def escritor_v3(version):
+    return version // 10 == VERSION_ESCRITOR_V3 // 10
+
+
+def actualizar_escritor(db, version, v3=None):
+    """Bajo la misma transacción que crea o convierte el almacenamiento.
+
+    Sin v3 explícito conserva la decena de la versión: sólo activar_recuperacion
+    la sube y sólo bajar_recuperacion la baja.
+    """
     fisico = formato(version)
+    v3 = escritor_v3(version) if v3 is None else v3
     tabla = "events" if fisico == 1 else "event_rows"
     db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
-    obligaciones.instalar(db)
+    obligaciones.instalar(db, v3)
     # SQLite resuelve las funciones al preparar la sentencia, incluso si el
     # WHEN es falso. Consultar el registro permite las órdenes administrativas
     # de una conexión anterior sin darle autoridad para confirmar una foto.
+    funcion = "escritor_tren_v3" if v3 else "escritor_tren_v2"
     db.execute("DROP TRIGGER IF EXISTS compatible_operativo")
     db.execute(f"""CREATE TRIGGER compatible_operativo BEFORE INSERT ON {tabla}
         WHEN NEW.tipo='operativo' AND NOT EXISTS (
-            SELECT 1 FROM pragma_function_list WHERE name='escritor_tren_v3')
+            SELECT 1 FROM pragma_function_list WHERE name='{funcion}')
         BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
-    nueva = VERSION_ESCRITOR + fisico if fisico in (1, 2) else VERSION_ACTUAL
+    base = VERSION_ESCRITOR_V3 if v3 else VERSION_ESCRITOR
+    nueva = base + (fisico if fisico in (1, 2) else formato(VERSION_ACTUAL))
     db.execute(f"PRAGMA user_version={nueva}")
 
 
 class Ledger:
     VERSION = VERSION_ACTUAL
-    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, 24, 31, 32, VERSION)
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION, 31, 32, 34)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -200,7 +213,8 @@ class Ledger:
         self.db = conectar_ledger(str(self.directorio / "ledger.sqlite3"),
                                  isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
-        self.db.create_function("escritor_tren_v3", 0, lambda: VERSION_ESCRITOR)
+        self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
+        self.db.create_function("escritor_tren_v3", 0, lambda: VERSION_ESCRITOR_V3)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
@@ -321,7 +335,8 @@ class Ledger:
             archivo = leer_archivo(self.db, fila, plan)
             foto = plan["estado"]
             estado = desde_datos(estado_completo(foto, archivo) if historia else foto)
-            if not sombra and estado.pausa and not estado.tren_pausa:
+            if (not sombra and estado.pausa and not estado.tren_pausa
+                    and self.recuperacion_activa(repo)):
                 estado = self.restaurar_intervencion(estado, fila["seq"], archivo)
         recibos = {e.entrega.recibo for e in estado.entradas}
         recibos.update(ident for campo, ident in archivo if campo == "entradas")
@@ -525,7 +540,8 @@ class Ledger:
                 lecturas.confirmar(estado=estado, cerradas=cancelados)
                 if cuota:
                     lecturas.cuota(cuota)
-            if estado.tren_pausa and estado.pausa and not estado.aparicion:
+            if (estado.tren_pausa and estado.pausa and not estado.aparicion
+                    and self.recuperacion_activa(estado.repo)):
                 origen = self.origen_pausa(estado.repo, estado)
                 if origen[1] is not None:
                     estado = replace(estado, aparicion=origen)
@@ -648,7 +664,75 @@ class Ledger:
                                "ORDER BY rowid LIMIT 1", (repo,)).fetchone()
         return desde_datos(json.loads(fila[0])) if fila else None
 
+    def existe_tabla(self, nombre):
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                               (nombre,)).fetchone() is not None
+
+    def recuperacion_activa(self, repo):
+        """recuperar_main del repo: la del tick en curso o la del último tick que la tuvo."""
+        explicita = getattr(self, "recuperar", {}).get(repo)
+        if explicita is not None:
+            return explicita
+        return self.existe_tabla("recuperacion_repos") and self.db.execute(
+            "SELECT 1 FROM recuperacion_repos WHERE repo=?", (repo,)).fetchone() is not None
+
+    def fijar_recuperacion(self, repo, activa):
+        """Sólo un tick con la opción encendida sube el ledger al escritor v3."""
+        if not hasattr(self, "recuperar"):
+            self.recuperar = {}
+        self.recuperar[repo] = activa
+        if not activa and not self.existe_tabla("recuperacion_repos"):
+            return
+        with nullcontext() if self.db.in_transaction else self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if activa and not escritor_v3(version):
+                actualizar_escritor(self.db, version, v3=True)
+            if activa:
+                self.db.execute("INSERT OR IGNORE INTO recuperacion_repos VALUES (?)", (repo,))
+            else:
+                self.db.execute("DELETE FROM recuperacion_repos WHERE repo=?", (repo,))
+
+    def bajar_recuperacion(self):
+        """Devuelve el ledger al escritor v2 que main abre. None, o el motivo que lo impide.
+
+        No pierde filas: quita de las fotos los campos que main no lee y
+        borra sólo las tablas de la recuperación, que deben estar vacías.
+        """
+        with self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not escritor_v3(version):
+                return None
+            if formato(version) != formato(VERSION_ACTUAL):
+                return "compacta el ledger antes de bajar"
+            fila = self.db.execute("SELECT repo FROM recuperacion_main").fetchone()
+            if fila:
+                return f"{fila[0]}: relectura de main pendiente"
+            for repo, in self.db.execute("SELECT DISTINCT repo FROM event_rows "
+                                         "WHERE tipo='operativo'").fetchall():
+                estado = self.estado(repo, operativo=True)
+                if estado.pausa_diferida or (estado.pausa and estado.tren_pausa):
+                    return f"{repo}: pausa con tren dueño pendiente"
+            campos = [f"$.estado.{c}" for c in CAMPOS_SOLO_V3]
+            filtro = " OR ".join(f"json_extract(payload, '{c}') IS NOT NULL" for c in campos)
+            limpias = self.db.execute(
+                f"SELECT seq, json_remove(payload, {', '.join('?' * len(campos))}) FROM events "
+                f"WHERE typeof(payload)='text' AND CASE WHEN json_valid(payload) THEN ({filtro}) ELSE 0 END",
+                campos).fetchall()
+            for seq, limpia in limpias:
+                bruto = limpia.encode("utf-8")
+                self.db.execute(
+                    "INSERT INTO event_payloads(payload, tamano, tipo, prefijo, sufijo) "
+                    "VALUES (sqlar_compress(?), ?, 'text', ?, ?)",
+                    (bruto, len(bruto), bruto[:32], bruto[-32:]))
+                self.db.execute("UPDATE event_rows SET payload_id=last_insert_rowid() WHERE seq=?", (seq,))
+            self.db.execute("DROP TABLE IF EXISTS recuperacion_repos")
+            self.db.execute("DROP TABLE IF EXISTS recuperacion_main")
+            actualizar_escritor(self.db, version, v3=False)
+        return None
+
     def recuperacion_main(self, repo):
+        if not self.existe_tabla("recuperacion_main"):
+            return None
         fila = self.db.execute("SELECT payload FROM recuperacion_main WHERE repo=?", (repo,)).fetchone()
         return json.loads(fila[0]) if fila else None
 

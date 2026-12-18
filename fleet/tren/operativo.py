@@ -238,6 +238,8 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     Un fallo no confirma el efecto; cada clave se intenta a lo sumo una vez
     por tick. Feedback no requiere tren vivo ni carril sin pausa.
     """
+    # Sólo la opción encendida sube el ledger al escritor v3 (FA-01).
+    ledger.fijar_recuperacion(repo, getattr(observador, "config", {}).get("recuperar_main") is True)
     lecturas = Lecturas(ledger, repo, ahora)
     try:
         return _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor,
@@ -299,7 +301,8 @@ class Lecturas:
         self.fase_operador = None
 
     def guardar(self, nuevo):
-        if nuevo != self.actual:
+        # Sin la opción no hay tablas de recuperación: la espera no se registra.
+        if nuevo != self.actual and self.ledger.recuperacion_activa(self.repo):
             self.actual = self.ledger.sustituir_lectura(self.repo, self.actual, nuevo)
 
     def reservar(self):
