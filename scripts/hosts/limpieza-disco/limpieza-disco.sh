@@ -24,6 +24,15 @@
 #                            toca entradas ocultas
 #                            (.comprador-*, .borrando-*): ésas sólo las trata
 #                            borrar_copias.py con autorización explícita.
+#      Los espejos hermanos de remote-run (<base>-<hash>) son copias como las
+#      demás. Un lock abandonado (reserva sin corrida publicada y vencida, o
+#      con corrida terminal o runner muerto) clasifica lock-huerfano y se borra
+#      con la misma antigüedad; una reserva viva no verificable la conserva. Justo
+#      antes del rename se toma el candado del espejo (locks/<clave>.lock): si
+#      está tomado no se borra; y, bajo ese candado, se revalida la reserva y
+#      se retiran el estado (espejos-estado/<espejo>.deps) y el candado del
+#      espejo. La regla 1b retira, con la misma antigüedad, los estados y
+#      candados cuyo espejo ya no existe.
 #   2. Temporales de pytest  /private/tmp/bt-*, /private/tmp/gold*, ~/pytest-bt-*
 #                            y cualquier carpeta mía de /private/tmp con
 #                            subcarpetas popen-gw* (--basetemp de xdist), más los
@@ -131,13 +140,76 @@ borrar() { # $1 = ruta, $2 = motivo
 }
 
 renombrar_exclusivo() { # $3 opcional: ctime en ns del recorrido previo de la regla 9
+  # $4 opcional: comprobar|retirar, con $5 = raíz de remote-run y $6 = inventario.
+  # Con $4, el espejo se trata bajo el candado que remote-run toma para reclamarlo:
+  # sin candado tomado ni reserva viva, y retirar quita también su estado y su candado.
   # RENAME_EXCL no copia entre volúmenes ni pisa un destino.
-  /usr/bin/python3 -B - "$1" "$2" "${3:-}" <<'PY'
+  /usr/bin/python3 -B - "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import ctypes
+import fcntl
+import hashlib
 import os
+from pathlib import Path
+import runpy
+import stat
 import sys
+import time
 
-origen, destino, ctime_antes = sys.argv[1:]
+origen, destino, ctime_antes, modo, raiz, inventario = sys.argv[1:]
+
+
+def veto(codigo, mensaje):
+    print(mensaje, file=sys.stderr)
+    sys.exit(codigo)
+
+
+def candado_del_espejo():
+    """El candado de reclamar(): mientras lo tengamos, nadie reclama este espejo a mitad."""
+    carpeta = os.path.join(raiz, 'locks')
+    try:
+        if not stat.S_ISDIR(os.lstat(carpeta).st_mode):
+            veto(1, 'locks no es un directorio regular')
+    except FileNotFoundError:
+        return None, None
+    clave = hashlib.sha256(os.path.realpath(origen).encode()).hexdigest()
+    abrir = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if modo == 'retirar' else 0)
+    try:
+        candado = os.open(os.path.join(carpeta, clave + '.lock'), abrir, 0o600)
+    except FileNotFoundError:
+        return clave, None
+    try:
+        fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        veto(3, 'candado del espejo tomado')
+    return clave, candado
+
+
+def sin_reserva_viva(clave):
+    inv = runpy.run_path(inventario)
+    marcadores = [os.path.join(origen, '.remote-run.lock')]
+    if clave:
+        marcadores.append(os.path.join(raiz, 'locks', clave + '.owner'))
+    for marcador in marcadores:
+        try:
+            info = os.lstat(marcador)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            veto(4, 'marcador no regular: ' + marcador)
+        with open(marcador, encoding='utf-8', errors='replace') as archivo:
+            dueno = archivo.read(256).strip()
+        if marcador.endswith('.owner') and not dueno:
+            continue
+        if not inv['ID_CORRIDA'].fullmatch(dueno) or inv['reserva_viva'](raiz, dueno, Path(marcador), time.time()):
+            veto(4, 'reserva viva o marcador no verificable: ' + marcador)
+
+
+clave = candado = None
+if modo:
+    clave, candado = candado_del_espejo()
+    sin_reserva_viva(clave)
+    if modo == 'comprobar':
+        sys.exit(0)
 libc = ctypes.CDLL(None, use_errno=True)
 rename = libc.renamex_np
 rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
@@ -160,6 +232,58 @@ if ctime_antes:
     except OSError as error:
         # El rename ya se hizo. Devuelve el motivo para que el llamante lo revierta.
         print(f'falló lstat tras el rename: {error}')
+if modo:
+    # Siguen bajo el candado: un reclamo nuevo del mismo nombre no hereda un recibo ajeno.
+    nombre = os.path.basename(origen)
+    sobrantes = [os.path.join(raiz, 'espejos-estado', nombre + sufijo) for sufijo in ('.deps', '.deps.tmp')]
+    if clave:
+        sobrantes += [os.path.join(raiz, 'locks', clave + sufijo) for sufijo in ('.owner', '.lock')]
+    for sobrante in sobrantes:
+        try:
+            os.unlink(sobrante)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f'no pude retirar {sobrante}: {error}')
+        else:
+            print(f'retirado {sobrante} (estado o candado del espejo)')
+PY
+}
+
+# Retira (o sólo comprueba) un espejo de work/ bajo el candado de remote-run.
+retirar_espejo() { # $1 = comprobar|retirar, $2 = padre, $3 = nombre, $4 = destino
+  local salida estado linea
+  salida=$(renombrar_exclusivo "./$3" "$4" "" "$1" "$RR" "$INVENTARIO" 2>&1); estado=$?
+  case "$estado" in
+    0) while IFS= read -r linea; do [ -z "$linea" ] || log "$linea"; done <<< "$salida" ;;
+    3) log "no borro $2/$3: candado del espejo tomado" ;;
+    4) log "no borro $2/$3: apareció un lock con reserva viva o no verificable: ${salida%%$'\n'*}" ;;
+    *) log "no borro $2/$3: falló el rename exclusivo a $4: ${salida%%$'\n'*}" ;;
+  esac
+  return "$estado"
+}
+
+# Un marcador de reserva abandonado (remote-run ya no lo sostiene) no impide borrar la copia.
+marcador_abandonado() { # $1 = ruta del marcador .remote-run.lock
+  /usr/bin/python3 -B - "$RR" "$1" "$INVENTARIO" <<'PY'
+import os
+from pathlib import Path
+import runpy
+import stat
+import sys
+import time
+
+raiz, marcador, inventario = sys.argv[1:]
+try:
+    if not stat.S_ISREG(os.lstat(marcador).st_mode):
+        sys.exit(1)
+    with open(marcador, encoding='utf-8', errors='replace') as archivo:
+        dueno = archivo.read(256).strip()
+    inv = runpy.run_path(inventario)
+    if not inv['ID_CORRIDA'].fullmatch(dueno) or inv['reserva_viva'](raiz, dueno, Path(marcador), time.time()):
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
 PY
 }
 
@@ -296,7 +420,7 @@ borrar_en() {
     if [ "${4:-}" = copia ]; then
       # No hay recorridos entre estas comprobaciones finales y el rename.
       if [ -e "./$2/.remote-run.lock" ] || [ -L "./$2/.remote-run.lock" ]; then
-        log "no borro $1/$2: apareció un lock"; exit 1
+        marcador_abandonado "./$2/.remote-run.lock" || { log "no borro $1/$2: apareció un lock"; exit 1; }
       fi
       mtime=$(stat -f %m "./$2") && ahora=$(date +%s) || {
         log "no borro $1/$2: falló stat del mtime directo o date"; exit 1;
@@ -308,11 +432,10 @@ borrar_en() {
         log "no borro $1/$2: el mtime directo tiene menos de $COPIA_VENTANA"; exit 1;
       }
       if [ "$DRY" = 1 ]; then
+        retirar_espejo comprobar "$1" "$2" "$destino" || exit 1
         log "[dry-run] borraría $1/$2 ($3; rename previo a $destino)"; exit 0
       fi
-      if ! renombrar_exclusivo "./$2" "$destino"; then
-        log "no borro $1/$2: falló el rename exclusivo a $destino"; exit 1
-      fi
+      retirar_espejo retirar "$1" "$2" "$destino" || exit 1
       log "renombrada $1/$2 a $destino"
       if rm -rf -- "$destino"; then
         log "borrado $destino ($3)"
@@ -661,7 +784,7 @@ copias = datos['copias']
 if emergencia:
     copias = sorted(copias, key=lambda c: (c['ultimoUso'] or 0, c['ruta']))
 for c in copias:
-    if c['borrable'] is True and c['clase'] == 'inactiva' and visible(c):
+    if c['borrable'] is True and c['clase'] in ('inactiva', 'lock-huerfano') and visible(c):
         copia = nombre(c['ruta'], work)
         fila = 'work\t' + copia
         if emergencia:
@@ -726,9 +849,9 @@ en_uso() { # Un error al leer la captura también conserva la candidata.
   return 0
 }
 
-libre_ahora() { # sin lock y sin procesos dentro, con un lsof hecho justo antes de borrar
+libre_ahora() { # sin reserva viva y sin procesos dentro, con un lsof hecho justo antes de borrar
   if [ -e "$1/.remote-run.lock" ] || [ -L "$1/.remote-run.lock" ]; then
-    log "no borro $1: tiene lock"; return 1
+    marcador_abandonado "$1/.remote-run.lock" || { log "no borro $1: tiene lock"; return 1; }
   fi
   lsof_sin_uso "$1" "reglas 1 y 3: lsof previo"
 }
@@ -945,6 +1068,94 @@ if [ "$WORK_EMERG" = 1 ]; then
       log "EMERGENCIA work: total liberado observado $((work_libre - antes)) GB (df, resolución 1 GB; incluye actividad concurrente)"
     fi
   fi
+fi
+
+# 1b. Estados de dependencias (espejos-estado/) y candados (locks/) sin espejo en work/:
+# los que el inventario marca borrables. Los de un espejo retirado ya se quitaron con él.
+if [ "$INV_OK" = 1 ]; then
+  acotado "regla 1: estados y candados huérfanos" "$RR" /usr/bin/python3 -B - "$RR" "$INVENTARIO" "$COPIA_MIN" "$DRY" <<'PY' ||
+from datetime import datetime
+import fcntl
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+
+raiz, inventario, minutos, seco = sys.argv[1:]
+raiz, seco, ventana = Path(raiz), seco == '1', int(minutos) * 60
+inv = runpy.run_path(inventario)
+trabajo = raiz / 'work'
+vigentes = {}
+
+
+def log(mensaje):
+    print(datetime.now().strftime('%F %T') + ' ' + mensaje, flush=True)
+
+
+def espejos():
+    """Nombres y claves de candado de work/; se rehacen si work/ cambió desde la última vez."""
+    marca = os.stat(trabajo).st_mtime_ns
+    if vigentes.get('marca') != marca:
+        entradas = inv['listar'](trabajo)
+        vigentes.update(marca=marca, nombres={p.name for p in entradas},
+                        claves={inv['clave_candado'](p) for p in entradas})
+    return vigentes['nombres'], vigentes['claves']
+
+
+def retirar(ruta, motivo, antiguedad):
+    try:
+        if time.time() - ruta.lstat().st_mtime < antiguedad:
+            return
+        if seco:
+            log('[dry-run] retiraría ' + str(ruta) + ' (' + motivo + ')')
+        else:
+            os.unlink(ruta)
+            log('retirado ' + str(ruta) + ' (' + motivo + ')')
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        log('no pude retirar ' + str(ruta) + ': ' + str(error))
+
+
+try:
+    estados, candados = inv['auxiliares'](raiz, time.time(), inv['listar'](trabajo), ventana // 60)
+except (OSError, ValueError) as error:
+    sys.exit('no pude listar work/: ' + str(error))
+for item in estados:
+    ruta = Path(item['ruta'])
+    if item['borrable'] and inv['ESTADO_ESPEJO'].fullmatch(ruta.name).group(1) not in espejos()[0]:
+        retirar(ruta, 'estado huérfano; ' + item['motivo'], ventana)
+for item in candados:
+    ruta = Path(item['ruta'])
+    if not item['borrable']:
+        continue
+    clave = inv['CANDADO_ESPEJO'].fullmatch(ruta.name).group(1)
+    if item['clase'] == 'temporal':
+        retirar(ruta, item['motivo'], inv['VENTANA_PREPARACION'])
+        continue
+    # Bajo el candado de reclamar(): un espejo que reaparece o un reclamo en curso lo conservan.
+    candado = None
+    try:
+        candado = os.open(raiz / 'locks' / (clave + '.lock'), os.O_RDWR | os.O_NOFOLLOW)
+        fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        log('conservo ' + str(ruta) + ': candado tomado')
+        os.close(candado)
+        continue
+    except OSError as error:
+        log('conservo ' + str(ruta) + ': ' + str(error))
+        continue
+    try:
+        if clave not in espejos()[1]:
+            retirar(ruta, 'candado huérfano; ' + item['motivo'], ventana)
+    finally:
+        if candado is not None:
+            os.close(candado)
+PY
+    log "regla 1: estados y candados huérfanos sin limpiar (falló o venció el tope)"
 fi
 
 # 3. remote-run/runs: terminales que el inventario marca borrables (más de 30 días).

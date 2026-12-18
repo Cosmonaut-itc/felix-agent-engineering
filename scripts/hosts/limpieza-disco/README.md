@@ -268,6 +268,65 @@ El script borra un subconjunto del que el inventario llama borrable. Deja las
 copias `lock-huerfano` y las corridas `preparacion-abortada`, que el
 inventario sí admite.
 
+### Espejos hermanos, estado y candados
+
+`remote-run` reparte las sesiones de un mismo árbol entre espejos hermanos
+`<base>-<sha1(origen\nranura)[:8]>` (ranuras 2 a 8). Cada espejo tiene un
+recibo de dependencias en `~/remote-run/espejos-estado/<espejo>.deps` (más su
+temporal `.deps.tmp`) y un candado por espejo en
+`~/remote-run/locks/<sha256(realpath(espejo))>.lock`. El productor anota la
+reserva en el marcador `.remote-run.lock` del espejo, con el id de la corrida,
+y puede anotarla también en `locks/<clave>.owner`.
+
+- **Qué es un espejo abandonado.** El inventario (`reserva_viva`) replica la
+  regla de vida del productor. Una reserva está viva si su corrida tiene
+  `exit` de menos de 5 min y su proceso sigue vivo, o no tiene `exit` y su
+  proceso sigue vivo; si, sin pid, hay una preparación en curso de menos
+  de 1 h; o si, sin pid ni preparación, la corrida (o el marcador, si no hay
+  corrida) tiene menos de 5 min.
+  Fuera de eso, la reserva está abandonada y el espejo clasifica
+  `lock-huerfano`. Cualquier duda (marcador ilegible o con id desconocido,
+  lectura fallida) cuenta como reserva viva.
+- **Política.** Un `lock-huerfano` borrable (mismas antigüedades que una copia
+  inactiva: siete días, seis horas en emergencia) se retira igual que una
+  copia `inactiva`. Antes sólo se retiraba la clase `inactiva` y todo marcador
+  vetaba el borrado; este cambio es deliberado y se puede revertir quitando
+  `lock-huerfano` de la lista de clases de `validar_inventario`.
+- **Candado del espejo.** Justo antes del rename exclusivo, y en el mismo
+  proceso, el limpiador toma `flock` no bloqueante sobre
+  `locks/<clave>.lock`. Si está tomado (una corrida reclama el espejo en ese
+  instante) no borra y lo anota. Con el candado en su poder revalida el
+  marcador y `locks/<clave>.owner`: una reserva viva o no verificable también
+  detiene el borrado. En modo seco hace las mismas comprobaciones sin tocar
+  nada.
+- **Estado y candado propios.** Con el candado aún tomado, tras el rename,
+  desvincula `espejos-estado/<espejo>.deps`, `.deps.tmp`,
+  `locks/<clave>.owner` y `locks/<clave>.lock`. No toca los de un espejo
+  que se conserva. Quitar el estado evita que un espejo nuevo con el mismo
+  nombre, frío, herede un recibo que certificaría dependencias no instaladas.
+- **Regla 1b.** Tras la regla 1 y mientras el inventario sea válido, retira
+  los estados y candados huérfanos: los que no corresponden a ningún espejo de
+  `work/`, con la antigüedad de la copia; los temporales de reclamo
+  `locks/<clave>.<id>` con más de 1 h. Un candado huérfano tomado por otro
+  proceso se conserva. Si no se pudo listar `work/`, no acredita huérfanos.
+  Lo que no tiene la forma de remote-run no se toca. En modo seco registra
+  «[dry-run] retiraría …».
+- **Ventana residual.** Desvincular `locks/<clave>.lock` mientras otro proceso
+  espera ese mismo archivo permitiría que un reclamante posterior cree otro
+  archivo y tome un candado distinto. La ventana es mínima y el marcador del
+  espejo, escrito bajo el candado, sigue protegiéndolo; sólo ocurre con un
+  espejo ya abandonado y retirado.
+- **Duplicación.** `reserva_viva` copia la regla del productor. Si el
+  productor cambia sus ventanas (5 min, 1 h), hay que actualizar las
+  constantes `VENTANA_RECLAMO` y `VENTANA_PREPARACION` del inventario.
+
+Pruebas: `tests/test_espejos_hermanos.py` cubre el hermano vivo (corrida viva,
+reserva vigente, reserva en `.owner`), el abandonado (reserva sin corrida,
+corrida terminal, runner muerto, antigüedad), el estado huérfano y el candado
+tomado. Reutiliza el arnés `tests/arnes_limpieza.py`. Se ejecutan todas con
+`cd scripts/hosts/limpieza-disco/tests && /usr/bin/python3 -B -m unittest discover -v`
+en la Mini.
+
 Las pruebas de `tests/test_emergencia_work.py` extraen sólo la regla 1 a un
 harness temporal con HOME de fixture. Cubren `--dry-run` y borrado real sólo
 dentro del fixture, con rename exclusivo y freno sólo por `df`.
