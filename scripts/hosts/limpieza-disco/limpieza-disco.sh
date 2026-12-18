@@ -939,20 +939,26 @@ def consultar(args):
 
 
 def pids_propios(uid):
-    salida = consultar(['ps', '-U', str(uid), '-o', 'pid=,stat='])
+    # Por uid efectivo: ps -U/-u también listan procesos de root con uid real
+    # propio (login -pf de Terminal.app), cuyo cwd lsof no puede leer, y la
+    # cobertura quedaba incompleta mientras hubiera una pestaña abierta.
+    salida = consultar(['ps', '-ax', '-o', 'pid=,uid=,stat='])
     pids = set()
     vistos = set()
     for linea in salida.splitlines():
         campos = linea.split()
-        if (len(campos) != 2 or not re.fullmatch(r'[1-9][0-9]*', campos[0])
-                or not re.fullmatch(r'[A-Z?][A-Za-z0-9+<>-]*', campos[1])):
+        if (len(campos) != 3 or not re.fullmatch(r'[1-9][0-9]*', campos[0])
+                or not re.fullmatch(r'-?[0-9]+', campos[1])
+                or not re.fullmatch(r'[A-Z?][A-Za-z0-9+<>-]*', campos[2])):
             raise ValueError('captura ps no verificable')
+        if int(campos[1]) != uid:
+            continue
         pid = int(campos[0])
         if pid in vistos:
             raise ValueError('pid repetido en captura ps')
         vistos.add(pid)
         # Un zombie ya no tiene cwd; no es un proceso vivo que use una copia.
-        if not campos[1].startswith('Z'):
+        if not campos[2].startswith('Z'):
             pids.add(pid)
     if not vistos:
         raise ValueError('captura ps vacía')

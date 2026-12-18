@@ -98,14 +98,26 @@ if sys.argv[1] == '-axww':
         sys.stderr.buffer.write(r.stderr)
         sys.exit(r.returncode)
     sys.exit(0)
-if sys.argv[1] == '-U':
+if sys.argv[1] in ('-U', '-ax'):
     root = Path(os.environ['HARNESS'])
     c = json.loads((root / 'config.json').read_text())
     p = root / 'ps.index'
     i = int(p.read_text()) if p.exists() else 0
     p.write_text(str(i + 1))
     snapshots = c.get('ps_snapshots', [str(c.get('pid', 123)) + ' S'])
-    print(snapshots[min(i, len(snapshots) - 1)])
+    propio = os.stat(Path(os.environ['HOME']) / 'remote-run').st_uid
+    # Filas "pid estado" son del uid propio; "pid uid estado" fijan el uid.
+    # ps -U lista además las filas de ps_ruid_propio (uid real propio, uid
+    # efectivo ajeno), como hace ps con el login de Terminal.app.
+    for linea in snapshots[min(i, len(snapshots) - 1)].split('\\n'):
+        campos = linea.split()
+        if sys.argv[1] == '-ax':
+            print(campos[0], propio, campos[1]) if len(campos) == 2 else print(linea)
+        elif len(campos) == 3 and campos[1].lstrip('-').isdigit():
+            if int(campos[1]) == propio or campos[0] in c.get('ps_ruid_propio', []):
+                print(campos[0], campos[2])
+        else:
+            print(linea)
     sys.exit(c.get('ps_rc', 0))
 os.execv('/bin/ps', ['ps'] + sys.argv[1:])
 ''')

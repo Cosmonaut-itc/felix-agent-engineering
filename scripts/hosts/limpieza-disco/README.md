@@ -143,7 +143,7 @@ demás.
   revalidación de corridas nuevas y rename exclusivo.
   La protección de cwd cubre **los procesos del usuario que ejecuta la
   limpieza**, que crea y usa `~/remote-run`. Toma sus PID vivos con
-  `ps -U <uid> -o pid=,stat=` antes de consultar una sola vez
+  `ps -ax -o pid=,uid=,stat=` (filtrando por uid efectivo) antes de consultar una sola vez
   `lsof -a -d cwd -Fn`. Valida la captura entera antes de la primera candidata:
   cada registro debe ser `p<pid>`, `fcwd`, `n<ruta absoluta>`, sin PID repetidos,
   campos sueltos ni rutas vacías. Si un PID propio falta, vuelve a consultar

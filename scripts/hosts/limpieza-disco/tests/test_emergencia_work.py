@@ -72,6 +72,22 @@ class EmergenciaWorkTest(ArnesLimpieza):
         self.assertIn('pids vivos ausentes 456,789', self.log)
         self.assertEqual((self.root / 'ps.index').read_text(), '2')
 
+    def test_ps_filtra_por_uid_efectivo(self):
+        # Un proceso de root con uid real propio (login de Terminal.app) sale en
+        # ps -U, pero su cwd no es legible: no debe cancelar la emergencia.
+        self.copia()
+        self.config['ps_snapshots'] = ['123 S\n9999 0 S']
+        self.config['ps_ruid_propio'] = ['9999']
+        self.assertEqual(self.ejecutar(), ['copia'], self.log)
+        self.assertNotIn('cobertura', self.log)
+
+    def test_ps_fila_del_uid_propio_sigue_contando(self):
+        self.copia()
+        self.config['ps_snapshots'] = [f'123 S\n456 {os.getuid()} S']
+        self.assertEqual(self.ejecutar(), [])
+        self.assertIn('cobertura', self.log)
+        self.assertIn('456', self.log)
+
     def test_ps_no_verificable_cierra(self):
         self.copia()
         formato_invalido = 'captura ps no verificable'
