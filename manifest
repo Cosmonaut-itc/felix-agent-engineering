@@ -1,6 +1,6 @@
 # tipo fuente destino (o nombre)
 # upstream: directorio de vendor, repo y seguimiento (tags = último release semver, head = rama por defecto)
-# ref: skill copiada a vendor para consulta por ruta, sin instalar
+# ref: skill copiada a vendor para consulta por ruta; no se instala como skill, se enlaza en ~/.agents/vendor y ~/.claude/vendor
 # file ... si-existe: enlaza sólo si el directorio del destino ya existe en este host
 file fleet/rack/rack-inspeccionar ~/.local/bin/rack-inspeccionar
 file fleet/tren/pao-tren ~/.local/bin/pao-tren
