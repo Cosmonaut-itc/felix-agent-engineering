@@ -449,12 +449,14 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
         return False
 
     espera_main = lecturas.actual
-    marca = previo.envios.get(activo.id) if promocion else None
+    # Apagada la opción, como main: ni la marca incoherente ni un ACK
+    # discordante aplazan el tick; Lecturas no escribe sin la opción.
+    marca = previo.envios.get(activo.id) if promocion and recuperar else None
     if marca and marca["intento"] == activo.fase.intentos and not previo.coherente(estado, activo):
         if not espera_main or espera_main["causa"] != "identidad-discordante":
             aplazar("promocion", "identidad-discordante", promocion.clave)
         return salida(estado)
-    for fila in ledger.outbox(repo):
+    for fila in ledger.outbox(repo) if recuperar else ():
         if fila["estado"] == "resultado":
             try:
                 efecto = desde_datos(json.loads(fila["payload"]))
@@ -749,7 +751,7 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
             feedback = efecto.tipo in FEEDBACK
             tren = por_id.get(efecto.datos[0]) if efecto.datos else None
             # Una B que main dejó atrás no se arma, publica ni lanza: el paso la rearma.
-            if not feedback and (estado.pausa or not vigencia.vigente(efecto, tren, observacion)):
+            if not feedback and (estado.pausa or not vigencia.vigente(efecto, tren, observacion, recuperar)):
                 continue
             if not feedback and sin_cobertura:
                 continue
@@ -762,13 +764,13 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
                 continue
             # La obligación es durable y de todo el repo. No gastar un intento
             # ni reabrir verificar mientras otra operación exige cancelación.
-            if efecto.tipo == "promover" and (
+            if efecto.tipo == "promover" and (recuperar and (
                     not isinstance(tren.fase, Promoviendo) or
-                    efecto != efecto_promover(tren.id, tren.fase.intentos) or previo.bloqueado(repo) or
+                    efecto != efecto_promover(tren.id, tren.fase.intentos)) or previo.bloqueado(repo) or
                     previo.retenido(tren.fase.certificado.B, tren.fase.certificado.C)):
                 continue
             # Una espera de main de otra generación del armado no lo autoriza.
-            if (efecto.tipo == "armar-candidato" and
+            if (recuperar and efecto.tipo == "armar-candidato" and
                     (not isinstance(tren.fase, Congelado) or
                      not ledger.armado_valido(repo, tren.id, efecto.clave))):
                 continue
@@ -959,7 +961,7 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
             return
         for tren in nuevo.trenes:
             if (not isinstance(tren.fase, EsperandoCI)
-                    or base_vieja(tren.fase, observacion)
+                    or recuperar and base_vieja(tren.fase, observacion)
                     or plazo_progreso_vencido(nuevo, tren, observacion) or not aplazado(tren.id)):
                 continue
             # Si falta publicar CI, el efecto hará el prelanzamiento tras publicar.
@@ -1031,7 +1033,8 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
         # C1 (opción A): la pausa congela la promoción; cualquier juicio sobre
         # un tren en Promoviendo lee main antes y reconoce la llegada de C.
         completo = operacion in ("abortar", "promover") and promocion_abierta(tren)
-        if (operacion and tren and isinstance(tren.fase, Promoviendo) and
+        abierta = completo or recuperar and tren and isinstance(tren.fase, Promoviendo)
+        if (operacion and abierta and
                 not error_decision(estado, decision, observacion.pausa_id)):
             cert = tren.fase.certificado
             heads = tuple(e.entrega.head for e in estado.entradas

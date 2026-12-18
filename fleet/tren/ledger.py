@@ -346,7 +346,8 @@ class Ledger:
         if sombra or operativo:
             iniciales = {e.entrega.recibo: e for e in map(desde_datos, admisiones_entrega(self.db, repo))}
             nuevas = tuple(iniciales.get(e.entrega.recibo, e) for e in nuevas)
-        return replace(estado, entradas=estado.entradas + nuevas)
+        return replace(estado, entradas=estado.entradas + nuevas,
+                       recuperar_main=self.recuperacion_activa(repo))
 
     def armado_consumido(self, estado, consumido):
         # Reanudar emite otra clave. Contrastar el ACK con el efecto y su resultado.

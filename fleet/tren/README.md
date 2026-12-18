@@ -1738,6 +1738,16 @@ también reabre la lectura. Ninguna de estas órdenes acredita el resultado.
 Desactivar la opción congela la recuperación pendiente. Una identidad
 discordante exige reparar la discrepancia antes de reconciliar.
 
+Con la opción apagada, el tren sigue las reglas de main en pausas, juicios y
+armado. Un escritor externo sustituye la pausa vigente, sin `pausa_diferida`
+ni `tren_pausa`, y una llegada no extingue la pausa. Un juicio sobre un tren
+cerrado se valida como en main y `promover` no exige la admisión vigente.
+`armar-candidato` se ejecuta con base vieja y sin `armado_valido`. Un PR
+fusionado de una promoción pausada caduca. La marca de envío incoherente y el
+ACK discordante no aplazan el tick, y no se registra ninguna espera de main.
+El ledger guarda la opción del último tick de cada repo en
+`recuperacion_repos`, y `estado` la toma de ahí.
+
 Un ACK ya registrado se conserva aunque falle la consulta posterior. El
 evento `reconciliacion-incierta` documenta el fallo de verificación por
 separado.

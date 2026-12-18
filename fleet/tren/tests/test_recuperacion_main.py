@@ -1091,6 +1091,18 @@ c.tick(2000, frontera)
             self.assertIsNotNone(activo.cli.estado_para_espera(activo.REPO))
 
 
+def caduca_como_main(prueba, hora, envios):
+    """FA-04: apagada la opción, como main, el PR fusionado de la promoción
+    pausada caduca con aviso y nada se envía a main."""
+    with patch.object(prueba, 'sin_rojo'):
+        for prueba.hora_tick in (hora, hora + 120):
+            prueba.tick()
+    avisos = [p['payload']['body'] for p in prueba.posts('/comments')]
+    prueba.assertTrue(avisos)
+    prueba.assertTrue(all('caducó: pr-no-abierto' in a for a in avisos), avisos)
+    prueba.assertEqual(prueba.pushes_main(), envios)
+
+
 class GanchoTests(ContextoR1):
     def retener_otro(self):
         self.ventana_real()
@@ -1208,6 +1220,7 @@ class GanchoTests(ContextoR1):
         self.gancho_historico(True, compactar=True, decision='abortar')
 
     def test_vigencia_ci_historico(self):
+        self.config['recuperar_main'] = True  # C1 rige sólo con la opción (FA-04).
         self.retener_otro()
         self.pausar_con_cancelacion_fallida()
         tren = self.estado().trenes[0]
@@ -1491,6 +1504,9 @@ class GanchoTests(ContextoR1):
                                   '--motivo', 'prueba', ahora=5001)[0], 0)
         envios = self.pushes_main()
         pausa = self.estado().pausa
+        if not activar:
+            caduca_como_main(self, 5002, envios)
+            return
         for hora in (5002, 5122):
             self.hora_tick = hora
             self.tick()

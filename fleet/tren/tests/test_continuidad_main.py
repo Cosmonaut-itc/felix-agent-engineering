@@ -128,6 +128,11 @@ class ContinuidadTests(unittest.TestCase):
         self.assertEqual(decidir("reanudar", "--tren", tren.id), 2)
         self.assertFalse(t.lineas("pushes.log"))
         nuevo.tick(15240)
+        if not t.c.config["recuperar_main"] and caso.startswith("avance"):
+            # Como main: armar corre con base vieja y el paso siguiente rearma.
+            self.assertIsInstance(t.estado().trenes[-1].fase, Terminal)
+            self.assertFalse(t.lineas("pushes.log"))
+            nuevo.tick(15360)
         siguiente = t.estado().trenes[-1]
         if caso == "rojo":
             # K5: reanudar retoma el mismo tren; el rojo no envía nada a main.

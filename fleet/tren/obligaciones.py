@@ -171,7 +171,7 @@ class Hechos:
         for e in estado.entradas:
             recibo = e.entrega.recibo
             vista = vistas.get(recibo)
-            if (estado.pausa and vista and vista.mergeado and not vista.abierto and tren
+            if (estado.recuperar_main and estado.pausa and vista and vista.mergeado and not vista.abierto and tren
                     and isinstance(tren.fase, Promoviendo) and recibo in tren.recibos
                     and recibo not in rechazos):
                 # Como en reducir: un PR fusionado de una promoción pausada puede

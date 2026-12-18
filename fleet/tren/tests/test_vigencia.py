@@ -531,6 +531,15 @@ class PausasTests(ContextoR1):
         self.hora_tick += PLAZO_CI
         self.tick()
         self.assertEqual(self.estado().pausa.detalle, 'pre-aterrizaje:ci-sin-resultado')
+        if not activa:
+            # FA-04: sin C1, la llegada durante la pausa caduca como en main.
+            tren = self.estado().trenes[0]
+            with self.ledger() as ledger:
+                marcas_envio.como_historico(ledger, activo.REPO)
+            self.comando(self.fuente, 'fetch', str(self.origen), tren.fase.certificado.C)
+            self.push(tren.fase.certificado.C, 'refs/heads/main')
+            recuperacion.caduca_como_main(self, self.hora_tick + 120, 0)
+            return
         self.llegada()
         # F1 (opción B): con recuperar_main, el promover que lee main en B sin
         # envío abierto no cuenta como intento ni consume su clave. N la consume.

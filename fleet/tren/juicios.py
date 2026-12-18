@@ -89,6 +89,8 @@ def tren_pausado(estado):
 
 def operacion_pausa(estado, tren, accion):
     operacion = politica(estado.pausa).get(accion)
+    if not estado.recuperar_main:
+        return operacion
     if (operacion in ("ci-nuevo", "reiniciar-ci-promocion", "promover", "publicar") and tren
             and estado.tren_pausa == tren.id
             and tren.fase in (Terminal("DEVUELTO"), Terminal("PARTIDO"), Terminal("REARMAR"))):
@@ -177,7 +179,8 @@ def error_decision(estado, decision, pausa_id):
         return "decision-no-admitida"
     if tren is None and operacion != "continuar":
         return "tren-no-vigente"
-    if tren and isinstance(tren.fase, Terminal) and operacion != "continuar":
+    if tren and isinstance(tren.fase, Terminal) and (operacion != "continuar" or (
+            not estado.recuperar_main and estado.pausa.motivo != "escritor-externo")):
         return "tren-terminal"
     if decision.decision == "expulsar":
         miembros = {e.entrega.pr for e in estado.entradas if e.entrega.recibo in tren.recibos}
@@ -315,7 +318,7 @@ def resolver(estado, observacion):
                           "solicitar-ci", (tren.id,)),)
     elif operacion == "reiniciar-ci-promocion":
         estado = cambiar_plazo_ci_promocion(estado, tren, observacion.ahora)
-    elif operacion == "publicar" and base_vieja(tren.fase, observacion):
+    elif operacion == "publicar" and estado.recuperar_main and base_vieja(tren.fase, observacion):
         estado = rearmar(estado, tren, temprano=True)
     elif operacion in ("armar", "publicar"):
         tipo = "armar-candidato" if operacion == "armar" else "solicitar-ci"
@@ -340,9 +343,11 @@ def resolver(estado, observacion):
             if isinstance(fase, Corriendo) else (efecto_diagnostico(tren, fase),))
     elif operacion == "promover":
         vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
-        admitido = all(isinstance(admision_entrada(e, vistas, observacion), Admitido)
-                       for e in estado.entradas if e.entrega.recibo in tren.recibos)
-        if admitido and not tren.fase.caducidades and lectura_ci(tren, observacion) == "verde":
+        admitido = not estado.recuperar_main or (
+            not tren.fase.caducidades and
+            all(isinstance(admision_entrada(e, vistas, observacion), Admitido)
+                for e in estado.entradas if e.entrega.recibo in tren.recibos))
+        if admitido and lectura_ci(tren, observacion) == "verde":
             fase = replace(tren.fase, intentos=tren.fase.intentos + 1, reintento_pendiente=False,
                            reintento_autorizado=False)
             estado = cambiar_fase(estado, tren, fase)

@@ -130,8 +130,10 @@ def liquidar(registro, ahora, *, estado=None, base=None, leidas=(), fallo=None, 
     return proyectar(registro, pendientes, ahora)
 
 
-def vigente(efecto, tren, observacion):
+def vigente(efecto, tren, observacion, recuperar):
+    """Apagada la opción, como main: armar con base vieja sí corre."""
     if tren is None or isinstance(tren.fase, Terminal):
         return False
-    return (efecto.tipo not in ("armar-candidato", "solicitar-ci", "iniciar-suite")
-            or not base_vieja(tren.fase, observacion))
+    tipos = ("armar-candidato", "solicitar-ci", "iniciar-suite") if recuperar else (
+        "solicitar-ci", "iniciar-suite")
+    return efecto.tipo not in tipos or not base_vieja(tren.fase, observacion)
