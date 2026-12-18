@@ -110,8 +110,10 @@ empezar la pasada y aplica las reglas 1 y 3 justo después, antes de las
 demás.
 
 - **Regla 1.** Borra copias de `work/` que el inventario marca `borrable` con
-  clase `inactiva`: siete días sin uso, sin lock y sin corridas vivas o
-  dudosas.
+  clase `inactiva` (siete días sin uso, sin lock y sin corridas vivas o
+  dudosas) o `lock-huerfano` (siete días sin uso, con un lock cuya reserva ya
+  no está viva; ver «Espejos hermanos»). Una reserva viva o no verificable
+  conserva la copia.
 - **EMERGENCIA work.** Sólo si al iniciar quedan menos de 40 GB libres,
   la regla 1 usa seis horas sin uso. El shell pasa explícitamente
   `--copia-minutos 360` al inventario y recorre el árbol completo con
@@ -265,8 +267,77 @@ demás.
   registro de propietarios de Fleet ni el estado de comprador.
 
 El script borra un subconjunto del que el inventario llama borrable. Deja las
-copias `lock-huerfano` y las corridas `preparacion-abortada`, que el
-inventario sí admite.
+corridas `preparacion-abortada`, que el inventario sí admite.
+
+### Espejos hermanos, estado y candados
+
+`remote-run` reparte las sesiones de un mismo árbol entre espejos hermanos
+`<base>-<sha1(origen\nranura)[:8]>` (ranuras 2 a 8). Cada espejo tiene un
+recibo de dependencias en `~/remote-run/espejos-estado/<espejo>.deps` (más su
+temporal `.deps.tmp`) y un candado por espejo en
+`~/remote-run/locks/<sha256(realpath(espejo))>.lock`. El productor anota la
+reserva en el marcador `.remote-run.lock` del espejo, con el id de la corrida.
+Otros productores (el del equipo de escritorio) anotan además `locks/<clave>.owner`;
+el de la Mini no lo escribe. El limpiador lo comprueba si existe, por prudencia.
+
+- **Qué es un espejo abandonado.** El inventario (`reserva_viva`) replica la
+  regla de vida del productor. Una reserva está viva si su corrida tiene
+  `exit` de menos de 5 min y su proceso sigue vivo, o no tiene `exit` y su
+  proceso sigue vivo; si, sin pid, hay una preparación en curso de menos
+  de 1 h; o si, sin pid ni preparación, la corrida (o el marcador, si no hay
+  corrida) tiene menos de 5 min.
+  Fuera de eso, la reserva está abandonada y el espejo clasifica
+  `lock-huerfano`. Cualquier duda (marcador ilegible o con id desconocido,
+  lectura fallida) cuenta como reserva viva.
+- **Política.** Un `lock-huerfano` borrable (mismas antigüedades que una copia
+  inactiva: siete días, seis horas en emergencia) se retira igual que una
+  copia `inactiva`. Antes sólo se retiraba la clase `inactiva` y todo marcador
+  vetaba el borrado; este cambio es deliberado y se puede revertir quitando
+  `lock-huerfano` de la lista de clases de `validar_inventario`.
+- **Candado del espejo.** Justo antes del rename exclusivo, y en el mismo
+  proceso, el limpiador toma `flock` no bloqueante sobre
+  `locks/<clave>.lock`. Si está tomado (una corrida reclama el espejo en ese
+  instante) no borra y lo anota. Con el candado en su poder revalida el
+  marcador y, si existe, `locks/<clave>.owner`: una reserva viva o no
+  verificable también detiene el borrado. En modo seco hace las mismas
+  comprobaciones sin tocar nada.
+- **Estado y anotaciones propios.** Con el candado aún tomado, tras el rename,
+  desvincula `espejos-estado/<espejo>.deps`, `.deps.tmp`, `locks/<clave>.owner`
+  y los temporales de su reclamo (`locks/<clave>.<id>`). No toca los de un
+  espejo que se conserva. Quitar el estado evita que un espejo nuevo con el
+  mismo nombre, frío, herede un recibo que certificaría dependencias no
+  instaladas.
+- **El `.lock` no se quita nunca.** Pesa 0 bytes. Quitarlo mientras otro
+  reclamante lo tiene abierto, o lo abre justo después, dejaría que un
+  segundo reclamante cree otro archivo en la misma ruta y tome su propio
+  candado: dos corridas dueñas del mismo espejo. Por eso ni la regla 1 ni la
+  1b desvinculan un `locks/<clave>.lock`, y el inventario lo marca huérfano
+  pero no borrable. Un espejo retirado deja su `.lock` de 0 bytes.
+- **Regla 1b.** Tras la regla 1 y mientras el inventario sea válido, retira
+  los estados y las anotaciones `.owner` huérfanos (los que no corresponden a
+  ningún espejo de `work/`) con la antigüedad de la copia, y los temporales de
+  reclamo `locks/<clave>.<id>` con más de 1 h. Una anotación huérfana cuyo
+  candado está tomado se conserva. Si no se pudo listar `work/`, no acredita
+  huérfanos. Lo que no tiene la forma de remote-run no se toca. En modo seco
+  registra «[dry-run] retiraría …». Cada retiro se anota en un archivo de
+  rastro a medida que ocurre y la pasada lo vuelca al log aunque el hijo
+  falle o venza su tope.
+- **Limitación conocida.** Un reclamo que ya espera el candado del espejo
+  mientras el limpiador lo retira falla al arrancar y hay que relanzarlo: el
+  productor crea el directorio del espejo antes de pedir el candado y no
+  vuelve a comprobarlo. Corregirlo exige cambiar el productor; no pierde datos.
+- **Duplicación.** `reserva_viva` copia la regla del productor. Si el
+  productor cambia sus ventanas (5 min, 1 h), hay que actualizar las
+  constantes `VENTANA_RECLAMO` y `VENTANA_PREPARACION` del inventario.
+
+Pruebas: `tests/test_espejos_hermanos.py` cubre el hermano vivo (corrida viva,
+reserva vigente, reserva en `.owner`), el abandonado (reserva sin corrida,
+corrida terminal, runner muerto, antigüedad), el estado huérfano, el candado
+tomado, la regresión de los dos dueños (el retiro conserva el inodo del
+candado), el rastro de la regla 1b y los mensajes de error. Reutiliza el
+arnés `tests/arnes_limpieza.py`. Se ejecutan todas con
+`cd scripts/hosts/limpieza-disco/tests && /usr/bin/python3 -B -m unittest discover -v`
+en la Mini.
 
 Las pruebas de `tests/test_emergencia_work.py` extraen sólo la regla 1 a un
 harness temporal con HOME de fixture. Cubren `--dry-run` y borrado real sólo

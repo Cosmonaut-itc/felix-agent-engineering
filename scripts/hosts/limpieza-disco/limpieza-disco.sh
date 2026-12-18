@@ -16,14 +16,26 @@
 #
 # Qué borra:
 #   1. ~/remote-run/work/*   sólo las copias no ocultas que ~/bin/pao-inventario.py
-#                            marca borrable (inactiva: 7 días sin uso, sin lock,
-#                            sin corridas vivas o dudosas ni bloqueo global), que
-#                            sigan sin .remote-run.lock y sin procesos dentro
+#                            marca borrable (inactiva: 7 días sin uso, sin lock, o
+#                            lock-huerfano: reserva abandonada, con la misma
+#                            antigüedad; en ambos casos sin corridas vivas o
+#                            dudosas ni bloqueo global), que sigan sin reserva
+#                            viva en .remote-run.lock y sin procesos dentro
 #                            según un lsof hecho justo antes de renombrar a
 #                            STATE/borrando-* y borrar allí. Nunca
 #                            toca entradas ocultas
 #                            (.comprador-*, .borrando-*): ésas sólo las trata
 #                            borrar_copias.py con autorización explícita.
+#      Los espejos hermanos de remote-run (<base>-<hash>) son copias como las
+#      demás. Un lock abandonado (reserva sin corrida publicada y vencida, o
+#      con corrida terminal o runner muerto) clasifica lock-huerfano y se borra
+#      con la misma antigüedad; una reserva viva o no verificable la conserva.
+#      Justo antes del rename se toma el candado del espejo
+#      (locks/<clave>.lock): si está tomado no se borra; y, bajo ese candado,
+#      se revalida la reserva y se retiran el estado (espejos-estado/
+#      <espejo>.deps), su .owner y los temporales de su reclamo. El .lock del
+#      candado no se quita nunca. La regla 1b retira, con la misma antigüedad,
+#      los estados y .owner cuyo espejo ya no existe, y los temporales viejos.
 #   2. Temporales de pytest  /private/tmp/bt-*, /private/tmp/gold*, ~/pytest-bt-*
 #                            y cualquier carpeta mía de /private/tmp con
 #                            subcarpetas popen-gw* (--basetemp de xdist), más los
@@ -131,13 +143,79 @@ borrar() { # $1 = ruta, $2 = motivo
 }
 
 renombrar_exclusivo() { # $3 opcional: ctime en ns del recorrido previo de la regla 9
+  # $4 opcional: comprobar|retirar, con $5 = raíz de remote-run y $6 = inventario.
+  # Con $4, el espejo se trata bajo el candado que remote-run toma para reclamarlo:
+  # sin candado tomado ni reserva viva; retirar quita también su estado, su .owner y los
+  # temporales de su reclamo, pero nunca su .lock.
   # RENAME_EXCL no copia entre volúmenes ni pisa un destino.
-  /usr/bin/python3 -B - "$1" "$2" "${3:-}" <<'PY'
+  /usr/bin/python3 -B - "$1" "$2" "${3:-}" "${4:-}" "${5:-}" "${6:-}" <<'PY'
 import ctypes
+import fcntl
+import hashlib
 import os
+from pathlib import Path
+import re
+import runpy
+import stat
 import sys
+import time
 
-origen, destino, ctime_antes = sys.argv[1:]
+TEMPORAL = re.compile(r'[0-9]{8}-[0-9]{6}-[0-9a-f]{6}')
+origen, destino, ctime_antes, modo, raiz, inventario = sys.argv[1:]
+
+
+def veto(codigo, mensaje):
+    print(mensaje, file=sys.stderr)
+    sys.exit(codigo)
+
+
+def candado_del_espejo():
+    """El candado de reclamar(): mientras lo tengamos, nadie reclama este espejo a mitad."""
+    carpeta = os.path.join(raiz, 'locks')
+    try:
+        if not stat.S_ISDIR(os.lstat(carpeta).st_mode):
+            veto(5, 'locks no es un directorio regular')
+    except FileNotFoundError:
+        return None, None
+    clave = hashlib.sha256(os.path.realpath(origen).encode()).hexdigest()
+    abrir = os.O_RDWR | os.O_NOFOLLOW | (os.O_CREAT if modo == 'retirar' else 0)
+    try:
+        candado = os.open(os.path.join(carpeta, clave + '.lock'), abrir, 0o600)
+    except FileNotFoundError:
+        return clave, None
+    try:
+        fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        veto(3, 'candado del espejo tomado')
+    return clave, candado
+
+
+def sin_reserva_viva(clave):
+    inv = runpy.run_path(inventario)
+    marcadores = [os.path.join(origen, '.remote-run.lock')]
+    if clave:
+        marcadores.append(os.path.join(raiz, 'locks', clave + '.owner'))
+    for marcador in marcadores:
+        try:
+            info = os.lstat(marcador)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            veto(4, 'marcador no regular: ' + marcador)
+        with open(marcador, encoding='utf-8', errors='replace') as archivo:
+            dueno = archivo.read(256).strip()
+        if marcador.endswith('.owner') and not dueno:
+            continue
+        if not inv['ID_CORRIDA'].fullmatch(dueno) or inv['reserva_viva'](raiz, dueno, Path(marcador), time.time()):
+            veto(4, 'reserva viva o marcador no verificable: ' + marcador)
+
+
+clave = candado = None
+if modo:
+    clave, candado = candado_del_espejo()
+    sin_reserva_viva(clave)
+    if modo == 'comprobar':
+        sys.exit(0)
 libc = ctypes.CDLL(None, use_errno=True)
 rename = libc.renamex_np
 rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
@@ -160,6 +238,68 @@ if ctime_antes:
     except OSError as error:
         # El rename ya se hizo. Devuelve el motivo para que el llamante lo revierta.
         print(f'falló lstat tras el rename: {error}')
+if modo:
+    # Siguen bajo el candado: un reclamo nuevo del mismo nombre no hereda un recibo ajeno.
+    # El .lock se conserva siempre: si se quitara mientras otro reclamante lo tiene abierto,
+    # el siguiente crearía otro inodo en la misma ruta y habría dos dueños del espejo.
+    nombre = os.path.basename(origen)
+    sobrantes = [os.path.join(raiz, 'espejos-estado', nombre + sufijo) for sufijo in ('.deps', '.deps.tmp')]
+    if clave:
+        sobrantes.append(os.path.join(raiz, 'locks', clave + '.owner'))
+        try:
+            nombres = os.listdir(os.path.join(raiz, 'locks'))
+        except OSError:
+            nombres = []
+        # Temporales del reclamo (<clave>.<id de corrida>): un reclamo a medias de este espejo.
+        sobrantes += [os.path.join(raiz, 'locks', n) for n in nombres
+                      if n.startswith(clave + '.') and TEMPORAL.fullmatch(n[len(clave) + 1:])]
+    for sobrante in sobrantes:
+        try:
+            os.unlink(sobrante)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f'no pude retirar {sobrante}: {error}')
+        else:
+            print(f'retirado {sobrante} (estado del espejo)')
+PY
+}
+
+# Retira (o sólo comprueba) un espejo de work/ bajo el candado de remote-run.
+retirar_espejo() { # $1 = comprobar|retirar, $2 = padre, $3 = nombre, $4 = destino
+  local salida estado linea
+  salida=$(renombrar_exclusivo "./$3" "$4" "" "$1" "$RR" "$INVENTARIO" 2>&1); estado=$?
+  case "$estado" in
+    0) while IFS= read -r linea; do [ -z "$linea" ] || log "$linea"; done <<< "$salida" ;;
+    3) log "no borro $2/$3: candado del espejo tomado" ;;
+    5) log "no borro $2/$3: locks no es un directorio regular" ;;
+    4) log "no borro $2/$3: apareció un lock con reserva viva o no verificable: ${salida%%$'\n'*}" ;;
+    *) log "no borro $2/$3: falló el retiro hacia $4 (código $estado): ${salida##*$'\n'}" ;;
+  esac
+  return "$estado"
+}
+
+# Un marcador de reserva abandonado (remote-run ya no lo sostiene) no impide borrar la copia.
+marcador_abandonado() { # $1 = ruta del marcador .remote-run.lock
+  /usr/bin/python3 -B - "$RR" "$1" "$INVENTARIO" <<'PY'
+import os
+from pathlib import Path
+import runpy
+import stat
+import sys
+import time
+
+raiz, marcador, inventario = sys.argv[1:]
+try:
+    if not stat.S_ISREG(os.lstat(marcador).st_mode):
+        sys.exit(1)
+    with open(marcador, encoding='utf-8', errors='replace') as archivo:
+        dueno = archivo.read(256).strip()
+    inv = runpy.run_path(inventario)
+    if not inv['ID_CORRIDA'].fullmatch(dueno) or inv['reserva_viva'](raiz, dueno, Path(marcador), time.time()):
+        sys.exit(1)
+except OSError:
+    sys.exit(1)
 PY
 }
 
@@ -296,7 +436,7 @@ borrar_en() {
     if [ "${4:-}" = copia ]; then
       # No hay recorridos entre estas comprobaciones finales y el rename.
       if [ -e "./$2/.remote-run.lock" ] || [ -L "./$2/.remote-run.lock" ]; then
-        log "no borro $1/$2: apareció un lock"; exit 1
+        marcador_abandonado "./$2/.remote-run.lock" || { log "no borro $1/$2: apareció un lock"; exit 1; }
       fi
       mtime=$(stat -f %m "./$2") && ahora=$(date +%s) || {
         log "no borro $1/$2: falló stat del mtime directo o date"; exit 1;
@@ -308,11 +448,10 @@ borrar_en() {
         log "no borro $1/$2: el mtime directo tiene menos de $COPIA_VENTANA"; exit 1;
       }
       if [ "$DRY" = 1 ]; then
+        retirar_espejo comprobar "$1" "$2" "$destino" || exit 1
         log "[dry-run] borraría $1/$2 ($3; rename previo a $destino)"; exit 0
       fi
-      if ! renombrar_exclusivo "./$2" "$destino"; then
-        log "no borro $1/$2: falló el rename exclusivo a $destino"; exit 1
-      fi
+      retirar_espejo retirar "$1" "$2" "$destino" || exit 1
       log "renombrada $1/$2 a $destino"
       if rm -rf -- "$destino"; then
         log "borrado $destino ($3)"
@@ -496,7 +635,7 @@ log "inicio (libre: ${antes} GB$([ "$EMERG" = 1 ] && echo ", EMERGENCIA")$([ "$D
 
 # Reglas 1 y 3: el inventario decide qué es borrable en ~/remote-run.
 # Instalado junto a este script; desde un temporal permite una pasada en seco previa.
-MARCA= INV_JSON= INV_LISTA= INV_ERR= EN_USO= USO_CWD= USO_ABIERTOS= USO_PS= USO_BASETEMP= RUNS_NUEVAS= CWD_WORK=
+MARCA= INV_JSON= INV_LISTA= INV_ERR= EN_USO= USO_CWD= USO_ABIERTOS= USO_PS= USO_BASETEMP= RUNS_NUEVAS= CWD_WORK= AUX_LOG=
 INV_OK=1 USO_OK=1 INV_MOTIVO=
 sin_uso() {
   log "reglas 1, 2, 3, 5, 6, 7 y 9 sin borrar: $1"
@@ -505,7 +644,7 @@ sin_uso() {
 limpiar_temporales() {
   soltar_lock
   for temporal in "$MARCA" "$INV_JSON" "$INV_LISTA" "$INV_ERR" "$EN_USO" \
-      "$USO_CWD" "$USO_ABIERTOS" "$USO_PS" "$USO_BASETEMP" "$RUNS_NUEVAS" "$CWD_WORK"; do
+      "$USO_CWD" "$USO_ABIERTOS" "$USO_PS" "$USO_BASETEMP" "$RUNS_NUEVAS" "$CWD_WORK" "$AUX_LOG"; do
     [ -z "$temporal" ] || rm -f -- "$temporal"
   done
 }
@@ -661,9 +800,9 @@ copias = datos['copias']
 if emergencia:
     copias = sorted(copias, key=lambda c: (c['ultimoUso'] or 0, c['ruta']))
 for c in copias:
-    if c['borrable'] is True and c['clase'] == 'inactiva' and visible(c):
+    if c['borrable'] is True and c['clase'] in ('inactiva', 'lock-huerfano') and visible(c):
         copia = nombre(c['ruta'], work)
-        fila = 'work\t' + copia
+        fila = ('work' if c['clase'] == 'inactiva' else 'work-abandonada') + '\t' + copia
         if emergencia:
             ultimo = c['ultimoUso']
             if not math.isfinite(ultimo):
@@ -726,9 +865,9 @@ en_uso() { # Un error al leer la captura también conserva la candidata.
   return 0
 }
 
-libre_ahora() { # sin lock y sin procesos dentro, con un lsof hecho justo antes de borrar
+libre_ahora() { # sin reserva viva y sin procesos dentro, con un lsof hecho justo antes de borrar
   if [ -e "$1/.remote-run.lock" ] || [ -L "$1/.remote-run.lock" ]; then
-    log "no borro $1: tiene lock"; return 1
+    marcador_abandonado "$1/.remote-run.lock" || { log "no borro $1: tiene lock"; return 1; }
   fi
   lsof_sin_uso "$1" "reglas 1 y 3: lsof previo"
 }
@@ -901,9 +1040,10 @@ if [ "$INV_OK" = 1 ]; then
     log "regla 1 sin borrar: preparación con artefactos de git en runs/$preparacion_git (copia desconocida)"
   else
     while IFS=$'\t' read -r tipo n ultimo; do
-      [ "$tipo" = work ] || continue
+      case "$tipo" in work|work-abandonada) ;; *) continue ;; esac
       case "$n" in ""|.*|*/*) continue ;; esac
       motivo="inventario: inactiva y borrable"
+      [ "$tipo" = work-abandonada ] && motivo="inventario: lock-huerfano (reserva abandonada) y borrable"
       if [ "$WORK_EMERG" = 1 ]; then
         [ "$WORK_CWD_OK" = 1 ] || break
         work_libre=$(libre_gb)
@@ -945,6 +1085,109 @@ if [ "$WORK_EMERG" = 1 ]; then
       log "EMERGENCIA work: total liberado observado $((work_libre - antes)) GB (df, resolución 1 GB; incluye actividad concurrente)"
     fi
   fi
+fi
+
+# 1b. Estados de dependencias (espejos-estado/), anotaciones .owner y temporales del
+# reclamo (locks/) sin espejo en work/: los que el inventario marca borrables. Los de un
+# espejo retirado ya se quitaron con él. Nunca se retira un locks/<clave>.lock: pesa 0
+# bytes y quitarlo mientras otro reclamante lo tiene abierto deja dos dueños del espejo.
+# Cada retiro se anota en AUX_LOG a medida que ocurre, para que quede en el log aunque
+# acotado descarte la salida del hijo (tope vencido o fallo a mitad del recorrido).
+if [ "$INV_OK" = 1 ]; then
+  AUX_LOG=$(mktemp "$STATE/AUX_LOG.XXXXXX") && [ -f "$AUX_LOG" ] && [ ! -L "$AUX_LOG" ] || {
+    AUX_LOG=; log "regla 1: estados y candados huérfanos sin limpiar (falló mktemp del rastro)"
+  }
+  [ -z "$AUX_LOG" ] || acotado "regla 1: estados y candados huérfanos" "$RR" /usr/bin/python3 -B - "$RR" "$INVENTARIO" "$COPIA_MIN" "$DRY" "$AUX_LOG" <<'PY' ||
+from datetime import datetime
+import fcntl
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+
+raiz, inventario, minutos, seco, rastro = sys.argv[1:]
+raiz, seco, ventana = Path(raiz), seco == '1', int(minutos) * 60
+inv = runpy.run_path(inventario)
+trabajo = raiz / 'work'
+vigentes = {}
+salida = open(rastro, 'a', encoding='utf-8', buffering=1)
+
+
+def log(mensaje):
+    salida.write(datetime.now().strftime('%F %T') + ' ' + mensaje + '\n')
+    salida.flush()
+
+
+def espejos():
+    """Nombres y claves de candado de work/; se rehacen si work/ cambió desde la última vez."""
+    marca = os.stat(trabajo).st_mtime_ns
+    if vigentes.get('marca') != marca:
+        entradas = inv['listar'](trabajo)
+        vigentes.update(marca=marca, nombres={p.name for p in entradas},
+                        claves={inv['clave_candado'](p) for p in entradas})
+    return vigentes['nombres'], vigentes['claves']
+
+
+def retirar(ruta, motivo, antiguedad):
+    try:
+        if time.time() - ruta.lstat().st_mtime < antiguedad:
+            return
+        if seco:
+            log('[dry-run] retiraría ' + str(ruta) + ' (' + motivo + ')')
+        else:
+            os.unlink(ruta)
+            log('retirado ' + str(ruta) + ' (' + motivo + ')')
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        log('no pude retirar ' + str(ruta) + ': ' + str(error))
+
+
+try:
+    estados, candados = inv['auxiliares'](raiz, time.time(), inv['listar'](trabajo), ventana // 60)
+except (OSError, ValueError) as error:
+    sys.exit('no pude listar work/: ' + str(error))
+for item in estados:
+    ruta = Path(item['ruta'])
+    if item['borrable'] and inv['ESTADO_ESPEJO'].fullmatch(ruta.name).group(1) not in espejos()[0]:
+        retirar(ruta, 'estado huérfano; ' + item['motivo'], ventana)
+for item in candados:
+    ruta = Path(item['ruta'])
+    if not item['borrable']:
+        continue
+    clave = inv['CANDADO_ESPEJO'].fullmatch(ruta.name).group(1)
+    if item['clase'] == 'temporal':
+        # De un espejo vivo no se toca; el de uno retirado ya se quitó con él.
+        if clave not in espejos()[1]:
+            retirar(ruta, item['motivo'], inv['VENTANA_PREPARACION'])
+        continue
+    if ruta.name.endswith('.lock'):
+        continue  # el inventario ya no los marca borrables; nunca se quita un candado
+    # Una anotación .owner huérfana, bajo el candado de reclamar(): un espejo que reaparece
+    # o un reclamo en curso la conservan. Sólo se abre el candado; no se crea ni se quita.
+    candado = None
+    try:
+        candado = os.open(raiz / 'locks' / (clave + '.lock'), os.O_RDWR | os.O_NOFOLLOW)
+        fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        pass
+    except BlockingIOError:
+        log('conservo ' + str(ruta) + ': candado tomado')
+        os.close(candado)
+        continue
+    except OSError as error:
+        log('conservo ' + str(ruta) + ': ' + str(error))
+        continue
+    try:
+        if clave not in espejos()[1]:
+            retirar(ruta, 'anotación huérfana; ' + item['motivo'], ventana)
+    finally:
+        if candado is not None:
+            os.close(candado)
+PY
+    log "regla 1: estados y candados huérfanos sin limpiar (falló o venció el tope)"
+  [ -z "$AUX_LOG" ] || [ ! -s "$AUX_LOG" ] || cat -- "$AUX_LOG"
 fi
 
 # 3. remote-run/runs: terminales que el inventario marca borrables (más de 30 días).
