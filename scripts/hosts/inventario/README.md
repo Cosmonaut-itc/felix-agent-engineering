@@ -54,6 +54,24 @@ Los totales suman candidatos y pueden contar bloques compartidos entre ellos;
 no predicen el espacio recuperable de clones APFS. Sin la opción, tamaños y
 suma son `null`. Un fallo al recorrer protege ese candidato.
 
+**Reserva abandonada.** Un lock con id de corrida válido
+(`AAAAMMDD-HHMMSS-hhhhhh`) cuya reserva ya no está viva según `reserva_viva`
+(réplica de la regla de vida del productor: `exit` reciente con proceso vivo,
+proceso vivo sin `exit`, preparación en curso de menos de 1 h, o menos de 5 min
+sin pid) clasifica `lock-huerfano` y es borrable con la misma antigüedad que
+una copia inactiva. Ante cualquier duda de lectura la reserva cuenta como
+viva. El mismo tratamiento aplica al lock cuya corrida terminal se verifica.
+
+**Estados y candados.** Con espejos hermanos, el JSON añade `estados`
+(`espejos-estado/<espejo>.deps` y `.deps.tmp`) y `candados`
+(`locks/<sha256(realpath(espejo))>.{lock,owner}` y los temporales
+`locks/<clave>.<id>`), también en `totales` y `--resumen`. Cada elemento lleva
+`clase`: `asociado` (hay un espejo en `work/` con ese nombre o clave),
+`huerfano`, `temporal`, `desconocido` (forma que no es de remote-run) o
+`dudosa`. Sólo `huerfano` con la antigüedad de una copia, o un `temporal` de
+más de 1 h, es `borrable`. Si no se pudo listar `work/`, nada se acredita
+huérfano. El inventario sólo observa: el limpiador los retira bajo el candado.
+
 El inventario es una observación, no una autorización de borrado. No es una
 instantánea atómica: antes de cualquier borrado futuro se deben repetir las
 validaciones de ownership y liveness. No registra atime ni lo restaura; leer
