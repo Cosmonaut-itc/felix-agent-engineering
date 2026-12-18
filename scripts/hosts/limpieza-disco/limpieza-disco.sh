@@ -5,7 +5,8 @@
 #
 # Modo emergencia: si al empezar quedan menos de 15 GB libres, los umbrales de
 # antigüedad se acortan (entre paréntesis, el valor en emergencia).
-# Sólo work tiene otra emergencia: <40 GB, ventana de 6 h y freno en 60 GB.
+# Sólo work tiene otra emergencia: <40 GB, ventana de 1 h (regla temporal hasta
+# SEN-7602; antes 6 h) y freno en 60 GB.
 # meta identifica la copia de una preparación durante 1 h. Un git-cache instalar
 # vivo del dueño de remote-run protege la copia de su corrida a cualquier edad.
 # Sin identidad, la preparación veta work durante 1 h (15 min en su emergencia).
@@ -607,6 +608,27 @@ estado_lock=$?
 [ "$estado_lock" = 0 ] || exit "$estado_lock"
 trap soltar_lock EXIT
 
+# Regla temporal hasta SEN-7602. Sale con 1 si una tarea no terminal de
+# remote-run no deja leer su copia: así no se borra nada a ciegas.
+PY_EXCLUIR_PUEUE=$(cat <<'PY'
+import json, os, sys
+tareas = json.load(sys.stdin)['tasks']
+for tarea in tareas.values():
+    estado = tarea['status']
+    nombre = next(iter(estado)) if isinstance(estado, dict) else estado
+    if nombre == 'Done':
+        continue
+    ruta = tarea.get('path') or ''
+    if '/remote-run/runs/' not in ruta + '/':
+        continue
+    with open(os.path.join(ruta, 'meta')) as meta:
+        copias = [l.strip()[len('mirror=remote-run/work/'):] for l in meta
+                  if l.startswith('mirror=remote-run/work/')]
+    if len(copias) != 1 or not copias[0] or '/' in copias[0]:
+        sys.exit(1)
+    print(copias[0])
+PY
+)
 antes=$(libre_gb)
 [[ "$antes" =~ ^[0-9]+$ ]] || { log "sin borrar: espacio libre no verificable"; exit 1; }
 WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
@@ -615,14 +637,28 @@ PREPARACION_SEGUNDOS=$PREPARACION_NORMAL_SEGUNDOS
 COPIA_FIND=(-maxdepth 2 -mtime -7)
 INV_ARGS=(--copia-minutos "$COPIA_MIN")
 if [ "$antes" -lt 40 ]; then
-  WORK_EMERG=1 COPIA_MIN=360 COPIA_VENTANA="360 minutos"
+  WORK_EMERG=1 COPIA_MIN=60 COPIA_VENTANA="60 minutos"
   PREPARACION_SEGUNDOS=900 PREPARACION_VENTANA="15 min"
   # git status puede refrescar index mediante rename y con ello el mtime de
   # .git. No son uso. Sí recorremos sus otros hijos y todo el árbol de trabajo.
   # Los patrones relativos no excluyen archivos homónimos fuera de .git.
-  COPIA_FIND=(-mmin -360)
+  COPIA_FIND=(-mmin -60)
   INV_ARGS=(--copia-minutos "$COPIA_MIN")
-  log "EMERGENCIA work: libre ${antes} GB, sin cambios 6 h, objetivo 60 GB$([ "$DRY" = 1 ] && echo ', dry-run')"
+  log "EMERGENCIA work: libre ${antes} GB, sin cambios 1 h (regla temporal hasta SEN-7602), objetivo 60 GB$([ "$DRY" = 1 ] && echo ', dry-run')"
+  # Regla temporal: las copias de tareas Pueue no terminales no se borran.
+  # Si la fila no se puede leer, vuelve a la regla normal de 7 días.
+  EXCLUIR_PUEUE="$STATE/excluir-pueue.txt"
+  if ! /opt/homebrew/bin/pueue status --json 2>/dev/null \
+      | /usr/bin/python3 -I -B -c "$PY_EXCLUIR_PUEUE" > "$EXCLUIR_PUEUE.nuevo" \
+      || ! mv -f "$EXCLUIR_PUEUE.nuevo" "$EXCLUIR_PUEUE"; then
+    log "EMERGENCIA work sin ventana de 1 h: no pude leer las copias de la fila de Pueue; sigo con la regla de 7 días"
+    WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
+    PREPARACION_SEGUNDOS=$PREPARACION_NORMAL_SEGUNDOS PREPARACION_VENTANA="1 h"
+    COPIA_FIND=(-maxdepth 2 -mtime -7)
+    INV_ARGS=(--copia-minutos "$COPIA_MIN")
+  else
+    log "EMERGENCIA work: $(wc -l < "$EXCLUIR_PUEUE" | tr -d ' ') copias de tareas no terminales excluidas"
+  fi
 fi
 
 # Umbrales en minutos: normales y en emergencia (<15 GB libres).
@@ -1042,6 +1078,7 @@ if [ "$INV_OK" = 1 ]; then
     while IFS=$'\t' read -r tipo n ultimo; do
       case "$tipo" in work|work-abandonada) ;; *) continue ;; esac
       case "$n" in ""|.*|*/*) continue ;; esac
+      if [ "$WORK_EMERG" = 1 ] && grep -qxF -- "$n" "$EXCLUIR_PUEUE"; then log "no borro $RR/work/$n: copia de una tarea no terminal (regla temporal)"; continue; fi
       motivo="inventario: inactiva y borrable"
       [ "$tipo" = work-abandonada ] && motivo="inventario: lock-huerfano (reserva abandonada) y borrable"
       if [ "$WORK_EMERG" = 1 ]; then

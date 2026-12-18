@@ -144,6 +144,15 @@ if sys.argv[1:3] == ['-f', '%m']:
         os.utime(sys.argv[3], None)
 os.execv('/usr/bin/stat', ['stat'] + sys.argv[1:])
 ''')
+        # Regla temporal hasta SEN-7602: la fila de Pueue sale de un falso, nunca del real.
+        self.executable('pueue', '''#!/usr/bin/python3 -B
+import json, os, sys
+from pathlib import Path
+c = json.loads((Path(os.environ['HARNESS']) / 'config.json').read_text())
+if c.get('pueue_rc'):
+    sys.exit(c['pueue_rc'])
+print(c.get('pueue', '{"tasks": {}}'))
+''')
         (self.root / 'free.py').write_text('''import json, os
 from pathlib import Path
 root = Path(os.environ['HARNESS'])
@@ -158,6 +167,7 @@ print(values[min(i, len(values) - 1)])
         script = script.replace(
             'export PATH="$HOME/.bun/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"',
             'export PATH=' + shlex.quote(str(self.bin)) + ':/usr/bin:/bin:/usr/sbin:/sbin')
+        script = script.replace('/opt/homebrew/bin/pueue', str(self.bin / 'pueue'))
         old_free = "libre_gb() { df -g /System/Volumes/Data | awk 'NR==2{print $4}'; }"
         self.assertIn(old_free, script)
         script = script.replace(old_free, 'libre_gb() { /usr/bin/python3 -B "$HARNESS/free.py"; }')

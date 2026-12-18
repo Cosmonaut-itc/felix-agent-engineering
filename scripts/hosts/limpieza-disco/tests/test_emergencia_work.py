@@ -264,10 +264,11 @@ class EmergenciaWorkTest(ArnesLimpieza):
                 calls = (self.root / 'lsof.calls').read_text()
                 self.assertNotIn('["-a", "-d", "cwd", "-Fn"]', calls)
 
-    def test_emergencia_7h_si_5h_no_y_registro(self):
-        vieja = self.copia('siete', 7)
-        self.copia('cinco', 5)
-        self.assertEqual(self.ejecutar(), ['siete'])
+    def test_emergencia_2h_si_30min_no_y_registro(self):
+        # Regla temporal hasta SEN-7602: la ventana de emergencia es de 1 h.
+        vieja = self.copia('dos', 2)
+        self.copia('media', 0.5)
+        self.assertEqual(self.ejecutar(), ['dos'])
         self.assertIn('EMERGENCIA work', self.log)
         self.assertIn('último uso', self.log)
         self.assertIn('tamaño', self.log)
@@ -724,7 +725,7 @@ exec /usr/bin/grep "$@"
 
     def test_find_hijo_reciente_veta(self):
         p = self.copia()
-        self.edad(p / 'dato', 5)
+        self.edad(p / 'dato', 0.5)
         self.assertEqual(self.ejecutar(), [])
         self.assertIn('algo cambió', self.log)
 

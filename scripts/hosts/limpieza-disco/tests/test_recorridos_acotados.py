@@ -160,6 +160,9 @@ os.execv('/usr/bin/stat', ['stat'] + sys.argv[1:])
             'export PATH=' + shlex.quote(str(self.bin)) + ':/usr/bin:/bin:/usr/sbin:/sbin')
         script = script.replace("libre_gb() { df -g /System/Volumes/Data | awk 'NR==2{print $4}'; }",
                                 'libre_gb() { echo "${LIBRE_FIXTURE:-41}"; }')
+        # Regla temporal hasta SEN-7602: nunca consultar la fila real de Pueue.
+        self.executable('pueue', '#!/bin/sh\necho \'{"tasks": {}}\'\n')
+        script = script.replace('/opt/homebrew/bin/pueue', str(self.bin / 'pueue'))
         script = script.replace('RECORRIDO_SEGUNDOS=600', 'RECORRIDO_SEGUNDOS=0.5')
         script = script.replace('/private/tmp', str(self.root / 'tmp'))
         # El simctl falso también aísla las pasadas de mktemp sin --dry-run.

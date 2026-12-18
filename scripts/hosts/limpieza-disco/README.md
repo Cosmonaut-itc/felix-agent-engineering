@@ -169,6 +169,15 @@ demás.
   compartir bloques o retenerlos en snapshots. El log distingue
   los bytes de las copias y el cambio de libre observado por `df`.
   Las demás reglas y la emergencia de menos de 15 GB conservan sus umbrales.
+- **Regla temporal hasta SEN-7602 (parche local).** En EMERGENCIA work, la
+  ventana de seis horas de arriba pasa a una hora: el shell pasa
+  `--copia-minutos 60` al inventario, que lo admite sólo para esta regla, y
+  recorre con `find -mmin -60`. Antes de borrar, lee `pueue status --json` y
+  guarda en `excluir-pueue.txt` las copias de las tareas no terminales de
+  remote-run (por el `mirror` de su `meta`); esas copias se conservan aunque
+  el inventario las dé por inactivas. Si la fila o un `meta` no se pueden leer,
+  la pasada vuelve a la regla normal de siete días. Fuera de emergencia no
+  consulta la fila. Se retira junto con esta nota cuando SEN-7602 aterrice.
 - **Regla 3.** Borra corridas de `runs/` que el inventario marca `borrable`
   con clase `terminal`, más de 30 días, y que tengan archivo `exit`.
 - **Orden de comprobación de una copia.** Desde el padre fijado con `cd -P`
