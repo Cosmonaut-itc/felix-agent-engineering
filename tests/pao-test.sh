@@ -87,9 +87,13 @@ clean_install() {
                 assert test "$(readlink "$HOME/.agents/skills/$dest")" = "$PAO_ROOT/$src"
                 assert test "$(readlink "$HOME/.claude/skills/$dest")" = "$PAO_ROOT/$src"
                 count=$((count + 2)) ;;
+            ref)
+                assert test "$(readlink "$HOME/.agents/$src")" = "$PAO_ROOT/$src"
+                assert test "$(readlink "$HOME/.claude/$src")" = "$PAO_ROOT/$src"
+                count=$((count + 2)) ;;
         esac
     done < "$PAO_MANIFEST"
-    assert test "$count" = 66
+    assert test "$count" = 94
     assert test ! -e "$HOME/.agents/skills/animate"
     assert test ! -e "$HOME/.codex/opencode.json"
     assert test ! -e "$HOME/Library/LaunchAgents/com.github.cosmonaut-itc.pao.plist"
@@ -177,7 +181,7 @@ prune_removed() {
     install_pao
     printf '\nfile README.md ~/.custom/pao-readme\n' >> "$PAO_MANIFEST"
     install_pao
-    sed '/^skill .* research$/d; /file README.md /d; /file docs\/agent-routing.md /d' "$PAO_MANIFEST" > "$HOME/manifest-altered"
+    sed '/^skill .* research$/d; /^ref .* gestures$/d; /file README.md /d; /file docs\/agent-routing.md /d' "$PAO_MANIFEST" > "$HOME/manifest-altered"
     export PAO_MANIFEST=$HOME/manifest-altered
     ln -s "$HOME/outside" "$HOME/.agents/skills/unmanaged"
     ln -s "$PAO_ROOT/README.md" "$HOME/.codex/unmanaged-file"
@@ -188,6 +192,9 @@ prune_removed() {
     assert test ! -L "$HOME/.agents/skills/research"
     assert test ! -L "$HOME/.claude/skills/research"
     assert test ! -L "$HOME/.agents/docs/agent-routing.md"
+    assert test ! -L "$HOME/.agents/vendor/emilkowalski/gestures"
+    assert test ! -L "$HOME/.claude/vendor/emilkowalski/gestures"
+    assert test -L "$HOME/.claude/vendor/emilkowalski/choreograph"
     assert test ! -L "$HOME/.custom/pao-readme"
     assert test ! -L "$HOME/.agents/skills/stale"
     assert test ! -L "$HOME/.claude/skills/relative-stale"
@@ -307,6 +314,7 @@ uninstall_safe() {
     pao uninstall
     assert test ! -L "$HOME/.codex/AGENTS.md"
     assert test ! -L "$HOME/.agents/skills/felix-mode"
+    assert test ! -L "$HOME/.claude/vendor/emilkowalski/gestures"
     assert test -L "$HOME/.agents/skills/unmanaged"
     local saved
     saved=$(find "$STATE/backups" -path '*/.codex/AGENTS.md')
@@ -522,6 +530,27 @@ vendor_links() {
         if pao check 2> "$HOME/error"; then return 1; fi
         assert grep -F "zz-test.md: enlace a vendor roto: $link" "$HOME/error"
     done
+}
+
+# An agent that reads a felix-mode reference by its installed path, without resolving
+# the skill symlink, must still reach every vendor/ file the reference cites.
+vendor_links_installed() {
+    fixture
+    install_pao
+    local runtime doc dir link path count=0
+    for runtime in .agents .claude; do
+        for doc in "$PAO_ROOT/skills/felix-mode/SKILL.md" "$PAO_ROOT/skills/felix-mode/references"/*.md; do
+            dir=$HOME/$runtime/skills/felix-mode/${doc#"$PAO_ROOT"/skills/felix-mode/}
+            dir=${dir%/*}
+            while IFS= read -r link; do
+                link=${link#??} link=${link%?} link=${link%%#*} path=$dir
+                while [ "${link#../}" != "$link" ]; do path=${path%/*} link=${link#../}; done
+                assert test -f "$path/$link"
+                count=$((count + 1))
+            done < <(grep -oE '\]\([^)]*vendor/[^)]*\)' "$doc")
+        done
+    done
+    assert test "$count" -gt 0
 }
 
 minimal_path() {
@@ -798,7 +827,7 @@ update_tren_al_dia() {
 
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
+for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
     CASE=$((CASE + 1))
     # The train's program lock needs fcntl, which Windows Python lacks; pao-tren never runs there.
     case $test_case in
