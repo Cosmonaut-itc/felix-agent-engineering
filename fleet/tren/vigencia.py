@@ -40,7 +40,10 @@ def proyectar(registro, pendientes, ahora):
         nuevo["otras"] = list(pendientes[1:])
     causas = {n["causa"] for n in pendientes}
     if nuevo["relecturas"] >= len(ESPERAS) or (causas & PERMANENTES and registro.get("retenida")):
+        # Releer no arregla un bare sin procedencia: hay que apartarlo antes.
         salida = ("reparar la identidad" if "identidad-discordante" in causas else
+                  "apartar el bare sin procedencia y solicitar releer-main"
+                  if "almacen-ocupado" in causas else
                   "verificar main y solicitar releer-main")
         nuevo.update(retenida=True, salida=salida, proxima=None)
     else:

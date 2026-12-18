@@ -356,7 +356,13 @@ class GitTren:
             elif ref != "refs/pao-tren/operador/" + objeto:
                 return False
         fetch = self.ruta / "FETCH_HEAD"
-        if not candidatos or not fetch.is_file():
+        if not candidatos:
+            # La admisión de N (lector del observador) prepara el bare y trae
+            # base y heads por SHA o por su ref antes de armar: sin candidatos
+            # no deja origin/main ni etiquetas, y un fetch de N o ninguno.
+            if origen is not None or etiquetas:
+                return False
+        elif not fetch.is_file():
             return False
 
         # Un checkout puede haberse podado o no haberse creado. Si existe,
@@ -373,10 +379,10 @@ class GitTren:
 
         # Una sola consulta de los merges anclados, sin recorrer la historia.
         merges = self.texto("log", "--no-walk=unsorted", "--format=%H %P%n%B%x00",
-                            "--stdin", input="\n".join(candidatos) + "\n")
+                            "--stdin", input="\n".join(candidatos) + "\n") if candidatos else None
         anclados = {os.fsencode(c) for c in candidatos}
         bases = set()
-        for entrada in merges.rstrip("\0").split("\0"):
+        for entrada in merges.rstrip("\0").split("\0") if merges is not None else ():
             merge = re.fullmatch(r"([0-9a-f]{40}) [0-9a-f]{40} ([0-9a-f]{40})\n"
                                  r"pao-tren merge PR ([1-9]\d*)\n\nbase ([0-9a-f]{40})\n"
                                  r"head \2\neslabon [1-9]\d*", entrada.strip())
@@ -388,7 +394,7 @@ class GitTren:
             return False
 
         remoto = self.remoto.rstrip("/").removesuffix(".git")
-        lineas = fetch.read_bytes().splitlines()
+        lineas = fetch.read_bytes().splitlines() if os.path.lexists(fetch) else []
         # Armar, el lector del observador y el gancho de N dejan una sola línea:
         # el head de un PR por su ref o un objeto por su SHA. Un fetch fallido
         # puede dejarla vacía. Ninguno trae por SHA un C anclado.

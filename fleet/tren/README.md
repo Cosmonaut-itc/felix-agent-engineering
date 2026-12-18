@@ -1382,7 +1382,11 @@ en `origin/main`, y vale también la coincidencia exacta de las etiquetas con
 el fetch del origen, incluso si tienen otra raíz o la lista está vacía.
 Cuenta el rastro del productor aunque hoy haya cambiado la opción. Descargar
 C y fijar su ref no acredita la copia: un `FETCH_HEAD` con un C anclado no
-es de N. Si queda un checkout por SHA en el
+es de N. Una copia que sólo usó la admisión de N, sin candidatos anclados,
+también es de N: el lector del observador la prepara y trae la base y el
+head de los PR antes de armar. Se acredita si no tiene más refs que las del
+operador, ni `origin/main` ni etiquetas, y su `FETCH_HEAD` es el de un fetch
+de N o no existe. Si queda un checkout por SHA en el
 directorio de ese almacén, su `.git` debe apuntar a un registro del bare
 con el mismo HEAD, el vínculo de vuelta y el directorio común correctos.
 Un checkout ya podado o un adaptador con otro árbol, como Jale, no exige
@@ -1392,9 +1396,10 @@ primera vez se vincula la copia histórica comprobada con la misma marca local.
 Se presupone que los escritores respetan el candado del carril. Una réplica
 sin marca idéntica en todos esos rastros es indistinguible del original.
 Si faltan pruebas, por ejemplo con una ref que N no escribe o un C anclado
-en `FETCH_HEAD`, el tren retiene el uso del bare. Con el carril detenido, el operador debe
+en `FETCH_HEAD`, el tren retiene el uso del bare con la salida «apartar el
+bare sin procedencia y solicitar releer-main». Con el carril detenido, el operador debe
 verificar la procedencia y preservar aparte la copia ambigua antes de dejar
-libre la ruta para regenerarla. No fabricar una marca para forzar la apertura.
+libre la ruta para regenerarla; `releer-main` regenera entonces el bare. No fabricar una marca para forzar la apertura.
 
 Con main en B y transporte terminado hay hasta tres intentos totales,
 con claves estables por intento. Con `recuperar_main`, sólo un rechazo porcelain

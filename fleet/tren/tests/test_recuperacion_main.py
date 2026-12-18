@@ -799,6 +799,32 @@ class RecuperacionTests(unittest.TestCase):
             self.assertNotEqual(ledger.db.execute("SELECT estado FROM outbox WHERE clave=?",
                                                   (llave,)).fetchone()[0], "completo")
 
+    def bare_de_la_admision(self, recuperar):
+        """FB-01: bare creado y usado sólo por la admisión de N (preparar y traer
+        base y head); el primer tick del head lo abre y las entradas se arman."""
+        from git_ops import GitTren
+        c = self.contexto
+        n = GitTren(c.config['remoto'])  # sin config: el preparar y el traer de N
+        n.preparar()
+        self.assertEqual(n.traer(self.B), self.B)
+        pr, head = self.miembros[0]
+        self.assertEqual(n.traer('refs/pull/{}/head'.format(pr)), head)
+        self.assertEqual(n.ruta, c.git.ruta)
+        self.assertFalse((n.ruta / 'pao-tren').exists())
+        c.config['recuperar_main'] = recuperar
+        _, salida = c.tick(100)
+        self.assertNotIn('recuperacion_main', salida)
+        self.hasta_fase(activo.Armado)
+        with self.ledger() as ledger:
+            self.assertIsNone(ledger.recuperacion_main(activo.REPO))
+        self.assertEqual((n.ruta / 'pao-tren').exists(), recuperar)
+
+    def test_bare_de_la_admision_de_n_sin_recuperar(self):
+        self.bare_de_la_admision(False)
+
+    def test_bare_de_la_admision_de_n_con_recuperar(self):
+        self.bare_de_la_admision(True)
+
     def test_historico_iniciado_sin_marca_ni_ack(self):
         self.hasta_fase(Certificado)
 

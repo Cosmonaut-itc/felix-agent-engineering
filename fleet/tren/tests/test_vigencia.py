@@ -41,6 +41,16 @@ def sin_reenvio(c):
     c.git.ejecutar = observar
 
 
+class SalidaTests(unittest.TestCase):
+    def test_bare_sin_procedencia_pide_apartarlo_y_no_solo_releer(self):
+        import vigencia
+        registro = vigencia.agregar(None, 100, "almacen", "almacen-ocupado", activo.REPO)
+        self.assertTrue(registro["retenida"])
+        self.assertEqual(registro["salida"], "apartar el bare sin procedencia y solicitar releer-main")
+        registro = vigencia.agregar(None, 100, "operador", "main-ausente", activo.REPO)
+        self.assertEqual(registro["salida"], "verificar main y solicitar releer-main")
+
+
 class VigenciaTests(unittest.TestCase):
     setUp = activo.ActivoTests.setUp
     comando = activo.ActivoTests.comando
