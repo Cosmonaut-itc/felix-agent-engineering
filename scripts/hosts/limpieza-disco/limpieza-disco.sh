@@ -1158,7 +1158,9 @@ for item in candados:
         continue
     clave = inv['CANDADO_ESPEJO'].fullmatch(ruta.name).group(1)
     if item['clase'] == 'temporal':
-        retirar(ruta, item['motivo'], inv['VENTANA_PREPARACION'])
+        # De un espejo vivo no se toca; el de uno retirado ya se quitó con él.
+        if clave not in espejos()[1]:
+            retirar(ruta, item['motivo'], inv['VENTANA_PREPARACION'])
         continue
     if ruta.name.endswith('.lock'):
         continue  # el inventario ya no los marca borrables; nunca se quita un candado

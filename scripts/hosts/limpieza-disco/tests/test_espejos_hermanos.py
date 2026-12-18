@@ -218,7 +218,7 @@ class EspejosHermanosTest(ArnesLimpieza):
                              '    resultado[0].append({"ruta": str(args[0] / "espejos-estado" / "zz-sin-forma"),\n'
                              '                         "borrable": True, "clase": "huerfano", "motivo": "x"})\n'
                              '    return resultado\n')
-        self.ejecutar(dry=False)
+        self.ejecutar(dry=False, stderr_esperado=True)  # el hijo muere con su traza
         self.assertIn(f'retirado {retirado}', self.log)
         self.assertIn('estados y candados huérfanos sin limpiar', self.log)
 

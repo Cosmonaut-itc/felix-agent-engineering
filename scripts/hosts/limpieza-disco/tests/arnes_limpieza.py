@@ -182,13 +182,14 @@ print(values[min(i, len(values) - 1)])
         self.edad(p, horas)
         return p
 
-    def ejecutar(self, dry=True, rc=0):
+    def ejecutar(self, dry=True, rc=0, stderr_esperado=False):
         (self.root / 'config.json').write_text(json.dumps(self.config))
         result = subprocess.run(['bash', str(self.script)] + (['--dry-run'] if dry else []),
                                 env=dict(os.environ, HOME=str(self.home), HARNESS=str(self.root)),
                                 capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, '', result.stderr)
+        if not stderr_esperado:
+            self.assertEqual(result.stderr, '', result.stderr)
         self.log = result.stdout
         self.seleccion = [line.split(' (', 1)[0].rsplit('/work/', 1)[1]
                           for line in self.log.splitlines() if '[dry-run] borraría ' in line]
