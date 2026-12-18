@@ -90,7 +90,7 @@ clean_install() {
         esac
     done < "$PAO_MANIFEST"
     assert test "$count" = 66
-    assert test ! -e "$HOME/.agents/skills/animate"
+    assert test ! -e "$HOME/.agents/skills/animate-expo"
     assert test ! -e "$HOME/.codex/opencode.json"
     assert test ! -e "$HOME/Library/LaunchAgents/com.github.cosmonaut-itc.pao.plist"
     assert grep -q '^overall ok$' "$STATE/status"
@@ -510,9 +510,9 @@ vendor_sync_upstreams() {
 vendor_links() {
     fixture
     local doc=$PAO_ROOT/skills/felix-mode/references/zz-test.md
-    printf 'Sigue [gestures](../../../vendor/emilkowalski/gestures/SKILL.md#reglas).\n' > "$doc"
+    printf 'Sigue [animate-expo](../../../vendor/emilkowalski/animate-expo/SKILL.md#reglas).\n' > "$doc"
     pao check > "$HOME/output"
-    pao vendor-refs vendor/emilkowalski/gestures/SKILL.md > "$HOME/refs"
+    pao vendor-refs vendor/emilkowalski/animate-expo/RECIPES.md > "$HOME/refs"
     assert grep -qx 'skills/felix-mode/references/zz-test.md' "$HOME/refs"
     pao vendor-refs vendor/emilkowalski/choreograph/RECIPES.md vendor/emilkowalski/UPSTREAM > "$HOME/refs"
     if grep -q zz-test "$HOME/refs"; then return 1; fi
