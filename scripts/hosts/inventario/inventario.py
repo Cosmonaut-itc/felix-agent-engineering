@@ -285,8 +285,12 @@ def auxiliares(raiz, ahora, trabajo, copia_minutos):
                     item.update(clase='asociado', motivo='su espejo existe')
                 else:
                     vieja = ahora - info.st_mtime >= ventana
-                    item.update(clase='huerfano', borrable=vieja,
-                                motivo='sin espejo' + ('; al menos ' if vieja else '; menos de ') + texto_ventana + ' sin uso')
+                    # El .lock es el inodo que reclamar() bloquea: quitarlo mientras otro reclamante
+                    # lo tiene abierto deja dos dueños del espejo. Pesa 0 bytes; se conserva siempre.
+                    conserva = carpeta == 'locks' and coincidencia.group(2) == 'lock'
+                    item.update(clase='huerfano', borrable=vieja and not conserva,
+                                motivo='sin espejo' + ('; al menos ' if vieja else '; menos de ') + texto_ventana + ' sin uso'
+                                + ('; el candado se conserva' if conserva else ''))
             except (OSError, ValueError) as exc:
                 item.update(clase='dudosa', borrable=False, motivo=str(exc))
         resultado.append(items)

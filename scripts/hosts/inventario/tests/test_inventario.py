@@ -589,16 +589,18 @@ class InventarioTest(unittest.TestCase):
             'otro.txt': ('desconocido', False)})
         self.assertEqual(clases(datos, 'candados'), {
             clave + '.lock': ('asociado', False),
-            ajena + '.lock': ('huerfano', True),
+            ajena + '.lock': ('huerfano', False),  # el candado se conserva siempre
             ajena2 + '.lock': ('huerfano', False),
             ajena + '.owner': ('huerfano', True),
             ajena3 + '.20261001-120000-abcdef': ('temporal', True),
             ajena3 + '.20261001-120001-abcdef': ('temporal', False),
             'basura': ('desconocido', False)})
         self.assertEqual(datos['totales']['estados']['borrables'], 2)
-        self.assertEqual(datos['totales']['candados']['borrables'], 3)
+        self.assertEqual(datos['totales']['candados']['borrables'], 2)
         emergencia = self.inventario(copia_minutos=360)
         self.assertTrue(clases(emergencia, 'estados')['reciente-cafebabe.deps'][1])
+        self.assertEqual(clases(emergencia, 'candados')[ajena2 + '.lock'], ('huerfano', False))
+        self.assertIn('se conserva', next(x['motivo'] for x in datos['candados'] if x['ruta'].endswith(ajena + '.lock')))
 
     def test_sin_carpetas_de_estado_ni_candados_no_inventaria_nada(self):
         datos = self.inventario()
