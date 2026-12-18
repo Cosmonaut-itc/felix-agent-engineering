@@ -69,7 +69,8 @@ viva. El mismo tratamiento aplica al lock cuya corrida terminal se verifica.
 `clase`: `asociado` (hay un espejo en `work/` con ese nombre o clave),
 `huerfano`, `temporal`, `desconocido` (forma que no es de remote-run) o
 `dudosa`. Sólo `huerfano` con la antigüedad de una copia, o un `temporal` de
-más de 1 h, es `borrable`. Si no se pudo listar `work/`, nada se acredita
+más de 1 h, es `borrable`; un `.lock` huérfano nunca lo es, porque quitarlo
+mientras otro reclamante lo tiene abierto deja dos dueños del espejo. Si no se pudo listar `work/`, nada se acredita
 huérfano. El inventario sólo observa: el limpiador los retira bajo el candado.
 
 El inventario es una observación, no una autorización de borrado. No es una
@@ -103,7 +104,7 @@ El LaunchAgent `com.cosmonaut.limpieza-disco` ejecuta cada hora
 `<home>/bin/limpieza-disco.sh`. Borra con `rm -rf` los directorios
 no ocultos de `~/remote-run/work/` que cumplen las cuatro condiciones:
 
-- no tienen `.remote-run.lock`;
+- no tienen un `.remote-run.lock` con reserva viva (un lock abandonado no cuenta);
 - no contienen nada modificado en 6 h, o en 2 h en emergencia (menos de 15 GB libres);
 - no son la copia de una corrida con `meta` de las últimas 6 h;
 - no son el cwd de un proceso vivo del usuario.
