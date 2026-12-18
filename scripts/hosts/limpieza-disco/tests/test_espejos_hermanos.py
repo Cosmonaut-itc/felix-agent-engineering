@@ -126,8 +126,8 @@ class EspejosHermanosTest(ArnesLimpieza):
             self.assertTrue(ruta.exists(), f'{ruta}\n{self.log}')
 
     def test_hermano_con_reserva_en_un_owner_vivo_se_conserva(self):
-        # Una anotación locks/<clave>.owner con una reserva viva (el desk la escribe; remote-run
-        # de la Mini no) también frena el retiro. Aquí el inventario no ve ni marcador ni
+        # Una anotación locks/<clave>.owner con una reserva viva (la escribe el remote-run del equipo
+        # de escritorio; el de la Mini no) también frena el retiro. Aquí el inventario no ve ni marcador ni
         # corrida asociada: sólo lo ve el candado del espejo.
         hermano = self.espejo()
         self.corrida(CORRIDA, self.rr / 'work/otro', 'viva')
