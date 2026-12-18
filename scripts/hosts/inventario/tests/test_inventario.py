@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -476,3 +477,146 @@ class InventarioTest(unittest.TestCase):
             data = self.inventario()
         self.assertEqual(len(data['copias']), 2)
         self.assertTrue(all(x['clase'] == 'protegida-dudosa' and not x['borrable'] for x in data['copias']))
+
+    def marcador(self, copia, dueno='20261001-120000-abcdef', segundos=0):
+        ruta = copia / '.remote-run.lock'
+        ruta.write_text(dueno + '\n')
+        epoch = self.now - segundos
+        os.utime(ruta, (epoch, epoch))
+        return ruta
+
+    def test_reserva_sin_corrida_publicada_vale_la_ventana_de_reclamo(self):
+        p = self.copia('hermano-1a2b3c4d', dias=8)
+        for segundos, clase, borrable, motivo in [
+                (100, 'protegida-dudosa', False, 'lock sin corrida terminal verificable'),
+                (300, 'protegida-dudosa', False, 'lock sin corrida terminal verificable'),
+                (301, 'reciente', False, 'reserva sin corrida publicada'),
+                (8 * 86400, 'lock-huerfano', True, 'reserva sin corrida publicada')]:
+            with self.subTest(segundos=segundos):
+                self.marcador(p, segundos=segundos)
+                x = self.inventario()['copias'][0]
+                self.assertEqual((x['clase'], x['borrable']), (clase, borrable))
+                self.assertIn(motivo, x['motivo'])
+
+    def test_preparacion_en_curso_protege_la_reserva_sin_corrida(self):
+        p = self.copia('hermano-1a2b3c4d', dias=8)
+        self.marcador(p, segundos=8 * 86400)
+        preparacion = self.root / '.start-20261001-120000-abcdef'
+        preparacion.mkdir()
+        owner = preparacion / 'owner'
+        owner.write_text('turno\n')
+        for segundos, clase in [(3600, 'protegida-dudosa'), (3601, 'lock-huerfano')]:
+            with self.subTest(segundos=segundos):
+                os.utime(owner, (self.now - segundos,) * 2)
+                self.assertEqual(self.inventario()['copias'][0]['clase'], clase)
+
+    def test_reserva_con_corrida_viva_o_marcador_ajeno_sigue_protegida(self):
+        p = self.copia('hermano-1a2b3c4d', dias=8)
+        self.marcador(p, 'otra-cosa', 8 * 86400)
+        self.assertEqual(self.inventario()['copias'][0]['clase'], 'protegida-dudosa')
+        r = self.corrida(pid=12, mirror='hermano-1a2b3c4d')
+        self.procesos[12] = self.now - 31 * 86400
+        self.marcador(p, r.name, 8 * 86400)
+        x = self.inventario()['copias'][0]
+        self.assertEqual((x['clase'], x['borrable']), ('en-uso', False))
+
+    def test_reserva_viva_replica_viva_de_remote_run(self):
+        raiz = self.root
+        marcador = raiz / 'work' / 'marcador'
+        marcador.write_text('x')
+        dueno = '20261001-120000-abcdef'
+        corrida = raiz / 'runs' / dueno
+        corrida.mkdir()
+        vivos = {12}
+        with patch.object(inv, 'proceso_vivo', side_effect=lambda pid: int(pid) in vivos):
+            def viva():
+                return inv.reserva_viva(raiz, dueno, marcador, self.now)
+            os.utime(marcador, (self.now - 301,) * 2)
+            os.utime(corrida, (self.now - 301,) * 2)
+            self.assertFalse(viva())            # publicada sin pid, pasada la ventana
+            os.utime(corrida, (self.now - 300,) * 2)
+            self.assertTrue(viva())             # despachada sin pid todavía
+            (corrida / 'pid').write_text('12 \n')
+            self.assertTrue(viva())             # runner vivo
+            vivos.clear()
+            self.assertFalse(viva())            # runner muerto
+            vivos.add(12)
+            (corrida / 'exit').write_text('0')
+            os.utime(corrida / 'exit', (self.now - 300,) * 2)
+            self.assertTrue(viva())             # el runner aún retira el marcador
+            os.utime(corrida / 'exit', (self.now - 301,) * 2)
+            self.assertFalse(viva())            # pasada la ventana, un pid vivo es de otro proceso
+            (corrida / 'pid').unlink()
+            self.assertFalse(viva())            # exit sin pid
+            self.assertTrue(inv.reserva_viva(raiz, 'sin-corrida', raiz / 'no-existe', self.now))  # cambió al leer
+
+    def test_estados_y_candados_huerfanos(self):
+        copia = self.copia('hermano-1a2b3c4d', dias=8)
+        estados = self.root / 'espejos-estado'
+        candados = self.root / 'locks'
+        estados.mkdir()
+        candados.mkdir()
+
+        def archivo(carpeta, nombre, dias=None, segundos=None):
+            ruta = carpeta / nombre
+            ruta.write_text('x')
+            edad = dias * 86400 if segundos is None else segundos
+            os.utime(ruta, (self.now - edad,) * 2)
+
+        clave = hashlib.sha256(os.path.realpath(copia).encode()).hexdigest()
+        ajena, ajena2, ajena3 = ('%064x' % n for n in (1, 2, 3))
+        archivo(estados, 'hermano-1a2b3c4d.deps', 30)
+        archivo(estados, 'fantasma-deadbeef.deps', 8)
+        archivo(estados, 'fantasma-deadbeef.deps.tmp', 8)
+        archivo(estados, 'reciente-cafebabe.deps', 1)
+        archivo(estados, 'otro.txt', 30)
+        archivo(candados, clave + '.lock', 30)
+        archivo(candados, ajena + '.lock', 8)
+        archivo(candados, ajena2 + '.lock', 1)
+        archivo(candados, ajena + '.owner', 8)
+        archivo(candados, ajena3 + '.20261001-120000-abcdef', segundos=3601)
+        archivo(candados, ajena3 + '.20261001-120001-abcdef', segundos=600)
+        archivo(candados, 'basura', 30)
+
+        def clases(datos, tipo):
+            return {Path(x['ruta']).name: (x['clase'], x['borrable']) for x in datos[tipo]}
+        datos = self.inventario()
+        self.assertEqual(clases(datos, 'estados'), {
+            'hermano-1a2b3c4d.deps': ('asociado', False),
+            'fantasma-deadbeef.deps': ('huerfano', True),
+            'fantasma-deadbeef.deps.tmp': ('huerfano', True),
+            'reciente-cafebabe.deps': ('huerfano', False),
+            'otro.txt': ('desconocido', False)})
+        self.assertEqual(clases(datos, 'candados'), {
+            clave + '.lock': ('asociado', False),
+            ajena + '.lock': ('huerfano', False),  # el candado se conserva siempre
+            ajena2 + '.lock': ('huerfano', False),
+            ajena + '.owner': ('huerfano', True),
+            ajena3 + '.20261001-120000-abcdef': ('temporal', True),
+            ajena3 + '.20261001-120001-abcdef': ('temporal', False),
+            'basura': ('desconocido', False)})
+        self.assertEqual(datos['totales']['estados']['borrables'], 2)
+        self.assertEqual(datos['totales']['candados']['borrables'], 2)
+        emergencia = self.inventario(copia_minutos=360)
+        self.assertTrue(clases(emergencia, 'estados')['reciente-cafebabe.deps'][1])
+        self.assertEqual(clases(emergencia, 'candados')[ajena2 + '.lock'], ('huerfano', False))
+        self.assertIn('se conserva', next(x['motivo'] for x in datos['candados'] if x['ruta'].endswith(ajena + '.lock')))
+
+    def test_sin_carpetas_de_estado_ni_candados_no_inventaria_nada(self):
+        datos = self.inventario()
+        self.assertEqual((datos['estados'], datos['candados']), ([], []))
+
+    def test_work_ilegible_no_acredita_huerfanos(self):
+        (self.root / 'espejos-estado').mkdir()
+        viejo = self.root / 'espejos-estado' / 'fantasma-deadbeef.deps'
+        viejo.write_text('x')
+        self.vieja(viejo, 30)
+        listar = inv.listar
+
+        def lectura(p):
+            if p == self.root / 'work':
+                raise PermissionError('work ilegible')
+            return listar(p)
+        with patch.object(inv, 'listar', side_effect=lectura):
+            datos = self.inventario()
+        self.assertEqual([(x['clase'], x['borrable']) for x in datos['estados']], [('desconocido', False)])
