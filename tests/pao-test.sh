@@ -93,8 +93,8 @@ clean_install() {
                 count=$((count + 2)) ;;
         esac
     done < "$PAO_MANIFEST"
-    assert test "$count" = 94
-    assert test ! -e "$HOME/.agents/skills/animate"
+    assert test "$count" = 88
+    assert test ! -e "$HOME/.agents/skills/animate-expo"
     assert test ! -e "$HOME/.codex/opencode.json"
     assert test ! -e "$HOME/Library/LaunchAgents/com.github.cosmonaut-itc.pao.plist"
     assert grep -q '^overall ok$' "$STATE/status"
@@ -262,7 +262,7 @@ bad_manifest() {
     fixture
     local row
     for row in 'unknown whatever' 'skill skills/felix-mode other-name' 'retire felix-mode' 'file README.md ~/.codex/AGENTS.md' 'file ../README.md ~/.bad' 'file README.md /tmp/escape' 'file README.md ~/.other/AGENTS.md siempre' 'file README.md ~/.other/AGENTS.md si-existe extra' \
-        'ref skills/felix-mode felix-mode' 'ref vendor/emilkowalski/animate other-name' 'skill vendor/emilkowalski/animate animate' \
+        'ref skills/felix-mode felix-mode' 'ref vendor/emilkowalski/gestures other-name' 'skill vendor/emilkowalski/gestures gestures' \
         'upstream mattpocock https://example.invalid/skills tags' 'upstream extra https://example.invalid/skills weekly' 'upstream extra ssh://example.invalid/skills head'; do
         cp "$PAO_ROOT/manifest" "$HOME/broken"
         printf '%s\n' "$row" >> "$HOME/broken"
@@ -518,14 +518,14 @@ vendor_sync_upstreams() {
 vendor_links() {
     fixture
     local doc=$PAO_ROOT/skills/felix-mode/references/zz-test.md
-    printf 'Sigue [animate](../../../vendor/emilkowalski/animate/SKILL.md#hard-rules).\n' > "$doc"
+    printf 'Sigue [animate-expo](../../../vendor/emilkowalski/animate-expo/SKILL.md#reglas).\n' > "$doc"
     pao check > "$HOME/output"
-    pao vendor-refs vendor/emilkowalski/animate/RECIPES.md > "$HOME/refs"
+    pao vendor-refs vendor/emilkowalski/animate-expo/RECIPES.md > "$HOME/refs"
     assert grep -qx 'skills/felix-mode/references/zz-test.md' "$HOME/refs"
     pao vendor-refs vendor/emilkowalski/choreograph/RECIPES.md vendor/emilkowalski/UPSTREAM > "$HOME/refs"
     if grep -q zz-test "$HOME/refs"; then return 1; fi
     local link
-    for link in ../../../vendor/emilkowalski/animate/MISSING.md ../../vendor/emilkowalski/animate/SKILL.md ../../../vendor/emilkowalski/../emilkowalski/LICENSE/x.md; do
+    for link in ../../../vendor/emilkowalski/gestures/MISSING.md ../../vendor/emilkowalski/gestures/SKILL.md ../../../vendor/emilkowalski/../emilkowalski/LICENSE/x.md; do
         printf 'Roto: [x](%s)\n' "$link" > "$doc"
         if pao check 2> "$HOME/error"; then return 1; fi
         assert grep -F "zz-test.md: enlace a vendor roto: $link" "$HOME/error"
