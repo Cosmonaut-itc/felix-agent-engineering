@@ -1562,6 +1562,64 @@ class AgenteTests(GuardiaBase):
         self.assertIn("Bash(pao-tren pausas *)", permisos)
         self.assertIn(f"Bash(pao-tren estado --repo {REPO})", permisos)
 
+    def ajustes_usuario(self, contenido, carpeta=None):
+        carpeta = carpeta or self.raiz / ".claude"
+        carpeta.mkdir(parents=True, exist_ok=True)
+        (carpeta / "settings.json").write_text(contenido if isinstance(contenido, str) else json.dumps(contenido))
+
+    def test_agente_lleva_solo_la_ruta_de_autenticacion_del_usuario(self):
+        # Con `--setting-sources project` el CLI no ve apiKeyHelper ni ANTHROPIC_BASE_URL y sale con 1
+        # («Not logged in») sin llegar a la API (SEN-9722). Viaja esa ruta y nada más.
+        self.ajustes_usuario({
+            "apiKeyHelper": "ayudante key", "model": "opus", "hooks": {"Stop": []},
+            "permissions": {"allow": ["Bash(*)"], "additionalDirectories": ["/"]},
+            "env": {"ANTHROPIC_BASE_URL": "http://proxy.invalid:1", "ANTHROPIC_API_KEY": "SECRETO",
+                    "OTRA": "PRIVADO"}})
+        with patch.dict(os.environ):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            _, argv = self.argv_seco()
+        self.assertEqual(argv.count("--settings"), 1)
+        self.assertEqual(json.loads(argv[argv.index("--settings") + 1]),
+                         {"apiKeyHelper": "ayudante key", "env": {"ANTHROPIC_BASE_URL": "http://proxy.invalid:1"}})
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        self.assertIn("--safe-mode", argv)
+        self.assertNotRegex(" ".join(argv), "SECRETO|PRIVADO|Bash\\(\\*\\)|opus|Stop")
+
+    def test_sin_ruta_de_autenticacion_legible_no_agrega_ajustes(self):
+        # Cada subcaso tumba una guarda: el anidamiento sin RecursionError, el blanco sin strip y el
+        # número sin isinstance lanzarían o pasarían `--settings`.
+        for contenido in (None, "{", "[]", {"apiKeyHelper": 7, "env": "x"}, {"apiKeyHelper": " ", "env": {}},
+                          {"env": {"ANTHROPIC_BASE_URL": ""}}, {"permissions": {"allow": ["Bash(*)"]}},
+                          "[" * 200000 + "]" * 200000, {"env": {"ANTHROPIC_BASE_URL": " "}},
+                          {"env": {"ANTHROPIC_BASE_URL": 7}}):
+            with self.subTest(contenido=contenido[:20] if isinstance(contenido, str) else contenido), \
+                    patch.dict(os.environ):
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                if contenido is not None:
+                    self.ajustes_usuario(contenido)
+                _, argv = self.argv_seco()
+                self.assertNotIn("--settings", argv)
+                self.assertNotIn("Bash(*)", " ".join(argv))
+
+    def test_ruta_de_autenticacion_respeta_claude_config_dir(self):
+        otra = self.raiz / "otra-config"
+        self.ajustes_usuario({"apiKeyHelper": "de-home"})
+        self.ajustes_usuario({"env": {"ANTHROPIC_BASE_URL": "http://otra.invalid"}}, otra)
+        with patch.dict(os.environ, CLAUDE_CONFIG_DIR=str(otra)):
+            self.assertEqual(guardia.autenticacion(), {"env": {"ANTHROPIC_BASE_URL": "http://otra.invalid"}})
+
+    def test_fallos_de_autenticacion_son_distinguibles(self):
+        for mensaje, esperado in (("Not logged in · Please run /login", "not logged in"),
+                                  ("Authentication required · Sign in again to continue", "authentication required"),
+                                  ("OAuth token has expired", "oauth token has expired"),
+                                  ("OAuth token revoked · Please run /login", "oauth token revoked"),
+                                  ("apiKeyHelper failed: PRIVADO", "apikeyhelper"),
+                                  ("Unable to connect to API (PRIVADO)", "unable to connect to api")):
+            with self.subTest(mensaje=mensaje):
+                salida = json.dumps({"type": "result", "is_error": True, "result": mensaje})
+                datos = guardia.indicadores(guardia.ResultadoAgente("proceso", 1, salida))
+                self.assertEqual((datos["error_cli"], datos["diagnostico_cli"]), (esperado, esperado))
+
     def test_el_agente_no_puede_correr_lecturas_largas(self):
         # `estado --juicio` calcula la pausa vigente recorriendo todos sus snapshots en una sola
         # transacción (el expediente ya trae el juicio) y `latencia` mantiene abierta una sobre todo
