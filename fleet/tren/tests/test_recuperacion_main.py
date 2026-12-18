@@ -100,7 +100,10 @@ def no_llegado(caso, C, tick=None):
     """Bajo O (SEN-9725) el envío heredado sin emisor vivo y sin C en main es
     `no-llegado`: el tren se rearma, el aviso sale una vez y C no se reenvía."""
     enviados = [p for p in caso.lineas('pushes.log') if p == C + ':refs/heads/main']
-    resultado = tick() if tick else None
+    # Sin emisor vivo por construcción: el ps real del host puede no leerse
+    # entero o nombrar C y el remoto en otro proceso (FA-02).
+    with patch('preaterrizaje.procesos', return_value=[]):
+        resultado = tick() if tick else None
     caso.assertEqual([p for p in caso.lineas('pushes.log') if p == C + ':refs/heads/main'], enviados)
     caso.assertNotIn(C, caso.comando(caso.origen, 'reflog', 'show', '--format=%H', 'main').split())
     caso.assertEqual(caso.estado().trenes[0].fase, Terminal('REARMAR'))
