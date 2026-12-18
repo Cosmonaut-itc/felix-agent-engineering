@@ -16,9 +16,12 @@ repositorio y su seguimiento: `tags` copia el release semver más alto y
 repositorio, el commit copiado y, con `tags`, el tag.
 
 Sólo se copian las skills que el manifest declara. Una fila `skill` además la
-instala en `~/.agents/skills` y `~/.claude/skills`. Una fila `ref` sólo la
-copia, para que una referencia de felix-mode la cite por ruta sin sumarla al
-contexto de cada sesión.
+instala en `~/.agents/skills` y `~/.claude/skills`. Una fila `ref` no la
+instala como skill, para que una referencia de felix-mode la cite por ruta sin
+sumarla al contexto de cada sesión. `bin/pao` la enlaza en `~/.agents/vendor/`
+y `~/.claude/vendor/`, junto a las carpetas de skills como en el clon. Así, un
+enlace relativo de felix-mode también resuelve desde la ruta instalada de la
+skill, aunque quien lo lee no siga el enlace simbólico de `felix-mode`.
 
 Las referencias de felix-mode adaptan estas skills y enlazan sus archivos por
 ruta relativa. Esos enlaces son el mapa de qué referencia depende de qué

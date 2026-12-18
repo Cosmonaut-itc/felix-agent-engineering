@@ -292,7 +292,8 @@ class PoolFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.base = Path(temp.name)
+        # authority.roots() resuelve los enlaces: en macOS /tmp y /var son enlaces a /private/*.
+        self.base = Path(temp.name).resolve()
         self.home = self.base / 'home'
         self.state = self.base / 'state' / 'boat-pool'
         self.config_file = self.base / 'config' / 'boat-pool' / 'pool.json'
