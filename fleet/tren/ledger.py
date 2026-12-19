@@ -11,10 +11,12 @@ import sqlite3
 import time
 import uuid
 
-from dominio import (Candidato, Completo, ConflictoCadena, Armado, Congelado, Incompleto,
+from dominio import (Candidato, Completo, ConflictoCadena, Continuacion, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
-                     Entrada, Terminal, clave, datos, desde_datos, inicial)
-from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, VERSION_ESCRITOR_V3, formato, conectar_ledger,
+                     Entrada, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
+                     desde_datos, inicial)
+from almacenamiento_eventos import (CONTINUACIONES, RECUPERACION, VERSION_ACTUAL, VERSION_ESCRITOR,
+                                    VERSION_ESCRITOR_V3, capacidades, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
 import obligaciones
 from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
@@ -173,38 +175,99 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
         yield handle.fileno()
 
 
-def escritor_v3(version):
-    return version // 10 == VERSION_ESCRITOR_V3 // 10
+def escritor(bits):
+    """Sufijo de la función que exigen los disparadores.
+
+    Las capacidades se acumulan en el código: quien conoce las continuaciones
+    conoce la recuperación, así que las decenas 4 y 5 exigen la misma función.
+    """
+    return "v4" if bits & CONTINUACIONES else "v3" if bits & RECUPERACION else "v2"
 
 
-def actualizar_escritor(db, version, v3=None):
+def crear_continuaciones(db):
+    """Tabla de SEN-9726 con sus guardas. Sólo la crea la subida al bit de continuaciones."""
+    db.execute("CREATE TABLE IF NOT EXISTS continuaciones (id TEXT PRIMARY KEY, "
+               "repo TEXT NOT NULL, conjunto TEXT NOT NULL, estado TEXT NOT NULL CHECK("
+               "estado IN ('apartada','en-curso','retenida','cerrada')), tren TEXT NOT NULL, "
+               "payload TEXT NOT NULL)")
+    # Una cerrada no cuenta: un conjunto que vuelve abre una fila nueva.
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_abiertas "
+               "ON continuaciones(repo, conjunto) WHERE estado!='cerrada'")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_en_curso "
+               "ON continuaciones(repo) WHERE estado='en-curso'")
+    ultimo = "'$.intentos[' || (json_array_length(NEW.payload, '$.intentos') - 1) || '].tren'"
+    coherente = f"""SELECT RAISE(ABORT, 'continuación incoherente') WHERE NOT json_valid(NEW.payload)
+        OR json_extract(NEW.payload, '$.version') IS NOT 1
+        OR json_extract(NEW.payload, '$.repo') IS NOT NEW.repo
+        OR json_extract(NEW.payload, '$.conjunto') IS NOT NEW.conjunto
+        OR json_extract(NEW.payload, '$.estado') IS NOT NEW.estado
+        OR json_extract(NEW.payload, '$.intentos[0].numero') IS NOT 0
+        OR json_extract(NEW.payload, {ultimo}) IS NOT NEW.tren;"""
+    for accion in ("INSERT", "UPDATE"):
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_coherente_{accion} "
+                   f"BEFORE {accion} ON continuaciones BEGIN {coherente} END")
+    # I8: el historial sólo crece y una fila cerrada es final.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS continuaciones_solo_agregar
+        BEFORE UPDATE ON continuaciones BEGIN
+        SELECT RAISE(ABORT, 'continuación cerrada o regresiva') WHERE OLD.estado='cerrada'
+            OR NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto
+            OR json_extract(NEW.payload, '$.recibos') IS NOT json_extract(OLD.payload, '$.recibos')
+            OR json_extract(NEW.payload, '$.antiguedad') IS NOT json_extract(OLD.payload, '$.antiguedad')
+            OR json_extract(NEW.payload, '$.tope_s') IS NOT json_extract(OLD.payload, '$.tope_s')
+            OR json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')
+            OR json_array_length(NEW.payload, '$.intentos') < json_array_length(OLD.payload, '$.intentos')
+            OR json_array_length(NEW.payload, '$.huellas') < json_array_length(OLD.payload, '$.huellas');
+        END""")
+    db.execute("CREATE TRIGGER IF NOT EXISTS continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
+               "BEGIN SELECT RAISE(ABORT, 'continuación sin borrado'); END")
+
+
+def actualizar_escritor(db, version, bits=None):
     """Bajo la misma transacción que crea o convierte el almacenamiento.
 
-    Sin v3 explícito conserva la decena de la versión: sólo activar_recuperacion
-    la sube y sólo bajar_recuperacion la baja.
+    Sin bits explícitos conserva los de la versión: sólo un tick con la política
+    encendida sube un bit y sólo su bajada lo quita.
     """
     fisico = formato(version)
-    v3 = escritor_v3(version) if v3 is None else v3
+    bits = capacidades(version) if bits is None else bits
     tabla = "events" if fisico == 1 else "event_rows"
     db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
-    obligaciones.instalar(db, v3)
+    if bits & CONTINUACIONES:
+        crear_continuaciones(db)
+    obligaciones.instalar(db, escritor(bits), bool(bits & RECUPERACION), bool(bits & CONTINUACIONES))
     # SQLite resuelve las funciones al preparar la sentencia, incluso si el
     # WHEN es falso. Consultar el registro permite las órdenes administrativas
     # de una conexión anterior sin darle autoridad para confirmar una foto.
-    funcion = "escritor_tren_v3" if v3 else "escritor_tren_v2"
+    funcion = "escritor_tren_" + escritor(bits)
     db.execute("DROP TRIGGER IF EXISTS compatible_operativo")
     db.execute(f"""CREATE TRIGGER compatible_operativo BEFORE INSERT ON {tabla}
         WHEN NEW.tipo='operativo' AND NOT EXISTS (
             SELECT 1 FROM pragma_function_list WHERE name='{funcion}')
         BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
-    base = VERSION_ESCRITOR_V3 if v3 else VERSION_ESCRITOR
+    base = VERSION_ESCRITOR + 10 * bits
     nueva = base + (fisico if fisico in (1, 2) else formato(VERSION_ACTUAL))
     db.execute(f"PRAGMA user_version={nueva}")
 
 
+def id_fila(fila):
+    """Una fila por vuelta del conjunto: el lote del intento 0 distingue las vueltas."""
+    return clave("fila-continuacion", fila.repo, fila.conjunto, fila.intentos[0].tren)
+
+
+def marca_continuacion(valor):
+    """Un dato que cdef1dc3 no sabe leer: `continua` lanza TypeError y CONTINUADO pierde su custodia."""
+    if isinstance(valor, dict):
+        if valor.get("_tipo") == "Terminal" and valor.get("resultado") == "CONTINUADO":
+            return True
+        if valor.get("_tipo") == "Diagnosticando" and valor.get("continua") is not None:
+            return True
+        return any(map(marca_continuacion, valor.values()))
+    return isinstance(valor, list) and any(map(marca_continuacion, valor))
+
+
 class Ledger:
     VERSION = VERSION_ACTUAL
-    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION, 31, 32, 34)
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION, 31, 32, 34, 41, 42, 44, 51, 52, 54)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -215,6 +278,7 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
         self.db.create_function("escritor_tren_v3", 0, lambda: VERSION_ESCRITOR_V3)
+        self.db.create_function("escritor_tren_v4", 0, lambda: VERSION_ESCRITOR + 10 * CONTINUACIONES)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
@@ -432,9 +496,15 @@ class Ledger:
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
                      cierres_sin_relevo=(), reloj=None, lecturas=None, cuota=None,
-                     cancelar_preparacion=False, reconciliacion=None):
-        """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
+                     cancelar_preparacion=False, reconciliacion=None, continuacion=None):
+        """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT.
+
+        `continuacion` es (anterior, nueva): la fila tal como se leyó, o None
+        si es nueva, y la que queda.
+        """
         with self.transaccion():
+            if continuacion is not None:
+                self.guardar_continuacion(estado.repo, *continuacion)
             if reconciliacion:
                 self.evento(estado.repo, "promocion-reconciliada", ahora, reconciliacion)
             if cancelar_preparacion:
@@ -523,7 +593,7 @@ class Ledger:
                     and self.armado_consumido(estado, consumido)):
                 self.primer_avance(estado, reloj() if reloj else ahora)
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
-                          and t.fase.resultado != "APARTADO"}
+                          and t.fase.resultado not in RESULTADOS_CUSTODIA}
             cancelados = []
             pendientes = []
             for fila in self.outbox(estado.repo):
@@ -686,22 +756,22 @@ class Ledger:
             return
         with nullcontext() if self.db.in_transaction else self.transaccion():
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if activa and not escritor_v3(version):
-                actualizar_escritor(self.db, version, v3=True)
+            if activa and not capacidades(version) & RECUPERACION:
+                actualizar_escritor(self.db, version, capacidades(version) | RECUPERACION)
             if activa:
                 self.db.execute("INSERT OR IGNORE INTO recuperacion_repos VALUES (?)", (repo,))
             else:
                 self.db.execute("DELETE FROM recuperacion_repos WHERE repo=?", (repo,))
 
     def bajar_recuperacion(self):
-        """Devuelve el ledger al escritor v2 que main abre. None, o el motivo que lo impide.
+        """Quita el bit de recuperación: 34 vuelve a 24 y 54 a 44. None, o el motivo que lo impide.
 
         No pierde filas: quita de las fotos los campos que main no lee y
         borra sólo las tablas de la recuperación, que deben estar vacías.
         """
         with self.transaccion():
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if not escritor_v3(version):
+            if not capacidades(version) & RECUPERACION:
                 return None
             if formato(version) != formato(VERSION_ACTUAL):
                 return "compacta el ledger antes de bajar"
@@ -728,8 +798,89 @@ class Ledger:
                 self.db.execute("UPDATE event_rows SET payload_id=last_insert_rowid() WHERE seq=?", (seq,))
             self.db.execute("DROP TABLE IF EXISTS recuperacion_repos")
             self.db.execute("DROP TABLE IF EXISTS recuperacion_main")
-            actualizar_escritor(self.db, version, v3=False)
+            actualizar_escritor(self.db, version, capacidades(version) & ~RECUPERACION)
         return None
+
+    def subir_continuaciones(self):
+        """Sólo un tick con continuar_diagnosticos encendida sube el ledger al bit de continuaciones."""
+        if self.existe_tabla("continuaciones"):
+            return
+        with nullcontext() if self.db.in_transaction else self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not capacidades(version) & CONTINUACIONES:
+                actualizar_escritor(self.db, version, capacidades(version) | CONTINUACIONES)
+
+    def bajar_continuaciones(self, ahora):
+        """Quita el bit de continuaciones: 44 vuelve a 24 y 54 a 34. None, o el motivo que lo impide.
+
+        Sólo baja si cdef1dc3 sabe leer todo lo que queda: ninguna continuación
+        abrió nunca un lote. Copia las filas, todas del intento 0, a un evento
+        y borra la tabla.
+        """
+        with self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not capacidades(version) & CONTINUACIONES:
+                return None
+            filas = self.db.execute("SELECT repo, estado, payload FROM continuaciones ORDER BY rowid").fetchall()
+            for repo, estado, payload in filas:
+                if estado == "en-curso":
+                    return f"{repo}: continuación en curso"
+                if len(json.loads(payload)["intentos"]) > 1:
+                    return f"{repo}: una continuación ya abrió un lote"
+            # Toda tabla o vista con payload: fotos, archivo, outbox, obligaciones.
+            # event_payloads guarda bytes comprimidos; su texto se lee por events.
+            tablas = self.db.execute(
+                "SELECT m.name, EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name='repo') "
+                "FROM sqlite_master m WHERE m.type IN ('table', 'view') "
+                "AND m.name NOT IN ('continuaciones', 'event_payloads') "
+                "AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name='payload')").fetchall()
+            for tabla, con_repo in tablas:
+                columna = "repo" if con_repo else "''"
+                for repo, payload in self.db.execute(
+                        f"SELECT {columna}, payload FROM \"{tabla}\" "
+                        "WHERE typeof(payload)='text' AND "
+                        "(instr(payload, '\"CONTINUADO\"') OR instr(payload, '\"continua\"'))"):
+                    try:
+                        valor = json.loads(payload)
+                    except ValueError:
+                        continue
+                    if marca_continuacion(valor):
+                        return f"{repo}: el ledger guarda una continuación que main no lee"
+            por_repo = {}
+            for repo, _, payload in filas:
+                por_repo.setdefault(repo, []).append(json.loads(payload))
+            for repo, copias in por_repo.items():
+                self.evento(repo, "continuaciones-bajadas", ahora, {"filas": copias})
+            self.db.execute("DROP TABLE continuaciones")
+            actualizar_escritor(self.db, version, capacidades(version) & ~CONTINUACIONES)
+        return None
+
+    def continuaciones(self, repo):
+        """Filas no cerradas del repo, en orden de creación. Sin el bit de continuaciones no hay ninguna."""
+        if not self.existe_tabla("continuaciones"):
+            return ()
+        return tuple(desde_datos(json.loads(fila[0])) for fila in self.db.execute(
+            "SELECT payload FROM continuaciones WHERE repo=? AND estado!='cerrada' ORDER BY rowid",
+            (repo,)))
+
+    def guardar_continuacion(self, repo, anterior, nueva):
+        """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""
+        if not self.existe_tabla("continuaciones"):
+            raise ValueError("continuación sin el escritor de continuaciones")
+        if (not isinstance(nueva, Continuacion) or nueva.version != VERSION_CONTINUACION
+                or nueva.repo != repo or not nueva.intentos
+                or anterior is not None and id_fila(anterior) != id_fila(nueva)):
+            raise ValueError("continuación discordante")
+        valores = (nueva.repo, nueva.conjunto, nueva.estado, nueva.intentos[-1].tren, codificar(nueva))
+        if anterior is None:
+            self.db.execute("INSERT INTO continuaciones VALUES (?, ?, ?, ?, ?, ?)",
+                            (id_fila(nueva), *valores))
+            return
+        cambio = self.db.execute(
+            "UPDATE continuaciones SET repo=?, conjunto=?, estado=?, tren=?, payload=? "
+            "WHERE id=? AND payload=?", (*valores, id_fila(nueva), codificar(anterior)))
+        if cambio.rowcount != 1:
+            raise ValueError("continuación cambiada por otro ejecutor")
 
     def recuperacion_main(self, repo):
         if not self.existe_tabla("recuperacion_main"):

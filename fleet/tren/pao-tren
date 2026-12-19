@@ -155,6 +155,8 @@ def parser():
     compactar.add_argument("--seco", action="store_true", help="contar eventos, payloads y bytes")
     operaciones.add_parser("bajar-recuperacion",
                            help="devolver el ledger al escritor que main abre, antes de un revert")
+    operaciones.add_parser("bajar-continuaciones",
+                           help="quitar las continuaciones del ledger, antes de volver a un programa sin ellas")
     fases = comandos.add_parser("fases")
     fases.add_argument("--repo", required=True, type=repositorio)
     fases.add_argument("--desde", required=True, type=texto_iso)
@@ -187,9 +189,11 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         from noche import consultar
         return consultar(args, time.time() if ahora is None else ahora)
     if args.comando == "ledger":
-        from compactacion_ledger import bajar_recuperacion, compactar
+        from compactacion_ledger import bajar_continuaciones, bajar_recuperacion, compactar
         if args.operacion == "bajar-recuperacion":
             return bajar_recuperacion()
+        if args.operacion == "bajar-continuaciones":
+            return bajar_continuaciones(time.time() if ahora is None else ahora)
         return compactar(seco=args.seco)
     if args.comando == "guardia":
         from guardia import pasada

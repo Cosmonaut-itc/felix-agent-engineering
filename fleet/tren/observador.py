@@ -121,6 +121,8 @@ def configuracion(ruta, repo):
         raise ValueError("apartar_diagnosticos debe ser booleano")
     if not isinstance(config.get("recuperar_main", False), bool):
         raise ValueError("recuperar_main debe ser booleano")
+    if not isinstance(config.get("continuar_diagnosticos", False), bool):
+        raise ValueError("continuar_diagnosticos debe ser booleano")
     if not isinstance(config.get("refs_origen", False), bool):
         raise ValueError("refs_origen debe ser booleano")
     from operador import checkout_configurado

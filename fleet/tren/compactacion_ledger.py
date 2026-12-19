@@ -5,9 +5,8 @@ from hashlib import sha256
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from almacenamiento_eventos import VERSION_ESCRITOR_V3, conectar_ledger, crear_eventos, formato
-from ledger import (Ledger, actualizar_escritor, candado_programa, directorio_estado, escritor_v3,
-                    lectura_medicion)
+from almacenamiento_eventos import VERSION_ESCRITOR, capacidades, conectar_ledger, crear_eventos, formato
+from ledger import Ledger, actualizar_escritor, candado_programa, directorio_estado, lectura_medicion
 
 
 # sqlite3 empezó a exportar los códigos de SQLite en Python 3.11.
@@ -92,7 +91,7 @@ def convertir(db):
             db.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'event_rows', ? "
                        "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='event_rows')",
                        secuencia)
-        actualizar_escritor(db, 4, v3=escritor_v3(original))
+        actualizar_escritor(db, 4, capacidades(original))
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("VACUUM")
 
@@ -124,7 +123,8 @@ def compactar(seco=False):
                 db.execute("PRAGMA locking_mode=EXCLUSIVE")
                 db.execute("BEGIN EXCLUSIVE")
                 version, = db.execute("PRAGMA user_version").fetchone()
-                if version in (Ledger.VERSION, VERSION_ESCRITOR_V3 + formato(Ledger.VERSION)):
+                if (version in Ledger.VERSIONES and version >= VERSION_ESCRITOR
+                        and formato(version) == formato(Ledger.VERSION)):
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
@@ -152,13 +152,22 @@ def compactar(seco=False):
 
 def bajar_recuperacion():
     """Paso obligatorio antes de volver a un escritor sin recuperar_main."""
+    return bajar(Ledger.bajar_recuperacion)
+
+
+def bajar_continuaciones(ahora):
+    """Paso obligatorio antes de volver a un escritor sin continuar_diagnosticos."""
+    return bajar(lambda ledger: ledger.bajar_continuaciones(ahora))
+
+
+def bajar(quitar):
     if not (directorio_estado() / "ledger.sqlite3").is_file():
         return 2, {"error": "ledger no disponible"}
     with candado_programa(exclusivo=True) as libre:
         if not libre:
             return 75, {"candado": "ocupado"}
         with closing(Ledger()) as ledger:
-            motivo = ledger.bajar_recuperacion()
+            motivo = quitar(ledger)
             version, = ledger.db.execute("PRAGMA user_version").fetchone()
     if motivo:
         return 2, {"error": motivo, "user_version": version}

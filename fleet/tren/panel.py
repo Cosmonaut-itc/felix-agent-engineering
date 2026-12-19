@@ -9,7 +9,7 @@ import time
 
 from adaptadores.jale import MODOS
 from archivo_foto import leer_estado, recibo_entrada
-from dominio import MAX_MINUTOS_PAUSA, Motivo, clave, datos, inicial
+from dominio import MAX_MINUTOS_PAUSA, RESULTADOS_CUSTODIA, Motivo, clave, datos, inicial
 from fases import SUITES, medir_fases
 from inscripcion import modo
 from instalar import atomico
@@ -236,7 +236,7 @@ def proyectar(filas, tomado, ahora, errors=()):
                             ensayo=ensayo_publico(fase, miembros, ensayos, tomado))
         repos.append(dict(repo=repo, modo=modo_repo, pausa=pausa, lote=lote,
                           espera=espera(entradas.values(), tomado, {
-                              t["id"] for t in estado["trenes"] if t["fase"].get("resultado") == "APARTADO"}),
+                              t["id"] for t in estado["trenes"] if t["fase"].get("resultado") in RESULTADOS_CUSTODIA}),
                           recientes=recientes(repo, estado, entradas, historia, devoluciones,
                                              tomado, ahora)))
         if hueco is not None:

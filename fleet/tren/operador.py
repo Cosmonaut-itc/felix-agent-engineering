@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 
-from dominio import Terminal, clave
+from dominio import RESULTADOS_CUSTODIA, Terminal, clave
 from git_ops import FalloGit, LecturaMain, entorno, sha
 
 
@@ -350,7 +350,7 @@ class Snapshots:
         if len(filas) <= 1:
             return
         vivos = {t.id for t in estado.trenes if not isinstance(t.fase, Terminal)
-                 or t.fase.resultado == "APARTADO"}
+                 or t.fase.resultado in RESULTADOS_CUSTODIA}
         usadas = self.snapshots_retenidos | {d.get("snapshot") for d in diarios}
         sin_recibo = []
         for ruta, tren, recibo in self.ledger.db.execute(

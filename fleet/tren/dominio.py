@@ -635,7 +635,14 @@ def admision(vista, observacion):
     return Admitido()
 
 
+# Terminales cuya evidencia sigue viva: ni se cancela su outbox ni se archiva.
+# CONTINUADO es un APARTADO que cedió sus miembros a su continuación (SEN-9726).
+RESULTADOS_CUSTODIA = frozenset({"APARTADO", "CONTINUADO"})
+
+
 def apartados(estado):
+    # Sólo APARTADO retiene miembros: un CONTINUADO no los tiene, y en la
+    # custodia haría fallar la acreditación de independencia de todo el carril.
     return tuple(t for t in estado.trenes if isinstance(t.fase, Terminal)
                  and t.fase.resultado == "APARTADO")
 
