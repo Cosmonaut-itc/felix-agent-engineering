@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import unittest
 from contextlib import contextmanager, redirect_stdout
 from unittest.mock import patch
-from test_slots import control, FakePueue
+from test_slots import control, FakePueue, pinned_table_source
 
 
 def utc(value):
@@ -34,17 +34,16 @@ MITOTE_TREN_TABLE = {'caja': {'dia': 1, 'noche': 2}, 'hasito': {'dia': 3, 'noche
                      'otros': {'dia': 2, 'noche': 2}, 'pesadas': {'dia': 2, 'noche': 3}, 'rapidas': {'dia': 3, 'noche': 3}}
 
 
-def table_source(table):
-    """control.py with another active desk table."""
-    anchor = 'DESK_TABLE = "caja@1"'
-    if CONTROL_SOURCE.count(anchor) != 1:
-        raise AssertionError('Ancla de tabla activa ausente')
-    return CONTROL_SOURCE.replace(anchor, 'DESK_TABLE = "' + table + '"')
+# Each migration names both sides; neither depends on the shipped DESK_TABLE.
+CAJA_SOURCE = pinned_table_source(CONTROL_SOURCE, 'caja@1')
+MITOTE_TREN_SOURCE = pinned_table_source(CONTROL_SOURCE, 'mitote-tren@1')
+CAJA_HASH = '06149091a32f8f88ef6b23308a48a98a9028d220fa19d81679c4cf4acb77c1cc'
+MITOTE_TREN_HASH = '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc'
 
 
 def pre_caja_source():
     # Recreate the historical table so its persisted hash matches PRE_CAJA_DESK_POLICY_HASH.
-    old = CONTROL_SOURCE.replace('        "caja": {"dia": 1, "noche": 2},\n', '', 1)
+    old = CAJA_SOURCE.replace('        "caja": {"dia": 1, "noche": 2},\n', '', 1)
     old = old.replace('"hasito": {"dia": 3, "noche": 3}', '"hasito": {"dia": 1, "noche": 2}', 1)
     return old.replace('"jale": {"dia": 3, "noche": 6}', '"jale": {"dia": 5, "noche": 7}', 1)
 
@@ -659,7 +658,7 @@ class DeskInstallTests(DeskFixture):
     def enter_context(self, manager):
         value = manager.start(); self.addCleanup(manager.stop); return value
 
-    def migration_fixture(self, old_source=None, new_source=CONTROL_SOURCE, create_groups=True, when='2026-11-15T16:00:00'):
+    def migration_fixture(self, old_source=None, new_source=CAJA_SOURCE, create_groups=True, when='2026-11-15T16:00:00'):
         """Installed controller with old_source's table and its authority; new_source is the candidate."""
         spec = importlib.util.spec_from_file_location('install_desk_r1', Path(control.__file__).with_name('install-desk.py'))
         installer = importlib.util.module_from_spec(spec); spec.loader.exec_module(installer)
@@ -830,16 +829,18 @@ class DeskInstallTests(DeskFixture):
         self.assertEqual(self.p.calls, [])
         self.assertTrue((engine.directory/'slots.disabled').exists())
 
-    def test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida(self):
-        self.assertEqual(control.DESK_TABLE, 'caja@1')
-        self.assertEqual(control.DESK_POLICY_HASH, '06149091a32f8f88ef6b23308a48a98a9028d220fa19d81679c4cf4acb77c1cc')
-        self.assertEqual(control.DESK_TABLES['mitote-tren@1'], MITOTE_TREN_TABLE)
+    def test_tabla_activa_es_mitote_tren_y_caja_sigue_conocida(self):
+        # The only test of the shipped DESK_TABLE: activating or reverting changes it and control.py.
+        shipped = load_source(self.root/'shipped-control.py', 'shipped_control', CONTROL_SOURCE)
+        self.assertEqual(shipped.DESK_TABLE, 'mitote-tren@1')
+        self.assertEqual(shipped.DESK_POLICY_HASH, MITOTE_TREN_HASH)
+        self.assertEqual(shipped.DESK_TABLES['mitote-tren@1'], MITOTE_TREN_TABLE)
         for mode, cap in (('dia', 15), ('noche', 20)):
             self.assertEqual(sum(row[mode] for row in MITOTE_TREN_TABLE.values()), cap)
-        caja = set(control.DESK_TABLES['caja@1'])
-        self.assertEqual(control.KNOWN_DESK_GROUPS, {control.DESK_POLICY_HASH: caja,
-                                                     control.desk_policy_hash(MITOTE_TREN_TABLE): set(MITOTE_TREN_TABLE),
-                                                     control.PRE_CAJA_DESK_POLICY_HASH: caja - {'caja'}})
+        caja = set(shipped.DESK_TABLES['caja@1'])
+        self.assertEqual(shipped.desk_policy_hash(shipped.DESK_TABLES['caja@1']), CAJA_HASH)
+        self.assertEqual(shipped.KNOWN_DESK_GROUPS, {CAJA_HASH: caja, MITOTE_TREN_HASH: set(MITOTE_TREN_TABLE),
+                                                     shipped.PRE_CAJA_DESK_POLICY_HASH: caja - {'caja'}})
 
     def test_migracion_caja_a_mitote_tren_seco_e_instalar(self):
         # De día hasito se queda en 3 y jale baja a 2; de noche hasito baja a 2 y jale no cambia.
@@ -847,12 +848,12 @@ class DeskInstallTests(DeskFixture):
                                   ('2026-11-16T06:00:00', 'noche', [('parallel', 'hasito', 2), ('parallel', 'otros', 2)])):
             with self.subTest(mode=mode):
                 installer, new, home, old, engine, target, commands = self.migration_fixture(
-                    old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'), when=when)
+                    old_source=CAJA_SOURCE, new_source=MITOTE_TREN_SOURCE, when=when)
                 self.assertEqual(new.GROUP_LIMITS, MITOTE_TREN_TABLE)
-                self.assertEqual(new.DESK_POLICY_HASH, '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc')
+                self.assertEqual(new.DESK_POLICY_HASH, MITOTE_TREN_HASH)
                 with old.connect() as db:
                     before = old.state(db)
-                self.assertEqual(before['policy_hash'], control.DESK_POLICY_HASH)
+                self.assertEqual(before['policy_hash'], CAJA_HASH)
                 self.p.calls.clear()
                 fingerprint = self.fingerprint()
                 with redirect_stdout(io.StringIO()) as out:
@@ -873,7 +874,7 @@ class DeskInstallTests(DeskFixture):
 
     def test_migracion_inversa_mitote_tren_a_caja(self):
         installer, new, home, old, engine, target, commands = self.migration_fixture(
-            old_source=table_source('mitote-tren@1'), new_source=CONTROL_SOURCE)
+            old_source=MITOTE_TREN_SOURCE, new_source=CAJA_SOURCE)
         with old.connect() as db:
             self.assertEqual(set(old.state(db)['desired']), set(MITOTE_TREN_TABLE))
         self.p.calls.clear()
@@ -881,12 +882,12 @@ class DeskInstallTests(DeskFixture):
             installer.install(home, self.root/'pid', new)
         with engine.connect() as db:
             after = engine.state(db)
-        self.assertEqual(after['desired'], control.desk_profile(self.now))
-        self.assertEqual((after['overrides'], after['policy_hash']), ({}, control.DESK_POLICY_HASH))
+        self.assertEqual(after['desired'], new.desk_profile(self.now))
+        self.assertEqual((after['overrides'], after['policy_hash']), ({}, CAJA_HASH))
         self.assertEqual(self.p.calls, [('parallel', 'jale', 3), ('parallel', 'otros', 2)])
         # The deployment never retires a group; empty and outside the table it is not foreign work.
         self.assertIn('mitote-tren', self.p.groups)
-        self.assertEqual(engine.view()['slots'], control.desk_profile(self.now))
+        self.assertEqual(engine.view()['slots'], new.desk_profile(self.now))
         self.assertEqual(engine.foreign_work, 0)
 
     def test_migracion_inversa_con_permiso_de_la_guardia_en_mitote_tren(self):
@@ -924,7 +925,7 @@ class DeskInstallTests(DeskFixture):
         for when, mode in (('2026-11-15T16:00:00', 'dia'), ('2026-11-16T06:00:00', 'noche')):
             with self.subTest(mode=mode):
                 installer, new, home, old, engine, target, commands = self.migration_fixture(
-                    old_source=table_source('mitote-tren@1'), new_source=CONTROL_SOURCE, when=when)
+                    old_source=MITOTE_TREN_SOURCE, new_source=CAJA_SOURCE, when=when)
                 tasks.clear(); queue(old, 7, 'mitote-tren'); self.p.calls.clear()
                 guard(old, mid, 100_000_000_000)
                 self.assertEqual(self.p.calls, [('start', 7)])
@@ -943,9 +944,9 @@ class DeskInstallTests(DeskFixture):
                         self.assertEqual(self.p.calls, [])
                 with engine.connect() as db:
                     after = engine.state(db)
-                self.assertEqual(after['policy_hash'], control.DESK_POLICY_HASH)
-                self.assertEqual(after['desired'], {g: row[mode] for g, row in control.GROUP_LIMITS.items()})
-                self.assertEqual(target.read_text(), CONTROL_SOURCE)
+                self.assertEqual(after['policy_hash'], CAJA_HASH)
+                self.assertEqual(after['desired'], {g: row[mode] for g, row in new.GROUP_LIMITS.items()})
+                self.assertEqual(target.read_text(), CAJA_SOURCE)
                 # The installed caja@1 controller keeps the permit and reads it on every path.
                 self.assertEqual(permit(engine)['grupo'], 'mitote-tren')
                 self.assertEqual(new.admission_evidence(engine.directory), set())
@@ -959,7 +960,7 @@ class DeskInstallTests(DeskFixture):
 
     def test_migracion_sin_grupo_mitote_tren_falla_el_preflight(self):
         installer, new, home, old, engine, target, commands = self.migration_fixture(
-            old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'), create_groups=False)
+            old_source=CAJA_SOURCE, new_source=MITOTE_TREN_SOURCE, create_groups=False)
         fingerprint = self.fingerprint()
         self.p.calls.clear(); commands.clear()
         for dry_run in (True, False):
@@ -969,11 +970,11 @@ class DeskInstallTests(DeskFixture):
                 self.assertEqual(changed_files(fingerprint, self.fingerprint()), [])
                 self.assertEqual(self.p.calls, [])
                 self.assertTrue(all(c[2] in ('is-active', 'show-environment', 'show') for c in commands))
-        self.assertEqual(target.read_text(), CONTROL_SOURCE)
+        self.assertEqual(target.read_text(), CAJA_SOURCE)
 
     def test_deploy_remoto_instala_autoridad_por_migrar(self):
         # deploy-desk.sh reads the pid file from the authority before the installer migrates it.
-        new = load_source(self.root/'remote-candidate.py', 'remote_candidate', table_source('mitote-tren@1'))
+        new = load_source(self.root/'remote-candidate.py', 'remote_candidate', MITOTE_TREN_SOURCE)
         with self.engine.connect() as db:
             with self.assertRaisesRegex(ValueError, 'Autoridad inválida'):
                 new.MiniControl(self.p, self.engine.directory, host='desk').state(db)
@@ -1170,7 +1171,7 @@ class DeskRetireTests(DeskFixture):
             return module.main()
 
     def test_retirar_mitote_tren_solo_fuera_de_tabla(self):
-        active = load_source(self.root/'active-mitote-tren.py', 'active_mitote_tren', table_source('mitote-tren@1'))
+        active = load_source(self.root/'active-mitote-tren.py', 'active_mitote_tren', MITOTE_TREN_SOURCE)
         self.assertEqual(active.RETIRABLE_DESK_GROUPS, {'suites', 'pg5434'})
         self.assertEqual(control.RETIRABLE_DESK_GROUPS, {'suites', 'pg5434', 'mitote-tren'})
         before = self.engine.path.read_bytes()

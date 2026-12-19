@@ -1,5 +1,4 @@
 from datetime import datetime
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -7,11 +6,10 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from test_slots import load_control
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("control", ROOT / "control.py")
-control = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(control)
+control = load_control("control", ROOT / "control.py")
 
 FAKE = r'''#!/usr/bin/python3
 import json

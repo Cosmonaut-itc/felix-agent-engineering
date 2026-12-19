@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 import importlib.util
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,8 +15,25 @@ import test_actions
 
 accion = test_actions.accion
 BASE = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location('slots_control', BASE.parent/'pueue-desk/control.py')
-control = importlib.util.module_from_spec(spec); spec.loader.exec_module(control)
+
+
+def pinned_table_source(source, table):
+    """control.py source with another active desk table."""
+    pinned, count = re.subn(r'^DESK_TABLE = "[^"\n]+"$', 'DESK_TABLE = "' + table + '"', source, flags=re.M)
+    if count != 1:
+        raise AssertionError('Ancla de tabla activa ausente')
+    return pinned
+
+
+def load_control(name, path, table='caja@1'):
+    """The suites run on caja@1 whatever DESK_TABLE ships; one test checks the shipped table."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(pinned_table_source(path.read_text(), table), str(path), 'exec'), module.__dict__)
+    return module
+
+
+control = load_control('slots_control', BASE.parent/'pueue-desk/control.py')
 
 
 class FakePueue:
