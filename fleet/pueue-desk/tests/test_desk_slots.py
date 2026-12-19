@@ -830,6 +830,17 @@ class DeskInstallTests(DeskFixture):
         self.assertEqual(self.p.calls, [])
         self.assertTrue((engine.directory/'slots.disabled').exists())
 
+    def test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida(self):
+        self.assertEqual(control.DESK_TABLE, 'caja@1')
+        self.assertEqual(control.DESK_POLICY_HASH, '06149091a32f8f88ef6b23308a48a98a9028d220fa19d81679c4cf4acb77c1cc')
+        self.assertEqual(control.DESK_TABLES['mitote-tren@1'], MITOTE_TREN_TABLE)
+        for mode, cap in (('dia', 15), ('noche', 20)):
+            self.assertEqual(sum(row[mode] for row in MITOTE_TREN_TABLE.values()), cap)
+        caja = set(control.DESK_TABLES['caja@1'])
+        self.assertEqual(control.KNOWN_DESK_GROUPS, {control.DESK_POLICY_HASH: caja,
+                                                     control.desk_policy_hash(MITOTE_TREN_TABLE): set(MITOTE_TREN_TABLE),
+                                                     control.PRE_CAJA_DESK_POLICY_HASH: caja - {'caja'}})
+
     def test_migracion_caja_a_mitote_tren_seco_e_instalar(self):
         # De día hasito se queda en 3 y jale baja a 2; de noche hasito baja a 2 y jale no cambia.
         for when, mode, calls in (('2026-11-15T16:00:00', 'dia', [('parallel', 'jale', 2), ('parallel', 'otros', 2)]),
