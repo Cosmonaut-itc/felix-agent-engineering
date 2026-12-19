@@ -77,7 +77,8 @@ def pedidos_adelantados(fase, git, adaptador, tren):
     c = fase.candidato
     prs = tuple(pr for pr, _, _ in c.eslabones)
     plan = planificar(fase.fallos, prs, fase.evidencias,
-                      fase.presupuesto_s - fase.costo_infra_s, en_paralelo=True)
+                      fase.presupuesto_s - fase.costo_infra_s, en_paralelo=True,
+                      heredadas=fase.heredadas)
     demas = [(s, adaptador.adelanto(c, tren, s)) for s in plan.tanda
              if s.id != fase.pendiente.id]
     cupo = adaptador.repeticiones_paralelas - 1 - sum(a == "vivo" for _, a in demas)
