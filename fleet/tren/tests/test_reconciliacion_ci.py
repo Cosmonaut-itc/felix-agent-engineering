@@ -412,23 +412,26 @@ class ReconciliacionTests(unittest.TestCase):
         def contenido():
             return {p.relative_to(ruta): p.read_bytes() for p in ruta.rglob("*") if p.is_file()}
 
+        # Sin mantenimiento en segundo plano, que el fetch y el receive-pack lanzan desacoplado
+        # y cuyo maintenance.lock pasajero rompería la huella; sin tocar la config del bare.
+        recibir = "--receive-pack=git -c receive.autogc=false receive-pack"
+
         def sustituir():
             ruta.rename(anterior)
             if espejo:
                 self.comando(self.fuente, "init", "--bare", str(ruta))
                 C = tren.fase.C
-                # Como el tren: sin mantenimiento en segundo plano, cuyo maintenance.lock pasajero rompería la huella.
                 self.comando(ruta, "fetch", "--no-auto-maintenance", str(self.origen),
                              C + ":refs/tren/candidatos/" + C)
                 if etiqueta:
                     ajeno = self.commit({"otro": "independiente"})
-                    self.comando(self.fuente, "push", str(ruta), ajeno + ":refs/tags/archivo")
+                    self.comando(self.fuente, "push", recibir, str(ruta), ajeno + ":refs/tags/archivo")
             elif misma:
                 shutil.copytree(anterior, ruta)
             else:
                 ajeno = self.commit({"otro": "independiente"})
                 self.comando(self.fuente, "init", "--bare", str(ruta))
-                self.comando(self.fuente, "push", str(ruta), ajeno + ":refs/heads/main")
+                self.comando(self.fuente, "push", recibir, str(ruta), ajeno + ":refs/heads/main")
                 self.comando(ruta, "symbolic-ref", "HEAD", "refs/heads/main")
             if empaquetada:
                 self.comando(ruta, "pack-refs", "--all")
