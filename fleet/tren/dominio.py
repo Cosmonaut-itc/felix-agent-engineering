@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 import hashlib
 import json
+import math
 from typing import Literal, Optional, Tuple, Union, get_args
 
 
@@ -1983,6 +1984,8 @@ def reducir(estado, observacion):
 
 # Continuación de un diagnóstico apartado (SEN-9726). La fila de un conjunto
 # conserva presupuesto, intentos y antigüedad aunque cambie el id del lote.
+# El tope y el límite son del conjunto: una vuelta nueva hereda de la anterior
+# tope, gasto, lotes, huellas y fallos, así que cerrar y reabrir no da nada.
 LIMITE_CONTINUACIONES = 2
 FACTOR_CONJUNTO = 3
 VERSION_CONTINUACION = 1
@@ -2032,12 +2035,19 @@ class Continuacion:
     gastado_s: float
     huellas: Tuple[str, ...]
     intentos: Tuple[IntentoContinuacion, ...]
+    # Lotes de las vueltas anteriores, en orden; fijo dentro de la fila. Con
+    # intentos forman la cadena del conjunto, y el gasto es la suma de la cadena.
+    previos: Tuple[IntentoContinuacion, ...]
     motivo: Optional[str] = None  # MotivoRetencion
     retenida_desde: Optional[float] = None
 
     def __post_init__(self):
         if not (type(self.vuelta) is int and self.vuelta >= 0):
             raise ValueError("vuelta fuera de los enteros no negativos")
+        # Un tope o un gasto NaN o infinito no deja comparar el saldo: se rechaza aquí.
+        if not (math.isfinite(self.tope_s) and self.tope_s > 0
+                and math.isfinite(self.gastado_s) and self.gastado_s >= 0):
+            raise ValueError("tope o gasto del conjunto fuera de los reales finitos")
 
 
 @dataclass(frozen=True)
@@ -2089,6 +2099,11 @@ def id_continuacion(fila, numero):
     return clave("continuacion", id_fila_continuacion(fila), numero)
 
 
+def continuaciones_usadas(fila):
+    """Lotes del conjunto después del primero, en esta vuelta y en las anteriores."""
+    return len(fila.previos) + len(fila.intentos) - 1
+
+
 def fallos_canonicos(fallos):
     return tuple(sorted({(f.parte, f.check, f.unidad, f.firma) for f in fallos}))
 
@@ -2113,26 +2128,55 @@ def gasto_propio(fase, en_paralelo):
     return costo_atribucion(fase.evidencias[fase.heredadas:], en_paralelo) + fase.costo_infra_s
 
 
-def abrir_continuacion(repo, exp, en_paralelo, clase_fin, *, vuelta):
-    """Fila de un conjunto recién apartado: el lote original es el intento 0.
+def abrir_continuacion(repo, exp, en_paralelo, clase_fin, *, vuelta, anterior, presupuesto_s):
+    """Fila de un conjunto recién apartado, o de la vuelta siguiente tras cerrar la anterior.
 
     vuelta es el número de filas que el (repo, conjunto) ya tiene; quien abre
-    lo cuenta en la misma transacción que inserta.
+    lo cuenta en la misma transacción que inserta. anterior es la fila de la
+    vuelta - 1 (None en la vuelta 0) y presupuesto_s el de la política vigente.
+
+    La vuelta 0 abre sobre un lote original y fija el tope del conjunto con la
+    política. Las siguientes heredan tope, gasto, huellas y la cadena de lotes.
+    Reabrir sobre el mismo APARTADO mueve su lote al intento 0 sin cobrarlo de
+    nuevo; otro lote del conjunto es un lote original más, que se cobra y cuenta.
     """
     fase = exp.tren.fase
     if (not isinstance(fase, Diagnosticando) or not exp.conjunto
             or clase_fin not in get_args(ClaseFin)):
         raise ValueError("expediente sin diagnóstico")
+    if (anterior is None) != (vuelta == 0) or anterior is not None and (
+            anterior.repo != repo or anterior.conjunto != exp.conjunto
+            or anterior.vuelta != vuelta - 1 or anterior.estado != "cerrada"
+            or not anterior.intentos):
+        raise ValueError("fila anterior de otro conjunto o de otra vuelta")
     c = fase.candidato
+    ultimo = anterior.intentos[-1] if anterior else None
+    if ultimo is not None and ultimo.tren == exp.tren.id:
+        if ultimo.fin != "apartado" or ultimo.clase_fin != clase_fin:
+            raise ValueError("el lote no quedó apartado")
+        intento = replace(ultimo, numero=0, modo=None)
+        return Continuacion(VERSION_CONTINUACION, repo, exp.conjunto, vuelta, exp.tren.recibos,
+                            anterior.antiguedad, "apartada", anterior.tope_s, anterior.gastado_s,
+                            anterior.huellas, (intento,), anterior.previos + anterior.intentos[:-1])
+    # Un lote sembrado o heredado pertenece a una fila: sólo la siguiente vuelta lo recoge.
+    previos = anterior.previos + anterior.intentos if anterior else ()
+    if (fase.continua is not None or fase.heredadas
+            or any(i.tren == exp.tren.id for i in previos)):
+        raise ValueError("lote de otra vuelta del conjunto")
     gastado = gasto_propio(fase, en_paralelo)
     inicio = huella_continuacion(c.B, replace(fase, evidencias=()), exp.tren.recibos,
                                  exp.identidad_politica, None)
     intento = IntentoContinuacion(0, exp.tren.id, None, c.B, c.C, inicio, fase.presupuesto_s,
                                   gastado, "apartado", clase_fin, fallos_canonicos(fase.fallos), ())
     antiguedad = min(e.recibida if e.admitida is None else e.admitida for e in exp.entradas)
+    if anterior is None:
+        return Continuacion(VERSION_CONTINUACION, repo, exp.conjunto, vuelta, exp.tren.recibos,
+                            antiguedad, "apartada", FACTOR_CONJUNTO * presupuesto_s, gastado,
+                            (inicio,), (intento,), ())
+    huellas = anterior.huellas + ((inicio,) if inicio not in anterior.huellas else ())
     return Continuacion(VERSION_CONTINUACION, repo, exp.conjunto, vuelta, exp.tren.recibos,
-                        antiguedad, "apartada", FACTOR_CONJUNTO * fase.presupuesto_s, gastado,
-                        (inicio,), (intento,))
+                        min(anterior.antiguedad, antiguedad), "apartada", anterior.tope_s,
+                        anterior.gastado_s + gastado, huellas, (intento,), previos)
 
 
 def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=None):
@@ -2148,8 +2192,9 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     el tren pausa con sin-costo-de-suite-sana hasta medir una suite sana.
 
     fallo-persistente: el último intento repite los fallos de uno anterior en
-    otra base. Cuenta cualquier clase de cierre, también infraestructura: los
-    fallos son el rojo de la suite que abrió el diagnóstico, no el corte.
+    otra base, de esta vuelta o de las previas. Cuenta cualquier clase de
+    cierre, también infraestructura: los fallos son el rojo de la suite que
+    abrió el diagnóstico, no el corte.
     """
     if fila.estado != "apartada":
         return None
@@ -2168,10 +2213,11 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     if previa.conjunto_vigente is not True or previa.autorizado is not True:
         return None
     if ultimo.fallos and any(i.fallos == ultimo.fallos and i.base != ultimo.base
-                             for i in fila.intentos[:-1]):
+                             for i in fila.previos + fila.intentos[:-1]):
         return Retener("fallo-persistente")
     numero = ultimo.numero + 1
-    if numero > LIMITE_CONTINUACIONES:
+    usadas = continuaciones_usadas(fila)
+    if usadas >= LIMITE_CONTINUACIONES:
         return Retener("continuaciones-agotadas")
     restante = fila.tope_s - fila.gastado_s
     if not restante > 0:
@@ -2186,7 +2232,7 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
         return None
     politica = exp.identidad_politica if identidad_politica is None else identidad_politica
     huella = huella_continuacion(previa.base, fase, fila.recibos, politica,
-                                 ("tras-infra", ultimo.numero) if infra else None)
+                                 ("tras-infra", usadas) if infra else None)
     if huella in fila.huellas:
         return Retener("sin-informacion-nueva")
     c = fase.candidato
@@ -2212,10 +2258,12 @@ def aplicar_continuacion(fila, decision, ahora):
         return replace(fila, estado="cerrada", motivo=decision.motivo)
     if not isinstance(decision, Continuar):
         raise TypeError("decisión desconocida")
+    if not fila.intentos:
+        raise ValueError("fila sin intentos")
     numero = fila.intentos[-1].numero + 1
     if (decision.modo not in get_args(ModoContinuacion) or decision.huella in fila.huellas
             or decision.numero != numero
-            or numero > LIMITE_CONTINUACIONES
+            or continuaciones_usadas(fila) >= LIMITE_CONTINUACIONES
             or decision.tren != id_continuacion(fila, numero)
             or not 0 < decision.presupuesto_s <= fila.tope_s - fila.gastado_s):
         raise ValueError("continuación ya usada o fuera de límite")
