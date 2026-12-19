@@ -940,6 +940,11 @@ nombra el trabajo ajeno también con deriva o recuperación pendiente y conserva
 «−». El snapshot publica sólo un conteo saneado, sin identidades ni entornos.
 La tabla tiene siete grupos. `caja` tiene 1 lugar de día y 2 de noche.
 `otros` tiene 2 lugares en ambos horarios.
+El rack acepta también la tabla `mitote-tren@1` de `control.py` (SEN-9774), que
+añade `mitote-tren` con 1 lugar en ambos horarios y suma los mismos 15/20. Cada
+vista se valida contra la tabla de su `desired`: un vector que mezcla grupos de
+las dos tablas se descarta. Por eso el rack se despliega antes que una migración
+de tabla y no necesita otro despliegue para revertirla.
 
 Los ajustes del desk vencen en el próximo evento 05:00/14:00 UTC, aunque se
 pierda el timer. La nota y el toast indican «hasta las HH:mm», en México.

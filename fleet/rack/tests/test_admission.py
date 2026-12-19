@@ -115,6 +115,14 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def test_cut_names_any_remote_run_group_including_mitote_tren(self):
+        cut = dict(limite_s=60, transcurrido_s=1, sin_salida_s=1, blockers_updated_at=1, espera_s=1,
+                   motivo='espera-candados', fase='espera-lugar', recursos=[RESOURCE], bloqueantes=[],
+                   payload_started=False, no_payload=True)
+        for group in ('suites', 'otros', 'mitote-tren'):
+            self.assertTrue(snapshot.valid_admission_cut(dict(cut, grupo=group), [RESOURCE]), group)
+        self.assertFalse(snapshot.valid_admission_cut(dict(cut, grupo='tren'), [RESOURCE]))
+
     def test_resource_wait_stashed_in_group_and_legacy_slot_stays_native(self):
         self.write_projection()
         snap = self.collect()

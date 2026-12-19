@@ -11,7 +11,7 @@ import stat
 # client_actions loads this fixed companion and supplies c and Unavailable.
 CONFIG = 'remote-run-adapter.json'
 WORKER = 'remote-run-no-payload@1'
-GROUPS = ('suites', 'hasito', 'caja', 'otros', 'rapidas')
+GROUPS = ('suites', 'hasito', 'caja', 'otros', 'rapidas', 'mitote-tren')
 STABLE = ('generation', 'task_id', 'created_at', 'fingerprint', 'attempt')
 LINKS = ('binding', 'attempt_receipt', 'local_attempt')
 MODES = ('own', 'own-legacy', 'rack-queued', 'rack-running')

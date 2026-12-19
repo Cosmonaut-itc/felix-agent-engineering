@@ -69,6 +69,45 @@ class DeskChannelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             accion.host_channel.validate(old_request)
 
+    def test_acepta_las_dos_tablas_del_desk_y_rechaza_mezclas(self):
+        # SEN-9774: the rack is deployed before the table changes and survives its reversal.
+        source = Path(control.__file__).read_text()
+        self.assertEqual(source.count('DESK_TABLE = "caja@1"'), 1)
+        path = self.root/'mitote_tren_control.py'
+        path.write_text(source.replace('DESK_TABLE = "caja@1"', 'DESK_TABLE = "mitote-tren@1"'))
+        spec = importlib.util.spec_from_file_location('mitote_tren_control', path)
+        other = importlib.util.module_from_spec(spec); spec.loader.exec_module(other)
+        self.assertEqual({frozenset(t) for t in control.DESK_TABLES.values()}, set(accion.host_channel.DESK_TABLES))
+        p = FakePueue(); p.groups = {g: dict(status='Running', parallel_tasks=n) for g, n in other.desk_profile(self.now).items()}
+        engine = other.MiniControl(p, self.root/'host-mitote-tren', clock=lambda: self.now,
+                                   generation=lambda: 'linux-proc-v1:' + '1'*64, host='desk')
+        with other.locked(engine.directory): engine.adopt()
+        caja, mitote = self.engine.view(), engine.view()
+        for view, table in ((caja, control), (mitote, other)):
+            safe = accion.host_channel.control(view, 'desk')
+            self.assertEqual((safe['slots'], safe['cap']), (table.desk_profile(self.now), 20))
+            self.assertEqual(safe['tables'], {m: table.mode_profile(m) for m in ('dia', 'noche')})
+        self.assertIn('mitote-tren', mitote['slots'])
+        mixed = (dict(mitote, desired=caja['desired']), dict(caja, desired=mitote['desired']),
+                 dict(mitote, tables=caja['tables']), dict(caja, tables=mitote['tables']),
+                 dict(mitote, tables=dict(mitote['tables'], dia=dict(caja['tables']['dia'], **{'mitote-tren': 1}))))
+        for bad in mixed:
+            with self.subTest(slots=sorted(bad['slots']), desired=sorted(bad['desired'])), self.assertRaises(ValueError):
+                accion.host_channel.control(bad, 'desk')
+        v = engine.view()
+        request = dict(schema=accion.SCHEMA, op='slots', host='desk', action_id='mitote-tren-0001', dry_run=False,
+                       expected={k: v[k] for k in ('revision', 'policy_hash', 'generation', 'mode', 'slots')},
+                       change=dict(group='mitote-tren', delta=-1))
+        self.assertEqual(accion.host_channel.validate(request), request)
+        request = dict(request, action_id='mitote-tren-0002', dry_run=True, change=dict(group='jale', delta=-1))
+        wire = {k: x for k, x in request.items() if k not in ('schema', 'host')}
+        wire['schema'] = control.HOST_SCHEMA
+        receipt = engine.handle(wire)
+        self.assertEqual(accion.host_channel.sanitize(request, receipt, 'slots')['status'], 'dry_run')
+        receipt['result']['desired'] = {g: n for g, n in receipt['result']['desired'].items() if g != 'mitote-tren'}
+        with self.assertRaises(ValueError):
+            accion.host_channel.sanitize(request, receipt, 'slots')
+
     def test_linux_generation_token_roundtrips_and_legacy_expected_is_stale(self):
         _, caps=self.actions.post(dict(schema=accion.SCHEMA,op='host_capabilities',host='desk'))
         token=caps['generation']

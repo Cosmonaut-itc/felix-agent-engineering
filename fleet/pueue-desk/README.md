@@ -47,8 +47,12 @@ Cuando arranca la distro, systemd de usuario inicia el servicio habilitado con
 linger. Esto no acredita que Windows inicie WSL sin intervención tras Update.
 La entrega no promete reinicio desatendido de Windows.
 
-`control.py` contiene la única tabla de cuotas (día/noche): caja 1/2,
+`control.py` guarda las tablas de cuotas en `DESK_TABLES` y `DESK_TABLE` nombra
+la activa. Hoy es `caja@1` (día/noche): caja 1/2,
 hasito 3/3, jale 3/6, jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
+La tabla `mitote-tren@1` entra dormida (SEN-9774): caja 1/2, hasito 3/2,
+jale 2/6, jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
+Se activa como indica «Cambiar GROUP_LIMITS después de adoptar».
 Noche: [05:00Z, 14:00Z). La suma es 15/20; Pueue no impone un máximo global.
 `rapidas` es el carril rápido que comparten Hasito, Jale y Bodega para la
 prueba dirigida; cada lanzador corta sus tareas a los 600 s. `pesadas` recibe
@@ -62,8 +66,9 @@ propio. El lanzador de Hasito fija `REMOTE_RUN_PROYECTO=hasito`. Caja usa
 `REMOTE_RUN_PROYECTO=caja` para sus suites.
 El instalador conserva `suites`, `pg5434` y otros grupos existentes. Sus pausas
 se registran por separado del perfil. Un retiro explícito y vacío puede hacerse
-con `control.py retirar suites --host desk` (o `pg5434`), bajo el mismo candado,
-con intención recuperable. Si hay cualquier tarea, incluso terminal, se rechaza.
+con `control.py retirar suites --host desk` (o `pg5434`, o un grupo de
+`DESK_TABLES` que no esté en la tabla activa), bajo el mismo candado,
+con intención recuperable. Un grupo de la tabla activa no se retira. Si hay cualquier tarea, incluso terminal, se rechaza.
 Nunca se retiran grupos como efecto incidental del despliegue.
 
 ### Reparto
@@ -512,6 +517,56 @@ Si la tabla incorpora un grupo, sigue este orden:
 
 Para `caja`, habilita su lanzador después de migrar el controlador y actualizar el rack.
 
+#### Activar `mitote-tren`
+
+`mitote-tren` es el lugar de la suite del tren de mitote. Sólo lo usa ese tren;
+`remote-run` y el lanzador de mitote encolan en `otros` si el host no tiene el
+grupo. La guardia lo pausa por presión como a `otros`.
+
+Activar requiere el visto bueno de Felix, porque cambia la infraestructura de
+pruebas compartida. Revertir no lo pide.
+
+1. Despliega el rack de esta versión antes que nada. Acepta las dos tablas con
+   los mismos 15/20, así que sigue mostrando el desk con `caja@1`.
+2. Abre un PR de una línea: `DESK_TABLE = "mitote-tren@1"` en `control.py`.
+3. Elige una ventana lejos de las 05:00Z y las 14:00Z. Sigue los pasos 1 y 2 de
+   arriba: autoridad limpia y `actions.disabled` en la Mini.
+4. Crea el grupo vacío: `pueue group add mitote-tren --parallel 1`. Un grupo vacío
+   no cuenta como trabajo ajeno.
+5. Con el PR ya en `main`, desde una copia limpia, corre el ensayo y después la
+   instalación (`install-desk.py --seco` e `install-desk.py`, o `deploy-desk.sh
+   --seco` y `deploy-desk.sh`). Lee la autoridad otra vez: `policy_hash` empieza
+   por `4c0d5795`, con `overrides == {}` y sin adelanto de modo. Comprueba que el
+   panel muestra `mitote-tren` y sólo entonces retira `actions.disabled`.
+6. Al final, sin una corrida del tren en marcha, avanza la copia del operador del
+   tren de mitote a la versión que emite `mitote-tren`. Ese avance es la
+   activación. El candidato siguiente debe llevar `"group": "mitote-tren"` en su
+   `run-control.json`.
+
+#### Revertir `mitote-tren`
+
+1. **Obligatorio y primero**: devuelve la copia del operador del tren de mitote a
+   su versión anterior a la activación. Con eso el tren vuelve a `otros` de
+   inmediato y nadie más encola en `mitote-tren`. Esta reversión inmediata basta
+   por sí sola. Sin ella, entre la migración y la retirada el tren seguiría
+   encolando en un grupo fuera de la tabla: sin pausa por presión y contado como
+   trabajo ajeno, que bloquea los aumentos del rack.
+2. En el desk, comprueba que `mitote-tren` no tiene tareas vivas:
+   `pueue status -g mitote-tren`. Si las tiene, espera a que terminen antes de
+   migrar de vuelta.
+3. Abre un PR de una línea: `DESK_TABLE = "caja@1"`. El rack no cambia.
+4. Con `actions.disabled` en la Mini, corre el ensayo y la instalación de esta
+   sección. La migración fija el deseo de `caja@1`, deja `mitote-tren` en Pueue
+   fuera del reparto y conserva sus tareas. Lee la autoridad: `policy_hash`
+   empieza por `06149091`. Retira `actions.disabled`. Si la última admisión de
+   la guardia fue de `mitote-tren`, el permiso sigue nombrándolo y la migración
+   lo conserva tal cual (ver abajo).
+5. Cuando el grupo no tenga tareas, ni siquiera terminales, retíralo con
+   `control.py retirar mitote-tren --host desk`. Con tareas, el retiro se rechaza
+   sin efectos. La poda borra las `Done` a las 24 h y las `Killed` a los 7 días,
+   así que esta retirada puede tardar hasta 7 días. Mientras tanto, el grupo vacío
+   fuera de la tabla no estorba, porque nadie envía a él.
+
 Cambiar la tabla en el checkout revisado y ejecutar primero `install-desk.py --seco`
 y luego `install-desk.py` con el mismo `--pid-file` de los pasos anteriores.
 El ensayo toma el `control.lock` existente sin crear archivos e imprime la migración:
@@ -526,7 +581,24 @@ la correspondencia del deseo con la tabla sustituida. Exigen cero recibos
 controlador anterior. Una base perdida, ilegible o corrupta se rechaza sin efectos.
 La comprobación se repite bajo el candado antes de publicar. El controlador en
 operación sigue rechazando un hash diferente; sólo el instalador puede migrarlo.
-`deploy-desk.sh` delega esta actualización al mismo instalador.
+`deploy-desk.sh` delega esta actualización al mismo instalador y lee la autoridad
+en modo de migración, así que también despliega un cambio de tabla.
+
+Cambiar `DESK_TABLE` sigue el mismo camino en los dos sentidos. El instalador
+reconoce el hash de cada tabla de `DESK_TABLES` y valida el deseo guardado con
+los grupos de la tabla que sustituye. Si a Pueue le falta un grupo de la tabla
+nueva, el ensayo y la instalación se detienen sin efectos y piden crearlo vacío.
+
+El permiso de admisión de la guardia sobrevive al cambio de tabla. Su grupo es
+historia: el de la última tarea admitida de una en una, que puede ser de la
+tabla sustituida, como `mitote-tren` al volver a `caja@1`. El controlador acepta
+en el permiso cualquier grupo de `DESK_TABLES` salvo `rapidas`, y el instalador
+lo conserva sin reescribirlo ni descartarlo. Es seguro porque la guardia sólo
+elige candidatos de la tabla activa y la espera entre admisiones no depende del
+grupo. Del grupo del permiso sólo lee una cosa: si el intento quedó incierto,
+busca en Pueue esa tarea en ese grupo como evidencia. La poda protege esa tarea
+y `retirar` rechaza un grupo con tareas, así que el grupo sigue en Pueue
+mientras haya algo que resolver.
 
 Para revertir la entrega, deshacer el recibo antes de su evento, o apagar cuotas
 con `slots.disabled` y volver al panel anterior, **conservando este controlador y

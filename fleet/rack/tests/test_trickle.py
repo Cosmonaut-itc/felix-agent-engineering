@@ -57,13 +57,19 @@ class SnapshotTrickleTests(unittest.TestCase):
         self.assertEqual(guard['status'],'incomplete')
         self.assertIsNone(self.read_guard(NOW+121)['last_result'])
 
-    def test_caja_admission_and_blocker_are_published(self):
-        guard = self.guard()
-        guard['last_admission'] = dict(at=AT, grupo='caja', id=7)
-        guard['last_result']['bloqueos'] = [dict(grupo='caja', operacion='resume', causa='quota')]
-        data = sample()
-        data.update(host='desk', guard=guard)
-        self.assertEqual(serve.validate_snapshot(data, 'desk')['guard'], guard)
+    def test_own_group_admission_and_blocker_are_published(self):
+        for group in ('caja', 'mitote-tren'):
+            with self.subTest(group=group):
+                guard = self.guard()
+                guard['last_admission'] = dict(at=AT, grupo=group, id=7)
+                guard['last_result']['bloqueos'] = [dict(grupo=group, operacion='resume', causa='quota')]
+                data = sample()
+                data.update(host='desk', guard=guard)
+                try:
+                    published = serve.validate_snapshot(data, 'desk')['guard']
+                except ValueError as error:
+                    self.fail('la foto rechaza el grupo ' + group + ': ' + str(error))
+                self.assertEqual(published, guard)
 
     def test_bool_pressure_is_rejected(self):
         data=sample()

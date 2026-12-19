@@ -284,6 +284,17 @@ DESK_CASES += [
  ('pueue-desk','control.py',
   'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)', 'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, subprocess.SubprocessError)',
   'DeskSlotsTests.test_authority_with_overflowing_number_still_closes_under_pressure'),
+ # SEN-9774: mitote-tren entra dormido y sólo se retira fuera de la tabla activa.
+ ('pueue-desk','control.py','DESK_TABLE = "caja@1"','DESK_TABLE = "mitote-tren@1"',
+  'DeskInstallTests.test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida'),
+ ('pueue-desk','control.py','frozenset(t) for t in DESK_TABLES.values()','frozenset(t) - {"mitote-tren"} for t in DESK_TABLES.values()',
+  'DeskInstallTests.test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida'),
+ ('pueue-desk','control.py','.union(*DESK_TABLES.values()) - GROUP_LIMITS.keys()','.union(*DESK_TABLES.values())',
+  'DeskRetireTests.test_retirar_mitote_tren_solo_fuera_de_tabla'),
+ ('pueue-desk','remote.py',"engine.state(db, policy_migration=True)['pid_file']","engine.state(db)['pid_file']",
+  'DeskInstallTests.test_deploy_remoto_instala_autoridad_por_migrar'),
+ ('pueue-desk','control.py',"or row['grupo'] not in PERMIT_GROUPS):","or row['grupo'] not in GROUP_LIMITS or row['grupo'] == 'rapidas'):",
+  'DeskInstallTests.test_migracion_inversa_con_permiso_de_la_guardia_en_mitote_tren'),
 ]
 
 
@@ -480,7 +491,7 @@ MODE_CASES += [
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
  ('rack', 'host_action.py', 'sum(tables[m].values()) != cap', 'False',
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
- ('rack', 'host_action.py', "not vector(tables[m], 'desk', pre_caja=pre_caja)", 'False',
+ ('rack', 'host_action.py', "not vector(tables[m], 'desk', like=value['slots'])", 'False',
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
 ]
 

@@ -5,17 +5,27 @@ import json
 
 OPS = ('host_capabilities', 'slots', 'mode', 'undo', 'reorder')
 GROUPS = {'suites', 'default', 'rapidas'}
-DESK_GROUPS = {'caja', 'hasito', 'jale', 'jale-verify', 'otros', 'pesadas', 'rapidas'}
+# Group sets of control.py DESK_TABLES; every table sums DESK_CAPS, so the
+# rack is deployed before a table change and survives its reversal.
+DESK_TABLES = (frozenset({'caja', 'hasito', 'jale', 'jale-verify', 'otros', 'pesadas', 'rapidas'}),
+               frozenset({'caja', 'hasito', 'jale', 'jale-verify', 'otros', 'pesadas', 'rapidas', 'mitote-tren'}))
+DESK_GROUPS = frozenset().union(*DESK_TABLES)
 DESK_CAPS = (('dia', 15), ('noche', 20))
-PRE_CAJA_DESK_GROUPS = DESK_GROUPS - {'caja'}
+PRE_CAJA_DESK_GROUPS = DESK_TABLES[0] - {'caja'}
 PRE_CAJA_DESK_CAPS = (('dia', 14), ('noche', 18))
 ACTION = re.compile(r'[A-Za-z0-9-]{8,64}')
 
 
-def vector(value, host='mini', *, pre_caja=False):
-    groups = GROUPS
-    if host == 'desk':
-        groups = PRE_CAJA_DESK_GROUPS if pre_caja else DESK_GROUPS
+def vector(value, host='mini', *, pre_caja=False, like=None):
+    """Slot vector of one desk table; with like, of the same table as that valid vector."""
+    if like is not None:
+        groups = set(like)
+    elif host != 'desk':
+        groups = GROUPS
+    elif pre_caja:
+        groups = PRE_CAJA_DESK_GROUPS
+    else:
+        groups = next((t for t in DESK_TABLES if type(value) is dict and set(value) == t), None)
     return (type(value) is dict and set(value) == groups
             and all(type(n) is int and 1 <= n <= 8 for n in value.values()))
 
@@ -148,7 +158,7 @@ def control(value, host='mini', *, pre_caja=False):
     if (type(caps) is not dict or any(type(caps.get(k)) is not bool for k in
             ('slots', 'undo', 'dry_run', 'mode', 'reorder', 'restart_queue'))
             or not vector(value.get('slots'), host, pre_caja=pre_caja)
-            or not vector(value.get('desired'), host, pre_caja=pre_caja)
+            or not vector(value.get('desired'), host, like=value['slots'])
             or type(value.get('revision')) is not int or value['revision'] < 1
             or (value.get('mode'), value.get('cap')) not in (desk_caps if host == 'desk' else (('fijo', 7),))
             or type(value.get('policy_hash')) is not str or len(value['policy_hash']) != 64
@@ -212,7 +222,7 @@ def control(value, host='mini', *, pre_caja=False):
         tables = value.get('tables')
         if tables is not None or caps['mode']:
             if (type(tables) is not dict or set(tables) != {'dia', 'noche'}
-                    or any(not vector(tables[m], 'desk', pre_caja=pre_caja) or sum(tables[m].values()) != cap
+                    or any(not vector(tables[m], 'desk', like=value['slots']) or sum(tables[m].values()) != cap
                            for m, cap in desk_caps)):
                 raise ValueError('Tablas inválidas')
             result['tables'] = tables
@@ -328,8 +338,8 @@ def sanitize(request, response, op):
     if payload is not None:
         if (type(payload) is not dict
                 or not vector(payload.get('before'), host, pre_caja=pre_caja)
-                or not vector(payload.get('desired'), host, pre_caja=pre_caja)
-                or payload.get('observed') is not None and not vector(payload['observed'], host, pre_caja=pre_caja)):
+                or not vector(payload.get('desired'), host, like=payload['before'])
+                or payload.get('observed') is not None and not vector(payload['observed'], host, like=payload['before'])):
             raise ValueError('Vector inválido')
         answer['result'] = {k: payload.get(k) for k in ('before', 'desired', 'observed')}
         expires = payload.get('expires_at')
