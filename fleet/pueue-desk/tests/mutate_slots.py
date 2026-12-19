@@ -284,6 +284,15 @@ DESK_CASES += [
  ('pueue-desk','control.py',
   'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)', 'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, subprocess.SubprocessError)',
   'DeskSlotsTests.test_authority_with_overflowing_number_still_closes_under_pressure'),
+ # SEN-9774: mitote-tren entra dormido y sólo se retira fuera de la tabla activa.
+ ('pueue-desk','control.py','DESK_TABLE = "caja@1"','DESK_TABLE = "mitote-tren@1"',
+  'DeskInstallTests.test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida'),
+ ('pueue-desk','control.py','frozenset(t) for t in DESK_TABLES.values()','frozenset(t) - {"mitote-tren"} for t in DESK_TABLES.values()',
+  'DeskInstallTests.test_tabla_activa_sigue_siendo_caja_y_mitote_tren_espera_dormida'),
+ ('pueue-desk','control.py','.union(*DESK_TABLES.values()) - GROUP_LIMITS.keys()','.union(*DESK_TABLES.values())',
+  'DeskRetireTests.test_retirar_mitote_tren_solo_fuera_de_tabla'),
+ ('pueue-desk','remote.py',"engine.state(db, policy_migration=True)['pid_file']","engine.state(db)['pid_file']",
+  'DeskInstallTests.test_deploy_remoto_instala_autoridad_por_migrar'),
 ]
 
 

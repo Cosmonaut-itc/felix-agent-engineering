@@ -65,7 +65,11 @@ class SnapshotTrickleTests(unittest.TestCase):
                 guard['last_result']['bloqueos'] = [dict(grupo=group, operacion='resume', causa='quota')]
                 data = sample()
                 data.update(host='desk', guard=guard)
-                self.assertEqual(serve.validate_snapshot(data, 'desk')['guard'], guard)
+                try:
+                    published = serve.validate_snapshot(data, 'desk')['guard']
+                except ValueError as error:
+                    self.fail('la foto rechaza el grupo ' + group + ': ' + str(error))
+                self.assertEqual(published, guard)
 
     def test_bool_pressure_is_rejected(self):
         data=sample()

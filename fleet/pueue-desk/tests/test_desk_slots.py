@@ -917,7 +917,10 @@ class DeskInstallTests(DeskFixture):
         exec(Path(control.__file__).with_name('remote.py').read_text(), scope)
         before = self.engine.path.read_bytes()
         with patch.dict(scope, Pueue=lambda: self.p), redirect_stdout(io.StringIO()):
-            scope['remote']('install', True)
+            try:
+                scope['remote']('install', True)
+            except ValueError as error:
+                self.fail('remote.py debe leer la autoridad en modo de migración: ' + str(error))
         self.assertEqual(json.loads(seen.read_text()), [str(self.root/'pid'), True])
         self.assertEqual(self.engine.path.read_bytes(), before)
         self.assertEqual(self.p.calls, [])
