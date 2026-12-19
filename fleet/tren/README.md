@@ -1784,11 +1784,18 @@ versión.
 La tabla guarda una fila por vuelta de un conjunto apartado, con su historial
 de intentos. La vuelta cuenta las filas que el conjunto ya tenía, cerradas
 incluidas, y entra en la identidad de la fila y de sus lotes: tras cerrarse
-una vuelta, el mismo APARTADO abre la siguiente. Sus disparadores rechazan una
-fila cuyo contenido no coincide con sus columnas, una vuelta mal contada y un
-cambio que reescribe el historial: un intento cerrado no cambia, el gasto no
-baja, cada intento nuevo trae su huella y una fila cerrada es final. La fila
-no se borra.
+una vuelta, el mismo APARTADO u otro lote del conjunto abre la siguiente. Sus
+disparadores rechazan una fila cuyo contenido no coincide con sus columnas,
+una vuelta mal contada y un cambio que reescribe el historial: un intento
+cerrado no cambia, el gasto no baja, cada intento nuevo trae su huella y una
+fila cerrada es final. La fila no se borra.
+
+Una fila nace apartada con un solo lote. La vuelta 0 empieza de cero. Las
+siguientes sólo se abren tras una vuelta cerrada, nunca tras una retenida, y
+el disparador las compara con la anterior: heredan su cadena de lotes, su
+tope, su gasto, sus huellas y su antigüedad. Sobre el mismo APARTADO, el
+intento 0 es el último de la anterior y no se cobra otra vez. Otro lote se
+cobra y no puede repetir uno de la cadena.
 
 **Antes de revertir a un programa sin `continuar_diagnosticos` es obligatorio
 bajar el ledger:**

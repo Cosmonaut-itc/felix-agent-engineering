@@ -197,6 +197,8 @@ def _intento(fila, indice=None):
 
 _N_NUEVA = "json_array_length(NEW.payload, '$.intentos')"
 _N_VIEJA = "json_array_length(OLD.payload, '$.intentos')"
+_M_NUEVA = "json_array_length(NEW.payload, '$.huellas')"
+_M_VIEJA = "json_array_length(OLD.payload, '$.huellas')"
 _FIN = "json_extract(NEW.payload, '$.intentos[#-1].fin')"
 _MUTABLES = "'$.gastado_s', '$.fin', '$.clase_fin', '$.fallos'"
 _NUMERO = "typeof({}) NOT IN ('integer', 'real')"
@@ -212,18 +214,22 @@ COHERENCIA = (
     ("incoherente: conjunto", "json_extract(NEW.payload, '$.conjunto') IS NOT NEW.conjunto"),
     ("incoherente: estado", "json_extract(NEW.payload, '$.estado') IS NOT NEW.estado"),
     ("incoherente: intentos", f"json_type(NEW.payload, '$.intentos') IS NOT 'array' OR {_N_NUEVA} = 0"),
+    ("incoherente: previos", "json_type(NEW.payload, '$.previos') IS NOT 'array'"),
     ("incoherente: tren", "json_extract(NEW.payload, '$.intentos[#-1].tren') IS NOT NEW.tren"),
     ("incoherente: numero", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
                             "WHERE json_extract(i.value, '$.numero') IS NOT i.key)"),
     ("incoherente: gasto", _NUMERO.format("json_extract(NEW.payload, '$.gastado_s')")
      + " OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i WHERE "
      + _NUMERO.format("json_extract(i.value, '$.gastado_s')") + ")"),
-    # Cada intento con su huella, en el mismo orden: las huellas sólo crecen
-    # porque los intentos cerrados no cambian (SOLO_AGREGAR).
-    ("incoherente: huellas", f"json_array_length(NEW.payload, '$.huellas') IS NOT {_N_NUEVA} "
-                             "OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
-                             "WHERE json_extract(i.value, '$.huella') "
-                             "IS NOT json_extract(NEW.payload, '$.huellas[' || i.key || ']'))"),
+    # Las huellas terminan con las de los intentos 1.. de esta vuelta, en
+    # orden. La del intento 0 va antes, entre las heredadas de las vueltas
+    # anteriores; si no está ahí, o las huellas no son una lista, frena.
+    ("incoherente: huellas", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                             "WHERE i.key > 0 AND json_extract(i.value, '$.huella') IS NOT json_extract("
+                             f"NEW.payload, '$.huellas[#-' || ({_N_NUEVA} - i.key) || ']')) "
+                             "OR NOT EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.huellas') h "
+                             f"WHERE h.key <= {_M_NUEVA} - {_N_NUEVA} "
+                             "AND h.value IS json_extract(NEW.payload, '$.intentos[0].huella'))"),
     ("incoherente: huella repetida", "(SELECT count(DISTINCT value) FROM json_each(NEW.payload, '$.huellas')) "
                                      "IS NOT json_array_length(NEW.payload, '$.huellas')"),
     # Sólo el último intento puede seguir vivo, y sólo en una fila en curso.
@@ -233,12 +239,80 @@ COHERENCIA = (
                                 f"WHERE i.key < {_N_NUEVA} - 1 AND json_extract(i.value, '$.fin') IS NOT 'apartado')"),
 )
 
+_VUELTA = "json_extract(NEW.payload, '$.vuelta')"
+# La fila de la vuelta anterior del mismo (repo, conjunto); NULL en la vuelta 0.
+_ANTERIOR = ("(SELECT c.payload FROM continuaciones c WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto "
+             f"AND json_extract(c.payload, '$.vuelta') = {_VUELTA} - 1)")
+
+
+def _nueva(ruta):
+    return f"json_extract(NEW.payload, '{ruta}')"
+
+
+def _anterior(ruta):
+    return f"json_extract({_ANTERIOR}, '{ruta}')"
+
+
+def _anterior_en(lista, indice):
+    return f"json_extract({_ANTERIOR}, '$.{lista}[' || ({indice}) || ']')"
+
+
+def _largo_anterior(lista):
+    return f"json_array_length({_ANTERIOR}, '$.{lista}')"
+
+
+# 1 si la vuelta nueva recoge el último lote de la anterior; 0 si es otro lote.
+_MISMO = f"({_anterior('$.intentos[#-1].tren')} IS {_nueva('$.intentos[0].tren')})"
+
+
+def _herencia(vuelta_cero, siguiente):
+    """La condición de la vuelta 0 y la de las siguientes, que comparan con la anterior."""
+    return f"CASE WHEN {_VUELTA} = 0 THEN {vuelta_cero} ELSE {siguiente} END"
+
+
 # Al insertar, la vuelta cuenta las filas que el (repo, conjunto) ya tiene,
 # cerradas incluidas, dentro de la misma sentencia: dos vueltas no comparten
-# identidad y una cerrada no se reabre.
+# identidad y una cerrada no se reabre. La fila nace apartada con un solo
+# lote. La vuelta 0 empieza de cero; las siguientes heredan de la anterior lo
+# que abrir_continuacion les pasa: la cadena de lotes, el tope, el gasto, las
+# huellas y la antigüedad. Sobre el mismo APARTADO el intento 0 es el último
+# de la anterior y no se cobra otra vez; otro lote se cobra y no repite uno
+# de la cadena.
 ALTA = COHERENCIA + (
-    ("incoherente: vuelta", "json_extract(NEW.payload, '$.vuelta') IS NOT (SELECT count(*) FROM continuaciones c "
+    ("incoherente: vuelta", f"{_VUELTA} IS NOT (SELECT count(*) FROM continuaciones c "
                             "WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto)"),
+    ("alta: apartada", f"NEW.estado IS NOT 'apartada' OR {_N_NUEVA} IS NOT 1"),
+    # Una retenida tampoco se reabre: de ella se sale por juicio.
+    ("herencia: anterior", f"{_VUELTA} > 0 AND {_anterior('$.estado')} IS NOT 'cerrada'"),
+    ("herencia: previos", _herencia(
+        "json_array_length(NEW.payload, '$.previos') IS NOT 0",
+        f"json_array_length(NEW.payload, '$.previos') "
+        f"IS NOT {_largo_anterior('previos')} + {_largo_anterior('intentos')} - {_MISMO} "
+        "OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.previos') p WHERE json(p.value) IS NOT json("
+        f"CASE WHEN p.key < {_largo_anterior('previos')} THEN {_anterior_en('previos', 'p.key')} "
+        f"ELSE {_anterior_en('intentos', 'p.key - ' + _largo_anterior('previos'))} END))")),
+    ("herencia: tope", f"{_VUELTA} > 0 AND {_nueva('$.tope_s')} IS NOT {_anterior('$.tope_s')}"),
+    # La suma se compara con margen relativo: el texto JSON se relee como double.
+    ("herencia: gasto", "NOT coalesce(abs({nuevo} - ({esperado})) <= 1e-9 * max(1.0, abs({nuevo})), 0)".format(
+        nuevo=_nueva("$.gastado_s"),
+        esperado=_herencia(_nueva("$.intentos[0].gastado_s"),
+                           f"{_anterior('$.gastado_s')} + (1 - {_MISMO}) * {_nueva('$.intentos[0].gastado_s')}"))),
+    # Otro lote agrega su huella de inicio si no estaba.
+    ("herencia: huellas", _herencia(
+        f"{_M_NUEVA} IS NOT 1",
+        f"{_M_NUEVA} - {_largo_anterior('huellas')} NOT BETWEEN 0 AND 1 - {_MISMO} "
+        f"OR {_M_NUEVA} > {_largo_anterior('huellas')} "
+        f"AND {_nueva('$.huellas[#-1]')} IS NOT {_nueva('$.intentos[0].huella')} "
+        f"OR EXISTS (SELECT 1 FROM json_each({_ANTERIOR}, '$.huellas') h "
+        "WHERE h.value IS NOT json_extract(NEW.payload, '$.huellas[' || h.key || ']'))")),
+    ("herencia: antiguedad", f"{_VUELTA} > 0 AND CASE WHEN {_MISMO} "
+                             f"THEN {_nueva('$.antiguedad')} IS NOT {_anterior('$.antiguedad')} "
+                             f"ELSE NOT coalesce({_nueva('$.antiguedad')} <= {_anterior('$.antiguedad')}, 0) END"),
+    ("herencia: intento 0", f"json_type(NEW.payload, '$.intentos[0].modo') IS NOT 'null' OR {_VUELTA} > 0 "
+                            f"AND {_MISMO} AND json_remove({_nueva('$.intentos[0]')}, '$.numero', '$.modo') "
+                            f"IS NOT json_remove({_anterior('$.intentos[#-1]')}, '$.numero', '$.modo')"),
+    ("herencia: lote repetido", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.previos') p "
+                                f"WHERE json_extract(p.value, '$.tren') IS {_nueva('$.intentos[0].tren')})"),
 )
 
 # I8: el historial sólo crece y una fila cerrada es final.
@@ -247,9 +321,13 @@ SOLO_AGREGAR = (
     ("regresiva: identidad", "NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto"),
     ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') "
                                      f"IS NOT json_extract(OLD.payload, '$.{campo}')"
-                                     for campo in ("vuelta", "recibos", "antiguedad", "tope_s"))),
+                                     for campo in ("vuelta", "recibos", "antiguedad", "tope_s", "previos"))),
     ("regresiva: gasto", "json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')"),
     ("regresiva: intentos", f"{_N_NUEVA} NOT BETWEEN {_N_VIEJA} AND {_N_VIEJA} + 1"),
+    # Las huellas sólo crecen, una por intento nuevo.
+    ("regresiva: huellas", f"{_M_NUEVA} - {_M_VIEJA} IS NOT {_N_NUEVA} - {_N_VIEJA} "
+                           "OR EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.huellas') o "
+                           "WHERE o.value IS NOT json_extract(NEW.payload, '$.huellas[' || o.key || ']'))"),
     # Un intento cerrado no cambia. Del último, vivo o no, sólo cambia lo que
     # fija su cierre, y su gasto no baja.
     ("regresiva: historial", "EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.intentos') o "
@@ -922,16 +1000,22 @@ class Ledger:
             "SELECT payload FROM continuaciones WHERE repo=? AND estado!='cerrada' ORDER BY rowid",
             (repo,)))
 
-    def vueltas(self, repo, conjunto):
-        """Filas que el (repo, conjunto) ya tiene, cerradas incluidas: la vuelta de la siguiente.
+    def apertura(self, repo, conjunto):
+        """(vuelta, anterior) de la fila que abriría el (repo, conjunto), en una sola lectura.
 
-        Quien abre la fila la cuenta antes de guardar_paso; el disparador de alta la
-        vuelve a contar dentro del INSERT y deshace el paso si otro abrió entre medio.
+        vuelta cuenta las filas que el conjunto ya tiene, cerradas incluidas, y
+        anterior es la de la vuelta - 1 (None en la vuelta 0). Quien abre las lee
+        antes de guardar_paso; el disparador de alta vuelve a contar y a comparar
+        la herencia dentro del INSERT y deshace el paso si otro abrió entre medio.
         """
         if not self.existe_tabla("continuaciones"):
-            return 0
-        return self.db.execute("SELECT count(*) FROM continuaciones WHERE repo=? AND conjunto=?",
-                               (repo, conjunto)).fetchone()[0]
+            return 0, None
+        vuelta, payload = self.db.execute(
+            "SELECT n, (SELECT payload FROM continuaciones WHERE repo=? AND conjunto=? "
+            "AND json_extract(payload, '$.vuelta') = n - 1) "
+            "FROM (SELECT count(*) AS n FROM continuaciones WHERE repo=? AND conjunto=?)",
+            (repo, conjunto, repo, conjunto)).fetchone()
+        return vuelta, None if payload is None else desde_datos(json.loads(payload))
 
     def guardar_continuacion(self, repo, anterior, nueva):
         """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""

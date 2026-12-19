@@ -46,12 +46,16 @@ def esquema(db):
     return {(t, n) for t, n in db.execute("SELECT type, name FROM sqlite_master")}
 
 
-def vuelta(tren, n=2, orden=0):
-    """Un conjunto apartado en el lote `tren`, en su vuelta `orden`. Con n=2 es el conjunto de apartado()."""
+def vuelta(tren, n=2, orden=0, anterior=None):
+    """Un conjunto apartado en el lote `tren`, en su vuelta `orden` tras `anterior`.
+
+    Con n=2 es el conjunto de apartado(); `tren` es otro lote del conjunto.
+    """
     entregas = miembros(n)
     c = candidato("b" * 40, entregas)
     exp = expediente(diagnostico(c, evidencias=(evidencia(c, fallo(), "C"),)), entregas, tren=tren)
-    return abrir_continuacion(REPO, exp, False, "producto", vuelta=orden), exp
+    return abrir_continuacion(REPO, exp, False, "producto", vuelta=orden, anterior=anterior,
+                              presupuesto_s=PRESUPUESTO), exp
 
 
 def copia(fila):
@@ -106,6 +110,11 @@ class Base(base.Aislado):
     def guardar(self, l, anterior, nueva, ahora=10):
         l.guardar_paso(l.estado(REPO), (), ahora, continuacion=(anterior, nueva))
 
+    def recorrer(self, l, *filas):
+        """Guarda cada fila sobre la anterior, desde el alta: una fila nace apartada."""
+        for anterior, nueva in zip((None,) + filas, filas):
+            self.guardar(l, anterior, nueva)
+
 
 class SubidaTests(Base):
     def test_apagada_ni_sube_ni_crea_la_tabla(self):
@@ -121,7 +130,7 @@ class SubidaTests(Base):
                                       or "continuacion" in n})
                     self.assertEqual(l.continuaciones(REPO), ())
                     fila, _ = apartado()
-                    self.assertEqual(l.vueltas(REPO, fila.conjunto), 0)
+                    self.assertEqual(l.apertura(REPO, fila.conjunto), (0, None))
                     antes = self.cantidad_eventos(l), l.estado(REPO)
                     with self.assertRaisesRegex(ValueError, "sin el escritor de continuaciones"):
                         self.guardar(l, None, fila)
@@ -279,16 +288,25 @@ class FilaTests(Base):
 
     def test_una_abierta_por_conjunto_y_una_en_curso_por_repo(self):
         fila, exp = apartado()
+        # La vuelta siguiente que abriría si la primera estuviera cerrada.
+        siguiente, _ = vuelta("vuelta-2", orden=1, anterior=aplicar_continuacion(
+            fila, Cerrar("autorizacion-retirada"), 5.0))
         with closing(Ledger()) as l:
             self.guardar(l, None, fila)
             antes = self.cantidad_eventos(l)
-            # Otra vuelta del mismo conjunto mientras la primera sigue abierta, apartada o retenida.
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "continuaciones.repo, continuaciones.conjunto"):
-                self.guardar(l, None, vuelta("vuelta-2", orden=1)[0])
+            # Otra vuelta del mismo conjunto mientras la primera sigue abierta, apartada o
+            # retenida: la herencia la frena antes que el índice de abiertas.
+            def frena():
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "^continuación herencia: anterior$"):
+                    self.guardar(l, None, siguiente)
+                # Debajo del disparador queda el índice, que la frena igual.
+                self.assertEqual(self.sin_alta(l, copia(siguiente)),
+                                 "UNIQUE constraint failed: continuaciones.repo, continuaciones.conjunto")
+
+            frena()
             retenida = aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 5.0)
             self.guardar(l, fila, retenida)
-            with self.assertRaisesRegex(sqlite3.IntegrityError, "continuaciones.repo, continuaciones.conjunto"):
-                self.guardar(l, None, vuelta("vuelta-2", orden=1)[0])
+            frena()
             self.guardar(l, retenida, replace(retenida, estado="apartada", motivo=None, retenida_desde=None))
             self.assertEqual(self.cantidad_eventos(l), antes + 2)
             # Otro conjunto puede estar apartado, pero no en curso a la vez.
@@ -303,9 +321,10 @@ class FilaTests(Base):
             # Interpretación #6: autorizacion-retirada cierra y libera el conjunto.
             devuelta, _ = reapartar(curso, exp, decision)
             self.guardar(l, curso, devuelta)
-            self.guardar(l, devuelta, aplicar_continuacion(devuelta, Cerrar("autorizacion-retirada"), 60.0))
-            nueva, _ = vuelta("vuelta-2", orden=l.vueltas(REPO, fila.conjunto))
-            self.assertEqual(nueva.vuelta, 1)
+            cerrada = aplicar_continuacion(devuelta, Cerrar("autorizacion-retirada"), 60.0)
+            self.guardar(l, devuelta, cerrada)
+            self.assertEqual(l.apertura(REPO, fila.conjunto), (1, cerrada))
+            nueva, _ = vuelta("vuelta-2", orden=1, anterior=cerrada)
             self.guardar(l, None, nueva)
             self.assertEqual(l.continuaciones(REPO), (ajena, nueva))
             # La misma vuelta no se reabre: ya hay dos filas del conjunto.
@@ -324,6 +343,16 @@ class FilaTests(Base):
         finally:
             l.db.execute("ROLLBACK TO caso")
             l.db.execute("RELEASE caso")
+
+    def sin_alta(self, l, d):
+        """El mensaje con que frena el INSERT de `d` sin el disparador de alta."""
+        l.db.execute("SAVEPOINT sin_alta")
+        try:
+            l.db.execute("DROP TRIGGER continuaciones_alta")
+            return self.insertar(l, d)
+        finally:
+            l.db.execute("ROLLBACK TO sin_alta")
+            l.db.execute("RELEASE sin_alta")
 
     def insertar(self, l, d, **cambios):
         return self.probar(l, "INSERT INTO continuaciones VALUES (:id, :repo, :conjunto, :estado, :tren, :payload)",
@@ -354,15 +383,22 @@ class FilaTests(Base):
             ("intentos", con(fila, lambda d: d.update(intentos=[], huellas=[])), {}),
             ("intentos", con(fila, lambda d: d.update(intentos={})), {}),
             ("intentos", con(fila, lambda d: d.pop("intentos")), {}),
+            ("previos", con(fila, lambda d: d.pop("previos")), {}),
+            ("previos", con(fila, lambda d: d.update(previos={})), {}),
             ("tren", copia(fila), dict(tren="otro")),
             ("numero", con(devuelta, ultimo("numero", 7)), {}),
             ("numero", con(devuelta, lambda d: d["intentos"][0].update(numero=1)), {}),
             ("gasto", con(fila, lambda d: d.update(gastado_s="0")), {}),
             ("gasto", con(fila, lambda d: d.pop("gastado_s")), {}),
             ("gasto", con(fila, ultimo("gastado_s", None)), {}),
-            ("huellas", con(fila, lambda d: d["huellas"].append("otra")), {}),
+            ("huellas", con(fila, lambda d: d.pop("huellas")), {}),
+            ("huellas", con(fila, lambda d: d.update(huellas={"0": d["huellas"][0]})), {}),
+            ("huellas", con(devuelta, lambda d: d["huellas"].pop()), {}),
             ("huellas", con(fila, lambda d: d.update(huellas=["otra"])), {}),
             ("huellas", con(devuelta, lambda d: d["huellas"].reverse()), {}),
+            ("huellas", con(devuelta, lambda d: d["huellas"].append("otra")), {}),
+            # La del intento 0 va entre las heredadas, no entre las de esta vuelta.
+            ("huellas", con(devuelta, lambda d: d["intentos"][0].update(huella=d["huellas"][1])), {}),
             ("huella repetida", con(devuelta, repetir_huella), {}),
             ("fin", con(curso, ultimo("fin", "apartado")), {}),
             ("fin", con(curso, lambda d: d.update(estado="apartada")), {}),
@@ -375,9 +411,11 @@ class FilaTests(Base):
             ("vuelta", con(fila, lambda d: d.pop("vuelta")), {}),
         )
         with closing(Ledger()) as l:
-            for legitima in (fila, curso, devuelta, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0)):
-                with self.subTest(legitima=legitima.estado):
-                    self.assertIsNone(self.insertar(l, copia(legitima)))
+            self.assertIsNone(self.insertar(l, copia(fila)))
+            # Coherentes, pero una fila nace apartada con un solo lote.
+            for coherente in (curso, devuelta, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0)):
+                with self.subTest(coherente=coherente.estado):
+                    self.assertEqual(self.insertar(l, copia(coherente)), "continuación alta: apartada")
             for motivo, d, cambios in casos:
                 with self.subTest(motivo=motivo, cambios=cambios, d=d):
                     self.assertEqual(self.insertar(l, d, **cambios), f"continuación incoherente: {motivo}")
@@ -390,6 +428,32 @@ class FilaTests(Base):
                                          (json.dumps(con(curso, lambda d: d.update(conjunto="otro"))),)),
                              "continuación incoherente: conjunto")
             self.assertEqual(l.continuaciones(REPO), (curso,))
+
+    def test_cada_regla_de_alta_frena_por_su_nombre(self):
+        """La vuelta 0 nace apartada con su lote original, sin nada heredado ni cobrado aparte."""
+        fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        devuelta, _ = reapartar(curso, exp, decision)
+
+        def cero(campo, valor):
+            return lambda d: d["intentos"][0].__setitem__(campo, valor)
+
+        casos = (
+            ("alta: apartada", copia(curso)),
+            ("alta: apartada", copia(devuelta)),
+            ("alta: apartada", con(fila, lambda d: d.update(estado="retenida", motivo="sin-informacion-nueva"))),
+            ("herencia: previos", con(fila, lambda d: d.update(previos=[dict(d["intentos"][0], tren="otro")]))),
+            ("herencia: gasto", con(fila, lambda d: d.update(gastado_s=d["gastado_s"] + 1))),
+            ("herencia: gasto", con(fila, cero("gastado_s", fila.gastado_s - 1))),
+            ("herencia: huellas", con(fila, lambda d: d["huellas"].append("otra"))),
+            ("herencia: intento 0", con(fila, cero("modo", "reanudar"))),
+            ("herencia: intento 0", con(fila, lambda d: d["intentos"][0].pop("modo"))),
+        )
+        with closing(Ledger()) as l:
+            for motivo, d in casos:
+                with self.subTest(motivo=motivo, d=d):
+                    self.assertEqual(self.insertar(l, d), f"continuación {motivo}")
+            self.assertIsNone(self.insertar(l, copia(fila)))
 
     def test_cada_regla_de_solo_agregar_frena_por_su_nombre(self):
         fila, exp = apartado()
@@ -416,9 +480,14 @@ class FilaTests(Base):
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(antiguedad=0.0)))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(tope_s=d["tope_s"] * 2)))
             regresiva(l, "regresiva: gasto", con(fila, lambda d: d.update(gastado_s=d["gastado_s"] - 1)))
+            regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(
+                previos=[dict(d["intentos"][0], tren="otro")])))
             regresiva(l, "regresiva: intentos", copia(curso1))
+            regresiva(l, "regresiva: huellas", con(fila, lambda d: d["huellas"].append("otra")))
 
             self.guardar(l, fila, curso)
+            regresiva(l, "regresiva: huellas", con(curso, lambda d: d["huellas"].__setitem__(0, "otra")
+                                                   or d["intentos"][0].update(huella="otra")))
             regresiva(l, "regresiva: intentos", copia(fila))
             regresiva(l, "regresiva: historial", con(curso, lambda d: d["intentos"][0].update(
                 gastado_s=d["intentos"][0]["gastado_s"] + 1)))
@@ -464,6 +533,8 @@ class FilaTests(Base):
             devuelta, exp1, previa("c" * 40), PRESUPUESTO), 70.0)
         retenida = aplicar_continuacion(fila, Retener("continuaciones-agotadas"), 20.0)
         otra, _ = vuelta("otra", n=3)
+        cambiado = aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 20.0)
+        retirada = aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 20.0)
         caminos = {
             "apartada-retenida": (fila, aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0)),
             "apartada-cerrada": (fila, aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 20.0)),
@@ -474,8 +545,9 @@ class FilaTests(Base):
                                                                     motivo="autorizacion-retirada")),
             "retenida-apartada-por-juicio": (fila, retenida, replace(retenida, estado="apartada", motivo=None,
                                                                      retenida_desde=None)),
-            "otra-vuelta-tras-cerrar": (fila, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 20.0),
-                                        None, vuelta("vuelta-2", orden=1)[0]),
+            "otra-vuelta-tras-cerrar": (fila, cambiado, None, vuelta("vuelta-2", orden=1, anterior=cambiado)[0]),
+            "misma-vuelta-tras-cerrar": (fila, retirada, None, abrir_continuacion(
+                REPO, exp, False, "producto", vuelta=1, anterior=retirada, presupuesto_s=1.0)),
             "dos-retenidas": (fila, aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0),
                               None, otra, aplicar_continuacion(otra, Retener("sin-informacion-nueva"), 20.0)),
         }
@@ -514,17 +586,18 @@ class BajadaTests(Base):
         continuado = Tren("continuado", exp.tren.recibos, Terminal("CONTINUADO", exp))
         sembrado = Tren("sembrado", exp.tren.recibos, replace(exp.tren.fase, continua="original"))
         casos = {
-            "en-curso": (curso, None, f"{REPO}: continuación en curso"),
-            "dos-intentos": (dos_intentos, None, f"{REPO}: una continuación ya abrió un lote"),
-            "continuado": (fila, continuado, f"{REPO}: el ledger guarda una continuación que main no lee"),
-            "continua": (fila, sembrado, f"{REPO}: el ledger guarda una continuación que main no lee"),
+            "en-curso": ((fila, curso), None, f"{REPO}: continuación en curso"),
+            "dos-intentos": ((fila, curso, dos_intentos), None, f"{REPO}: una continuación ya abrió un lote"),
+            "continuado": ((fila,), continuado, f"{REPO}: el ledger guarda una continuación que main no lee"),
+            "continua": ((fila,), sembrado, f"{REPO}: el ledger guarda una continuación que main no lee"),
         }
-        for nombre, (guardada, tren, motivo) in casos.items():
+        for nombre, (camino, tren, motivo) in casos.items():
+            guardada = camino[-1]
             with self.subTest(nombre=nombre):
                 self.setUp()
                 self.subir(False, True)
                 with closing(Ledger()) as l:
-                    self.guardar(l, None, guardada)
+                    self.recorrer(l, *camino)
                     if tren is not None:
                         l.guardar_paso(replace(l.estado(REPO), trenes=(tren,)), (), 20)
                         # Un paso posterior ya no lo tiene en la foto; sigue en events.
@@ -673,7 +746,7 @@ class BajadaTests(Base):
         fila, exp = apartado()
         curso, _ = en_curso(fila, exp)
         with closing(Ledger()) as l:
-            self.guardar(l, None, curso)
+            self.recorrer(l, fila, curso)
         proc = self.cli("ledger", "bajar-continuaciones")
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertEqual(json.loads(proc.stdout),
@@ -694,36 +767,113 @@ class BajadaTests(Base):
 
 
 class VueltaTests(Base):
-    """El conjunto vuelve sobre el mismo APARTADO tras cerrarse su fila (sonda S7 de la revisión A)."""
+    """Tras cerrarse por autorizacion-retirada, el conjunto vuelve con otra fila que hereda.
 
-    def test_el_mismo_apartado_abre_otra_fila_tras_cerrarse(self):
-        self.subir(False, True)
+    Sonda S7 de la revisión A y C-U2-2: por guardar_paso, el INSERT acepta la
+    herencia que arma abrir_continuacion y deshace el paso ante una falsificada.
+    """
+
+    def cerrada(self, l):
+        """Vuelta 0 con una continuación devuelta y cerrada al retirarse la autorización."""
         fila, exp = apartado()
-        cerrada = aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 11.0)
+        curso, decision = en_curso(fila, exp)
+        devuelta, exp1 = reapartar(curso, exp, decision)
+        cerrada = aplicar_continuacion(devuelta, Cerrar("autorizacion-retirada"), 30.0)
+        self.assertEqual(l.apertura(REPO, exp.conjunto), (0, None))
+        self.recorrer(l, fila, curso, devuelta, cerrada)
+        self.assertEqual(l.apertura(REPO, exp.conjunto), (1, cerrada))
+        return cerrada, exp1
+
+    def reabrir(self, l, cerrada, nueva, falsas):
+        """Ninguna falsa entra ni deja eventos; la legítima sí, y sigue su ciclo con lotes propios."""
+        antes = self.cantidad_eventos(l)
+        for motivo, falsa in falsas:
+            with self.subTest(motivo=motivo, falsa=falsa):
+                with self.assertRaises(sqlite3.IntegrityError) as error:
+                    self.guardar(l, None, falsa, ahora=12)
+                self.assertEqual(str(error.exception), f"continuación {motivo}")
+        self.assertEqual(self.cantidad_eventos(l), antes)
+        self.guardar(l, None, nueva, ahora=12)
+        self.assertEqual(l.continuaciones(REPO), (nueva,))
+        self.assertEqual([(i, e, json.loads(p)) for i, e, p in l.db.execute(
+            "SELECT id, estado, payload FROM continuaciones ORDER BY rowid")],
+            [(id_fila_continuacion(cerrada), "cerrada", copia(cerrada)),
+             (id_fila_continuacion(nueva), "apartada", copia(nueva))])
+        self.assertEqual(l.apertura(REPO, nueva.conjunto), (2, nueva))
+        return nueva
+
+    def falsas(self, cerrada, nueva):
+        """Lo que una vuelta no puede traer, sea cual sea su lote."""
+        i0 = nueva.intentos[0]
+        previo = nueva.previos[0]
+        return (
+            ("incoherente: vuelta", replace(nueva, vuelta=0)),
+            ("incoherente: vuelta", replace(nueva, vuelta=2)),
+            ("herencia: tope", replace(nueva, tope_s=nueva.tope_s + 1)),
+            ("herencia: gasto", replace(nueva, gastado_s=nueva.gastado_s - 0.001)),
+            ("herencia: previos", replace(nueva, previos=nueva.previos[:-1])),
+            ("herencia: previos", replace(nueva, previos=(replace(previo, gastado_s=previo.gastado_s + 1),)
+                                          + nueva.previos[1:])),
+            ("herencia: huellas", replace(nueva, huellas=nueva.huellas[1:])),
+            ("herencia: antiguedad", replace(nueva, antiguedad=cerrada.antiguedad + 1)),
+            ("herencia: intento 0", replace(nueva, intentos=(replace(i0, modo="reanudar"),))),
+        )
+
+    def test_el_mismo_apartado_hereda_y_no_se_cobra_otra_vez(self):
+        self.subir(False, True)
         with closing(Ledger()) as l:
-            self.assertEqual(l.vueltas(REPO, exp.conjunto), 0)
-            self.guardar(l, None, fila)
-            self.guardar(l, fila, cerrada, ahora=11)
-            vueltas = l.vueltas(REPO, exp.conjunto)
-            self.assertEqual(vueltas, 1)
-            # Una vuelta mal contada deshace el paso: la de la cerrada o una que salta.
-            antes = self.cantidad_eventos(l)
-            for mal in (0, 2):
-                with self.subTest(vuelta=mal), self.assertRaisesRegex(sqlite3.IntegrityError, "incoherente: vuelta"):
-                    self.guardar(l, None, abrir_continuacion(REPO, exp, False, "producto", vuelta=mal), ahora=12)
-            self.assertEqual(self.cantidad_eventos(l), antes)
-            nueva = abrir_continuacion(REPO, exp, False, "producto", vuelta=vueltas)
-            self.guardar(l, None, nueva, ahora=12)
-            self.assertEqual(l.continuaciones(REPO), (nueva,))
-            self.assertEqual([(i, e, json.loads(p)) for i, e, p in l.db.execute(
-                "SELECT id, estado, payload FROM continuaciones ORDER BY rowid")],
-                [(id_fila_continuacion(fila), "cerrada", copia(cerrada)),
-                 (id_fila_continuacion(nueva), "apartada", copia(nueva))])
-            self.assertEqual(copia(nueva)["vuelta"], 1)
+            cerrada, exp1 = self.cerrada(l)
+            nueva = abrir_continuacion(REPO, exp1, False, "producto", vuelta=1, anterior=cerrada,
+                                       presupuesto_s=PRESUPUESTO / 2)
+            self.assertEqual((nueva.vuelta, nueva.tope_s, nueva.gastado_s, nueva.huellas, nueva.antiguedad),
+                             (1, cerrada.tope_s, cerrada.gastado_s, cerrada.huellas, cerrada.antiguedad))
+            self.assertEqual(nueva.previos, cerrada.intentos[:1])
+            ultimo = cerrada.intentos[-1]
+            self.assertEqual(nueva.intentos, (replace(ultimo, numero=0, modo=None),))
+            self.assertGreater(ultimo.gastado_s, 0)
+            i0 = nueva.intentos[0]
+            self.reabrir(l, cerrada, nueva, self.falsas(cerrada, nueva) + (
+                ("herencia: gasto", replace(nueva, gastado_s=nueva.gastado_s + i0.gastado_s)),
+                ("herencia: antiguedad", replace(nueva, antiguedad=cerrada.antiguedad - 1)),
+                ("herencia: intento 0", replace(nueva, intentos=(replace(i0, base="c" * 40),))),
+                ("herencia: intento 0", replace(nueva, intentos=(replace(i0, gastado_s=i0.gastado_s + 1),))),
+            ))
             # La vuelta nueva sigue su ciclo con lotes propios, distintos de los de la primera.
-            curso, decision = en_curso(nueva, exp)
+            decision = decidir_continuacion(nueva, exp1, previa("c" * 40), PRESUPUESTO)
+            curso = aplicar_continuacion(nueva, decision, 50.0)
             self.guardar(l, nueva, curso, ahora=13)
-            self.assertNotEqual(decision.tren, en_curso(fila, exp)[1].tren)
+            self.assertNotIn(decision.tren, {i.tren for i in cerrada.intentos})
+            self.assertEqual(l.continuaciones(REPO), (curso,))
+
+    def test_otro_lote_del_conjunto_hereda_y_se_cobra(self):
+        self.subir(False, True)
+        with closing(Ledger()) as l:
+            cerrada, exp1 = self.cerrada(l)
+            entregas = tuple(e.entrega for e in exp1.entradas)
+            c = candidato("e" * 40, entregas, ronda=4)
+            fase = diagnostico(c, fallos=(fallo(3),), evidencias=(evidencia(c, fallo(3), costo=70.0),))
+            lote = expediente(fase, entregas, tren="lote-nuevo", admitidas=(40.0, 41.0))
+            nueva = abrir_continuacion(REPO, lote, False, "producto", vuelta=1, anterior=cerrada,
+                                       presupuesto_s=1.0)
+            i0 = nueva.intentos[0]
+            self.assertGreater(i0.gastado_s, 0)
+            self.assertEqual((nueva.vuelta, nueva.tope_s, nueva.gastado_s, nueva.previos, nueva.antiguedad),
+                             (1, cerrada.tope_s, cerrada.gastado_s + i0.gastado_s, cerrada.intentos,
+                              cerrada.antiguedad))
+            self.assertEqual(nueva.huellas, cerrada.huellas + (i0.huella,))
+            original = cerrada.intentos[0].tren
+            self.reabrir(l, cerrada, nueva, self.falsas(cerrada, nueva) + (
+                ("herencia: gasto", replace(nueva, gastado_s=cerrada.gastado_s)),
+                ("herencia: huellas", replace(nueva, huellas=cerrada.huellas + ("otra", i0.huella))),
+                # Su huella de inicio ya estaba: no agrega otra.
+                ("herencia: huellas", replace(nueva, huellas=cerrada.huellas + ("otra",), intentos=(
+                    replace(i0, huella=cerrada.huellas[0]),))),
+                # El lote original del conjunto ya está en la cadena.
+                ("herencia: lote repetido", replace(nueva, intentos=(replace(i0, tren=original),))),
+            ))
+            decision = decidir_continuacion(nueva, lote, previa(c.B), PRESUPUESTO)
+            curso = aplicar_continuacion(nueva, decision, 50.0)
+            self.guardar(l, nueva, curso, ahora=13)
             self.assertEqual(l.continuaciones(REPO), (curso,))
 
 
