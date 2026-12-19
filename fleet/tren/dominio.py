@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 import hashlib
 import json
-from typing import Optional, Tuple, Union
+from typing import Literal, Optional, Tuple, Union, get_args
 
 
 def clave(*partes):
@@ -422,6 +422,8 @@ class Diagnosticando:
     registro_reenganche: str = ""
     registro_absuelto: str = ""
     origen_sha256: str = ""
+    # Lote apartado cuyo diagnóstico retoma esta continuación (SEN-9726).
+    continua: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1971,13 +1973,243 @@ def reducir(estado, observacion):
     return estado, tuple(efectos)
 
 
+# Continuación de un diagnóstico apartado (SEN-9726). La fila de un conjunto
+# conserva presupuesto, intentos y antigüedad aunque cambie el id del lote.
+LIMITE_CONTINUACIONES = 2
+FACTOR_CONJUNTO = 3
+VERSION_CONTINUACION = 1
+
+ModoContinuacion = Literal["reanudar", "rearmar"]
+EstadoContinuacion = Literal["apartada", "en-curso", "retenida", "cerrada"]
+FinIntento = Literal["apartado", "certificado", "devuelto", "cancelado"]
+ClaseFin = Literal["producto", "infraestructura"]
+# Retener conserva la custodia del último APARTADO; Cerrar deshace el conjunto.
+MotivoRetencion = Literal[
+    "continuaciones-agotadas", "presupuesto-de-conjunto-agotado", "sin-informacion-nueva",
+    "fallo-persistente", "conjunto-cambiado", "autorizacion-retirada",
+    "candidato-no-verificable", "ventana"]
+
+
+@dataclass(frozen=True)
+class IntentoContinuacion:
+    numero: int  # 0 = lote original
+    tren: str
+    modo: Optional[str]  # ModoContinuacion; None en el intento 0
+    base: str
+    candidato: Optional[str]  # None hasta armar un intento rearmado
+    huella: str  # información con la que se abrió
+    presupuesto_s: float  # saldo concedido al abrirlo
+    gastado_s: float
+    fin: Optional[str]  # FinIntento; None mientras el lote vive
+    clase_fin: Optional[str]  # ClaseFin
+    fallos: Tuple[Tuple[str, str, str, str], ...]  # fallos_canonicos al cerrar
+    invalidados: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Continuacion:
+    version: int
+    repo: str
+    conjunto: str
+    recibos: Tuple[str, ...]
+    antiguedad: float
+    estado: str  # EstadoContinuacion
+    tope_s: float
+    gastado_s: float
+    huellas: Tuple[str, ...]
+    intentos: Tuple[IntentoContinuacion, ...]
+    motivo: Optional[str] = None  # MotivoRetencion
+    retenida_desde: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class PreviaContinuacion:
+    """Comprobaciones con IO que el tick hace antes de decidir."""
+    base: str  # main actual
+    candidato_verificable: bool  # árbol del candidato y suite de origen íntegros
+    ci_vigente: bool
+    conjunto_vigente: bool  # cada miembro con el mismo head, abierto y sobre main
+    autorizado: bool
+    ventana: bool
+    destino_listo: bool  # sólo cuenta tras un cierre por infraestructura
+
+
+@dataclass(frozen=True)
+class Continuar:
+    modo: str  # ModoContinuacion
+    numero: int
+    tren: str
+    base: str
+    candidato: Optional[str]
+    huella: str
+    presupuesto_s: float
+    invalidados: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Retener:
+    motivo: str
+
+
+@dataclass(frozen=True)
+class Cerrar:
+    motivo: str
+
+
+def id_continuacion(repo, conjunto, numero):
+    return clave("continuacion", repo, conjunto, numero)
+
+
+def fallos_canonicos(fallos):
+    return tuple(sorted({(f.parte, f.check, f.unidad, f.firma) for f in fallos}))
+
+
+def huella_continuacion(base, fase, recibos, identidad_politica, disponibilidad):
+    c = fase.candidato
+    return clave("huella-continuacion", base, c.C, c.arbol, recibos,
+                 fallos_canonicos(fase.fallos), sorted(e.solicitud.id for e in fase.evidencias),
+                 identidad_politica, disponibilidad)
+
+
+def evidencia_vigente(evidencia, fase):
+    r, c = evidencia.resultado, fase.candidato
+    return (r.base, r.origen_sha, r.origen_sha256) == (c.B, c.C, fase.origen_sha256)
+
+
+def gasto_diagnostico(fase, en_paralelo):
+    return costo_atribucion(fase.evidencias, en_paralelo) + fase.costo_infra_s
+
+
+def gasto_propio(fase, intento, en_paralelo):
+    """presupuesto_s de la fase incluye lo heredado; sólo cuenta lo de este intento."""
+    return gasto_diagnostico(fase, en_paralelo) - (fase.presupuesto_s - intento.presupuesto_s)
+
+
+def abrir_continuacion(repo, exp, en_paralelo, clase_fin):
+    """Fila de un conjunto recién apartado: el lote original es el intento 0."""
+    fase = exp.tren.fase
+    if (not isinstance(fase, Diagnosticando) or not exp.conjunto
+            or clase_fin not in get_args(ClaseFin)):
+        raise ValueError("expediente sin diagnóstico")
+    c = fase.candidato
+    gastado = gasto_diagnostico(fase, en_paralelo)
+    inicio = huella_continuacion(c.B, replace(fase, evidencias=()), exp.tren.recibos,
+                                 exp.identidad_politica, None)
+    intento = IntentoContinuacion(0, exp.tren.id, None, c.B, c.C, inicio, fase.presupuesto_s,
+                                  gastado, "apartado", clase_fin, fallos_canonicos(fase.fallos), ())
+    antiguedad = min(e.recibida if e.admitida is None else e.admitida for e in exp.entradas)
+    return Continuacion(VERSION_CONTINUACION, repo, exp.conjunto, exp.tren.recibos, antiguedad,
+                        "apartada", FACTOR_CONJUNTO * fase.presupuesto_s, gastado,
+                        (inicio,), (intento,))
+
+
+def decidir_continuacion(fila, exp, previa, presupuesto_s):
+    """Pura y total. None: la fila no espera decisión, o el destino aún no está listo.
+
+    exp es el expediente del último APARTADO del conjunto y presupuesto_s el de
+    la política vigente.
+    """
+    if fila.estado != "apartada":
+        return None
+    fase = exp.tren.fase
+    ultimo = fila.intentos[-1] if fila.intentos else None
+    if (fila.version != VERSION_CONTINUACION or ultimo is None or ultimo.fin != "apartado"
+            or tuple(i.numero for i in fila.intentos) != tuple(range(len(fila.intentos)))
+            or not isinstance(fase, Diagnosticando) or ultimo.tren != exp.tren.id
+            or exp.conjunto != fila.conjunto or exp.tren.recibos != fila.recibos):
+        return Retener("candidato-no-verificable")
+    if not previa.conjunto_vigente:
+        return Cerrar("conjunto-cambiado")
+    if not previa.autorizado:
+        return Cerrar("autorizacion-retirada")
+    infra = ultimo.clase_fin == "infraestructura"
+    if not infra and any(i.clase_fin == "producto" and i.fallos == ultimo.fallos
+                         and i.base != ultimo.base for i in fila.intentos[:-1]):
+        return Retener("fallo-persistente")
+    numero = ultimo.numero + 1
+    if numero > LIMITE_CONTINUACIONES:
+        return Retener("continuaciones-agotadas")
+    saldo = min(presupuesto_s, fila.tope_s - fila.gastado_s)
+    if saldo <= 0:
+        return Retener("presupuesto-de-conjunto-agotado")
+    if previa.ventana:
+        return Retener("ventana")
+    if infra and not previa.destino_listo:
+        return None
+    huella = huella_continuacion(previa.base, fase, fila.recibos, exp.identidad_politica,
+                                 ("tras-infra", ultimo.numero) if infra else None)
+    if huella in fila.huellas:
+        return Retener("sin-informacion-nueva")
+    c = fase.candidato
+    tren = id_continuacion(fila.repo, fila.conjunto, numero)
+    evidencias = tuple("evidencia:" + e.solicitud.id for e in fase.evidencias
+                       if not evidencia_vigente(e, fase))
+    if previa.base == c.B and previa.candidato_verificable and previa.ci_vigente:
+        return Continuar("reanudar", numero, tren, previa.base, c.C, huella, saldo, evidencias)
+    todas = tuple("evidencia:" + e.solicitud.id for e in fase.evidencias)
+    return Continuar("rearmar", numero, tren, previa.base, None, huella, saldo,
+                     ("suite:" + fase.origen_sha256, "candidato:" + c.C) + todas)
+
+
+def aplicar_continuacion(fila, decision, ahora):
+    if fila.estado != "apartada":
+        raise ValueError("continuación no apartada")
+    if isinstance(decision, (Retener, Cerrar)) and decision.motivo not in get_args(MotivoRetencion):
+        raise ValueError("motivo desconocido")
+    if isinstance(decision, Retener):
+        return replace(fila, estado="retenida", motivo=decision.motivo, retenida_desde=ahora)
+    if isinstance(decision, Cerrar):
+        return replace(fila, estado="cerrada", motivo=decision.motivo)
+    if not isinstance(decision, Continuar):
+        raise TypeError("decisión desconocida")
+    numero = fila.intentos[-1].numero + 1
+    if (decision.modo not in get_args(ModoContinuacion) or decision.huella in fila.huellas
+            or decision.numero != numero
+            or numero > LIMITE_CONTINUACIONES
+            or decision.tren != id_continuacion(fila.repo, fila.conjunto, numero)
+            or not 0 < decision.presupuesto_s <= fila.tope_s - fila.gastado_s):
+        raise ValueError("continuación ya usada o fuera de límite")
+    intento = IntentoContinuacion(numero, decision.tren, decision.modo, decision.base,
+                                  decision.candidato, decision.huella, decision.presupuesto_s,
+                                  0, None, None, (), decision.invalidados)
+    return replace(fila, estado="en-curso", huellas=fila.huellas + (decision.huella,),
+                   intentos=fila.intentos + (intento,), motivo=None, retenida_desde=None)
+
+
+def cerrar_intento(fila, fin, clase_fin, gastado_s, fallos):
+    """Un APARTADO devuelve la fila a apartada; cualquier otro fin la cierra."""
+    ultimo = fila.intentos[-1]
+    if (fila.estado != "en-curso" or ultimo.fin is not None or fin not in get_args(FinIntento)
+            or clase_fin not in get_args(ClaseFin) or not gastado_s >= 0):
+        raise ValueError("intento no abierto o gasto inválido")
+    cerrado = replace(ultimo, gastado_s=gastado_s, fin=fin, clase_fin=clase_fin,
+                      fallos=fallos_canonicos(fallos))
+    return replace(fila, estado="apartada" if fin == "apartado" else "cerrada",
+                   gastado_s=fila.gastado_s + gastado_s, intentos=fila.intentos[:-1] + (cerrado,))
+
+
+def sembrar_reanudacion(exp, decision, en_paralelo):
+    """Diagnosticando del intento que reanuda: el saldo se suma a lo ya gastado."""
+    fase = exp.tren.fase
+    if decision.modo != "reanudar":
+        raise ValueError("sólo reanudar siembra el diagnóstico")
+    sembrada = replace(fase, evidencias=tuple(e for e in fase.evidencias
+                                               if evidencia_vigente(e, fase)),
+                       pendiente=None, reanudaciones=0, esperar_hasta=None, reanudar="",
+                       reintentos_lanzador=0, reenganches=0, registro_reenganche="",
+                       registro_absuelto="", continua=exp.tren.id)
+    return replace(sembrada,
+                   presupuesto_s=gasto_diagnostico(sembrada, en_paralelo) + decision.presupuesto_s)
+
+
 # Tagged encoding keeps the SQLite/event contract explicit and round-trippable.
 _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada, Atasco,
           Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, NoLlegado, EscritorExterno,
           Incierto, EsperaPrevia, BloqueoPrevia, VentanaAutorizada, Fallo, Completo, Incompleto, RechazoLanzador, Atribucion, Congelado,
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
           Promoviendo, Terminal, Expediente, Tren, Estado, Efecto, Intento, UnidadRepetida,
-          Repeticion, Reproduccion, Evidencia, Causa, ResultadoCI)}
+          Repeticion, Reproduccion, Evidencia, Causa, ResultadoCI,
+          Continuacion, IntentoContinuacion)}
 
 
 def datos(valor):
@@ -2012,6 +2244,8 @@ def datos(valor):
                                 and valor.relanzable)
                        and not (isinstance(valor, Diagnosticando) and f.name == "origen_sha256"
                                 and not valor.origen_sha256)
+                       and not (isinstance(valor, Diagnosticando) and f.name == "continua"
+                                and valor.continua is None)
                        and not (isinstance(valor, Terminal) and f.name == "expediente"
                                 and valor.expediente is None)
                        and not (isinstance(valor, VistaPR) and f.name in ("dependencias", "base_dependencias")
