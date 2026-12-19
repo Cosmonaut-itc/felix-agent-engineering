@@ -412,10 +412,16 @@ class ReconciliacionTests(unittest.TestCase):
         def contenido():
             return {p.relative_to(ruta): p.read_bytes() for p in ruta.rglob("*") if p.is_file()}
 
+        def iniciar():
+            # Sin mantenimiento en segundo plano: un maintenance.lock pasajero rompería la huella.
+            self.comando(self.fuente, "init", "--bare", str(ruta))
+            for clave, valor in (("maintenance.auto", "false"), ("gc.auto", "0"), ("receive.autogc", "false")):
+                self.comando(ruta, "config", clave, valor)
+
         def sustituir():
             ruta.rename(anterior)
             if espejo:
-                self.comando(self.fuente, "init", "--bare", str(ruta))
+                iniciar()
                 C = tren.fase.C
                 self.comando(ruta, "fetch", str(self.origen), C + ":refs/tren/candidatos/" + C)
                 if etiqueta:
@@ -425,7 +431,7 @@ class ReconciliacionTests(unittest.TestCase):
                 shutil.copytree(anterior, ruta)
             else:
                 ajeno = self.commit({"otro": "independiente"})
-                self.comando(self.fuente, "init", "--bare", str(ruta))
+                iniciar()
                 self.comando(self.fuente, "push", str(ruta), ajeno + ":refs/heads/main")
                 self.comando(ruta, "symbolic-ref", "HEAD", "refs/heads/main")
             if empaquetada:
