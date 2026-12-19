@@ -87,8 +87,11 @@ class ModeChannelTests(unittest.TestCase):
             for prefix in ('Automático · cambia a ', 'Adelantado · vuelve a '):
                 bad = dict(view, mode=mode, cap=15 if mode=='dia' else 20, mode_note=prefix+text+' a las 08:00')
                 with self.assertRaises(ValueError):accion.host_channel.control(bad, 'desk')
+        # Another table's vectors keep the caps: only the shape of the view's slots rejects them.
+        other = next(t for t in control.DESK_TABLES.values() if t.keys() != control.GROUP_LIMITS.keys())
         for tables in (None, {}, dict(dia=control.mode_profile('dia')), dict(dia=control.mode_profile('noche'),noche=control.mode_profile('dia')),
-                       dict(dia=dict(control.mode_profile('dia'), hasito=True), noche=control.mode_profile('noche'))):
+                       dict(dia=dict(control.mode_profile('dia'), hasito=True), noche=control.mode_profile('noche')),
+                       {m: {g: row[m] for g, row in other.items()} for m in ('dia', 'noche')}):
             with self.subTest(tables=tables), self.assertRaises(ValueError):
                 accion.host_channel.control(dict(view, tables=tables), 'desk')
         # Result notes use the same mode-sensitive whitelist, preserving next_event.
