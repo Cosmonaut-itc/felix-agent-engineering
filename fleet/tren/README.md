@@ -2951,25 +2951,35 @@ y Boat rechazan la clave con 2, y Boat la recibe como `SEN_RUN_ID` y no como
 escribe `deduplica.json` con el plazo. Jale sale con 79 cuando suelta la espera y
 la tarea sigue en ejecución en el desk. Escribe entonces
 `REMOTE_RUN_ESPERA=soltada` en el log. El adaptador lee un 79 como espera
-soltada si el log trae esa línea o no trae `RECIBO`. Un 79 con recibo y sin esa
-línea es la salida de la suite y se lee como cualquier otro código. Con
+soltada si el log trae esa línea o no trae `RECIBO`, aunque traiga bytes no
+UTF-8 de la salida de pruebas. Un 79 con recibo y sin esa línea es la salida de
+la suite y se lee como cualquier otro código: con bytes no UTF-8 es un
+`recibo-malformado`. Con
 `deduplica.json`, la clave en el entorno del lanzador y un log que publica la
 tarea (`PUEUE_ID` y `PUEUE_REF`) y la línea de la espera soltada, el coordinador
 abre una ventana. Copia el log a `corrida-79.log` y relanza el mismo argv con la
 misma clave. Entre un intento y el siguiente espera 1 s, y la espera se duplica
 hasta un tope de 60 s.
 
-Sólo cierra la ventana un relanzamiento cuyo log prueba el reenganche: un log
-nuevo con la misma tarea y `PUEUE_REENGANCHE=<id>`, como lo imprime
-`run-suite.sh` al encontrar la clave. Su salida, si no es 79, pasa a
-`codigo.json` como en cualquier corrida. Una salida sin esa prueba no liga el
-resultado a la tarea, que puede seguir viva. Por ejemplo, el 64 de un lanzador
-desfasado o un transporte caído que dejó el log truncado. El coordinador aparta
-ese log como `reenganche-N.log` y repone el del 79, para que la recuperación
-siga encontrando la tarea. Tras 255, 127 o 75 vuelve a intentar dentro de la
-ventana. Cualquier otra salida sin prueba, incluido un 0, cierra la ventana con
-79. La ventana también cierra con 79 al agotar `"plazo_79_s"`, que acepta enteros
-de 0 a 7200 y vale 1800 por omisión.
+Sólo cierra la ventana un relanzamiento cuyo log prueba el reenganche. El
+relanzamiento tiene que reescribir el log: el coordinador compara el inodo, el
+tamaño y las marcas de tiempo de antes y después, no el contenido, porque dos 79
+seguidos pueden dejarlo idéntico byte a byte. El log tiene que publicar la tarea
+de la ventana con `PUEUE_REENGANCHE=<id>`, como lo imprime `run-suite.sh` al
+encontrar la clave. Vale también la cadena del relevo: el tramo rápido publica la
+tarea de la ventana con su `PUEUE_REENGANCHE=<id>`, pasa el tope y
+`REMOTE_RUN_RELEVO:` lleva a una tarea del carril normal. Desde ahí la tarea de
+la ventana es la del relevo. Su salida, si no es 79, pasa a `codigo.json` como
+en cualquier corrida. Un 79 probado renueva `corrida-79.log` y sigue en la
+ventana. Una salida sin esa prueba no liga el resultado a la tarea, que puede
+seguir viva. Por ejemplo, el 64 de un lanzador desfasado, que sale sin abrir el
+log, o un transporte caído que lo dejó truncado. El coordinador aparta ese log
+como `reenganche-N.log` y repone el del 79, para que la recuperación siga
+encontrando la tarea. No lo aparta si todavía publica la tarea de la ventana o si
+soltó la espera de otra tarea, que sigue viva. Tras 255, 127 o 75 vuelve a
+intentar dentro de la ventana. Cualquier otra salida sin prueba, incluido un 0,
+cierra la ventana con 79. La ventana también cierra con 79 al agotar
+`"plazo_79_s"`, que acepta enteros de 0 a 7200 y vale 1800 por omisión.
 
 Mientras espera, el registro no tiene `codigo.json` y el vigía no adelanta el
 tick. La ventana queda en `espera-79.json` con `desde`, `reenganches`, `tarea`,
@@ -2989,7 +2999,11 @@ seguir viva en el host. Antes de `absolver`, que abre una suite nueva, confirma
 en el desk que terminó o cancélala. Reanudar con `reenganchar` una ventana
 vencida vuelve a dar 79 sin relanzar. Una cancelación pedida en la pausa entre
 reenganches no alcanza la tarea. El coordinador deja
-el acuse `espera-soltada` y el aviso lo registra como `error_cancelacion`.
+el acuse `espera-soltada` y el aviso lo registra como `error_cancelacion`. Si la
+cancelación llega durante un relanzamiento, el INT alcanza al lanzador. Si éste
+sale 130, Jale canceló la tarea: el acuse queda en `senal-enviada` y la ventana
+cierra con 130. Con 75 Jale no lo confirmó, y el acuse vuelve a ser
+`espera-soltada`.
 
 `"repeticiones_paralelas"` acepta enteros de 1 a 8 y se lee en cada tick.
 Con 1, el valor por omisión, los intentos corren en serie. Con un valor N

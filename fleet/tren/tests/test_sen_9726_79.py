@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ import vigia
 from adaptadores import ejecucion_jale, seleccionar
 from adaptadores import jale as modulo_jale
 from adaptadores.jale import ESPERA_VENCIDA, Jale, corrida_puede_seguir_viva, leer_recibo, registro_listo
-from dominio import Efecto, Incompleto, Pausa, clave, paso
+from dominio import Efecto, Incompleto, Pausa, RechazoLanzador, clave, paso
 from efectos import ejecutar
 from operador import lanzamiento_activo
 
@@ -73,8 +74,72 @@ if accion == '79':
         lineas, tarea = alta(reenganche)
         log.write_text('\n'.join(lineas + ['Pueue: tarea %s estado=Running' % tarea,
                                            'REMOTE_RUN_ESPERA=soltada']) + '\n')
+    (raiz / ('log-%d' % len(filas))).write_bytes(log.read_bytes())
     print('REMOTE_RUN_ESPERA=soltada', flush=True)
     sys.exit(79)
+if accion == '79-rapida':
+    # La tarea 900 del carril rápido sigue en ejecución, antes de su tope, cuando Jale suelta la espera.
+    sha = sys.argv[5]
+    log.write_text('ref=%s sha=%s script=ffffffffffff\nPUEUE_ID=900\nPUEUE_REF=job-12345678\ncarril=rapido\n'
+                   'Pueue: tarea 900 estado=Running\nREMOTE_RUN_ESPERA=soltada\n' % (sha, sha))
+    sys.exit(79)
+if accion in ('relevo', 'relevo-79', 'relevo-dormir', 'relevo-sin-aviso', 'relevo-otra-ref'):
+    # El reenganche a la tarea 900 la encuentra pasada de su tope: relevar_jale imprime
+    # REMOTE_RUN_RELEVO y envía la fase relevo de la clave, nueva o ya registrada (a0b9974a).
+    # El productor escribe el relevo con la tarea normal y su recibo. Sin aviso, la 900 se
+    # publica como un envío nuevo, que imprime carril=. Con otra ref, la 900 es otra tarea
+    # con el mismo ID de Pueue.
+    codigo, reenganche = productor()
+    lineas = log.read_text().splitlines()
+    if accion != 'relevo-sin-aviso':
+        lineas.insert(lineas.index('PUEUE_REF=job-12345678') + 1, 'PUEUE_REENGANCHE=900')
+        lineas.remove('carril=rapido')
+    if accion == 'relevo-otra-ref':
+        lineas[lineas.index('PUEUE_REF=job-12345678')] = 'PUEUE_REF=job-87654321'
+    fin = len(lineas) - lineas[::-1].index('PUEUE_REF=job-abcdefgh')
+    lineas[fin:fin] = reenganche
+    tarea = lineas[fin - 2][len('PUEUE_ID='):]
+    publicada = lineas[:fin + len(reenganche)]
+    if accion == 'relevo-79':
+        # Otro TERM suelta la espera de la tarea normal, que sigue en ejecución.
+        lineas = publicada + ['Pueue: tarea %s estado=Running' % tarea, 'REMOTE_RUN_ESPERA=soltada']
+        codigo = 79
+    if accion == 'relevo-dormir':
+        # El corte llega con la tarea del relevo publicada y en ejecución.
+        log.write_text('\n'.join(publicada + ['Pueue: tarea %s estado=Running' % tarea]) + '\n')
+        (registro / 'dormido').touch()
+        limite = time.monotonic() + 30
+        while not (raiz / 'salir').exists() and time.monotonic() < limite:
+            time.sleep(.02)
+        sys.exit(0)
+    log.write_text('\n'.join(lineas) + '\n')
+    sys.exit(codigo)
+if accion in ('ajena', 'ajena-79'):
+    # Otra tarea junto al aviso de reenganche de la del 79; con 79, viva tras soltar su espera.
+    sha = sys.argv[5]
+    cola = 'Pueue: tarea 5 estado=Running\nREMOTE_RUN_ESPERA=soltada\n' if accion == 'ajena-79' else ''
+    log.write_text('ref=%s sha=%s script=demo\nPUEUE_ID=5\nPUEUE_REF=job-ajena555\nPUEUE_REENGANCHE=0\n%s'
+                   % (sha, sha, cola))
+    sys.exit(79 if cola else 1)
+if accion in ('envio-130', 'envio-75'):
+    # Envío por clave en curso: run-remote.sh truncó el log y espera la respuesta del desk.
+    # cancel_launcher toma el ID de SUBMIT_LOG y sale 130 si confirmó la cancelación, 75 si no.
+    import signal
+    def cancelar(signum, frame):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        (registro / 'senal').write_text(signal.Signals(signum).name)
+        sys.exit(int(accion[len('envio-'):]))
+    signal.signal(signal.SIGINT, cancelar)
+    log.write_text('')
+    (registro / 'enviando').touch()
+    limite = time.monotonic() + 30
+    while not (raiz / 'salir').exists() and time.monotonic() < limite:
+        time.sleep(.02)
+    sys.exit(0)
+if accion == '130':
+    # Un 130 sin que el coordinador pidiera cancelar no prueba que Jale cancelara la tarea.
+    log.write_text('')
+    sys.exit(130)
 if accion == '64':
     # Lanzador desfasado: comprobar_lanzador sale antes de abrir el log o consultar la clave.
     print('lanzador desfasado', file=sys.stderr, flush=True)
@@ -459,6 +524,9 @@ class ReengancheProbadoTests(Espera79):
         self.assertEqual((self.espera()['estado'], self.espera()['ultimo'], self.espera()['vencida']),
                          ('pausa', 1, True))
         self.comprobar_una_clave(2)
+        # El log sigue publicando la tarea del 79: no hay nada que apartar.
+        self.assertIn('salida de otro lanzador', (self.registro / 'corrida.log').read_text().splitlines())
+        self.assertEqual(list(self.registro.glob('reenganche-*.log')), [])
 
     def test_salida_sin_prueba_de_transporte_reintenta_en_la_ventana(self):
         for codigo in ('255', '127', '75'):
@@ -527,6 +595,30 @@ class ReengancheProbadoTests(Espera79):
                 self.assertIs(leer_recibo(log, 79, CANDIDATO.C, 'contract', [], host='desktop'),
                               ESPERA_VENCIDA)
 
+    def test_79_con_recibo_y_bytes_no_utf8_es_un_recibo_malformado(self):
+        # Como en cdef1dc3. Soltar la espera no depende del recibo y tolera la salida de pruebas.
+        self.plan([{'estados': ['falla'], 'codigo': 79}])
+        log = self.raiz / 'r' / 'corrida.log'
+        log.parent.mkdir()
+        hecho = subprocess.run([sys.executable, str(self.raiz / 'productor.py'), str(self.raiz), 'desktop',
+                                str(log), 'contract', CANDIDATO.C], stderr=subprocess.DEVNULL)
+        self.assertEqual(hecho.returncode, 79)
+        completo = log.read_bytes()
+        self.assertTrue(any(l.startswith('RECIBO') for l in completo.decode().splitlines()))
+        publicado = b''.join(l for l in completo.splitlines(True) if l.startswith((b'ref=', b'PUEUE_')))
+        leer = lambda codigo=79: leer_recibo(log, codigo, CANDIDATO.C, 'contract', [], host='desktop')
+        for datos, esperado in (
+                (completo + b'salida de pruebas: \xff\n', RechazoLanzador(str(log), 'recibo-malformado')),
+                (completo + b'salida de pruebas: \xff\nREMOTE_RUN_ESPERA=soltada\n', ESPERA_VENCIDA),
+                (publicado + b'salida de pruebas: \xff\n', ESPERA_VENCIDA)):
+            with self.subTest(datos=datos[-40:]):
+                log.write_bytes(datos)
+                self.assertEqual(leer(), esperado)
+        log.write_bytes(completo + b'salida de pruebas: \xff\n')
+        self.assertEqual(leer(1), RechazoLanzador(str(log), 'recibo-malformado'))
+        # Boat lee su salida con reemplazo, también con 79.
+        self.assertIsInstance(leer_recibo(log, 79, CANDIDATO.C, 'contract', [], host='boat'), dict)
+
     def test_dato_de_deduplicacion_ilegible_al_reanudar_no_relanza(self):
         self.soltar({'contract': 1})
         self.en_pausa()
@@ -557,6 +649,136 @@ class ReengancheProbadoTests(Espera79):
         self.assertEqual(resultado.veredicto, 'verde')
         self.comprobar_una_clave(1)
         self.assertEqual((self.registro / 'espera-79.json').read_text(), '{')
+
+    def publica(self, nombre='corrida.log'):
+        return ejecucion_jale.publicacion((self.registro / nombre).read_text().splitlines())
+
+    def test_relevo_tras_el_reenganche_cierra_la_ventana_con_su_recibo(self):
+        # El 79 llega en el carril rápido; el relanzamiento se reengancha a la 900, que pasa el
+        # tope, y Jale la releva al carril normal con una tarea nueva.
+        for estados, veredicto in ((['pasa'], 'verde'), (['falla'], 'rojo')):
+            with self.subTest(veredicto=veredicto):
+                self.setUp()
+                self.adaptador('desktop', deduplica_clave=('desktop',))
+                self.plan([dict(estados=estados, relevo=True)])
+                self.guion(['79-rapida', 'relevo'])
+                _, resultado = self.suite()
+                self.assertEqual(resultado.veredicto, veredicto)
+                self.comprobar_una_clave(2)
+                self.assertEqual(len(self.lanzamientos()), 1)
+                self.assertEqual((self.espera()['estado'], self.espera()['tarea']),
+                                 ('cerrada', ['0', 'job-abcdefgh']))
+                self.assertEqual(self.publica(), ('0', 'job-abcdefgh'))
+                self.assertEqual(list(self.registro.glob('reenganche-*.log')), [])
+
+    def test_79_tras_el_relevo_deja_a_la_vista_la_tarea_viva(self):
+        # La 900 terminó en su tope; la tarea del relevo sigue viva tras soltar su espera.
+        for ultima, esperado in (('64', None), ('relevo', 'verde')):
+            with self.subTest(ultima=ultima):
+                self.setUp()
+                self.adaptador('desktop', deduplica_clave=('desktop',))
+                self.plan([dict(relevo=True)])
+                self.guion(['79-rapida', 'relevo-79', ultima])
+                _, resultado = self.suite()
+                self.comprobar_una_clave(3)
+                self.assertEqual(len(self.lanzamientos()), 1)
+                self.assertEqual(self.espera()['tarea'], ['0', 'job-abcdefgh'])
+                if esperado:
+                    # El siguiente relanzamiento se reengancha al relevo y cierra con su recibo.
+                    self.assertEqual(resultado.veredicto, esperado)
+                    continue
+                self.assertEqual(resultado, Incompleto(79, str(self.registro.parent.parent)))
+                self.assertEqual(self.publica(), ('0', 'job-abcdefgh'))
+                self.assertEqual(self.publica('corrida-79.log'), ('0', 'job-abcdefgh'))
+                self.assertEqual(ejecucion_jale.recuperacion(self.registro), 'desk')
+                self.assertTrue(corrida_puede_seguir_viva(self.registro, CANDIDATO.C, 'contract', []))
+                self.assertEqual(list(self.registro.glob('reenganche-*.log')), [])
+
+    def test_otra_tarea_sin_la_cadena_del_reenganche_no_lo_prueba(self):
+        # Ni el aviso de la tarea del 79 junto a otra publicada, ni un relevo cuya tarea rápida
+        # no se reenganchó o es otra con el mismo ID, ligan la salida a la ventana. El log que
+        # queda no apunta a una tarea terminada si la otra sigue viva tras soltar su espera.
+        rapida, normal, ajena = ('900', 'job-12345678'), ('0', 'job-abcdefgh'), ('5', 'job-ajena555')
+        for primera, accion, publicada, apartada in (('79', 'ajena', normal, ajena),
+                                                     ('79', 'ajena-79', ajena, None),
+                                                     ('79-rapida', 'relevo-sin-aviso', rapida, normal),
+                                                     ('79-rapida', 'relevo-otra-ref', rapida, normal)):
+            with self.subTest(accion=accion):
+                self.setUp()
+                self.adaptador('desktop', deduplica_clave=('desktop',))
+                self.plan([dict(relevo=True)] if primera == '79-rapida' else [{}])
+                self.guion([primera, accion])
+                _, resultado = self.suite()
+                self.assertEqual(resultado, Incompleto(79, str(self.registro.parent.parent)))
+                tarea = list(rapida if primera == '79-rapida' else normal)
+                self.assertEqual((self.espera()['vencida'], self.espera()['tarea']), (True, tarea))
+                self.assertEqual(self.publica(), publicada)
+                apartados = [self.publica(p.name) for p in self.registro.glob('reenganche-*.log')]
+                self.assertEqual(apartados, [apartada] if apartada else [])
+                self.comprobar_una_clave(2)
+
+    def test_corte_tras_el_relevo_recupera_la_tarea_del_relevo(self):
+        # El coordinador muere con el relevo publicado y antes de guardar la tarea nueva.
+        self.plan([dict(relevo=True)])
+        self.guion(['79-rapida', 'relevo-dormir'])
+        self.en_pausa()
+        self.esperar(lambda: (self.registro / 'dormido').exists())
+        self.cortar()
+        self.assertEqual((self.espera()['estado'], self.espera()['tarea']),
+                         ('relanzando', ['900', 'job-12345678']))
+        _, resultado = self.suite()
+        # La consulta recoge la tarea del relevo, viva en el host, sin otro relanzamiento.
+        self.assertEqual(resultado.veredicto, 'verde')
+        self.comprobar_una_clave(2)
+        self.assertEqual(len(self.lanzamientos()), 1)
+        self.assertEqual(self.publica(), ('0', 'job-abcdefgh'))
+        self.assertEqual(list(self.registro.glob('reenganche-cortado-*.log')), [])
+
+    def test_79_repetidos_con_el_mismo_log_siguen_en_la_ventana(self):
+        # run-suite.sh imprime el reenganche y los cambios de estado sin marcas de tiempo, y
+        # soltar_espera un aviso fijo: dos 79 seguidos dejan el mismo log byte a byte.
+        self.adaptador('desktop', deduplica_clave=('desktop',))
+        self.soltar({'contract': 3})
+        _, resultado = self.suite()
+        self.assertEqual(resultado.veredicto, 'verde')
+        self.comprobar_una_clave(4)
+        self.assertEqual((self.raiz / 'log-2').read_bytes(), (self.raiz / 'log-3').read_bytes())
+        self.assertEqual(len(self.lanzamientos()), 1)
+        self.assertEqual((self.espera()['reenganches'], self.espera()['estado'], self.espera()['ultimo']),
+                         (3, 'cerrada', 0))
+
+    def test_cancelar_durante_el_envio_acusa_lo_que_paso(self):
+        # El INT llega antes de que el log publique la tarea. Con 130 Jale la canceló; con 75 no
+        # lo confirmó y la tarea puede seguir viva.
+        for accion, codigo, acuse in (('envio-130', 130, 'senal-enviada'), ('envio-75', 79, 'espera-soltada')):
+            with self.subTest(accion=accion):
+                self.setUp()
+                self.guion(['79', accion])
+                self.en_pausa()
+                self.esperar(lambda: (self.registro / 'enviando').exists())
+                aviso = {'terminada': False}
+                self.jale.limite_cancelacion = time.monotonic() + 15
+                self.jale.cancelar_corridas((), [(self.registro, aviso)])
+                self.assertEqual((self.registro / 'senal').read_text(), 'SIGINT')
+                self.assertEqual(json.loads((self.registro / 'cancelacion.json').read_text()), acuse)
+                self.assertEqual(json.loads((self.registro / 'codigo.json').read_text()), codigo)
+                self.assertTrue(aviso['cancelacion_confirmada'])
+                self.assertEqual(aviso.get('error_cancelacion'), None if codigo == 130 else acuse)
+                self.assertEqual(self.espera()['estado'], 'cerrada' if codigo == 130 else 'pausa')
+                # El log del 79 conserva la tarea para quien revise la cancelación.
+                self.assertEqual(self.publica(), ('0', 'job-abcdefgh'))
+                self.comprobar_una_clave(2)
+
+    def test_130_sin_cancelacion_pedida_no_cierra_la_ventana(self):
+        self.adaptador('desktop', deduplica_clave=('desktop',))
+        self.guion(['79', '130'])
+        _, resultado = self.suite()
+        self.assertEqual(resultado, Incompleto(79, str(self.registro.parent.parent)))
+        self.assertEqual((self.espera()['estado'], self.espera()['ultimo'], self.espera()['vencida']),
+                         ('pausa', 130, True))
+        self.assertEqual(self.publica(), ('0', 'job-abcdefgh'))
+        self.assertFalse((self.registro / 'cancelacion.json').exists())
+        self.comprobar_una_clave(2)
 
     def test_salida_reenganchada_distinta_de_79_deja_la_ventana(self):
         self.adaptador('desktop', deduplica_clave=('desktop',))

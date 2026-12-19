@@ -244,18 +244,25 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(type(codigo) is int, 'salida-no-utilizable')
     if codigo == 64:
         return RechazoLanzador(str(Path(log).with_name('coordinador.log')))
+    releer = lineas is None and host != 'boat' and codigo == SALIDA_ESPERA
     if lineas is None:
-        # Boat y un 75 o 79 del desk pueden traer salida de pruebas con bytes no UTF-8.
+        # Boat, un 75 del desk o un 79 que soltó la espera pueden traer salida de pruebas
+        # con bytes no UTF-8.
         errores = 'replace' if host == 'boat' or codigo in (75, SALIDA_ESPERA) else 'strict'
         try:
             lineas, _ = leer_log_corrida(log, errores=errores)
         except UnicodeError:
             return RechazoLanzador(str(log), 'recibo-malformado')
-    # Jale suelta la espera con 79 y la tarea viva. Un 79 con recibo y sin soltar la
-    # espera es la salida de la suite.
-    if codigo == SALIDA_ESPERA and (ESPERA_SOLTADA in lineas or
-                                    not any(l.startswith('RECIBO') for l in lineas)):
-        return ESPERA_VENCIDA
+    if codigo == SALIDA_ESPERA:
+        # Jale suelta la espera con 79 y la tarea viva.
+        if ESPERA_SOLTADA in lineas or not any(l.startswith('RECIBO') for l in lineas):
+            return ESPERA_VENCIDA
+        # Un 79 con recibo y sin soltar la espera es la salida de la suite: se lee como cualquiera.
+        if releer:
+            try:
+                lineas, _ = leer_log_corrida(log, errores='strict')
+            except UnicodeError:
+                return RechazoLanzador(str(log), 'recibo-malformado')
     if codigo == 75 and any(l.startswith('REMOTE_RUN_RELEVO:') for l in lineas):
         tramo = tramo_final(lineas, commit, modo, filtros)
         if tramo is None:
