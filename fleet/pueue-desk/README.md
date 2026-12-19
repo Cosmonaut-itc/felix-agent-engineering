@@ -523,6 +523,9 @@ Para `caja`, habilita su lanzador después de migrar el controlador y actualizar
 `remote-run` y el lanzador de mitote encolan en `otros` si el host no tiene el
 grupo. La guardia lo pausa por presión como a `otros`.
 
+Activar requiere el visto bueno de Felix, porque cambia la infraestructura de
+pruebas compartida. Revertir no lo pide.
+
 1. Despliega el rack de esta versión antes que nada. Acepta las dos tablas con
    los mismos 15/20, así que sigue mostrando el desk con `caja@1`.
 2. Abre un PR de una línea: `DESK_TABLE = "mitote-tren@1"` en `control.py`.
@@ -533,8 +536,8 @@ grupo. La guardia lo pausa por presión como a `otros`.
 5. Con el PR ya en `main`, desde una copia limpia, corre el ensayo y después la
    instalación (`install-desk.py --seco` e `install-desk.py`, o `deploy-desk.sh
    --seco` y `deploy-desk.sh`). Lee la autoridad otra vez: `policy_hash` empieza
-   por `4c0d5795`, con `overrides == {}` y sin adelanto de modo. Retira
-   `actions.disabled`; el panel muestra ocho grupos.
+   por `4c0d5795`, con `overrides == {}` y sin adelanto de modo. Comprueba que el
+   panel muestra `mitote-tren` y sólo entonces retira `actions.disabled`.
 6. Al final, sin una corrida del tren en marcha, avanza la copia del operador del
    tren de mitote a la versión que emite `mitote-tren`. Ese avance es la
    activación. El candidato siguiente debe llevar `"group": "mitote-tren"` en su
@@ -548,12 +551,15 @@ grupo. La guardia lo pausa por presión como a `otros`.
    por sí sola. Sin ella, entre la migración y la retirada el tren seguiría
    encolando en un grupo fuera de la tabla: sin pausa por presión y contado como
    trabajo ajeno, que bloquea los aumentos del rack.
-2. Abre un PR de una línea: `DESK_TABLE = "caja@1"`. El rack no cambia.
-3. Con `actions.disabled` en la Mini, corre el ensayo y la instalación de esta
+2. En el desk, comprueba que `mitote-tren` no tiene tareas vivas:
+   `pueue status -g mitote-tren`. Si las tiene, espera a que terminen antes de
+   migrar de vuelta.
+3. Abre un PR de una línea: `DESK_TABLE = "caja@1"`. El rack no cambia.
+4. Con `actions.disabled` en la Mini, corre el ensayo y la instalación de esta
    sección. La migración fija el deseo de `caja@1`, deja `mitote-tren` en Pueue
    fuera del reparto y conserva sus tareas. Lee la autoridad: `policy_hash`
    empieza por `06149091`. Retira `actions.disabled`.
-4. Cuando el grupo no tenga tareas, ni siquiera terminales, retíralo con
+5. Cuando el grupo no tenga tareas, ni siquiera terminales, retíralo con
    `control.py retirar mitote-tren --host desk`. Con tareas, el retiro se rechaza
    sin efectos. La poda borra las `Done` a las 24 h y las `Killed` a los 7 días,
    así que esta retirada puede tardar hasta 7 días. Mientras tanto, el grupo vacío
