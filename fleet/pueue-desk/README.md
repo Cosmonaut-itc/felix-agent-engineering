@@ -48,11 +48,11 @@ linger. Esto no acredita que Windows inicie WSL sin intervención tras Update.
 La entrega no promete reinicio desatendido de Windows.
 
 `control.py` guarda las tablas de cuotas en `DESK_TABLES` y `DESK_TABLE` nombra
-la activa. Hoy es `caja@1` (día/noche): caja 1/2,
-hasito 3/3, jale 3/6, jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
-La tabla `mitote-tren@1` entra dormida (SEN-9774): caja 1/2, hasito 3/2,
+la activa. Hoy es `mitote-tren@1` (SEN-9774, día/noche): caja 1/2, hasito 3/2,
 jale 2/6, jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
-Se activa como indica «Cambiar GROUP_LIMITS después de adoptar».
+`caja@1` sigue conocida para revertir: caja 1/2, hasito 3/3, jale 3/6,
+jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
+Se cambia como indica «Cambiar GROUP_LIMITS después de adoptar».
 Noche: [05:00Z, 14:00Z). La suma es 15/20; Pueue no impone un máximo global.
 `rapidas` es el carril rápido que comparten Hasito, Jale y Bodega para la
 prueba dirigida; cada lanzador corta sus tareas a los 600 s. `pesadas` recibe
@@ -528,7 +528,12 @@ pruebas compartida. Revertir no lo pide.
 
 1. Despliega el rack de esta versión antes que nada. Acepta las dos tablas con
    los mismos 15/20, así que sigue mostrando el desk con `caja@1`.
-2. Abre un PR de una línea: `DESK_TABLE = "mitote-tren@1"` en `control.py`.
+2. Abre el PR de activación: `DESK_TABLE = "mitote-tren@1"` en `control.py`,
+   la prueba de la tabla activa (`test_tabla_activa_…` en
+   `tests/test_desk_slots.py`, con su tabla y su hash) y el mutante de esa línea
+   en `tests/mutate_slots.py`. El resto de las pruebas corre con `caja@1` como
+   tabla del fixture y arma cada migración con sus dos tablas explícitas, así que
+   no cambia.
 3. Elige una ventana lejos de las 05:00Z y las 14:00Z. Sigue los pasos 1 y 2 de
    arriba: autoridad limpia y `actions.disabled` en la Mini.
 4. Crea el grupo vacío: `pueue group add mitote-tren --parallel 1`. Un grupo vacío
@@ -554,7 +559,9 @@ pruebas compartida. Revertir no lo pide.
 2. En el desk, comprueba que `mitote-tren` no tiene tareas vivas:
    `pueue status -g mitote-tren`. Si las tiene, espera a que terminen antes de
    migrar de vuelta.
-3. Abre un PR de una línea: `DESK_TABLE = "caja@1"`. El rack no cambia.
+3. Abre el PR de reversión: `DESK_TABLE = "caja@1"` en `control.py`, la prueba
+   de la tabla activa y el mutante de esa línea, como en «Activar», paso 2. El
+   rack no cambia.
 4. Con `actions.disabled` en la Mini, corre el ensayo y la instalación de esta
    sección. La migración fija el deseo de `caja@1`, deja `mitote-tren` en Pueue
    fuera del reparto y conserva sus tareas. Lee la autoridad: `policy_hash`

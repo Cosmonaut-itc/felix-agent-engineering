@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-from test_slots import control, FakePueue, accion, BASE
+from test_slots import control, FakePueue, accion, BASE, load_control, pinned_table_source
 import test_actions
 
 
@@ -71,12 +71,7 @@ class DeskChannelTests(unittest.TestCase):
 
     def test_acepta_las_dos_tablas_del_desk_y_rechaza_mezclas(self):
         # SEN-9774: the rack is deployed before the table changes and survives its reversal.
-        source = Path(control.__file__).read_text()
-        self.assertEqual(source.count('DESK_TABLE = "caja@1"'), 1)
-        path = self.root/'mitote_tren_control.py'
-        path.write_text(source.replace('DESK_TABLE = "caja@1"', 'DESK_TABLE = "mitote-tren@1"'))
-        spec = importlib.util.spec_from_file_location('mitote_tren_control', path)
-        other = importlib.util.module_from_spec(spec); spec.loader.exec_module(other)
+        other = load_control('mitote_tren_control', Path(control.__file__), 'mitote-tren@1')
         self.assertEqual({frozenset(t) for t in control.DESK_TABLES.values()}, set(accion.host_channel.DESK_TABLES))
         p = FakePueue(); p.groups = {g: dict(status='Running', parallel_tasks=n) for g, n in other.desk_profile(self.now).items()}
         engine = other.MiniControl(p, self.root/'host-mitote-tren', clock=lambda: self.now,
@@ -313,7 +308,8 @@ from pathlib import Path
 root=Path(__file__).resolve().parent
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
-c=load('control',{control!r});fake=load('fake',root/'fakepueue.py')
+spec=importlib.util.spec_from_file_location('control',{control!r});c=importlib.util.module_from_spec(spec)
+exec(compile(Path({fixture!r}).read_text(),{control!r},'exec'),c.__dict__);fake=load('fake',root/'fakepueue.py')
 assert sys.argv[1:]==['rack','--host','desk'],sys.argv
 assert sys.flags.isolated==1
 (root/'seen.json').write_text(json.dumps(dict(argv=sys.argv,isolated=sys.flags.isolated)))
@@ -333,7 +329,9 @@ class DeskForcedChannelTests(unittest.TestCase):
         safety.desk_config(self, self.root)
         (self.root/'fakepueue.py').write_text(FAKE_PUEUE)
         self.controller=self.root/'control.py'
-        self.controller.write_text(WRAPPER.format(control=str(BASE.parent/'pueue-desk/control.py')))
+        fixture=self.root/'desk-control.py'
+        fixture.write_text(pinned_table_source((BASE.parent/'pueue-desk/control.py').read_text(),'caja@1'))
+        self.controller.write_text(WRAPPER.format(control=str(BASE.parent/'pueue-desk/control.py'),fixture=str(fixture)))
         self.table=control.desk_profile(1794664799.)
         groups={g:dict(status='Running',parallel_tasks=n) for g,n in self.table.items()}
         groups['default']=dict(status='Paused',parallel_tasks=1)

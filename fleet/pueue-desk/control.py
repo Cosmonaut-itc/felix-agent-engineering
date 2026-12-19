@@ -47,7 +47,7 @@ DESK_TABLES = {
         "mitote-tren": {"dia": 1, "noche": 1},
     },
 }
-DESK_TABLE = "caja@1"
+DESK_TABLE = "mitote-tren@1"
 GROUP_LIMITS = DESK_TABLES[DESK_TABLE]
 # Sólo el desk: fleet/rack/snapshot.py lee pause y resume con su CPU.
 PRESSURE_THRESHOLDS = {
