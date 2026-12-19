@@ -13,8 +13,9 @@ import subprocess
 import sys
 import time
 
-from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, PLAZO_79_MAX_S,
-                                       SALIDA_ESPERA, clave_iniciada, clave_registro, guardar,
+from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, ESPERA_79,
+                                       ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA, clave_iniciada,
+                                       clave_registro, guardar,
                                        identidad_boat as identidad_publicada, pie, publicacion,
                                        recuperacion, tramo_final)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
@@ -243,15 +244,18 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(type(codigo) is int, 'salida-no-utilizable')
     if codigo == 64:
         return RechazoLanzador(str(Path(log).with_name('coordinador.log')))
-    if codigo == SALIDA_ESPERA:
-        return ESPERA_VENCIDA
     if lineas is None:
-        # Boat y un 75 del desk pueden traer salida de pruebas con bytes no UTF-8.
-        errores = 'replace' if host == 'boat' or codigo == 75 else 'strict'
+        # Boat y un 75 o 79 del desk pueden traer salida de pruebas con bytes no UTF-8.
+        errores = 'replace' if host == 'boat' or codigo in (75, SALIDA_ESPERA) else 'strict'
         try:
             lineas, _ = leer_log_corrida(log, errores=errores)
         except UnicodeError:
             return RechazoLanzador(str(log), 'recibo-malformado')
+    # Jale suelta la espera con 79 y la tarea viva. Un 79 con recibo y sin soltar la
+    # espera es la salida de la suite.
+    if codigo == SALIDA_ESPERA and (ESPERA_SOLTADA in lineas or
+                                    not any(l.startswith('RECIBO') for l in lineas)):
+        return ESPERA_VENCIDA
     if codigo == 75 and any(l.startswith('REMOTE_RUN_RELEVO:') for l in lineas):
         tramo = tramo_final(lineas, commit, modo, filtros)
         if tramo is None:
@@ -374,7 +378,7 @@ def leer_salida_con_pendiente(registro, log, codigo, commit, modo, filtros):
                'recibo-no-corresponde')
     # Tras un reenganche la tarea original puede seguir viva: un 64 no autoriza otra clave.
     if (isinstance(resultado, RechazoLanzador) and resultado.detalle == 'lanzador-rechazo' and
-            any(registro.glob('codigo-reenganche-*.json'))):
+            (any(registro.glob('codigo-reenganche-*.json')) or (registro / ESPERA_79).exists())):
         resultado = RechazoLanzador(resultado.evidencia, 'salida-sin-recibo')
     return resultado, None
 
@@ -1102,7 +1106,8 @@ class Jale:
         for r in invalidos:
             if r.resultado.codigo == 'corrida-interrumpida':
                 raise r
-        if invalidos and not rechazos:
+        # Un 79 dice que la tarea puede seguir viva; el inválido de otro modo no lo tapa.
+        if invalidos and not rechazos and ESPERA_VENCIDA not in recibos:
             raise invalidos[0]
         if any(proceso is False and reenganche_local
                for _, _, proceso, reenganche_local in lanzadas):
@@ -1342,7 +1347,7 @@ class Jale:
             raise fallo_al_lanzar
         if paralelo and any(proceso is False for *_, proceso in lanzadas):
             return None
-        if isinstance(impedimento, ResultadoInvalido):
+        if isinstance(impedimento, ResultadoInvalido) and not espera_vencida:
             raise impedimento
         if impedimento is False:
             return None

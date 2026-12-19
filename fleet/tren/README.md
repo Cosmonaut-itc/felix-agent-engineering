@@ -2949,21 +2949,46 @@ lee en cada tick. Apagarla surte efecto en el tick siguiente sin instalar.
 y Boat rechazan la clave con 2, y Boat la recibe como `SEN_RUN_ID` y no como
 `REMOTE_RUN_CLAVE`. Al crear un registro de un host declarado, el adaptador
 escribe `deduplica.json` con el plazo. Jale sale con 79 cuando suelta la espera y
-la tarea sigue en ejecución en el desk. Con `deduplica.json` y la clave en el
-entorno del lanzador, el coordinador relanza el mismo argv con la misma clave.
-Entre un intento y el siguiente espera 1 s, y la espera se duplica hasta un tope
-de 60 s. Sigue así hasta una salida distinta de 79 o hasta agotar
-`"plazo_79_s"`, que acepta enteros de 0 a 7200 y vale 1800 por omisión. Mientras
-espera, el registro no tiene `codigo.json` y el vigía no adelanta el tick. La
-ventana queda en `espera-79.json`. Si el coordinador muere en la ventana, el
-siguiente se reengancha sin consultar `recuperacion`. Si vence el plazo, o el
-destino no deduplica, el coordinador guarda 79 en `codigo.json`. El adaptador lo
+la tarea sigue en ejecución en el desk. Escribe entonces
+`REMOTE_RUN_ESPERA=soltada` en el log. El adaptador lee un 79 como espera
+soltada si el log trae esa línea o no trae `RECIBO`. Un 79 con recibo y sin esa
+línea es la salida de la suite y se lee como cualquier otro código. Con
+`deduplica.json`, la clave en el entorno del lanzador y un log que publica la
+tarea (`PUEUE_ID` y `PUEUE_REF`) y la línea de la espera soltada, el coordinador
+abre una ventana. Copia el log a `corrida-79.log` y relanza el mismo argv con la
+misma clave. Entre un intento y el siguiente espera 1 s, y la espera se duplica
+hasta un tope de 60 s.
+
+Sólo cierra la ventana un relanzamiento cuyo log prueba el reenganche: un log
+nuevo con la misma tarea y `PUEUE_REENGANCHE=<id>`, como lo imprime
+`run-suite.sh` al encontrar la clave. Su salida, si no es 79, pasa a
+`codigo.json` como en cualquier corrida. Una salida sin esa prueba no liga el
+resultado a la tarea, que puede seguir viva. Por ejemplo, el 64 de un lanzador
+desfasado o un transporte caído que dejó el log truncado. El coordinador aparta
+ese log como `reenganche-N.log` y repone el del 79, para que la recuperación
+siga encontrando la tarea. Tras 255, 127 o 75 vuelve a intentar dentro de la
+ventana. Cualquier otra salida sin prueba, incluido un 0, cierra la ventana con
+79. La ventana también cierra con 79 al agotar `"plazo_79_s"`, que acepta enteros
+de 0 a 7200 y vale 1800 por omisión.
+
+Mientras espera, el registro no tiene `codigo.json` y el vigía no adelanta el
+tick. La ventana queda en `espera-79.json` con `desde`, `reenganches`, `tarea`,
+el `estado` (`pausa`, `relanzando` o `cerrada`) y el `ultimo` código visto. Si
+el coordinador muere en la pausa y el destino resuelto sigue igual a
+`destino.json`, el siguiente sigue la misma ventana sin reiniciar su plazo. Si
+murió con un relanzamiento en curso, o cambió el destino, falta el dato del
+destino o la ventana es ilegible, repone el log del 79 y sigue la
+`recuperacion` normal sin relanzar. Si vence el plazo, o el destino no
+deduplica, el coordinador guarda 79 en `codigo.json`. El adaptador lo
 lee como `Incompleto(79)`, que pausa el tren con `necesita-juicio`
 (`incompleto-invalido`) sin gastar relanzamientos automáticos ni abrir otra
-clave. El 79 tiene prioridad sobre los rechazos y los 75 de los otros modos o
-intentos. La tarea puede seguir viva en el host. Antes de `absolver`, que abre
-una suite nueva, confirma en el desk que terminó o cancélala. Una cancelación
-pedida en la pausa entre reenganches no alcanza la tarea. El coordinador deja
+clave. El 79 tiene prioridad sobre los rechazos, los 75 y los resultados
+inválidos de los otros modos o intentos. Mientras exista `espera-79.json`, un
+64 se lee como `salida-sin-recibo` y no como rechazo relegable. La tarea puede
+seguir viva en el host. Antes de `absolver`, que abre una suite nueva, confirma
+en el desk que terminó o cancélala. Reanudar con `reenganchar` una ventana
+vencida vuelve a dar 79 sin relanzar. Una cancelación pedida en la pausa entre
+reenganches no alcanza la tarea. El coordinador deja
 el acuse `espera-soltada` y el aviso lo registra como `error_cancelacion`.
 
 `"repeticiones_paralelas"` acepta enteros de 1 a 8 y se lee en cada tick.
