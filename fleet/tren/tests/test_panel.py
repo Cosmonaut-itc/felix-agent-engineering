@@ -187,6 +187,16 @@ class PanelTests(Aislado):
         self.assertEqual([lote["resultado"] for lote in recientes], ["RELEGADO"])
         self.assertEqual(recientes[0]["miembros"], [dict(pr=1, resultado="RELEGADO", devolucion=None)])
 
+    def test_custodia_de_un_apartado_y_de_un_continuado(self):
+        # SEN-9726: los miembros de un lote en custodia esperan como retenidos.
+        for n, (resultado, esperado) in enumerate((("APARTADO", [(1, "retenido", "custodia")]),
+                                                   ("CONTINUADO", [(1, "retenido", "custodia")]),
+                                                   ("ABORTADO", []))):
+            with self.subTest(resultado=resultado):
+                self.paso(-80 + n, Terminal(resultado))
+                filas = self.proyectar("--repo", REPO)["repos"][0]["espera"]
+                self.assertEqual([(f["pr"], f["etapa"], f["motivo"]) for f in filas], esperado)
+
     def test_todos_incluye_sombra_y_etapas_de_espera(self):
         self.registro.write_text(f"{REPO} activo # comentario\n{SOMBRA} sombra\n")
         entrada = replace(self.entrada, entrega=replace(self.entrega, repo=SOMBRA),

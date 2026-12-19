@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_activo as activo
 from test_activo import REPO
@@ -75,6 +75,32 @@ class Apartados(unittest.TestCase):
                 return
             self.assertIsNone(estado.pausa)
         self.fail("no llegó la primera repetición")
+
+    def cerrar_como(self, resultado):
+        """El paso que aparta cierra el lote con `resultado`; devuelve el doble de cancelar_corridas."""
+        import operativo
+        real = operativo.apartar
+
+        def apartar(*args, **kwargs):
+            nuevo, exp = real(*args, **kwargs)
+            return replace(nuevo, trenes=tuple(
+                replace(t, fase=Terminal(resultado, exp)) if t.fase == Terminal("APARTADO", exp) else t
+                for t in nuevo.trenes)), exp
+
+        self.preparar()
+        cancelar = Mock(return_value=())
+        with patch.object(operativo, "apartar", apartar), \
+                patch.object(self.ctx.hasito, "cancelar_corridas", cancelar):
+            self.ctx.tick(self.deteccion + 300)
+        self.assertEqual(self.estado().trenes[0].fase.resultado, resultado)
+        return cancelar
+
+    def test_un_continuado_conserva_las_corridas_del_lote(self):
+        # SEN-9726: CONTINUADO sigue en custodia, como APARTADO.
+        self.cerrar_como("CONTINUADO").assert_not_called()
+
+    def test_un_lote_cerrado_fuera_de_custodia_captura_sus_corridas(self):
+        self.assertEqual(self.cerrar_como("ABORTADO").call_count, 1)
 
     def test_incidente_y_carril(self):
         self.preparar()

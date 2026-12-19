@@ -21,8 +21,8 @@ from test_continuaciones import (PRESUPUESTO, REPO, apartado, candidato, diagnos
 from test_escritor_v3 import escritor_de_main
 from test_ledger_compactar import INSERTAR
 from compactacion_ledger import bajar_continuaciones, bajar_recuperacion, compactar
-from dominio import (Cerrar, Efecto, Terminal, Tren, abrir_continuacion, aplicar_continuacion, datos,
-                     decidir_continuacion)
+from dominio import (Cerrar, Efecto, Retener, Terminal, Tren, abrir_continuacion, aplicar_continuacion,
+                     cerrar_intento, datos, decidir_continuacion)
 from ledger import Ledger, codificar
 
 # Lo que abre cdef1dc3: sin las decenas 4 y 5, y sin escritor_tren_v4.
@@ -56,6 +56,25 @@ def vuelta(tren, n=2):
 
 def copia(fila):
     return json.loads(codificar(fila))
+
+
+def con(fila, cambio):
+    """El payload de `fila` con `cambio` aplicado a su dict."""
+    d = copia(fila)
+    cambio(d)
+    return d
+
+
+def columnas(d, **cambios):
+    """Columnas coherentes con el payload `d`, salvo las de `cambios`."""
+    try:
+        tren = d["intentos"][-1]["tren"]
+    except (KeyError, IndexError, TypeError):
+        tren = "t"
+    valores = dict(id="caso", repo=d.get("repo"), conjunto=d.get("conjunto"), estado=d.get("estado"),
+                   tren=tren, payload=json.dumps(d, sort_keys=True))
+    valores.update(cambios)
+    return valores
 
 
 def en_curso(fila, exp):
@@ -183,15 +202,19 @@ class SubidaTests(Base):
                 with patch.object(Ledger, "VERSIONES", VERSIONES_CDEF):
                     with self.assertRaisesRegex(ValueError, "no soportada"):
                         Ledger()
+                fila, _ = apartado()
+                with closing(Ledger()) as l:
+                    self.guardar(l, None, fila)
                 with closing(escritor_de_cdef(self.ruta)) as viejo:
                     self.assertEqual(version(viejo), esperado)
-                    fila, _ = apartado()
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "escritor_tren_v4"):
+                        viejo.execute("UPDATE continuaciones SET payload=payload")
                     for sql, args in (
                             ("INSERT INTO trains VALUES (?, ?, ?)", ("x", REPO, "{}")),
                             ("INSERT INTO obligaciones VALUES (?,?,?,?)", (REPO, "x", "y", "{}")),
                             ("INSERT INTO continuaciones VALUES (?,?,?,?,?,?)",
-                             ("x", REPO, fila.conjunto, "apartada", fila.intentos[0].tren,
-                              codificar(fila)))):
+                             ("x", "otro/repo", fila.conjunto, "apartada", fila.intentos[0].tren,
+                              codificar(replace(fila, repo="otro/repo"))))):
                         with self.subTest(sql=sql), self.assertRaises(sqlite3.OperationalError):
                             viejo.execute(sql, args)
                     with self.assertRaises(sqlite3.DatabaseError):
@@ -258,10 +281,15 @@ class FilaTests(Base):
         with closing(Ledger()) as l:
             self.guardar(l, None, fila)
             antes = self.cantidad_eventos(l)
-            # Otra vuelta del mismo conjunto mientras la primera sigue abierta.
+            # Otra vuelta del mismo conjunto mientras la primera sigue abierta, apartada o retenida.
             with self.assertRaises(sqlite3.IntegrityError):
                 self.guardar(l, None, vuelta("vuelta-2")[0])
-            self.assertEqual(self.cantidad_eventos(l), antes)
+            retenida = aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 5.0)
+            self.guardar(l, fila, retenida)
+            with self.assertRaises(sqlite3.IntegrityError):
+                self.guardar(l, None, vuelta("vuelta-2")[0])
+            self.guardar(l, retenida, replace(retenida, estado="apartada", motivo=None, retenida_desde=None))
+            self.assertEqual(self.cantidad_eventos(l), antes + 2)
             # Otro conjunto puede estar apartado, pero no en curso a la vez.
             ajena, exp_ajena = vuelta("ajena", n=3)
             self.guardar(l, None, ajena)
@@ -270,7 +298,7 @@ class FilaTests(Base):
             curso_ajena, _ = en_curso(ajena, exp_ajena)
             with self.assertRaises(sqlite3.IntegrityError):
                 self.guardar(l, ajena, curso_ajena)
-            self.assertEqual(self.cantidad_eventos(l), antes + 2)
+            self.assertEqual(self.cantidad_eventos(l), antes + 4)
             # Interpretación #6: autorizacion-retirada cierra y libera el conjunto.
             devuelta, _ = reapartar(curso, exp, decision)
             self.guardar(l, curso, devuelta)
@@ -283,48 +311,187 @@ class FilaTests(Base):
                 self.guardar(l, None, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0))
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 3)
 
-    def test_disparadores_solo_agregan_y_no_borran(self):
+    def probar(self, l, sql, valores):
+        """Corre una escritura y la deshace. El mensaje con que SQLite la frenó, o None."""
+        l.db.execute("SAVEPOINT caso")
+        try:
+            l.db.execute(sql, valores)
+            return None
+        except sqlite3.DatabaseError as exc:
+            return str(exc)
+        finally:
+            l.db.execute("ROLLBACK TO caso")
+            l.db.execute("RELEASE caso")
+
+    def insertar(self, l, d, **cambios):
+        return self.probar(l, "INSERT INTO continuaciones VALUES (:id, :repo, :conjunto, :estado, :tren, :payload)",
+                           columnas(d, **cambios))
+
+    def cambiar(self, l, d, **cambios):
+        cambios.setdefault("id", l.db.execute("SELECT id FROM continuaciones").fetchone()[0])
+        return self.probar(l, "UPDATE continuaciones SET id=:id, repo=:repo, conjunto=:conjunto, "
+                              "estado=:estado, tren=:tren, payload=:payload", columnas(d, **cambios))
+
+    def test_cada_regla_de_coherencia_frena_por_su_nombre(self):
         fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        devuelta, _ = reapartar(curso, exp, decision)
+
+        def ultimo(campo, valor):
+            return lambda d: d["intentos"][-1].__setitem__(campo, valor)
+
+        def repetir_huella(d):
+            d["intentos"][1]["huella"] = d["huellas"][1] = d["huellas"][0]
+
+        casos = (
+            ("json", copia(fila), dict(payload="{")),
+            ("version", con(fila, lambda d: d.update(version=2)), {}),
+            ("repo", copia(fila), dict(repo="otro/repo")),
+            ("conjunto", copia(fila), dict(conjunto="otro")),
+            ("estado", copia(fila), dict(estado="retenida")),
+            ("intentos", con(fila, lambda d: d.update(intentos=[], huellas=[])), {}),
+            ("intentos", con(fila, lambda d: d.update(intentos={})), {}),
+            ("tren", copia(fila), dict(tren="otro")),
+            ("numero", con(devuelta, ultimo("numero", 7)), {}),
+            ("numero", con(devuelta, lambda d: d["intentos"][0].update(numero=1)), {}),
+            ("gasto", con(fila, lambda d: d.update(gastado_s="0")), {}),
+            ("gasto", con(fila, lambda d: d.pop("gastado_s")), {}),
+            ("gasto", con(fila, ultimo("gastado_s", None)), {}),
+            ("huellas", con(fila, lambda d: d["huellas"].append("otra")), {}),
+            ("huellas", con(fila, lambda d: d.update(huellas=["otra"])), {}),
+            ("huellas", con(devuelta, lambda d: d["huellas"].reverse()), {}),
+            ("huella repetida", con(devuelta, repetir_huella), {}),
+            ("fin", con(curso, ultimo("fin", "apartado")), {}),
+            ("fin", con(curso, lambda d: d.update(estado="apartada")), {}),
+            ("fin", con(curso, lambda d: d.update(estado="cerrada")), {}),
+            ("fin", con(devuelta, lambda d: d.update(estado="retenida") or d["intentos"][-1].update(
+                fin="certificado")), {}),
+            ("fin previo", con(devuelta, lambda d: d["intentos"][0].update(fin="certificado")), {}),
+        )
+        with closing(Ledger()) as l:
+            for legitima in (fila, curso, devuelta, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0)):
+                with self.subTest(legitima=legitima.estado):
+                    self.assertIsNone(self.insertar(l, copia(legitima)))
+            for motivo, d, cambios in casos:
+                with self.subTest(motivo=motivo, cambios=cambios, d=d):
+                    self.assertEqual(self.insertar(l, d, **cambios), f"continuación incoherente: {motivo}")
+            # La coherencia también vale al cambiar una fila.
+            self.guardar(l, None, fila)
+            self.guardar(l, fila, curso)
+            self.assertEqual(self.cambiar(l, con(curso, lambda d: d.update(estado="apartada"))),
+                             "continuación incoherente: fin")
+            self.assertEqual(self.probar(l, "UPDATE continuaciones SET payload=?",
+                                         (json.dumps(con(curso, lambda d: d.update(conjunto="otro"))),)),
+                             "continuación incoherente: conjunto")
+            self.assertEqual(l.continuaciones(REPO), (curso,))
+
+    def test_cada_regla_de_solo_agregar_frena_por_su_nombre(self):
+        fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        devuelta, exp1 = reapartar(curso, exp, decision)
+        curso1 = aplicar_continuacion(devuelta, decidir_continuacion(
+            devuelta, exp1, previa("c" * 40), PRESUPUESTO), 70.0)
+        saldo = devuelta.tope_s - devuelta.gastado_s
+
+        def regresiva(l, motivo, d, **cambios):
+            with self.subTest(motivo=motivo, cambios=cambios, d=d):
+                self.assertEqual(self.cambiar(l, d, **cambios), f"continuación {motivo}")
+
+        def vivo(campo, valor):
+            return lambda d: d["intentos"][-1].__setitem__(campo, valor)
+
         with closing(Ledger()) as l:
             self.guardar(l, None, fila)
-            curso, decision = en_curso(fila, exp)
+            regresiva(l, "regresiva: identidad", copia(fila), id="otro")
+            regresiva(l, "regresiva: identidad", con(fila, lambda d: d.update(repo="otro/repo")))
+            regresiva(l, "regresiva: identidad", con(fila, lambda d: d.update(conjunto="otro")))
+            regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(recibos=d["recibos"][:1])))
+            regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(antiguedad=0.0)))
+            regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(tope_s=d["tope_s"] * 2)))
+            regresiva(l, "regresiva: gasto", con(fila, lambda d: d.update(gastado_s=d["gastado_s"] - 1)))
+            regresiva(l, "regresiva: intentos", copia(curso1))
+
             self.guardar(l, fila, curso)
-            regresivas = {
-                "gasto": replace(curso, gastado_s=fila.gastado_s - 1),
-                "intentos": replace(curso, intentos=curso.intentos[:1]),
-                "huellas": replace(curso, huellas=()),
-                "recibos": replace(curso, recibos=curso.recibos[:1]),
-                "antiguedad": replace(curso, antiguedad=0.0),
-                "tope": replace(curso, tope_s=curso.tope_s * 2),
-            }
-            for nombre, mala in regresivas.items():
-                # Columnas coherentes con el payload: sólo puede frenarla el de sólo agregar.
-                with self.subTest(nombre=nombre), self.assertRaisesRegex(
-                        sqlite3.DatabaseError, "cerrada o regresiva"):
-                    l.db.execute("UPDATE continuaciones SET estado=?, tren=?, payload=?",
-                                 (mala.estado, mala.intentos[-1].tren, codificar(mala)))
-            incoherentes = {
-                "estado": ("UPDATE continuaciones SET estado='apartada'", ()),
-                "tren": ("UPDATE continuaciones SET tren='otro'", ()),
-                "intento-0": ("UPDATE continuaciones SET payload=?", (codificar(replace(
-                    curso, intentos=(replace(curso.intentos[0], numero=1),) + curso.intentos[1:])),)),
-            }
-            for nombre, (sql, args) in incoherentes.items():
-                with self.subTest(nombre=nombre), self.assertRaisesRegex(sqlite3.DatabaseError, "incoherente"):
-                    l.db.execute(sql, args)
-            # Un JSON roto lo frena el disparador o la propia json_extract.
-            with self.assertRaises(sqlite3.DatabaseError):
-                l.db.execute("UPDATE continuaciones SET payload='{'")
-            self.assertEqual(l.continuaciones(REPO), (curso,))
-            with self.assertRaisesRegex(sqlite3.DatabaseError, "sin borrado"):
-                l.db.execute("DELETE FROM continuaciones")
-            cerrada = replace(curso, estado="cerrada", motivo="autorizacion-retirada")
-            self.guardar(l, curso, cerrada)
-            with self.assertRaisesRegex(sqlite3.DatabaseError, "cerrada o regresiva"):
-                l.db.execute("UPDATE continuaciones SET estado='apartada', payload=?",
-                             (codificar(replace(cerrada, estado="apartada")),))
+            regresiva(l, "regresiva: intentos", copia(fila))
+            regresiva(l, "regresiva: historial", con(curso, lambda d: d["intentos"][0].update(
+                gastado_s=d["intentos"][0]["gastado_s"] + 1)))
+            regresiva(l, "regresiva: último intento", con(curso, vivo("presupuesto_s", curso.tope_s * 10)))
+            regresiva(l, "regresiva: último intento", con(curso, vivo("base", "c" * 40)))
+            regresiva(l, "regresiva: intento nuevo", copia(curso1))
+            # Del intento vivo cambia su gasto, pero no baja.
+            l.db.execute("SAVEPOINT vivo")
+            self.assertIsNone(self.cambiar(l, con(curso, vivo("gastado_s", 5.0))))
+            l.db.execute("UPDATE continuaciones SET payload=?",
+                         (columnas(con(curso, vivo("gastado_s", 5.0)))["payload"],))
+            regresiva(l, "regresiva: último intento", con(curso, vivo("gastado_s", 1.0)))
+            l.db.execute("ROLLBACK TO vivo")
+            l.db.execute("RELEASE vivo")
+
+            self.guardar(l, curso, devuelta)
+            self.assertIsNone(self.cambiar(l, copia(curso1)))
+            regresiva(l, "regresiva: historial", con(devuelta, vivo("fallos", [])))
+            regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", 0)))
+            regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", saldo + 1)))
+            regresiva(l, "regresiva: intento nuevo", con(curso1, lambda d: d["intentos"][-1].pop("presupuesto_s")))
+            regresiva(l, "regresiva: intento nuevo", con(curso1, lambda d: d.update(estado="cerrada") or d[
+                "intentos"][-1].update(fin="certificado", clase_fin="producto")))
+
+            retenida = aplicar_continuacion(devuelta, Retener("sin-informacion-nueva"), 80.0)
+            self.guardar(l, devuelta, retenida)
+            regresiva(l, "regresiva: intento nuevo", copia(curso1))
+
+            cerrada = replace(retenida, estado="cerrada", motivo="autorizacion-retirada")
+            self.guardar(l, retenida, cerrada)
+            regresiva(l, "cerrada", copia(cerrada))
+            regresiva(l, "cerrada", copia(retenida))
+            self.assertEqual(self.probar(l, "DELETE FROM continuaciones", ()), "continuación sin borrado")
             self.assertEqual(l.continuaciones(REPO), ())
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 1)
+
+    def test_transiciones_legitimas(self):
+        """Las de U1, por guardar_paso: el disparador no frena ninguna."""
+        fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        devuelta, exp1 = reapartar(curso, exp, decision)
+        curso1 = aplicar_continuacion(devuelta, decidir_continuacion(
+            devuelta, exp1, previa("c" * 40), PRESUPUESTO), 70.0)
+        retenida = aplicar_continuacion(fila, Retener("continuaciones-agotadas"), 20.0)
+        otra, _ = vuelta("otra", n=3)
+        caminos = {
+            "apartada-retenida": (fila, aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0)),
+            "apartada-cerrada": (fila, aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 20.0)),
+            "ciclo-completo": (fila, curso, devuelta, curso1,
+                               cerrar_intento(curso1, "certificado", "producto", 5.0, ())),
+            "intento-cancelado": (fila, curso, cerrar_intento(curso, "cancelado", "infraestructura", 3.0, ())),
+            "retenida-cerrada-por-juicio": (fila, retenida, replace(retenida, estado="cerrada",
+                                                                    motivo="autorizacion-retirada")),
+            "retenida-apartada-por-juicio": (fila, retenida, replace(retenida, estado="apartada", motivo=None,
+                                                                     retenida_desde=None)),
+            "otra-vuelta-tras-cerrar": (fila, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 20.0),
+                                        None, vuelta("vuelta-2")[0]),
+            "dos-retenidas": (fila, aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0),
+                              None, otra, aplicar_continuacion(otra, Retener("sin-informacion-nueva"), 20.0)),
+        }
+        for nombre, pasos in caminos.items():
+            with self.subTest(nombre=nombre):
+                self.setUp()
+                with closing(Ledger()) as l:
+                    anterior = None
+                    for nueva in pasos:
+                        if nueva is not None:
+                            self.guardar(l, anterior, nueva)
+                        anterior = nueva
+                    self.assertEqual(l.continuaciones(REPO)[-1:], () if pasos[-1].estado == "cerrada"
+                                     else (pasos[-1],))
+        # FB-06, para U3: el tope del conjunto no se mueve; un tope propio de
+        # «continuar» tendría que viajar en el presupuesto del intento.
+        self.setUp()
+        with closing(Ledger()) as l:
+            self.guardar(l, None, fila)
+            self.guardar(l, fila, retenida)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "regresiva: fijos"):
+                self.guardar(l, retenida, replace(retenida, estado="apartada", motivo=None, retenida_desde=None,
+                                                  tope_s=retenida.tope_s + PRESUPUESTO))
 
 
 class FilaConRecuperacionTests(FilaTests):
@@ -382,6 +549,45 @@ class BajadaTests(Base):
             l.db.execute("INSERT INTO effects VALUES ('k', ?, ?)",
                          (REPO, json.dumps({"nota": ["CONTINUADO", "continua"]})))
         self.assertEqual(bajar_continuaciones(30)[0], 0)
+
+    def test_marca_solo_en_un_evento_suelta_o_en_una_lista(self):
+        # En el formato 4, events es una vista y event_rows no tiene payload.
+        fila, exp = apartado()
+        fase = json.loads(codificar(Terminal("CONTINUADO", exp)))
+        for nombre, payload in {"suelta": {"fase": fase}, "lista": {"trenes": [{"fase": fase}]}}.items():
+            with self.subTest(nombre=nombre):
+                self.setUp()
+                self.subir(False, True)
+                with closing(Ledger()) as l:
+                    self.guardar(l, None, fila)
+                    l.evento(REPO, "prueba", 22, payload)
+                    self.assertEqual(l.db.execute("SELECT type FROM sqlite_master WHERE name='events'").fetchone()[0],
+                                     "view")
+                self.assertEqual(bajar_continuaciones(30), (2, {
+                    "error": f"{REPO}: el ledger guarda una continuación que main no lee", "user_version": 44}))
+
+    def test_marca_en_una_tabla_sin_repo_nombra_la_tabla(self):
+        self.subir(False, True)
+        with closing(Ledger()) as l:
+            l.db.execute("INSERT INTO effects VALUES ('k', ?, '{}')", (REPO,))
+            l.db.execute("INSERT INTO effect_results VALUES ('k', ?)", (codificar(Terminal("CONTINUADO")),))
+        self.assertEqual(bajar_continuaciones(30), (2, {
+            "error": "effect_results: el ledger guarda una continuación que main no lee", "user_version": 44}))
+
+    def test_cada_repo_recibe_sus_filas(self):
+        self.subir(False, True)
+        fila, _ = apartado()
+        ajena, _ = vuelta("ajena", n=3)
+        otro = replace(vuelta("otro-repo")[0], repo="otro/repo")
+        with closing(Ledger()) as l:
+            self.guardar(l, None, fila)
+            l.guardar_paso(l.estado(otro.repo), (), 10, continuacion=(None, otro))
+            self.guardar(l, None, ajena)
+        self.assertEqual(bajar_continuaciones(30)[0], 0)
+        with closing(Ledger()) as l:
+            copias = {repo: json.loads(p)["filas"] for repo, p in l.db.execute(
+                "SELECT repo, payload FROM events WHERE tipo='continuaciones-bajadas'")}
+        self.assertEqual(copias, {REPO: [copia(fila), copia(ajena)], "otro/repo": [copia(otro)]})
 
     def test_baja_sin_perder_filas_y_es_idempotente(self):
         with closing(Ledger(self.raiz / "main")) as l:
@@ -467,7 +673,7 @@ class BajadaTests(Base):
                          {"error": f"{REPO}: continuación en curso", "user_version": 44})
         # Cerrada sigue sin bajar: ya abrió un lote que cdef1dc3 no sabría custodiar.
         with closing(Ledger()) as l:
-            self.guardar(l, curso, replace(curso, estado="cerrada", motivo="autorizacion-retirada"))
+            self.guardar(l, curso, cerrar_intento(curso, "cancelado", "infraestructura", 3.0, ()))
         proc = self.cli("ledger", "bajar-continuaciones")
         self.assertEqual((proc.returncode, json.loads(proc.stdout)["user_version"]), (2, 44), proc.stdout)
         self.setUp()
@@ -478,6 +684,26 @@ class BajadaTests(Base):
             proc = self.cli("ledger", "bajar-continuaciones")
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(json.loads(proc.stdout), {"estado": "bajado", "user_version": 24})
+
+
+class VueltaTests(Base):
+    """El conjunto vuelve sobre el mismo APARTADO tras cerrarse su fila (sonda S7 de la revisión A)."""
+
+    # C6: pasa cuando la identidad de la fila venga de U1 y distinga la vuelta.
+    @unittest.expectedFailure
+    def test_el_mismo_apartado_abre_otra_fila_tras_cerrarse(self):
+        self.subir(False, True)
+        fila, exp = apartado()
+        cerrada = aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 11.0)
+        nueva = abrir_continuacion(REPO, exp, False, "producto")
+        with closing(Ledger()) as l:
+            self.guardar(l, None, fila)
+            self.guardar(l, fila, cerrada, ahora=11)
+            self.guardar(l, None, nueva, ahora=12)
+            self.assertEqual(l.continuaciones(REPO), (nueva,))
+            self.assertEqual([(e, json.loads(p)) for e, p in l.db.execute(
+                "SELECT estado, payload FROM continuaciones ORDER BY rowid")],
+                [("cerrada", copia(cerrada)), ("apartada", copia(nueva))])
 
 
 class InterrupcionTests(Base):

@@ -184,6 +184,79 @@ def escritor(bits):
     return "v4" if bits & CONTINUACIONES else "v3" if bits & RECUPERACION else "v2"
 
 
+def guardas(reglas):
+    """Una sentencia por regla, en orden: el mensaje dice cuál frenó la escritura."""
+    return " ".join(f"SELECT RAISE(ABORT, 'continuación {motivo}') WHERE {condicion};"
+                    for motivo, condicion in reglas)
+
+
+def _intento(fila, indice=None):
+    ruta = "'$.intentos[#-1]'" if indice is None else f"'$.intentos[' || ({indice}) || ']'"
+    return f"json_extract({fila}.payload, {ruta})"
+
+
+_N_NUEVA = "json_array_length(NEW.payload, '$.intentos')"
+_N_VIEJA = "json_array_length(OLD.payload, '$.intentos')"
+_FIN = "json_extract(NEW.payload, '$.intentos[#-1].fin')"
+_MUTABLES = "'$.gastado_s', '$.fin', '$.clase_fin', '$.fallos'"
+_NUMERO = "typeof({}) NOT IN ('integer', 'real')"
+_PRESUPUESTO = "json_extract(NEW.payload, '$.intentos[#-1].presupuesto_s')"
+_SALDO = "json_extract(OLD.payload, '$.tope_s') - json_extract(OLD.payload, '$.gastado_s')"
+
+# Lo que debe cumplir cualquier fila, nueva o cambiada. La regla del JSON va
+# primero: después, json_extract sobre un texto roto daría otro error.
+COHERENCIA = (
+    ("incoherente: json", "NOT json_valid(NEW.payload)"),
+    ("incoherente: version", "json_extract(NEW.payload, '$.version') IS NOT 1"),
+    ("incoherente: repo", "json_extract(NEW.payload, '$.repo') IS NOT NEW.repo"),
+    ("incoherente: conjunto", "json_extract(NEW.payload, '$.conjunto') IS NOT NEW.conjunto"),
+    ("incoherente: estado", "json_extract(NEW.payload, '$.estado') IS NOT NEW.estado"),
+    ("incoherente: intentos", f"json_type(NEW.payload, '$.intentos') IS NOT 'array' OR {_N_NUEVA} = 0"),
+    ("incoherente: tren", "json_extract(NEW.payload, '$.intentos[#-1].tren') IS NOT NEW.tren"),
+    ("incoherente: numero", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                            "WHERE json_extract(i.value, '$.numero') IS NOT i.key)"),
+    ("incoherente: gasto", _NUMERO.format("json_extract(NEW.payload, '$.gastado_s')")
+     + " OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i WHERE "
+     + _NUMERO.format("json_extract(i.value, '$.gastado_s')") + ")"),
+    # Cada intento con su huella, en el mismo orden: las huellas sólo crecen
+    # porque los intentos cerrados no cambian (SOLO_AGREGAR).
+    ("incoherente: huellas", f"json_array_length(NEW.payload, '$.huellas') IS NOT {_N_NUEVA} "
+                             "OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                             "WHERE json_extract(i.value, '$.huella') "
+                             "IS NOT json_extract(NEW.payload, '$.huellas[' || i.key || ']'))"),
+    ("incoherente: huella repetida", "(SELECT count(DISTINCT value) FROM json_each(NEW.payload, '$.huellas')) "
+                                     "IS NOT json_array_length(NEW.payload, '$.huellas')"),
+    # Sólo el último intento puede seguir vivo, y sólo en una fila en curso.
+    ("incoherente: fin", f"CASE NEW.estado WHEN 'en-curso' THEN {_FIN} IS NOT NULL "
+                         f"WHEN 'cerrada' THEN {_FIN} IS NULL ELSE {_FIN} IS NOT 'apartado' END"),
+    ("incoherente: fin previo", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                                f"WHERE i.key < {_N_NUEVA} - 1 AND json_extract(i.value, '$.fin') IS NOT 'apartado')"),
+)
+
+# I8: el historial sólo crece y una fila cerrada es final.
+SOLO_AGREGAR = (
+    ("cerrada", "OLD.estado = 'cerrada'"),
+    ("regresiva: identidad", "NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto"),
+    ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') IS NOT json_extract(OLD.payload, '$.{campo}')"
+                                     for campo in ("recibos", "antiguedad", "tope_s"))),
+    ("regresiva: gasto", "json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')"),
+    ("regresiva: intentos", f"{_N_NUEVA} NOT BETWEEN {_N_VIEJA} AND {_N_VIEJA} + 1"),
+    # Un intento cerrado no cambia. Del último, vivo o no, sólo cambia lo que
+    # fija su cierre, y su gasto no baja.
+    ("regresiva: historial", "EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.intentos') o "
+                             "WHERE json_extract(o.value, '$.fin') IS NOT NULL "
+                             f"AND json(o.value) IS NOT json({_intento('NEW', 'o.key')}))"),
+    ("regresiva: último intento", f"json_remove({_intento('OLD')}, {_MUTABLES}) "
+                                f"IS NOT json_remove({_intento('NEW', _N_VIEJA + ' - 1')}, {_MUTABLES}) "
+                                f"OR json_extract({_intento('NEW', _N_VIEJA + ' - 1')}, '$.gastado_s') "
+                                f"< json_extract({_intento('OLD')}, '$.gastado_s')"),
+    # Un intento nuevo sale de una fila apartada, vivo y con presupuesto dentro del tope.
+    ("regresiva: intento nuevo", f"{_N_NUEVA} = {_N_VIEJA} + 1 AND (OLD.estado IS NOT 'apartada' "
+                                 "OR NEW.estado IS NOT 'en-curso' "
+                                 f"OR NOT coalesce({_PRESUPUESTO} > 0 AND {_PRESUPUESTO} <= {_SALDO}, 0))"),
+)
+
+
 def crear_continuaciones(db):
     """Tabla de SEN-9726 con sus guardas. Sólo la crea la subida al bit de continuaciones."""
     db.execute("CREATE TABLE IF NOT EXISTS continuaciones (id TEXT PRIMARY KEY, "
@@ -195,29 +268,10 @@ def crear_continuaciones(db):
                "ON continuaciones(repo, conjunto) WHERE estado!='cerrada'")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_en_curso "
                "ON continuaciones(repo) WHERE estado='en-curso'")
-    ultimo = "'$.intentos[' || (json_array_length(NEW.payload, '$.intentos') - 1) || '].tren'"
-    coherente = f"""SELECT RAISE(ABORT, 'continuación incoherente') WHERE NOT json_valid(NEW.payload)
-        OR json_extract(NEW.payload, '$.version') IS NOT 1
-        OR json_extract(NEW.payload, '$.repo') IS NOT NEW.repo
-        OR json_extract(NEW.payload, '$.conjunto') IS NOT NEW.conjunto
-        OR json_extract(NEW.payload, '$.estado') IS NOT NEW.estado
-        OR json_extract(NEW.payload, '$.intentos[0].numero') IS NOT 0
-        OR json_extract(NEW.payload, {ultimo}) IS NOT NEW.tren;"""
-    for accion in ("INSERT", "UPDATE"):
-        db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_coherente_{accion} "
-                   f"BEFORE {accion} ON continuaciones BEGIN {coherente} END")
-    # I8: el historial sólo crece y una fila cerrada es final.
-    db.execute("""CREATE TRIGGER IF NOT EXISTS continuaciones_solo_agregar
-        BEFORE UPDATE ON continuaciones BEGIN
-        SELECT RAISE(ABORT, 'continuación cerrada o regresiva') WHERE OLD.estado='cerrada'
-            OR NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto
-            OR json_extract(NEW.payload, '$.recibos') IS NOT json_extract(OLD.payload, '$.recibos')
-            OR json_extract(NEW.payload, '$.antiguedad') IS NOT json_extract(OLD.payload, '$.antiguedad')
-            OR json_extract(NEW.payload, '$.tope_s') IS NOT json_extract(OLD.payload, '$.tope_s')
-            OR json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')
-            OR json_array_length(NEW.payload, '$.intentos') < json_array_length(OLD.payload, '$.intentos')
-            OR json_array_length(NEW.payload, '$.huellas') < json_array_length(OLD.payload, '$.huellas');
-        END""")
+    db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_alta BEFORE INSERT ON continuaciones "
+               f"BEGIN {guardas(COHERENCIA)} END")
+    db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_cambio BEFORE UPDATE ON continuaciones "
+               f"BEGIN {guardas(COHERENCIA + SOLO_AGREGAR)} END")
     db.execute("CREATE TRIGGER IF NOT EXISTS continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
                "BEGIN SELECT RAISE(ABORT, 'continuación sin borrado'); END")
 
@@ -835,7 +889,7 @@ class Ledger:
                 "AND m.name NOT IN ('continuaciones', 'event_payloads') "
                 "AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name='payload')").fetchall()
             for tabla, con_repo in tablas:
-                columna = "repo" if con_repo else "''"
+                columna = "repo" if con_repo else "NULL"
                 for repo, payload in self.db.execute(
                         f"SELECT {columna}, payload FROM \"{tabla}\" "
                         "WHERE typeof(payload)='text' AND "
@@ -845,7 +899,8 @@ class Ledger:
                     except ValueError:
                         continue
                     if marca_continuacion(valor):
-                        return f"{repo}: el ledger guarda una continuación que main no lee"
+                        # Una tabla sin repo, como effect_results, se nombra a sí misma.
+                        return f"{repo or tabla}: el ledger guarda una continuación que main no lee"
             por_repo = {}
             for repo, _, payload in filas:
                 por_repo.setdefault(repo, []).append(json.loads(payload))
