@@ -5,7 +5,7 @@ from fnmatch import fnmatchcase
 from functools import partial
 import json
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 import re
 import subprocess
 import time
@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 
 from dominio import (Certificado, Diagnosticando, EsperandoCI, Observacion, Promoviendo, Rechazado,
                      ResultadoCI, Terminal, VistaPR, certificado_de, recibo_ci)
-from git_ops import FalloGit, identidad_commits
+from git_ops import FalloGit, LecturaMain, identidad_commits
 from preaterrizaje import autorizaciones
 
 
@@ -34,11 +34,16 @@ ERRORES_LECTURA = (AttributeError, OSError, ValueError, KeyError, TypeError, sub
 SIN_LEER = object()
 
 
+class FalloMain(ValueError):
+    """No se obtuvo la base. No consumir una observación parcial."""
+
+
 class LimiteGitHub(Exception):
     def __init__(self, recurso, reinicio):
         super().__init__(recurso, reinicio)
         self.recurso = recurso
         self.reinicio = reinicio
+        self.cuotas = {recurso: reinicio}
         self.rojos = ()
         self.solicitud = None
 
@@ -114,6 +119,8 @@ def configuracion(ruta, repo):
         raise ValueError("alto_riesgo_en_lote debe ser booleano")
     if not isinstance(config.get("apartar_diagnosticos", False), bool):
         raise ValueError("apartar_diagnosticos debe ser booleano")
+    if not isinstance(config.get("recuperar_main", False), bool):
+        raise ValueError("recuperar_main debe ser booleano")
     if not isinstance(config.get("refs_origen", False), bool):
         raise ValueError("refs_origen debe ser booleano")
     from operador import checkout_configurado
@@ -184,7 +191,15 @@ class GitHubGit:
         self.reloj = time.monotonic
         self.reiniciar_transporte()
 
-    def reiniciar_transporte(self):
+    def reiniciar_transporte(self, descargas_base=None):
+        # Recuperación de main: la descarga de cada base se comparte en el
+        # tick y su fallo detiene sólo a las vistas que la consumen.
+        self.base_observada = None
+        self.cuota_detectada = Event()
+        self.bases_leidas = set()
+        self.descargas_base = {} if descargas_base is None else descargas_base
+        self.consumidores_base = {}
+        self.fallo_base = None
         self.identidades = {}
         self.destino = {}
         self.parciales = {}
@@ -195,6 +210,8 @@ class GitHubGit:
         self.caido = False
 
     def comando(self, args, text=True):
+        if self.cuota_detectada.is_set():
+            raise OSError("observación interrumpida por cuota")
         return self.ejecutar(args, check=True, capture_output=True, text=text,
                             timeout=60).stdout
 
@@ -287,13 +304,24 @@ class GitHubGit:
         if self.almacen is None:
             return self.git
         if not self.preparado:
-            self.almacen.preparar()
+            try:
+                self.almacen.preparar()
+            except FalloGit as exc:
+                if self.config.get("recuperar_main"):
+                    raise LecturaMain("almacen", str(exc), base) from None
+                raise
             self.preparado = True
         for objeto, ref in ((base, base), (head, "refs/pull/{}/head".format(pr))):
             if not self.almacen.git("cat-file", "-e", objeto + "^{commit}",
                                     aislado=True).returncode:
+                if ref == base:
+                    self.bases_leidas.add(base)
                 continue
             restante = PRESUPUESTO_TRANSPORTE_S - self.transporte_s
+            if ref == base and base in self.descargas_base:
+                if self.config.get("recuperar_main"):
+                    raise LecturaMain("base", "lectura-remota-fallida", base)
+                raise FalloGit("objeto-no-disponible")
             if self.caido or restante <= 0:
                 raise FalloGit("transporte-agotado")
             inicio = self.reloj()
@@ -301,11 +329,21 @@ class GitHubGit:
                 traido = self.almacen.traer(ref, timeout=restante)
             except FalloGit:
                 self.caido = True
+                if ref == base:
+                    self.descargas_base[base] = False
+                if ref == base and self.config.get("recuperar_main"):
+                    raise LecturaMain("base", "lectura-remota-fallida", base) from None
                 raise
             finally:
                 self.transporte_s += self.reloj() - inicio
+            if ref == base:
+                self.descargas_base[base] = traido == base
             if traido != objeto:
+                if ref == base and self.config.get("recuperar_main"):
+                    raise LecturaMain("base", "base-invalida", base)
                 raise FalloGit("objeto-no-disponible")
+            if ref == base:
+                self.bases_leidas.add(base)
         return self.almacen.texto
 
     def evidencia(self, referencia, repo, pr):
@@ -555,7 +593,15 @@ class GitHubGit:
             # GitHub puede conservar una punta anterior en el PR. Verificar
             # su ascendencia y calcular la fusión y la cobertura sobre main.
             base = principal or punta
-            leer = self.lector(pr, base, head)
+            self.consumidores_base.setdefault(base, []).append(vista.recibo)
+            if self.fallo_base:
+                return replace(vista, completa=False), None
+            try:
+                leer = self.lector(pr, base, head)
+            except LecturaMain as fallo:
+                # Conservar las caducidades de otras entregas, sin otra descarga.
+                self.fallo_base = fallo
+                return replace(vista, completa=False), None
             if punta != base and leer("merge-base", punta, base) != punta:
                 raise ValueError("punta ajena a main")
             ancestro = leer("merge-base", base, head)
@@ -641,6 +687,33 @@ class GitHubGit:
         except ERRORES_LECTURA:
             return self._vista_incompleta(entrega), None
 
+    def _consultar(self, pool, consultas):
+        # No iniciar más IO al recibir el primer límite. Recoger también los
+        # plazos de las consultas ya en vuelo, en cualquiera de las dos rondas.
+        # Las negativas ya concluidas quedan en parciales para el dueño.
+        def consultar(fn):
+            if not self.cuota_detectada.is_set():
+                try:
+                    return fn()
+                except LimiteGitHub as exc:
+                    self.cuota_detectada.set()
+                    return exc
+
+        try:
+            resultados = list(pool.map(consultar, consultas))
+        finally:
+            self.cuota_detectada.clear()
+        cuotas = {}
+        for r in resultados:
+            if isinstance(r, LimiteGitHub):
+                cuotas[r.recurso] = max(cuotas.get(r.recurso, 0), r.reinicio)
+        if cuotas:
+            recurso = max(cuotas, key=cuotas.get)
+            limite = LimiteGitHub(recurso, cuotas[recurso])
+            limite.cuotas = cuotas
+            raise limite
+        return resultados
+
     @staticmethod
     def _vista_incompleta(entrega):
         return VistaPR(entrega.pr, entrega.head, completa=False, recibo=entrega.recibo)
@@ -674,17 +747,29 @@ class GitHubGit:
     def refrescar(self, estado, ahora):
         return self.observar(estado, ahora, conservar_transporte=True)
 
-    def observar(self, estado, ahora, *, conservar_transporte=False):
+    def observar(self, estado, ahora, *, conservar_transporte=False, descargas_base=None):
         # El bare se valida y el presupuesto de fetch corre una vez por
         # observación, no por PR: el tick siguiente reintenta desde cero.
         if not conservar_transporte:
-            self.reiniciar_transporte()
+            self.reiniciar_transporte(descargas_base)
         self.parciales = {}
         repo = estado.repo
-        rama = self.api("repos/{}/git/ref/heads/main".format(repo))
-        base = rama["object"]["sha"]
+        try:
+            rama = self.api("repos/{}/git/ref/heads/main".format(repo))
+        except ERRORES_LECTURA as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and (
+                    "HTTP 404" in str(exc.stderr) or re.match(r"HTTP/\S+ 404\b", str(exc.output))):
+                raise FalloMain("api-main-ausente") from None
+            if isinstance(exc, (ValueError, KeyError, TypeError)):
+                raise FalloMain("api-main-invalido") from None
+            raise FalloMain("api-no-disponible") from None
+        try:
+            base = rama["object"]["sha"]
+        except (KeyError, TypeError):
+            raise FalloMain("api-main-ausente") from None
         if not sha(base):
-            raise ValueError("main inválido")
+            raise FalloMain("api-main-invalido")
+        self.base_observada = base
         entregas = []
         terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)}
         for entrada in estado.entradas:
@@ -701,13 +786,12 @@ class GitHubGit:
             autorizados = None
         if self.paralelas > 1:
             with ThreadPoolExecutor(max_workers=self.paralelas) as pool:
-                lecturas = list(pool.map(self._leer_entrega, entregas))
+                lecturas = self._consultar(pool, [partial(self._leer_entrega, e) for e in entregas])
                 cierres = [cerrar(autorizados, base) if cerrar is not None else (vista, None)
                            for vista, cerrar in lecturas]
-                relecturas = [pool.submit(releer) if releer is not None else None
-                              for _, releer in cierres]
-                vistas = [futuro.result() if futuro is not None else vista
-                          for (vista, _), futuro in zip(cierres, relecturas)]
+                relecturas = iter(self._consultar(pool, [r for _, r in cierres if r is not None]))
+                vistas = [next(relecturas) if releer is not None else vista
+                          for vista, releer in cierres]
         else:
             vistas = []
             # El camino serial sigue pasando por el método público vista.

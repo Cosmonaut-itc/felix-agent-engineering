@@ -1,7 +1,7 @@
 """U18 R2: recuperación por tick sin decisiones, con CLI y origen git reales."""
 from test_u18_r1 import ContextoR1
 from dominio import Incierto, Terminal
-from subprocess import CompletedProcess
+from test_activo import rechazo_servidor
 
 
 class ContextoR2(ContextoR1):
@@ -65,9 +65,7 @@ class RegresionesTests(ContextoR2):
             if args[0] == 'push' and args[-1].endswith(':refs/heads/main'):
                 intentos.append(args[-1])
                 if len(intentos) == 1:
-                    # Rechazo terminado de la ref concreta. Una desconexión
-                    # genérica se ejercita en test_conciliacion.
-                    return CompletedProcess(args, 1, f'!\t{args[-1]}\t[remote rejected]\n', '')
+                    return rechazo_servidor(args)
             return original(*args, **kwargs)
         self.contexto.git.git = git
         self.hasta(lambda: len(self.llamadas('cancelar')) == 1)

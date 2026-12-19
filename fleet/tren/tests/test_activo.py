@@ -37,6 +37,11 @@ cli = importlib.util.module_from_spec(spec)
 loader.exec_module(cli)
 
 
+def rechazo_servidor(argv):
+    return subprocess.CompletedProcess(argv, 1,
+        "!\t" + argv[-1] + "\t[remote rejected] (pre-receive hook declined)\n", "")
+
+
 class Contexto:
     """Transporte git real; GitHub de sólo lectura y coordinador idempotente falsos."""
     def __init__(self, ruta, muerte=""):
@@ -44,7 +49,7 @@ class Contexto:
         self.config = json.loads(self.ruta.read_text())
         self.raiz = self.ruta.parent
         self.muerte = muerte
-        self.git = GitTren(self.config["remoto"], ejecutar=self.transporte)
+        self.git = GitTren(self.config["remoto"], ejecutar=self.transporte, config=self.config)
         # Como pao-tren: la admisión activa lee el bare del ejecutor.
         self.observador = GitHubGit(self.config, ejecutar=self.gh, activo=True,
                                     almacen=self.git)
@@ -165,7 +170,7 @@ class Contexto:
             self.git_texto(self.config["remoto"], "update-ref", "refs/heads/main",
                            (self.raiz / "escritor").read_text())
         if main_push and (self.raiz / "rechazar-push").exists():
-            return subprocess.CompletedProcess(argv, 1, "!\t" + argv[-1] + "\t[remote rejected] (declined)\n", "")
+            return rechazo_servidor(argv)
         resultado = subprocess.run(argv, **kwargs)
         if "push" in argv:
             self.log("pushes.log", argv[-1])
@@ -619,7 +624,7 @@ class ActivoTests(unittest.TestCase):
         # Falla sólo el armado: la admisión trae los objetos con el transporte
         # sano al mismo bare (U17 cubre la falla al observar).
         self.contexto.observador.almacen = GitTren(self.contexto.config["remoto"],
-                                                   ejecutar=original)
+                                                   ejecutar=original, config=self.contexto.config)
         self.contexto.tick()
         with self.ledger() as ledger:
             fila = ledger.outbox(REPO)[0]
@@ -777,7 +782,10 @@ for punto in ("paso-guardado", "antes-ejecutar", "efecto-ejecutado", "antes-regi
     for tipo in ("armar-candidato", "solicitar-ci", "iniciar-suite", "promover"):
         setattr(ActivoTests, "test_muerte_" + punto.replace("-", "_") + "_" + tipo.replace("-", "_"),
                 prueba_muerte(punto, tipo))
-for punto, tipo in (("antes-push", "promover"), ("durante-promover", "promover"),
+# antes-envio y envio-guardado rodean la marca durable del envío de N
+# (equivalente de test_muerte_antes_marca_push de Q).
+for punto, tipo in (("antes-push", "promover"), ("antes-envio", "promover"),
+                    ("envio-guardado", "promover"), ("durante-promover", "promover"),
                     ("tras-lanzar", "iniciar-suite"), ("publicacion-recibo", "iniciar-suite")):
     setattr(ActivoTests, "test_muerte_" + punto.replace("-", "_"), prueba_muerte(punto, tipo))
 

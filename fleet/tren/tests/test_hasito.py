@@ -77,6 +77,8 @@ def repeticion_fixture(origen, commit, candidato=CANDIDATO, fallo=F, valores=("f
 
 
 class GitFalso:
+    procedencia = False  # Sin recuperar_main, como GitTren de N.
+
     def __init__(self, raiz):
         self.raiz = raiz
         self.armados = []

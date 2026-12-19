@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from dominio import Terminal, clave
-from git_ops import FalloGit, entorno, sha
+from git_ops import FalloGit, LecturaMain, entorno, sha
 
 
 RETENCION_SIN_RECIBO_S = 24 * 60 * 60
@@ -46,6 +46,7 @@ class Snapshots:
         self.repo_operador = ruta_configurada(config, "repo_operador")
         self.raiz = ledger.directorio.resolve() / "snapshots-operador" / clave("repo", repo)
         self.punta = None
+        self.al_disponer_main = None
         self.lanzador_configurado = config.get("lanzador") or config.get("lanzador_hasito")
         self.snapshots_retenidos = set()
 
@@ -76,9 +77,13 @@ class Snapshots:
         if self.punta is None:
             try:
                 self.punta = self.git.leer_ref("refs/heads/main")
-            except FalloGit:
+            except FalloGit as exc:
+                if self.config.get("recuperar_main"):
+                    raise LecturaMain("operador", str(exc)) from None
                 raise FalloSnapshot("main-no-disponible") from None
         if not sha(self.punta):
+            if self.config.get("recuperar_main"):
+                raise LecturaMain("operador", "main-ausente" if not self.punta else "main-invalido")
             raise FalloSnapshot("main-no-disponible")
         return self.punta
 
@@ -89,11 +94,16 @@ class Snapshots:
             try:
                 self.git.preparar()
                 if self.git.git("rev-parse", "--verify", objeto, aislado=True).returncode:
-                    self.git.texto("fetch", "--no-tags", "--no-recurse-submodules",
-                        "--no-auto-maintenance", "--no-write-fetch-head", self.git.remoto,
-                        commit + ":" + ref, aislado=False)
-                else:
-                    self.git.texto("update-ref", ref, commit)
+                    try:
+                        # Sin destino local. El bloqueo de la ref pertenece a update-ref.
+                        self.git.texto("fetch", "--no-tags", "--no-recurse-submodules",
+                            "--no-auto-maintenance", "--no-write-fetch-head", self.git.remoto,
+                            commit + ":", aislado=False)
+                    except FalloGit as exc:
+                        if self.config.get("recuperar_main") and commit == self.punta:
+                            raise LecturaMain("operador", str(exc), commit) from None
+                        raise
+                self.git.texto("update-ref", ref, commit)
                 # fetch-pack habla con upload-pack por la ruta local. No consulta
                 # remotos ni aplica las reglas url.*.insteadOf del operador.
                 self.comando_git(checkout, "fetch-pack", "--no-progress",
@@ -103,6 +113,11 @@ class Snapshots:
         if self.comando_git(checkout, "rev-parse", "--verify", objeto).stdout.strip() != commit:
             raise FalloSnapshot("sha-no-disponible")
         self.comando_git(checkout, "update-ref", ref, commit)
+        self.confirmar_main(commit)
+
+    def confirmar_main(self, commit):
+        if self.al_disponer_main and commit == self.punta:
+            self.al_disponer_main(commit, self.repo)
 
     def checkout_valido(self, ruta, principal):
         """El checkout es la raíz de un worktree completo del repositorio principal.
@@ -272,6 +287,7 @@ class Snapshots:
                     self.ledger.db.execute("INSERT INTO snapshots_reservados VALUES (?)", (str(arbol),))
                 self.comando_git(checkout, "worktree", "add", "--detach", str(arbol), commit)
             self.verificar_arbol(arbol, checkout, commit)
+            self.confirmar_main(commit)
             if lanzador is not None:
                 self.mapear(lanzador, checkout, arbol)
             gancho = self.config.get("pre_aterrizaje")

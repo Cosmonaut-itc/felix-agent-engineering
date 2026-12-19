@@ -704,6 +704,8 @@ carga también esta unidad.
   recibos a los que apuntan sus punteros.
 - La pasada poda los checkouts del tren con al menos 24 h de edad cuando
   su ruta y SHA están libres de referencias y ningún proceso los usa.
+  Verifica la propiedad del almacén antes de moverlos a cuarentena y al
+  retomar una poda interrumpida. Si no puede verificarla, omite ese repo.
   El próximo tick que los necesite los vuelve a crear.
 - Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una
   pasada posterior se entregan cuando llevan más de una hora sin cambios
@@ -791,7 +793,8 @@ No borres ese journal: SQLite decide si lo necesita para recuperar el
 original.
 
 La actualización del escritor es irreversible. Los binarios anteriores
-rechazan 21, 22 y 24 con `versión de ledger no soportada`. Los disparadores
+rechazan 21, 22 y 24 con `versión de ledger no soportada`. La decena 3, que
+sólo sube `recuperar_main`, sí se baja: véase «Lectura y recuperación de main». Los disparadores
 de SQLite exigen la función que registra la conexión de `Ledger` al iniciar o
 confirmar efectos y al guardar una foto operativa, incluso sin tren ni efectos.
 Así se protege también frente a conexiones abiertas antes del cambio. La
@@ -1355,8 +1358,54 @@ Si el proveedor acredita un rechazo sin que lo haya registrado el tren,
 conservar la evidencia y solicitar una intervención autorizada específica.
 No editar la base ni forzar otra publicación para desbloquear el carril.
 
+Con `recuperar_main` activo, si falta C en el bare privado del tren, la
+verificación puede traerlo de main o de la publicación de CI del certificado,
+incluido el número de solicitud. Se comprueban el SHA, el árbol y la ascendencia
+de B y de cada head. La descarga comparte el presupuesto y la espera de lectura.
+No se sustituye el almacén ni se usa el checkout del operador.
+
+La marca y la procedencia del bare sólo rigen con `recuperar_main`. Con la
+opción apagada el bare se prepara y se usa como en N, sin marca ni retención
+por procedencia.
+
+Al crear el bare en una ruta ausente, el tren deja una marca local ligada al
+remoto, ruta, dispositivo e inodo. Antes de escribir vuelve a comprobar la
+identidad de la copia validada. Una rama local, incluso empaquetada, o una
+marca de otra copia impiden usarla.
+
+En una copia anterior sin marca se comprueban la ruta del remoto, los merges
+anclados en `refs/tren/candidatos/<C>` y el rastro de su uso por N.
+`FETCH_HEAD` debe ser el de un fetch de N: una sola línea del remoto con el
+head de un PR por su ref, de cualquier PR, o un objeto por su SHA, como dejan
+el armado, el lector del observador y el gancho; o vacío tras un fetch
+fallido. Si el productor usó `refs_origen`, se exige además una base del tren
+en `origin/main`, y vale también la coincidencia exacta de las etiquetas con
+el fetch del origen, incluso si tienen otra raíz o la lista está vacía.
+Cuenta el rastro del productor aunque hoy haya cambiado la opción. Descargar
+C y fijar su ref no acredita la copia: un `FETCH_HEAD` con un C anclado no
+es de N. Una copia que sólo usó la admisión de N, sin candidatos anclados,
+también es de N: el lector del observador la prepara y trae la base y el
+head de los PR antes de armar. Se acredita si no tiene más refs que las del
+operador, ni `origin/main` ni etiquetas, y su `FETCH_HEAD` es el de un fetch
+de N o no existe. Si queda un checkout por SHA en el
+directorio de ese almacén, su `.git` debe apuntar a un registro del bare
+con el mismo HEAD, el vínculo de vuelta y el directorio común correctos.
+Un checkout ya podado o un adaptador con otro árbol, como Jale, no exige
+ese registro. Antes de reemplazar `FETCH_HEAD` por
+primera vez se vincula la copia histórica comprobada con la misma marca local.
+
+Se presupone que los escritores respetan el candado del carril. Una réplica
+sin marca idéntica en todos esos rastros es indistinguible del original.
+Si faltan pruebas, por ejemplo con una ref que N no escribe o un C anclado
+en `FETCH_HEAD`, el tren retiene el uso del bare con la salida «apartar el
+bare sin procedencia y solicitar releer-main». Con el carril detenido, el operador debe
+verificar la procedencia y preservar aparte la copia ambigua antes de dejar
+libre la ruta para regenerarla; `releer-main` regenera entonces el bare. No fabricar una marca para forzar la apertura.
+
 Con main en B y transporte terminado hay hasta tres intentos totales,
-con claves estables por intento. Antes de cada reintento se readmiten los
+con claves estables por intento. Con `recuperar_main`, sólo un rechazo porcelain
+del servidor para la ref e intento exactos cuenta para ese límite; apagada,
+cuenta cada intento, como en N. Antes de cada reintento se readmiten los
 miembros. Una retención conserva `reintento_pendiente` sin gastar otro intento. Al
 recuperarse la admisión, una lectura fresca basta para emitir el reintento.
 Después de tres intentos pausa `promocion-rechazada`. El ejecutor aplica la
@@ -1369,6 +1418,9 @@ La falta de cobertura del nuevo head ante un lote apartado conserva esta
 pausa, incluso al desactivar la opción. Un rojo simultáneo queda pendiente
 para el juicio.
 Una lectura incierta conserva el estado.
+Si ya existe un acuse `EnBase` y después se acredita la llegada o un
+escritor externo, el diario conserva el acuse original. Registra
+`promocion-reconciliada` junto con el consumo de esa clave.
 Una punta ajena que excluye C termina en `REARMAR`, devuelve los miembros
 a la fila sin cambiar sus fechas FIFO y pausa `escritor-externo` con el SHA observado. Al reanudar, el
 reductor congela sobre la base nueva. La reconciliación de Promoviendo corre
@@ -1378,6 +1430,19 @@ generación libre (1, 2, …); cada generación tiene sus propias claves estable
 y conserva el orden FIFO de sus miembros.
 
 El reductor no espera a la promoción para ver un main que avanzó por fuera.
+Un rojo ya leído para la solicitud vigente conserva su efecto aunque avance
+main en esa observación. El primero rearma y la reincidencia parte el lote
+o devuelve la entrega individual. La pausa manual conserva su plazo y la
+decisión de CI se guarda aunque no se pueda despachar. Una orden que cambia
+la solicitud de CI invalida la lectura simultánea de la anterior. Si un
+envío aún puede llegar, se conserva el rojo del certificado hasta poder
+cotejar la llegada.
+
+Cuando se agota la cuota al leer statuses u otro job, se mantienen los
+fallos ya concluyentes y la salida 75. Se requiere haber seleccionado el
+check vigente, incluida su suite en una solicitud numerada. Un `failure` de
+Actions aún sin evidencia de ejecución del workflow queda sin atribuir.
+
 Si `Observacion.base` deja de ser la B de un tren en `Congelado`, `Armado` o
 `EsperandoCI`, el tren termina `REARMAR` en ese paso, antes de pedir CI o de
 lanzar la suite, porque su C ya no puede aterrizar. Esto ocurre, por ejemplo,
@@ -1590,6 +1655,108 @@ También se relee main al consumir un resultado de promoción ya guardado:
 un ACK antiguo no oculta un escritor externo entre dos ticks.
 Si falla la lectura inicial de main sin constancia de otra punta, se puede
 intentar el CAS protegido por lease y sólo su reconciliación decide el resultado.
+
+### Lectura y recuperación de main
+
+`recuperar_main` es un booleano opcional por repositorio, apagado por defecto.
+Con la opción apagada el ledger se queda en el escritor 24 de main. El primer
+tick de un repo con la opción encendida sube el ledger compartido al escritor
+v3 (31, 32 o 34 según el formato físico), crea `recuperacion_main` y
+`recuperacion_repos` y exige `escritor_tren_v3` en sus disparadores. Desde
+ese momento el escritor de main rechaza el ledger con `versión de ledger no
+soportada`. Apagar la opción no baja la versión.
+
+**Antes de revertir a un programa sin `recuperar_main` es obligatorio bajar el
+ledger:**
+
+```sh
+pao-tren ledger bajar-recuperacion
+```
+
+La orden toma `programa.lock` en exclusivo. Rechaza la bajada con salida 2 y
+el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
+dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
+resolverlas. También la rechaza si el ledger no está en el formato físico 4.
+Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
+main no lee. No borra eventos: cada fila conserva su secuencia, tipo e instante.
+Después borra las dos tablas de la recuperación y vuelve al escritor 24 con
+los disparadores de main. Sobre un ledger que ya está en 24 no hace nada y sale
+con 0.
+Al habilitarlo, `estado` y el tick muestran `recuperacion_main` ante un fallo
+de API, referencia Git, lectura del operador o promoción incierta. El primer
+tick admisible tras cada espera de 120, 240 y 480 segundos hace la relectura.
+La cuota de GitHub sigue prevaleciendo. La espera se guarda en el ledger y
+deja libres el candado y los demás repositorios. Sólo el mecanismo habitual
+de snapshots puede recrear el checkout del operador, con sus límites de
+propiedad y frecuencia.
+
+El tick reserva cada relectura antes de consultar. Una caída consume esa
+reserva. Una cuota que impide consultar aplaza la oportunidad sin gastarla.
+Si otra lectura ya usó la reserva, la cuota posterior conserva el gasto.
+La punta válida de la API cuenta incluso si una vista de PR posterior
+agota la cuota. El tick conserva el mayor plazo de cada recurso de las
+consultas en curso y espera hasta el último de esos plazos.
+Cambiar de origen del fallo no repone el presupuesto. Si la referencia falta, es
+inválida o el almacén está ocupado, la retención es inmediata. Una lectura
+incierta durante limpieza o prelanzamiento conserva la obligación pendiente.
+La cuota y la obligación de cancelar se guardan antes de intentar la limpieza.
+Hasta el reinicio de cuota el tick aplazado devuelve 75 y el vigía omite
+el sondeo de ese repositorio. Una pausa local registra la cancelación con
+la decisión y libera la reserva después del commit. Levantarla conserva
+la obligación de cancelar antes de otra verificación.
+El tick sigue registrando su actividad durante la espera sin confirmar efectos.
+
+Cada episodio puede tener varias lecturas pendientes. La primera mantiene
+el formato histórico y las demás aparecen en `otras`. El ledger compara
+la versión al confirmar. Acreditar una limpieza antes de invocar el gancho
+conserva la deuda de cancelar y las lecturas de los demás consumidores.
+Una nueva verificación tras cancelar tiene otra apertura local con el mismo
+identificador público.
+
+Una vista incompleta que omite Git conserva la espera de la base para sus
+recibos. El tick incorpora cierres concluyentes sin congelar el lote parcial.
+Admisión y cotejo comparten el resultado de descargar la misma punta sólo
+durante ese tick. El cotejo vuelve a verificar la referencia y la ascendencia.
+GitHub conserva la base anterior del PR cuando main avanza con el PR
+abierto. Si esa base es ancestro de la punta leída, la vista se evalúa con
+merge-base y merge-tree contra la punta, que es la base del lote.
+Si la vista de un PR trae otra punta, la lectura inicial de main no acredita
+esa vista ni descarta el fallo posterior de descarga. Tras un rechazo de
+transporte, el cierre de los PR tampoco sustituye el cotejo de main.
+Al cambiar main, se comprueba si la suite ya empezó antes de retirar el
+trabajo obsoleto. El armado acredita B antes de traer los heads. Un fallo
+de transporte queda registrado como infraestructura de la fase. El resultado
+o retiro del armado cierra su espera en la misma transacción. Un snapshot
+de otra punta no acredita la anterior.
+
+Cuando `retenida` sea verdadera, comprobar la causa y corregirla. Usar
+`pao-tren releer-main --repo owner/project` para reabrir la lectura en el
+siguiente tick activo con la opción habilitada. Funciona con juicio pendiente
+y pausa de infraestructura. Conserva el juicio y la marca del push. Una pausa
+manual sigue exigiendo levantarla. Levantar una pausa manual tras agotar
+también reabre la lectura. Ninguna de estas órdenes acredita el resultado.
+Desactivar la opción congela la recuperación pendiente. Una identidad
+discordante exige reparar la discrepancia antes de reconciliar.
+
+Con la opción apagada, el tren sigue las reglas de main en pausas, juicios y
+armado. Un escritor externo sustituye la pausa vigente, sin `pausa_diferida`
+ni `tren_pausa`, y una llegada no extingue la pausa. Un juicio sobre un tren
+cerrado se valida como en main y `promover` no exige la admisión vigente.
+`armar-candidato` se ejecuta con base vieja y sin `armado_valido`. Un PR
+fusionado de una promoción pausada caduca. La marca de envío incoherente y el
+ACK discordante no aplazan el tick, y no se registra ninguna espera de main.
+El ledger guarda la opción del último tick de cada repo en
+`recuperacion_repos`, y `estado` la toma de ahí.
+
+Un ACK ya registrado se conserva aunque falle la consulta posterior. El
+evento `reconciliacion-incierta` documenta el fallo de verificación por
+separado.
+
+La compactación protege el tren y los miembros de una intervención vigente.
+Una llegada extingue la pausa automática de esa promoción y conserva las
+órdenes independientes. Tras la llegada, una pausa humana de gancho admite
+únicamente `reanudar`. Un avance externo que coincide con otra intervención
+se conserva en `pausa_diferida` hasta resolver la primera.
 
 Los efectos sin ejecutor (`caduca` y feedback futuro) quedan pendientes y
 se saltan sin bloquear los demás. `devolver` y `avisar-caducidad` tienen el
@@ -1912,7 +2079,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
 | `infraestructura` | `ci-sin-resultado` | Relega al vencer los 60 minutos. En una pausa histórica, `reanudar` solicita CI sobre el mismo C con ref y clave nuevas y reinicia el plazo, y `abortar` libera las entregas sin rojo. |
 | `infraestructura` | `pre-aterrizaje:ci-sin-resultado` | En `Certificado` relega. En `Promoviendo`, `reanudar` reinicia el plazo de CI y `abortar` reconcilia el CAS antes de cerrar. |
-| `rama-tren-ocupada` | vacío | `reanudar`: reintentar publicar el C guardado, sin forzar ni reemplazar la rama ajena; si sigue ocupada vuelve a pausar. `abortar`. |
+| `rama-tren-ocupada` | vacío | Con el tren vivo, `abortar` libera las entregas y `reanudar` reintenta publicar C si la base sigue vigente. Si la rama sigue ocupada vuelve a pausar sin reemplazarla. Si avanzó la base, rearma. Tras el cierre por avance o CI roja sólo se admite `reanudar` con el mismo `--tren`. Levanta esa pausa sin publicar C ni cambiar el resultado terminal. |
 | `conflicto-en-cadena` | vacío; PR/archivos en la pausa | `expulsar`: sólo el PR en conflicto; sobrevivientes con suite completa. `abortar`. |
 | `candidato-no-corresponde` | vacío | `reanudar`: reintentar el armado sobre la B guardada, con clave nueva; no certificar el candidato rechazado. `abortar`. |
 | `head-cambiado-en-tren` | vacío | Desde U9 sólo pausa en `Promoviendo`, con otro miembro rechazado por otro motivo, o en un snapshot que ya traía la pausa. En las demás fases el reductor expulsa solo (ver «Head cambiado en vuelo»). `expulsar`: un miembro del tren; los sobrevivientes pasan de nuevo por admisión y suite completa. `abortar`. |
@@ -2500,6 +2667,9 @@ el aborto por pausa resuelta. Si la lectura sigue incierta, el aborto queda
 pendiente y se reintenta en otro tick, sin cancelar ni cerrar como ABORTADO.
 La política del prefijo `pre-aterrizaje:<unidad>` sólo ofrece `reanudar` y
 `abortar`; estas pausas del gancho o la ventana conservan su decisión humana.
+Si se acredita el aterrizaje histórico mientras se resuelve un juicio de
+otro PR, `juicio --tren ID --decision reanudar` levanta la pausa del gancho
+sin volver a promover. El aterrizaje ya confirmado no admite aborto.
 Por compatibilidad, una pausa `cancelacion-pre-aterrizaje` guardada por una
 versión anterior se levanta con `reanudar`, conservando la obligación del
 diario. Los ticks nuevos no crean ni reponen esa pausa de limpieza.

@@ -14,7 +14,7 @@ from uuid import uuid4
 from dominio import (Admitido, Aterrizado, BloqueoPrevia, EnBase, EscritorExterno,
                      EsperaPrevia, Incierto, NoLlegado, Terminal, VentanaAutorizada,
                      admision_entrada, clave)
-from git_ops import FalloGit, entorno, sha
+from git_ops import FalloGit, LecturaMain, entorno, rechazo_push, sha, verificar_publicado
 from operador import FalloSnapshot
 import obligaciones
 
@@ -212,18 +212,12 @@ class Envio:
     def retornar(self, resultado):
         # Sólo una respuesta porcelain de la ref exacta prueba el rechazo.
         estado = "incierto"
-        if resultado is not None:
-            if resultado.returncode == 0:
-                estado = "aceptado"
-            elif any(linea.startswith("!\t" + self.efecto_ref() + "\t[" + motivo + "]")
-                     for linea in resultado.stdout.splitlines()
-                     for motivo in ("rejected", "remote rejected")):
-                estado = "rechazado"
+        if resultado is not None and resultado.returncode == 0:
+            estado = "aceptado"
+        elif rechazo_push(resultado, self.tren.fase.certificado.C):
+            estado = "rechazado"
         self.marcar(estado)
         self.previo.frontera("envio-terminado", self.efecto)
-
-    def efecto_ref(self):
-        return self.tren.fase.certificado.C + ":refs/heads/main"
 
 
 def procesos():
@@ -282,6 +276,18 @@ class Previo:
         self.envios = {}
         self.hechos = {}
         self.verificada = None
+        # Recuperación de main (escritor v3): descargas del objeto inmutable
+        # compartidas en el tick y avisos a las lecturas reservadas.
+        self.descargas_base = None
+        self.candidato = None
+        self.rama_candidato = None
+        self.transporte_restante = None
+        self.al_reconciliar = None
+        self.al_fallar = None
+        # Con recuperar_main, guarda la cuota antes de cancelar: la limpieza
+        # puede morir y el reinicio de la cuota debe quedar durable.
+        self.al_cuota = None
+        self.apertura = None
         self.procesos = procesos
         self.ahora = None
 
@@ -421,8 +427,17 @@ class Previo:
         with self.ledger.transaccion():
             return obligaciones.exigir_cancelacion(self.ledger.db, registro, error)
 
+    def recuperacion(self, B, C, arbol, heads):
+        if self.candidato == (B, C, arbol, tuple(heads)):
+            return {"recuperacion": (self.rama_candidato, self.descargas_base, self.transporte_restante)}
+        return {}
+
     def reconciliar(self, B, C, arbol, heads, lectura=None):
-        lectura = lectura or self.git.reconciliar(B, C, arbol, heads)
+        opciones = self.recuperacion(B, C, arbol, heads)
+        lectura = lectura or self.git.reconciliar(B, C, arbol, heads, **opciones)
+        if ((lectura.B, lectura.C) != (B, C) or
+                isinstance(lectura, Aterrizado) and lectura.arbol != arbol):
+            return Incierto(B, C, "identidad-discordante")
         if self.incierto(B, C) and isinstance(lectura, EnBase):
             self.acreditar_fin_previo(B, C, B)
         if self.incierto(B, C) and isinstance(lectura, EnBase):
@@ -444,12 +459,20 @@ class Previo:
                     return Incierto(B, C, "movimiento-no-verificado")
         if isinstance(lectura, EscritorExterno):
             try:
-                if self.git.traer(lectura.main) != lectura.main:
+                verificar_publicado(self.git, B, C, arbol, heads, lectura.main, **opciones)
+                if not sha(lectura.main):
+                    return Incierto(B, C, "ascendencia-incierta")
+                # Sólo la descarga del objeto inmutable se comparte en este
+                # tick. Cada cotejo vuelve a probar referencia y ascendencia.
+                descargas = self.descargas_base if self.descargas_base is not None else {}
+                if lectura.main not in descargas:
+                    descargas[lectura.main] = False
+                    descargas[lectura.main] = self.git.traer(lectura.main) == lectura.main
+                if not descargas[lectura.main]:
                     return Incierto(B, C, "ascendencia-incierta")
                 contiene = self.git.git("merge-base", "--is-ancestor", C, lectura.main,
                                         aislado=True).returncode
                 if contiene == 0:
-                    self.git.verificar(B, C, arbol, heads)
                     return Aterrizado(B, C, arbol)
                 # Un límite superficial puede ocultar el camino de main a C,
                 # incluso cuando el servidor rechazó nuestro propio envío.
@@ -466,6 +489,9 @@ class Previo:
 
     def cancelar(self, registro, lectura=None):
         solicitud = registro["solicitud"]
+        if lectura is not None and ((lectura.B, lectura.C) != (solicitud["B"], solicitud["C"]) or
+                isinstance(lectura, Aterrizado) and lectura.arbol != registro["arbol"]):
+            return False
         if not self.guardar_cancelacion(registro, registro.get("ultimo_error", "cancelacion-sin-confirmar")):
             return False
         if solicitud["id"] in self.cancelaciones:
@@ -475,10 +501,15 @@ class Previo:
         self.cancelaciones.add(solicitud["id"])
         B, C = solicitud["B"], solicitud["C"]
         lectura = self.reconciliar(B, C, registro["arbol"], registro["heads"], lectura)
+        if self.al_reconciliar and isinstance(lectura, (EnBase, NoLlegado, EscritorExterno, Aterrizado)):
+            self.al_reconciliar(solicitud["id"], registro.get("apertura", 0))
         if isinstance(lectura, Aterrizado):
             return self.terminar(registro)
         if not isinstance(lectura, (EnBase, NoLlegado, EscritorExterno)):
             self.guardar_cancelacion(registro, "reconciliacion-incierta")
+            if (self.config.get("recuperar_main") and isinstance(lectura, Incierto)
+                    and lectura.motivo != "transporte-pendiente"):
+                raise LecturaMain("limpieza", lectura.motivo, solicitud["id"], registro.get("apertura", 0))
             return False  # Nunca deshacer un efecto cuyo push pudo aterrizar.
         try:
             resultado = self.llamar(registro, "cancelar")
@@ -498,11 +529,12 @@ class Previo:
     def bloqueado(self, repo):
         return any(r.get("cancelacion_requerida") for r in self.pendientes(repo))
 
-    def limpiar(self, estado, observacion=None):
+    def limpiar(self, estado, observacion=None, *, diferir=False):
         """Cancela al pausar, abortar, caducar, cambiar base/config o salir de ventana."""
         self.repo = estado.repo
         vistas = {v.recibo or str(v.pr): v for v in observacion.prs} if observacion else {}
         limpio = True
+        fallo = None
         for registro in self.pendientes(estado.repo):
             s = registro["solicitud"]
             tren = next((t for t in estado.trenes if t.id == s["tren"]), None)
@@ -515,8 +547,22 @@ class Previo:
                     self.ventana(tren, observacion) != "seguir" or
                     any(not isinstance(admision_entrada(e, vistas, observacion), Admitido)
                         for e in estado.entradas if e.entrega.recibo in tren.recibos))
-            if cancelar and not self.cancelar(registro):
+            if cancelar and diferir:
+                # Sin lectura de main: sólo la obligación, sin IO.
+                if not registro.get("cancelacion_requerida"):
+                    self.guardar_cancelacion(registro, "cancelacion-sin-confirmar")
                 limpio = False
+            elif cancelar:
+                try:
+                    if not self.cancelar(registro):
+                        limpio = False
+                except LecturaMain as exc:
+                    if self.al_fallar:
+                        self.al_fallar(exc)
+                    fallo = exc
+                    limpio = False
+        if fallo:
+            raise fallo
         return limpio
 
     def verificar(self, estado, tren, observacion, efecto):
@@ -574,6 +620,7 @@ class Previo:
                 self.cancelar(registro)
                 return EsperaPrevia(B, C)
             self.verificada = deepcopy(registro)
+            self.apertura = (solicitud["id"], registro.get("apertura", 0))
             self.frontera("antes-pre-aterrizaje", efecto)
             resultado = ("espera-vencida" if self.reloj() >= registro["vence_espera"] else
                          self.llamar(registro, "verificar"))
@@ -582,7 +629,8 @@ class Previo:
         else:
             resultado = "seguir"
         # Una espera de IO invalida la hora y la base leídas al abrir el tick.
-        heads = tuple(e.entrega.head for e in estado.entradas if e.entrega.recibo in tren.recibos)
+        por_recibo = {e.entrega.recibo: e.entrega.head for e in estado.entradas}
+        heads = tuple(por_recibo[r] for r in tren.recibos)
         lectura = self.reconciliar(B, C, cert.arbol, heads)
         if not isinstance(lectura, EnBase):
             if registro:
@@ -612,12 +660,32 @@ class Previo:
                     BloqueoPrevia(B, C, ventana))
         return None
 
+    def coherente(self, estado, tren):
+        cert = tren.fase.certificado
+        ident = clave("pre-aterrizaje", estado.repo, tren.id, cert.B, cert.C)
+        miembros = {e.entrega.recibo: e.entrega for e in estado.entradas}
+        for registro in self.pendientes(estado.repo):
+            s = registro["solicitud"]
+            if s["tren"] != tren.id and s["id"] != ident:
+                continue
+            prs = [{"pr": miembros[r].pr, "head": miembros[r].head} for r in tren.recibos]
+            if ((s["repo"], s["tren"], s["id"], s["B"], s["C"], registro["arbol"]) !=
+                    (estado.repo, tren.id, ident, cert.B, cert.C, cert.arbol)
+                    or s["prs"] != prs or registro["heads"] != [pr["head"] for pr in prs]):
+                return False
+            self.apertura = (s["id"], registro.get("apertura", 0))
+        return True
+
     def resolver(self, estado, tren, lectura):
         # Después del CAS, cancelar sólo con una lectura que pruebe no aterrizaje.
         if isinstance(lectura, EsperaPrevia):
             return lectura
         for registro in self.pendientes(estado.repo):
             if registro["solicitud"]["tren"] == tren.id:
+                # Una lectura previa a la reapertura no confirma la nueva deuda.
+                if lectura is not None and self.apertura is not None and self.apertura != (
+                        registro["solicitud"]["id"], registro.get("apertura", 0)):
+                    continue
                 # El diario bloquea nuevos pushes hasta resolver la obligación;
                 # no sustituir la lectura ni su recuperación por una pausa.
                 self.cancelar(registro, lectura)

@@ -5,8 +5,9 @@ from hashlib import sha256
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from almacenamiento_eventos import conectar_ledger, crear_eventos, formato
-from ledger import Ledger, actualizar_escritor, candado_programa, directorio_estado, lectura_medicion
+from almacenamiento_eventos import VERSION_ESCRITOR_V3, conectar_ledger, crear_eventos, formato
+from ledger import (Ledger, actualizar_escritor, candado_programa, directorio_estado, escritor_v3,
+                    lectura_medicion)
 
 
 # sqlite3 empezó a exportar los códigos de SQLite en Python 3.11.
@@ -53,8 +54,8 @@ def convertir(db):
     db.execute("PRAGMA foreign_keys=ON")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        version, = db.execute("PRAGMA user_version").fetchone()
-        version = formato(version)
+        original, = db.execute("PRAGMA user_version").fetchone()
+        version = formato(original)
         if version not in (1, 2):
             raise ValueError("la conversión de eventos requiere formato 1 o 2")
         tabla = "events" if version == 1 else "event_rows"
@@ -91,7 +92,7 @@ def convertir(db):
             db.execute("INSERT INTO sqlite_sequence(name, seq) SELECT 'event_rows', ? "
                        "WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='event_rows')",
                        secuencia)
-        actualizar_escritor(db, 4)
+        actualizar_escritor(db, 4, v3=escritor_v3(original))
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.execute("VACUUM")
 
@@ -123,7 +124,7 @@ def compactar(seco=False):
                 db.execute("PRAGMA locking_mode=EXCLUSIVE")
                 db.execute("BEGIN EXCLUSIVE")
                 version, = db.execute("PRAGMA user_version").fetchone()
-                if version == Ledger.VERSION:
+                if version in (Ledger.VERSION, VERSION_ESCRITOR_V3 + formato(Ledger.VERSION)):
                     return 0, {"estado": "ya-compactado"}
                 if version not in Ledger.VERSIONES:
                     raise ValueError("versión de ledger no soportada")
@@ -147,3 +148,19 @@ def compactar(seco=False):
                 return 75, {"candado": "ledger-ocupado"}
             raise
     return 0, {"estado": "compactado"}
+
+
+def bajar_recuperacion():
+    """Paso obligatorio antes de volver a un escritor sin recuperar_main."""
+    if not (directorio_estado() / "ledger.sqlite3").is_file():
+        return 2, {"error": "ledger no disponible"}
+    with candado_programa(exclusivo=True) as libre:
+        if not libre:
+            return 75, {"candado": "ocupado"}
+        with closing(Ledger()) as ledger:
+            motivo = ledger.bajar_recuperacion()
+            version, = ledger.db.execute("PRAGMA user_version").fetchone()
+    if motivo:
+        return 2, {"error": motivo, "user_version": version}
+    return 0, {"estado": "bajado", "user_version": version}
+

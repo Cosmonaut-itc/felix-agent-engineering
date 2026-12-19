@@ -3,7 +3,7 @@
 import json
 
 from almacenamiento_eventos import formato
-from dominio import clave, datos
+from dominio import LIMITE_RELEGACIONES_SIN_ATRIBUCION, clave, datos
 
 
 VENTANA_FOTO_S = 24 * 60 * 60
@@ -18,15 +18,29 @@ def recibo_entrada(entrada):
     return clave("entrega", entrega["repo"], entrega["pr"], entrega["head"])
 
 
-def separar_foto(estado, anterior, antigua, efectos_pendientes):
+def separar_foto(estado, anterior, antigua, efectos_pendientes, referencias=()):
     """Separa las filas terminales que ya eran iguales antes del corte."""
     if anterior is None or antigua is None:
         return estado, {}
 
-    referencias = {dato for efecto in efectos_pendientes for dato in efecto.datos}
+    referencias = set(referencias)
+    referencias.update(dato for efecto in efectos_pendientes for dato in efecto.datos)
+    referencias.add(estado.get("tren_pausa"))
     trenes = estado["trenes"]
     terminales = {t["id"] for t in trenes if t["fase"]["_tipo"] == "Terminal"}
-    if (estado.get("pausa") or {}).get("motivo") == "escritor-externo":
+    retenidas = {pr for pr, n in estado.get("relegaciones_sin_atribucion", ())
+                 if n >= LIMITE_RELEGACIONES_SIN_ATRIBUCION}
+    if retenidas:
+        por_recibo = {recibo_entrada(e): e["entrega"]["pr"] for e in estado["entradas"]}
+        for tren in reversed(trenes):
+            if tren["fase"].get("resultado") == "RELEGADO":
+                prs = {por_recibo.get(r) for r in tren["recibos"]}
+                if prs & retenidas:
+                    referencias.add(tren["id"])
+                    retenidas -= prs
+                    if not retenidas:
+                        break
+    if not estado.get("tren_pausa") and (estado.get("pausa") or {}).get("motivo") == "escritor-externo":
         rearmado = next((t["id"] for t in reversed(trenes)
                          if t["fase"].get("resultado") == "REARMAR"), None)
         referencias.add(estado["pausa"].get("tren_externo") or rearmado)
@@ -210,7 +224,14 @@ def guardar_foto(db, evento, estado, tipo, ahora, plan, efectos_pendientes=()):
     anterior = (estado_completo(plan_previo["estado"], archivo_previo)
                 if previo is not None and antigua is not None else None)
     referencia = leer_estado(db, antigua) if antigua is not None else None
-    compacto, retirados = separar_foto(datos(estado), anterior, referencia, efectos_pendientes)
+    referencias = set()
+    if tipo == "operativo" and anterior is not None:
+        referencias.update(json.loads(f[0]).get("tren") for f in db.execute(
+            "SELECT payload FROM decisions WHERE repo=? AND estado='pendiente'", (estado.repo,)))
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='pre_aterrizajes'").fetchone():
+            referencias.update(json.loads(f[0])["solicitud"]["tren"] for f in db.execute(
+                "SELECT payload FROM pre_aterrizajes WHERE repo=? AND pendiente=1", (estado.repo,)))
+    compacto, retirados = separar_foto(datos(estado), anterior, referencia, efectos_pendientes, referencias)
     foto = dict(plan, estado=compacto)
     if retirados:
         foto[MARCA_ARCHIVO] = True

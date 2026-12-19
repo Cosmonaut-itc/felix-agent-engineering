@@ -223,7 +223,7 @@ def resumen_diagnostico(fase):
             "fallos": fallos, "repeticiones": repeticiones}
 
 
-def racha(repo, cumple, previo=None):
+def racha(repo, cumple, previo=None, *, aparicion=None):
     """Racha continua, hasta el snapshot operativo más nuevo, de los que cumplen `cumple(payload)`.
 
     Rinde {"origen": seq, "instante", "seq": el más nuevo leído}. Sin `previo` llega hasta el
@@ -243,6 +243,13 @@ def racha(repo, cumple, previo=None):
                 "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo='operativo' "
                 "AND seq>? AND seq<? ORDER BY seq DESC LIMIT ?", (repo, piso, techo, RACHA_TRAMO))]
         for seq, momento, payload in filas:
+            if aparicion:
+                # El ledger ya reconstruyó la aparición. Algunas fotos del tramo
+                # aún no tenían dueño y por sí solas cortarían la racha.
+                if clave("pausa", repo, seq) == aparicion:
+                    return {"origen": seq, "instante": momento, "seq": ultimo or seq}
+                ultimo = ultimo or seq
+                continue
             if not cumple(payload):
                 if previo:
                     return racha(repo, cumple)
@@ -260,13 +267,15 @@ def racha(repo, cumple, previo=None):
 
 def origen_pausa(repo, estado, rachas):
     """(identidad, instante) de la aparición de la pausa vigente, como Ledger.origen_pausa."""
+    aparicion = estado.aparicion[0] if estado.aparicion and estado.tren_pausa else None
     actual = firma_pausa(estado)
     huella = clave("firma-pausa", repo, datos(actual[0]), actual[1] or "")
     previo = rachas.get("pausa")
-    if not previo or previo.get("huella") != huella:
+    if not previo or previo.get("huella") != huella or (
+            aparicion and clave("pausa", repo, previo.get("origen")) != aparicion):
         previo = None
     corrida = racha(repo, lambda p: firma_pausa(
-        desde_datos(json.loads(p)["estado"])) == actual, previo)
+        desde_datos(json.loads(p)["estado"])) == actual, previo, aparicion=aparicion)
     rachas["pausa"] = dict(corrida, huella=huella)
     if corrida["origen"] is None:
         return clave("pausa-inicial", repo, datos(actual[0])), None

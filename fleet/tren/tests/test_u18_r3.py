@@ -1,16 +1,12 @@
 """U18 R3: obligaciones observadas en el transporte, independientes del diario."""
-from copy import deepcopy
 from itertools import product
-from pathlib import Path
-import shutil
-import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
-from test_activo import Contexto
 from test_u18_r2 import ContextoR2
 from dominio import Aterrizado, Incierto, Terminal
-from subprocess import CompletedProcess
+from test_activo import rechazo_servidor
 from preaterrizaje import invocar
 
 
@@ -20,17 +16,6 @@ class ContextoR3(ContextoR2):
         # Esta matriz prueba el protocolo, no el timeout del proceso. Dar
         # margen al gancho real cuando el host comparte carga con otras suites.
         self.config['pre_aterrizaje']['plazo_s'] = 10
-
-    def combinacion(self):
-        """Comparte rutas, SHA y entorno; transporte, configuración y lo que
-        parchea instrumentar() son propios de cada combinación."""
-        c = ContextoR3()
-        c.__dict__.update({k: v for k, v in vars(self).items() if not k.startswith('_')})
-        c.contexto = Contexto(self.ruta_contexto)
-        c.contexto.config.clear()
-        c.contexto.config.update(deepcopy(self.config))
-        c.config = c.contexto.config
-        return c
 
     def instrumentar(self):
         self.fallos = (False, False, False)  # push, lectura posterior, cancelar
@@ -67,9 +52,7 @@ class ContextoR3(ContextoR2):
                 self.eventos.append(('push', self.fallos[0]))
                 if self.fallos[0]:
                     self.deudas.add(self.identidad)
-                    # Rechazo terminado de la ref concreta. Una desconexión
-                    # genérica se ejercita en test_conciliacion.
-                    return CompletedProcess(args, 1, f'!\t{args[-1]}\t[remote rejected]\n', '')
+                    return rechazo_servidor(args)
             return original_git(*args, **kwargs)
 
         def reconciliar(B, C, arbol, heads):
@@ -134,32 +117,69 @@ class RegresionTests(ContextoR3):
 
 
 class InvarianteTests(unittest.TestCase):
+    def test_transporte_incierto_con_y_sin_recuperacion(self):
+        from git_ops import FalloGit
+
+        def probar(c, recuperar, aterriza, ilegible):
+            c.config['recuperar_main'] = recuperar
+            c.preparar()
+            c.modo('seguir')
+            git = c.contexto.git
+            ejecutar, leer = git.ejecutar, git.leer_ref
+            intentos = []
+
+            def perder(argv, **kwargs):
+                if 'push' in argv and argv[-1].endswith(':refs/heads/main'):
+                    intentos.append(argv)
+                    if aterriza:
+                        ejecutar(argv, **kwargs)
+                    raise subprocess.TimeoutExpired(argv, 120)
+                return ejecutar(argv, **kwargs)
+
+            def lectura(ref):
+                if ilegible and intentos and c.hora_tick == 5000 and ref == 'refs/heads/main':
+                    raise FalloGit('lectura-remota-fallida')
+                return leer(ref)
+
+            with patch.object(git, 'ejecutar', side_effect=perder), \
+                 patch.object(git, 'leer_ref', side_effect=lectura):
+                for hora in (5000, 5001, 5120, 5360, 5840):
+                    c.hora_tick = hora
+                    c.tick()
+                    c.assertEqual(len(intentos), 1)
+                    c.assertFalse(c.llamadas('cancelar'))
+            if aterriza:
+                c.assertEqual(c.estado().trenes[0].fase, Terminal('ATERRIZADO'))
+                c.assertEqual(c.diario()[0][1], 0)
+                c.assertEqual(c.pushes_main(), 1)
+            else:
+                c.assertEqual(c.remoto(), c.B)
+                c.assertEqual(c.diario()[0][1], 1)
+                c.assertEqual(c.pushes_main(), 0)
+
+        for caso in product((False, True), repeat=3):
+            with self.subTest(caso=caso):
+                c = ContextoR3()
+                try:
+                    c.setUp()
+                    probar(c, *caso)
+                finally:
+                    c.doCleanups()
+
     def test_combinaciones_por_tick_con_origen_y_gancho_reales(self):
-        # preparar() cuesta más procesos git que los ticks que se prueban y
-        # deja el mismo tren certificado. La copia vuelve a la misma ruta
-        # porque el ledger, los worktrees y la configuración guardan rutas
-        # absolutas.
-        plantilla = ContextoR3()
-        self.addCleanup(plantilla.doCleanups)
-        plantilla.setUp()
-        plantilla.preparar()
-        plantilla.modo('seguir')
-        raiz = plantilla.raiz
-        respaldo = Path(tempfile.mkdtemp(prefix='pao-tren-u18r3-plantilla-'))
-        self.addCleanup(shutil.rmtree, respaldo)
-        copia = respaldo / 'raiz'
-        shutil.copytree(raiz, copia, symlinks=True)
+        # Cada combinación necesita un bare propio. Restaurar la plantilla
+        # con copytree sustituía el directorio al que pertenece la marca.
         opciones = list(product((False, True), repeat=3))
         cantidad = 0
         # 8 x 8: todos los pares de fallos de dos ticks consecutivos,
         # seguidos de dos ticks sanos. Incluye U18-sol-4 y CAS sin ACK legible.
-        for n, (primero, segundo) in enumerate(product(opciones, repeat=2)):
+        for primero, segundo in product(opciones, repeat=2):
             with self.subTest(primero=primero, segundo=segundo):
-                if n:
-                    shutil.rmtree(raiz)
-                    shutil.copytree(copia, raiz, symlinks=True)
-                c = plantilla.combinacion()
+                c = ContextoR3()
                 try:
+                    c.setUp()
+                    c.preparar()
+                    c.modo('seguir')
                     with c.instrumentar():
                         for fallos in (primero, segundo, (False, False, False),
                                        (False, False, False)):

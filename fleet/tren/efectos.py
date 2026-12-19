@@ -208,7 +208,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
         entradas = {e.entrega.recibo: e for e in estado.entradas}
         miembros = tuple((entradas[r].entrega.pr, entradas[r].entrega.head)
                          for r in tren.recibos)
-        resultado = git.armar(fase.B, miembros)
+        opciones = {"lectura_main": efecto.clave} if previo and previo.config.get("recuperar_main") else {}
+        resultado = git.armar(fase.B, miembros, **opciones)
         if isinstance(resultado, Candidato):
             return Ejecucion(replace(limpia, candidato=resultado), True)
         if isinstance(resultado, ConflictoCadena):
@@ -282,6 +283,8 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 if isinstance(exc, LimiteGitHub) and exc.solicitud and registrar:
                     registrar(replace(observacion, tren_id=tren.id, ci_recibo=exc.solicitud,
                                       ci_candidato="rojo", ci_rojos=exc.rojos))
+                if isinstance(exc, LimiteGitHub) and previo is not None and previo.al_cuota:
+                    previo.al_cuota(exc)
                 cancelar()
                 raise
 
@@ -293,7 +296,11 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                 and isinstance(lectura, (EnBase, Incierto))):
             # El CAS sin custodia tolera un fallo al leer main, pero no una
             # punta distinta ya observada que podría contener el candidato.
-            if punta_sin_verificar(lectura) or (observacion.custodia and isinstance(lectura, Incierto)):
+            # Con recuperar_main (escritor v3) una lectura incierta tampoco
+            # autoriza el CAS: queda preparada y el reintento reserva la relectura.
+            recuperar = bool(previo and previo.config.get("recuperar_main"))
+            if punta_sin_verificar(lectura) or ((observacion.custodia or recuperar)
+                                                and isinstance(lectura, Incierto)):
                 return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), False)
             if lectura_ci(tren, observacion) != "verde":
                 if isinstance(lectura, EnBase):
@@ -306,12 +313,19 @@ def ejecutar(efecto, estado, observacion, git, adaptador=None, previo=None, *, l
                     raise FalloSnapshot("main-no-disponible")
                 lectura = BloqueoPrevia(cert.B, cert.C, "base-incierta")
             elif observacion.base == cert.B:
+                opciones = previo.recuperacion(cert.B, cert.C, cert.arbol, heads) if previo else {}
                 lectura = git.promover(cert.B, cert.C, cert.arbol, heads, antes_push=antes_push,
-                                       envio=envio)
+                                       envio=envio, **opciones)
                 if previo:
                     lectura = previo.reconciliar(cert.B, cert.C, cert.arbol, heads, lectura)
         if previo is not None and not pendiente:
             lectura = previo.resolver(estado, tren, lectura)
-        return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos),
-                         not isinstance(lectura, (Incierto, EsperaPrevia)))
+        completo = not isinstance(lectura, (Incierto, EsperaPrevia))
+        if completo and previo is not None and previo.config.get("recuperar_main") and isinstance(lectura, EnBase):
+            # F1 (opción B): sin envío abierto para esta clave, EnBase no prueba
+            # un intento. La clave sigue viva y su reintento no la cuenta.
+            abierta = previo.envios.get(tren.id)
+            if not (abierta and abierta["clave"] == efecto.clave and abierta["intento"] == fase.intentos):
+                completo = False
+        return Ejecucion(replace(limpia, main=lectura, intento_promocion=fase.intentos), completo)
     raise ValueError("efecto o fase no soportados")

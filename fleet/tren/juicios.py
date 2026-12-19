@@ -3,12 +3,12 @@ from dataclasses import replace
 import json
 import shlex
 
-from dominio import (LIMITE_RELEGACIONES_SIN_ATRIBUCION, MAX_MINUTOS_PAUSA, Armado, Congelado, Corriendo, Diagnosticando,
+from dominio import (LIMITE_RELEGACIONES_SIN_ATRIBUCION, MAX_MINUTOS_PAUSA, Admitido, Armado, Congelado, Corriendo, Diagnosticando,
                      Efecto, EsperandoCI, Hueco, Pausa, Promoviendo, Rechazado, Terminal, Tren,
-                     argv_reproduccion, cambiar_fase, cambiar_plazo_ci_promocion, certificado_de,
+                     admision_entrada, argv_reproduccion, cambiar_fase, cambiar_plazo_ci_promocion, certificado_de,
                      clave, datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite,
                      efectos_status, lectura_ci, nuevo_intento_lanzador, reenganchar_lanzador,
-                     parte_publica, relegar, separar_devueltos)
+                     base_vieja, parte_publica, rearmar, relegar, separar_devueltos)
 
 
 # Motivo/detalle -> decisión -> operación. Los prefijos terminan en ':' y
@@ -61,15 +61,43 @@ for _detalle in (
     POLITICA[("necesita-juicio", _detalle)] = ROJO
 
 
+def pausa_resuelta(estado, tren):
+    p = estado.pausa
+    return bool(p and tren_pausado(estado) == tren and (
+        p.motivo in ("promocion-rechazada", "head-cambiado-en-tren") or
+        p.motivo == "infraestructura" and p.detalle == "pre-aterrizaje:ci-sin-resultado"))
+
+
+def liberar_pausa(estado):
+    return replace(estado, pausa=estado.pausa_diferida, pausa_diferida=None, aparicion=None,
+                   tren_pausa=estado.tren_pausa if estado.pausa_diferida else None)
+
+
 def tren_pausado(estado):
     if not estado.pausa or estado.pausa.motivo in ("manual", "etapa-1"):
         return None
+    if estado.tren_pausa:
+        return next((t for t in estado.trenes if t.id == estado.tren_pausa), None)
     if estado.pausa.motivo == "escritor-externo":
         if estado.pausa.tren_externo:
             return next((t for t in estado.trenes if t.id == estado.pausa.tren_externo), None)
         return next((t for t in reversed(estado.trenes)
                      if t.fase == Terminal("REARMAR")), None)
-    return next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    vigente = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
+    return vigente
+
+
+def operacion_pausa(estado, tren, accion):
+    operacion = politica(estado.pausa).get(accion)
+    if not estado.recuperar_main:
+        return operacion
+    if (operacion in ("ci-nuevo", "reiniciar-ci-promocion", "promover", "publicar") and tren
+            and estado.tren_pausa == tren.id
+            and tren.fase in (Terminal("DEVUELTO"), Terminal("PARTIDO"), Terminal("REARMAR"))):
+        return "continuar"
+    if operacion == "promover" and tren and tren.fase in (Terminal("ATERRIZADO"), Terminal("REARMAR")):
+        return "continuar"
+    return operacion
 
 
 def politica(pausa):
@@ -146,13 +174,13 @@ def error_decision(estado, decision, pausa_id):
     tren = tren_pausado(estado)
     if decision.tren != (tren.id if tren else None):
         return "tren-no-corresponde"
-    operacion = politica(estado.pausa).get(decision.decision)
+    operacion = operacion_pausa(estado, tren, decision.decision)
     if operacion is None or decision.decision == "automatica":
         return "decision-no-admitida"
     if tren is None and operacion != "continuar":
         return "tren-no-vigente"
-    if tren and isinstance(tren.fase, Terminal) and (
-            estado.pausa.motivo != "escritor-externo" or operacion != "continuar"):
+    if tren and isinstance(tren.fase, Terminal) and (operacion != "continuar" or (
+            not estado.recuperar_main and estado.pausa.motivo != "escritor-externo")):
         return "tren-terminal"
     if decision.decision == "expulsar":
         miembros = {e.entrega.pr for e in estado.entradas if e.entrega.recibo in tren.recibos}
@@ -240,8 +268,8 @@ def resolver(estado, observacion):
         return replace(estado, hueco=None), (resultado,)
     tren = tren_pausado(estado)
     # El detalle manual es texto humano; no es una clave de política.
-    operacion = politica(estado.pausa)[decision.decision]
-    estado = replace(estado, pausa=None)
+    operacion = operacion_pausa(estado, tren, decision.decision)
+    estado = liberar_pausa(estado)
     efectos = ()
     if operacion == "abortar":
         # Un candidato ya publicado pudo terminar su CI después de este juicio.
@@ -290,6 +318,8 @@ def resolver(estado, observacion):
                           "solicitar-ci", (tren.id,)),)
     elif operacion == "reiniciar-ci-promocion":
         estado = cambiar_plazo_ci_promocion(estado, tren, observacion.ahora)
+    elif operacion == "publicar" and estado.recuperar_main and base_vieja(tren.fase, observacion):
+        estado = rearmar(estado, tren, temprano=True)
     elif operacion in ("armar", "publicar"):
         tipo = "armar-candidato" if operacion == "armar" else "solicitar-ci"
         efectos = (Efecto(clave(tipo, tren.id, decision.id), tipo, (tren.id,)),)
@@ -312,7 +342,12 @@ def resolver(estado, observacion):
         efectos = ((efecto_reanudar_suite(tren, fase),)
             if isinstance(fase, Corriendo) else (efecto_diagnostico(tren, fase),))
     elif operacion == "promover":
-        if lectura_ci(tren, observacion) == "verde":
+        vistas = {v.recibo or str(v.pr): v for v in observacion.prs}
+        admitido = not estado.recuperar_main or (
+            not tren.fase.caducidades and
+            all(isinstance(admision_entrada(e, vistas, observacion), Admitido)
+                for e in estado.entradas if e.entrega.recibo in tren.recibos))
+        if admitido and lectura_ci(tren, observacion) == "verde":
             fase = replace(tren.fase, intentos=tren.fase.intentos + 1, reintento_pendiente=False,
                            reintento_autorizado=False)
             estado = cambiar_fase(estado, tren, fase)

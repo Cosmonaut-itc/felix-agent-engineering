@@ -213,3 +213,54 @@ class ArchivablesTests(Aislado):
         self.assertEqual(unidad["ProgramArguments"], [str(binario), "archivables"])
         self.assertEqual(unidad["StartInterval"], 3600)
         self.assertNotIn("RunAtLoad", unidad)
+
+    def recuperar(self):
+        # La marca de la copia sólo rige con recuperar_main.
+        self.git.config = {"recuperar_main": True}
+        (self.estado / "config.json").write_text(json.dumps(
+            {"repos": {REPO: {"remoto": self.git.remoto, "recuperar_main": True}}}))
+
+    def test_poda_una_vez_y_omite_solo_la_copia_dudosa(self):
+        self.recuperar()
+        wt = self.checkout()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        propio = self.git
+        self.git = GitTren(str(self.raiz / "otro"), config={"recuperar_main": True})
+        otro = self.checkout()
+        (self.git.ruta / "pao-tren").write_text("otra copia")
+        (self.estado / "config.json").write_text(json.dumps({"repos": {
+            REPO: {"remoto": propio.remoto, "recuperar_main": True},
+            "example/other": {"remoto": self.git.remoto, "recuperar_main": True}}}))
+
+        def inventario():
+            return {p.relative_to(self.estado): p.stat().st_mtime_ns for p in self.estado.rglob("*")}
+
+        antes = inventario()
+        seco = self.pasada(seco=True)
+        self.assertEqual(antes, inventario())
+        for informe, cantidad in ((seco, 1), (self.pasada(), 1), (self.pasada(), 0)):
+            self.assertEqual(informe["repos_omitidos"], {"example/other": "estado-o-git-no-verificable"})
+            self.assertEqual(informe["checkouts"]["borrar"]["cantidad"], cantidad)
+        self.assertTrue(otro.is_dir())
+        self.assertFalse(wt.exists())
+        self.assertFalse(list((self.estado / "worktrees/.podando").glob("*")))
+        self.assertEqual(propio.worktree(wt.name), wt)
+
+    def test_no_limpia_la_cuarentena_con_almacen_sustituido(self):
+        self.recuperar()
+        wt = self.checkout()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        with patch("archivables.shutil.rmtree", side_effect=OSError):
+            self.pasada()
+        pendientes = self.estado / "worktrees/.podando"
+        antes = set(pendientes.iterdir())
+        self.assertEqual(len(antes), 2)
+        marca = self.git.ruta / "pao-tren"
+        identidad = marca.read_bytes()
+        marca.write_text("otra copia")
+        self.assertIn(REPO, self.pasada()["repos_omitidos"])
+        self.assertEqual(antes, set(pendientes.iterdir()))
+        marca.write_bytes(identidad)
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        self.assertFalse(wt.exists())
+        self.assertFalse(list(pendientes.iterdir()))

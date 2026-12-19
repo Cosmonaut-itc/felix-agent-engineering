@@ -1,6 +1,6 @@
 """Contrato de datos del tren. Sin reloj, IO ni ejecución de efectos."""
 from functools import cached_property
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import hashlib
 import json
@@ -481,6 +481,12 @@ class Estado:
     costo_suite_sana_s: float = 0
     relegaciones_sin_atribucion: Tuple[Tuple[int, int], ...] = ()
     hueco: Optional[Hueco] = None
+    tren_pausa: Optional[str] = None
+    pausa_diferida: Optional[Pausa] = None
+    aparicion: Optional[Tuple[str, int]] = None
+    # Transitorio: Ledger.estado lo fija con la opción recuperar_main del repo.
+    # No se guarda; apagado, el reductor se comporta como main.
+    recuperar_main: bool = field(default=False, compare=False, repr=False)
 
     def promocion_retenida(self, ahora):
         return self.hueco is not None and ahora < self.hueco.hasta
@@ -565,6 +571,8 @@ class Observacion:
     origen_sha256: str = ""
     presupuesto_rojo: Optional[float] = None
     rechazos: Tuple[Tuple[str, Rechazado], ...] = ()
+    # Rechazos de envío del lote, derivados del historial de la obligación.
+    rechazos_push: Optional[int] = None
 
     @cached_property
     def rechazados(self):
@@ -677,13 +685,29 @@ def cerrar_barrera(estado, tren, observacion, lectura, caducidades):
     if not isinstance(lectura, (EnBase, NoLlegado, EscritorExterno)):
         return aterrizaje(estado, tren, replace(observacion, main=lectura,
             tren_id=tren.id, intento_promocion=tren.fase.intentos))
+    anterior = estado
     if lectura_ci(tren, observacion) == "rojo":
         estado, efectos, _ = avanzar_ci_promocion(estado, tren, observacion)
     else:
         estado, efectos = rearmar(estado, tren, temprano=True), ()
     if isinstance(lectura, EscritorExterno):
-        estado = replace(estado, pausa=Pausa("escritor-externo", main=lectura.main,
-                                             tren_externo=tren.id))
+        estado = pausar_externo(estado, anterior, tren, Pausa("escritor-externo", main=lectura.main,
+                                                    tren_externo=tren.id))
+    return caducar(estado, tren, caducidades, efectos)
+
+
+def pausar_externo(estado, anterior, tren, pausa):
+    """Una pausa sin resolver se conserva y la del escritor espera detrás."""
+    from juicios import pausa_resuelta
+    if not anterior.recuperar_main:
+        return replace(estado, pausa=pausa)
+    if anterior.pausa and not pausa_resuelta(anterior, tren):
+        return replace(estado, pausa=anterior.pausa, pausa_diferida=pausa, tren_pausa=tren.id)
+    return replace(estado, pausa=pausa, tren_pausa=tren.id)
+
+
+def caducar(estado, tren, caducidades, efectos):
+    """Único cierre de caducidades por recibo: barrera, llegada o juicio."""
     if not caducidades:
         return estado, efectos
     rechazadas = []
@@ -740,6 +764,11 @@ def aterrizaje(estado, tren, observacion):
                 lectura is None or (lectura.B, lectura.C) != (cert.B, cert.C)):
             return estado, ()
         if isinstance(lectura, Aterrizado) and lectura.arbol == cert.arbol:
+            from juicios import pausa_resuelta
+            if estado.recuperar_main and pausa_resuelta(estado, tren):
+                estado = replace(estado, pausa=None, tren_pausa=None, aparicion=None)
+            elif estado.recuperar_main and estado.pausa and estado.pausa.motivo not in ("manual", "etapa-1"):
+                estado = replace(estado, tren_pausa=tren.id)
             fase = Terminal("ATERRIZADO")
             efectos = efectos_status(tren, "avisar-aterrizaje")
             miembros = tuple(e for e in estado.entradas if e.entrega.recibo in tren.recibos)
@@ -761,8 +790,8 @@ def aterrizaje(estado, tren, observacion):
             # Sin reutilizar C ni su certificado: otra generación sobre main.
             return rearmar(estado, tren, temprano=True), ()
         elif isinstance(lectura, EscritorExterno):
-            return replace(rearmar(estado, tren),
-                           pausa=Pausa("escritor-externo", main=lectura.main)), ()
+            return pausar_externo(rearmar(estado, tren), estado, tren,
+                                  Pausa("escritor-externo", main=lectura.main)), ()
         else:
             return estado, ()
     return replace(estado, trenes=tuple(replace(t, fase=fase) if t.id == tren.id
@@ -776,6 +805,8 @@ def rearmar(estado, tren, temprano=False, rojo_ci=False):
     """
     nueva_ref = bool(apartados(estado)) and isinstance(
         tren.fase, (EsperandoCI, Corriendo, Diagnosticando, Certificado, Promoviendo))
+    if estado.recuperar_main and estado.pausa == Pausa("rama-tren-ocupada") and not estado.tren_pausa:
+        estado = replace(estado, tren_pausa=tren.id)
     return replace(estado,
         trenes=tuple(replace(t, fase=Terminal("REARMAR")) if t.id == tren.id else t
                      for t in estado.trenes),
@@ -1014,10 +1045,18 @@ def lectura_ci(tren, observacion):
     return observacion.ci_candidato
 
 
-def cerrar_por_ci_rojo(estado, tren, B, C, rojos):
+def cerrar_por_ci_rojo(estado, tren, B, C, rojos, *, anteriores=None):
+    # Si el juicio aún está pendiente, conservar su destinatario incluso
+    # al compactar. Reanudar no podrá crear otra CI de este tren terminal.
+    if estado.recuperar_main and estado.pausa and estado.pausa.motivo not in ("manual", "etapa-1"):
+        from juicios import tren_pausado
+        if tren_pausado(estado) == tren:
+            estado = replace(estado, tren_pausa=tren.id)
     # El primer rojo puede ser de infraestructura: también un lote de un solo
     # PR rearma una vez antes de devolverlo.
-    if not any(e.rearme_ci for e in estado.entradas if e.entrega.recibo in tren.recibos):
+    # Una caducidad simultánea puede haber retirado la marca de reincidencia.
+    entradas = anteriores if anteriores is not None and estado.recuperar_main else estado.entradas
+    if not any(e.rearme_ci for e in entradas if e.entrega.recibo in tren.recibos):
         return rearmar(estado, tren, temprano=True, rojo_ci=True), ()
     if len(tren.recibos) > 1:
         estado = cambiar_fase(estado, tren, Terminal("PARTIDO"))
@@ -1680,9 +1719,13 @@ def reducir(estado, observacion):
     # En pausa no se consume ni recupera promover: su push puede haber cerrado
     # los PR. Diferir sólo si falta el resultado; reintento_pendiente guarda
     # que ya se consumió EnBase y no hay un push cuyo aterrizaje sea incierto.
+    # Un PR fusionado de un tren pausado en Promoviendo puede ser la llegada
+    # de C: no caduca hasta que el juicio o la salida de la pausa lean main.
+    fusionados = {v.recibo or str(v.pr) for v in observacion.prs if v.mergeado and not v.abierto}
     promociones_pausadas = {t.id for t in activos
                            if estado.pausa and isinstance(t.fase, Promoviendo)
-                           and not t.fase.reintento_pendiente}
+                           and (not t.fase.reintento_pendiente
+                                or estado.recuperar_main and any(r in fusionados for r in t.recibos))}
     en_vuelo = {t.id: t for t in activos if not isinstance(t.fase, Promoviendo)}
     esperando_ci = {t.id for t in activos if isinstance(t.fase, EsperandoCI)}
     certificados = {t.id for t in activos if isinstance(t.fase, Certificado)}
@@ -1878,7 +1921,9 @@ def reducir(estado, observacion):
             nuevo, promocion = aterrizaje(estado, tren, observacion)
             return nuevo, tuple(efectos) + promocion
         if isinstance(fase, Promoviendo) and fase.reintento_pendiente:
-            if fase.intentos >= LIMITE_PROMOCION and not fase.reintento_autorizado:
+            # Sólo los rechazos de envío probados agotan el límite (D3).
+            rechazos = fase.intentos if observacion.rechazos_push is None else observacion.rechazos_push
+            if rechazos >= LIMITE_PROMOCION and not fase.reintento_autorizado:
                 return replace(estado, pausa=Pausa("promocion-rechazada")), tuple(efectos)
             fase = replace(fase, intentos=fase.intentos + 1, reintento_pendiente=False,
                            reintento_autorizado=False)
@@ -1941,7 +1986,8 @@ def datos(valor):
         return dict({"_tipo": type(valor).__name__},
                     **{f.name: datos(getattr(valor, f.name)) for f in fields(valor)
                        # Conservar payloads históricos de sombra/custodia.
-                       if not (isinstance(valor, Entrada) and f.name in (
+                       if not (isinstance(valor, Estado) and f.name == "recuperar_main")
+                       and not (isinstance(valor, Entrada) and f.name in (
                                    "partida", "rearmada", "particion", "rearme_ci",
                                    "ci_ref_nueva", "aplazada_en_base", "prefijo_en_conflicto",
                                    "relegada_en_base", "relegaciones", "ultimo_atasco", "solo_por_atasco")
@@ -1981,7 +2027,9 @@ def datos(valor):
                        and not (f.name == "tren_externo" and valor.tren_externo is None)
                        and not (isinstance(valor, UnidadRepetida) and f.name == "existe"
                                 and valor.existe)
-                       and not (f.name in ("hasta", "hueco", "minutos")
+                       and not (isinstance(valor, Observacion) and
+                                f.name == "rechazos_push" and valor.rechazos_push is None)
+                       and not (f.name in ("hasta", "hueco", "minutos", "tren_pausa", "pausa_diferida", "aparicion")
                                 and getattr(valor, f.name) is None)})
     if isinstance(valor, tuple):
         return [datos(v) for v in valor]
