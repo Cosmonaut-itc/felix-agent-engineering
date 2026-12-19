@@ -27,6 +27,35 @@ def changed_files(before, after):
     return sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
 
 
+CONTROL_SOURCE = Path(control.__file__).read_text()
+# SEN-9774: the F1 table, día and noche, sum 15/20.
+MITOTE_TREN_TABLE = {'caja': {'dia': 1, 'noche': 2}, 'hasito': {'dia': 3, 'noche': 2}, 'jale': {'dia': 2, 'noche': 6},
+                     'jale-verify': {'dia': 1, 'noche': 1}, 'mitote-tren': {'dia': 1, 'noche': 1},
+                     'otros': {'dia': 2, 'noche': 2}, 'pesadas': {'dia': 2, 'noche': 3}, 'rapidas': {'dia': 3, 'noche': 3}}
+
+
+def table_source(table):
+    """control.py with another active desk table."""
+    anchor = 'DESK_TABLE = "caja@1"'
+    if CONTROL_SOURCE.count(anchor) != 1:
+        raise AssertionError('Ancla de tabla activa ausente')
+    return CONTROL_SOURCE.replace(anchor, 'DESK_TABLE = "' + table + '"')
+
+
+def pre_caja_source():
+    # Recreate the historical table so its persisted hash matches PRE_CAJA_DESK_POLICY_HASH.
+    old = CONTROL_SOURCE.replace('        "caja": {"dia": 1, "noche": 2},\n', '', 1)
+    old = old.replace('"hasito": {"dia": 3, "noche": 3}', '"hasito": {"dia": 1, "noche": 2}', 1)
+    return old.replace('"jale": {"dia": 3, "noche": 6}', '"jale": {"dia": 5, "noche": 7}', 1)
+
+
+def load_source(path, name, source):
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
 class DeskFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='u32-sol-', dir='/tmp')
@@ -630,25 +659,22 @@ class DeskInstallTests(DeskFixture):
     def enter_context(self, manager):
         value = manager.start(); self.addCleanup(manager.stop); return value
 
-    def migration_fixture(self):
+    def migration_fixture(self, old_source=None, new_source=CONTROL_SOURCE, create_groups=True):
+        """Installed controller with old_source's table and its authority; new_source is the candidate."""
         spec = importlib.util.spec_from_file_location('install_desk_r1', Path(control.__file__).with_name('install-desk.py'))
         installer = importlib.util.module_from_spec(spec); spec.loader.exec_module(installer)
         home = self.root/'table-home'
         library = home/'.local/lib/pao-pueue-desk'; library.mkdir(parents=True)
         target = library/'control.py'
-        source = Path(control.__file__).read_text()
-        # Recreate the historical table so its persisted hash matches PRE_CAJA_DESK_POLICY_HASH.
-        old_table = source.replace('    "caja": {"dia": 1, "noche": 2},\n', '')
-        old_table = old_table.replace('"hasito": {"dia": 3, "noche": 3}', '"hasito": {"dia": 1, "noche": 2}')
-        old_table = old_table.replace('"jale": {"dia": 3, "noche": 6}', '"jale": {"dia": 5, "noche": 7}')
-        target.write_text(old_table)
-        spec = importlib.util.spec_from_file_location('desk_before_caja', target)
-        old = importlib.util.module_from_spec(spec); spec.loader.exec_module(old)
+        old = load_source(target, 'desk_before', pre_caja_source() if old_source is None else old_source)
+        if old_source is None:
+            self.assertEqual(old.DESK_POLICY_HASH, control.PRE_CAJA_DESK_POLICY_HASH)
         directory = home/'.local/state/pao/pueue-desk'
         self.now = utc('2026-11-15T16:00:00')
-        del self.p.groups['caja']
+        for g in set().union(*control.DESK_TABLES.values()) - old.GROUP_LIMITS.keys():
+            self.p.groups.pop(g, None)
         for g, n in old.desk_profile(self.now).items():
-            self.p.groups[g]['parallel_tasks'] = n
+            self.p.groups[g] = dict(status='Running', parallel_tasks=n)
         engine = old.MiniControl(self.p, directory, clock=lambda:self.now, generation=lambda:self.gen, host='desk')
         with control.locked(directory):
             engine.adopt(self.root/'pid')
@@ -657,14 +683,14 @@ class DeskInstallTests(DeskFixture):
                        expected={k:v[k] for k in ('revision','policy_hash','generation','mode','slots')},
                        change=dict(group='otros', delta=-1))
         self.assertEqual(engine.handle(request)['status'], 'applied')
-        # The deployment preflight expects the new group to exist before it reads the queue.
-        self.p.groups['caja'] = dict(status='Running', parallel_tasks=control.desk_profile(self.now)['caja'])
         candidate = self.root/'candidate'; candidate.mkdir()
-        (candidate/'control.py').write_text(source)
+        new = load_source(candidate/'control.py', 'candidate_r1', new_source)
         import shutil
         shutil.copytree(Path(control.__file__).parent/'units', candidate/'units')
-        spec = importlib.util.spec_from_file_location('candidate_r1', candidate/'control.py')
-        new = importlib.util.module_from_spec(spec); spec.loader.exec_module(new)
+        if create_groups:
+            # The deployment preflight expects the new group to exist before it reads the queue.
+            for g in new.GROUP_LIMITS.keys() - old.GROUP_LIMITS.keys():
+                self.p.groups[g] = dict(status='Running', parallel_tasks=new.desk_profile(self.now)[g])
         Original = new.MiniControl
         factory = lambda p,d,**kw: Original(p,d,clock=lambda:self.now,generation=lambda:self.gen,**kw)
         commands = []
@@ -803,6 +829,83 @@ class DeskInstallTests(DeskFixture):
             self.assertEqual(json.loads(db.execute('SELECT body FROM policy WHERE id=1').fetchone()[0]), before)
         self.assertEqual(self.p.calls, [])
         self.assertTrue((engine.directory/'slots.disabled').exists())
+
+    def test_migracion_caja_a_mitote_tren_seco_e_instalar(self):
+        installer, new, home, old, engine, target, commands = self.migration_fixture(
+            old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'))
+        self.assertEqual(new.GROUP_LIMITS, MITOTE_TREN_TABLE)
+        self.assertEqual(new.DESK_POLICY_HASH, '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc')
+        with old.connect() as db:
+            before = old.state(db)
+        self.assertEqual(before['policy_hash'], control.DESK_POLICY_HASH)
+        self.p.calls.clear()
+        fingerprint = self.fingerprint()
+        with redirect_stdout(io.StringIO()) as out:
+            installer.install(home, self.root/'pid', new, dry_run=True)
+        self.assertIn('migración de tabla', out.getvalue())
+        self.assertIn(new.DESK_POLICY_HASH, out.getvalue())
+        self.assertEqual(changed_files(fingerprint, self.fingerprint()), [])
+        self.assertEqual(self.p.calls, [])
+        with redirect_stdout(io.StringIO()):
+            installer.install(home, self.root/'pid', new)
+        with engine.connect() as db:
+            after = engine.state(db)
+        self.assertEqual(after['desired'], {g: row['dia'] for g, row in MITOTE_TREN_TABLE.items()})
+        self.assertEqual((after['overrides'], after['policy_hash'], after['revision']),
+                         ({}, new.DESK_POLICY_HASH, before['revision'] + 1))
+        self.assertEqual(engine.view()['slots'], after['desired'])
+        self.assertEqual(self.p.calls, [('parallel', 'jale', 2), ('parallel', 'otros', 2)])
+
+    def test_migracion_inversa_mitote_tren_a_caja(self):
+        installer, new, home, old, engine, target, commands = self.migration_fixture(
+            old_source=table_source('mitote-tren@1'), new_source=CONTROL_SOURCE)
+        with old.connect() as db:
+            self.assertEqual(set(old.state(db)['desired']), set(MITOTE_TREN_TABLE))
+        self.p.calls.clear()
+        with redirect_stdout(io.StringIO()):
+            installer.install(home, self.root/'pid', new)
+        with engine.connect() as db:
+            after = engine.state(db)
+        self.assertEqual(after['desired'], control.desk_profile(self.now))
+        self.assertEqual((after['overrides'], after['policy_hash']), ({}, control.DESK_POLICY_HASH))
+        self.assertEqual(self.p.calls, [('parallel', 'jale', 3), ('parallel', 'otros', 2)])
+        # The deployment never retires a group; empty and outside the table it is not foreign work.
+        self.assertIn('mitote-tren', self.p.groups)
+        self.assertEqual(engine.view()['slots'], control.desk_profile(self.now))
+        self.assertEqual(engine.foreign_work, 0)
+
+    def test_migracion_sin_grupo_mitote_tren_falla_el_preflight(self):
+        installer, new, home, old, engine, target, commands = self.migration_fixture(
+            old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'), create_groups=False)
+        fingerprint = self.fingerprint()
+        self.p.calls.clear(); commands.clear()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                with self.assertRaisesRegex(ValueError, "grupo 'mitote-tren' de la tabla nueva"), redirect_stdout(io.StringIO()):
+                    installer.install(home, self.root/'pid', new, dry_run=dry_run)
+                self.assertEqual(changed_files(fingerprint, self.fingerprint()), [])
+                self.assertEqual(self.p.calls, [])
+                self.assertTrue(all(c[2] in ('is-active', 'show-environment', 'show') for c in commands))
+        self.assertEqual(target.read_text(), CONTROL_SOURCE)
+
+    def test_deploy_remoto_instala_autoridad_por_migrar(self):
+        # deploy-desk.sh reads the pid file from the authority before the installer migrates it.
+        new = load_source(self.root/'remote-candidate.py', 'remote_candidate', table_source('mitote-tren@1'))
+        with self.engine.connect() as db:
+            with self.assertRaisesRegex(ValueError, 'Autoridad inválida'):
+                new.MiniControl(self.p, self.engine.directory, host='desk').state(db)
+        seen = self.root/'installer-called.json'
+        stub = ('import json, pathlib\n'
+                'def install(home, pid_file, control, dry_run=False, sources=None):\n'
+                '    pathlib.Path(' + repr(str(seen)) + ').write_text(json.dumps([str(pid_file), dry_run]))\n')
+        scope = dict(new.__dict__, STATE_DIR=self.engine.directory, FILES={}, INSTALLER=stub)
+        exec(Path(control.__file__).with_name('remote.py').read_text(), scope)
+        before = self.engine.path.read_bytes()
+        with patch.dict(scope, Pueue=lambda: self.p), redirect_stdout(io.StringIO()):
+            scope['remote']('install', True)
+        self.assertEqual(json.loads(seen.read_text()), [str(self.root/'pid'), True])
+        self.assertEqual(self.engine.path.read_bytes(), before)
+        self.assertEqual(self.p.calls, [])
 
     def test_seco_runs_readonly_preflight_and_rejects_invalid_adoption(self):
         spec = importlib.util.spec_from_file_location('install_desk_seco', Path(control.__file__).with_name('install-desk.py'))
@@ -954,6 +1057,54 @@ class DeskInstallTests(DeskFixture):
             self.assertTrue((home/'.local/state/pao/pueue-desk/slots.disabled').exists())
             self.assertFalse(any(c.args[:3]==('systemctl','--user','start') for c in run.call_args_list))
             self.assertTrue((home/'.local/state/pao/pueue-desk/maintenance').exists())
+
+
+class DeskRetireTests(DeskFixture):
+    """`control.py retirar` only removes an empty group outside the active table."""
+    def setUp(self):
+        super().setUp()
+        self.p.groups['mitote-tren'] = dict(status='Running', parallel_tasks=1)
+        self.tasks = {}
+        status, call = self.p.status, self.p.call
+        def with_tasks():
+            value = status(); value['tasks'] = copy.deepcopy(self.tasks); return value
+        def remove(*args):
+            if args[:2] != ('group', 'remove'):
+                return call(*args)
+            self.p.calls.append(args); del self.p.groups[args[2]]
+        self.enter(patch.object(self.p, 'status', side_effect=with_tasks))
+        self.enter(patch.object(self.p, 'call', side_effect=remove))
+
+    def enter(self, manager):
+        manager.start(); self.addCleanup(manager.stop)
+
+    def retire(self, module, group):
+        with patch.object(module, 'STATE_DIR', self.engine.directory), patch.object(module, 'Pueue', return_value=self.p), \
+             patch.object(module.sys, 'argv', ['control.py', 'retirar', group, '--host', 'desk']):
+            return module.main()
+
+    def test_retirar_mitote_tren_solo_fuera_de_tabla(self):
+        active = load_source(self.root/'active-mitote-tren.py', 'active_mitote_tren', table_source('mitote-tren@1'))
+        self.assertEqual(active.RETIRABLE_DESK_GROUPS, {'suites', 'pg5434'})
+        self.assertEqual(control.RETIRABLE_DESK_GROUPS, {'suites', 'pg5434', 'mitote-tren'})
+        before = self.engine.path.read_bytes()
+        for module, group in ((active, 'mitote-tren'), (control, 'otros')):
+            with self.subTest(group=group), self.assertRaisesRegex(ValueError, 'Retiro no autorizado'):
+                self.retire(module, group)
+        self.assertEqual((self.engine.path.read_bytes(), self.p.calls), (before, []))
+        self.assertIn('mitote-tren', self.p.groups)
+        self.retire(control, 'mitote-tren')
+        self.assertEqual(self.p.calls, [('group', 'remove', 'mitote-tren')])
+        self.assertNotIn('mitote-tren', self.p.groups)
+        self.assertNotIn('retire_intent', self.state())
+
+    def test_retirar_mitote_tren_con_tareas_no_retira(self):
+        self.tasks['9'] = dict(id=9, group='mitote-tren', status={'Done': dict(result='Success')})
+        before = self.engine.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, 'Grupo con tareas'):
+            self.retire(control, 'mitote-tren')
+        self.assertEqual((self.engine.path.read_bytes(), self.p.calls), (before, []))
+        self.assertIn('mitote-tren', self.p.groups)
 
 
 if __name__=='__main__':unittest.main()

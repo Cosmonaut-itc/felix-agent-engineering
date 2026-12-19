@@ -20,7 +20,7 @@ def remote(action, dry):
         from types import SimpleNamespace
         engine = MiniControl(Pueue(), STATE_DIR, host='desk')
         with engine.connect() as db:
-            pid_file = Path(engine.state(db)['pid_file'])
+            pid_file = Path(engine.state(db, policy_migration=True)['pid_file'])
         namespace['install'](home, pid_file, SimpleNamespace(**globals()), dry_run=dry, sources=FILES)
         return
     if dry:

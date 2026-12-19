@@ -345,17 +345,19 @@ class RemoteRunTests(unittest.TestCase):
         self.assertEqual(self.act(request)['status'], 'signalled')
         self.assertEqual(self.effects, ['kill'])
 
-    def test_observe_h1_and_caja(self):
+    def test_observe_h1_and_own_groups(self):
         self.active()
-        self.engine.profile = dict(self.engine.profile, caja=1)
-        self.tasks['77']['group'] = 'caja'
-        self.fixture.binding['group'] = 'caja'
-        self.fixture.publish_binding()
-        self.active()
-        with self.engine.connect() as db:
-            state = self.engine.state(db)
-        self.assertEqual(self.actions.observe(self.cap, state, None),
-                         dict(group='caja', identity=self.fixture.queued))
+        for group in ('caja', 'mitote-tren'):
+            with self.subTest(group=group):
+                self.engine.profile = dict(self.engine.profile, **{group: 1})
+                self.tasks['77']['group'] = group
+                self.fixture.binding['group'] = group
+                self.fixture.publish_binding()
+                self.active()
+                with self.engine.connect() as db:
+                    state = self.engine.state(db)
+                self.assertEqual(self.actions.observe(self.cap, state, None),
+                                 dict(group=group, identity=self.fixture.queued))
 
     def test_verify_acceptance_and_stock_q(self):
         request = self.selected_start()

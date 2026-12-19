@@ -22,16 +22,33 @@ import types
 from contextvars import ContextVar
 
 # Reparto medido el 2026-11-13, con cuotas de Hasito y Jale revisadas
-# el 2026-12-02 (README, «Reparto»).
-GROUP_LIMITS = {
-    "hasito": {"dia": 3, "noche": 3},
-    "jale": {"dia": 3, "noche": 6},
-    "jale-verify": {"dia": 1, "noche": 1},
-    "otros": {"dia": 2, "noche": 2},
-    "pesadas": {"dia": 2, "noche": 3},
-    "rapidas": {"dia": 3, "noche": 3},
-    "caja": {"dia": 1, "noche": 2},
+# el 2026-12-02 (README, «Reparto»). Cada tabla suma 15/20. Cambiar
+# DESK_TABLE migra la autoridad en los dos sentidos por el mismo camino
+# («Cambiar GROUP_LIMITS después de adoptar»).
+DESK_TABLES = {
+    "caja@1": {
+        "hasito": {"dia": 3, "noche": 3},
+        "jale": {"dia": 3, "noche": 6},
+        "jale-verify": {"dia": 1, "noche": 1},
+        "otros": {"dia": 2, "noche": 2},
+        "pesadas": {"dia": 2, "noche": 3},
+        "rapidas": {"dia": 3, "noche": 3},
+        "caja": {"dia": 1, "noche": 2},
+    },
+    # SEN-9774: un lugar sólo para la suite del tren de mitote.
+    "mitote-tren@1": {
+        "hasito": {"dia": 3, "noche": 2},
+        "jale": {"dia": 2, "noche": 6},
+        "jale-verify": {"dia": 1, "noche": 1},
+        "otros": {"dia": 2, "noche": 2},
+        "pesadas": {"dia": 2, "noche": 3},
+        "rapidas": {"dia": 3, "noche": 3},
+        "caja": {"dia": 1, "noche": 2},
+        "mitote-tren": {"dia": 1, "noche": 1},
+    },
 }
+DESK_TABLE = "caja@1"
+GROUP_LIMITS = DESK_TABLES[DESK_TABLE]
 # Sólo el desk: fleet/rack/snapshot.py lee pause y resume con su CPU.
 PRESSURE_THRESHOLDS = {
     "pause": {"io": 40, "cpu": 30, "memory": 4 * 1024**3},
@@ -53,10 +70,18 @@ RAPIDAS_THRESHOLDS = {
 MINI_GROUPS = ("suites", "default", "rapidas")
 MINI_PROFILE = {"suites": 3, "default": 1, "rapidas": 3}
 POLICY_HASH = hashlib.sha256(json.dumps(MINI_PROFILE, sort_keys=True).encode()).hexdigest()
-DESK_POLICY_HASH = hashlib.sha256(json.dumps(dict(groups=GROUP_LIMITS, events_utc=[5, 14]),
-                                           sort_keys=True).encode()).hexdigest()
+def desk_policy_hash(table):
+    return hashlib.sha256(json.dumps(dict(groups=table, events_utc=[5, 14]), sort_keys=True).encode()).hexdigest()
+
+
+DESK_POLICY_HASH = desk_policy_hash(GROUP_LIMITS)
 # Persisted hash of the six-group desk table before SEN-7640.
 PRE_CAJA_DESK_POLICY_HASH = '49947387b96d61944dabacbd8a0fe2d885bc257389ae4524752b0b820cb84957'
+# Groups of the stored desire for each hash a migration may start from.
+KNOWN_DESK_GROUPS = {PRE_CAJA_DESK_POLICY_HASH: frozenset(DESK_TABLES["caja@1"]) - {"caja"},
+                     **{desk_policy_hash(t): frozenset(t) for t in DESK_TABLES.values()}}
+# Only empty groups outside the active table can be retired explicitly.
+RETIRABLE_DESK_GROUPS = frozenset({"suites", "pg5434"}).union(*DESK_TABLES.values()) - GROUP_LIMITS.keys()
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
 LOG_MAX_BYTES = 1024 * 1024
@@ -1412,8 +1437,8 @@ class MiniControl:
         if 'pueue_data' in value and (type(value['pueue_data']) is not str or not Path(value['pueue_data']).is_absolute()):
             raise ValueError('Directorio de datos Pueue inválido')
         previous_groups = None
-        if migrating and self.host == 'desk' and value['policy_hash'] == PRE_CAJA_DESK_POLICY_HASH:
-            previous_groups = self.profile.keys() - {'caja'}
+        if migrating and self.host == 'desk':
+            previous_groups = KNOWN_DESK_GROUPS.get(value['policy_hash'])
         validate_vector(value['desired'], self.host, groups=previous_groups)
         overrides = value['overrides']
         if type(overrides) is not dict or not set(overrides) <= value['desired'].keys():
@@ -2465,7 +2490,7 @@ class MiniControl:
 
     def retire_empty(self, group):
         # Explicit only. Caller holds control.lock; never retire on deployment.
-        if self.host != 'desk' or group not in ('suites', 'pg5434'):
+        if self.host != 'desk' or group not in RETIRABLE_DESK_GROUPS:
             raise ValueError('Retiro no autorizado para este grupo')
         with self.connect() as db:
             state = self.state(db)
@@ -2481,7 +2506,7 @@ class MiniControl:
         group = state.get('retire_intent')
         if group is None:
             return
-        if group not in ('suites', 'pg5434'):
+        if group not in RETIRABLE_DESK_GROUPS:
             raise ValueError('Intención de retiro inválida')
         snapshot = self.pueue.status()
         if any(t['group'] == group for t in snapshot['tasks'].values()):
@@ -3282,7 +3307,7 @@ def main():
         parser.error('--seco sólo para preparar; rack usa dry_run')
     groups = MINI_GROUPS if args.host == "mini" else GROUP_LIMITS
     foreign_resume = args.command == 'reanudar'
-    if args.group is not None and args.group not in groups and not foreign_resume and not (args.command == 'retirar' and args.group in ('suites', 'pg5434')):
+    if args.group is not None and args.group not in groups and not foreign_resume and not (args.command == 'retirar' and args.group in RETIRABLE_DESK_GROUPS):
         parser.error("grupo desconocido para el host")
     if args.host == "mini" and args.command == "aplicar":
         parser.error("La Mini sólo admite guardia y pausa manual")

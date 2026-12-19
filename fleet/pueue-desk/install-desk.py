@@ -63,7 +63,10 @@ def policy_plan(engine):
         engine.generation(state)
         return state
     # Validate the live host too, before effects. Time is sampled after blocking reads.
-    engine.observed()
+    try:
+        engine.observed()
+    except KeyError as error:
+        raise ValueError(f'Falta en Pueue el grupo {error} de la tabla nueva; crearlo vacío antes de migrar') from None
     engine.generation(state)
     event = engine.resolve(state)['schedule_event']
     desired = {g: row[engine.mode(dict(schedule_event=event, mode_override=None))] for g, row in engine.profile.items()}
