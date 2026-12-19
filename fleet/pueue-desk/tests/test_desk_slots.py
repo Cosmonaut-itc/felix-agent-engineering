@@ -659,18 +659,18 @@ class DeskInstallTests(DeskFixture):
     def enter_context(self, manager):
         value = manager.start(); self.addCleanup(manager.stop); return value
 
-    def migration_fixture(self, old_source=None, new_source=CONTROL_SOURCE, create_groups=True):
+    def migration_fixture(self, old_source=None, new_source=CONTROL_SOURCE, create_groups=True, when='2026-11-15T16:00:00'):
         """Installed controller with old_source's table and its authority; new_source is the candidate."""
         spec = importlib.util.spec_from_file_location('install_desk_r1', Path(control.__file__).with_name('install-desk.py'))
         installer = importlib.util.module_from_spec(spec); spec.loader.exec_module(installer)
-        home = self.root/'table-home'
+        home = Path(tempfile.mkdtemp(prefix='table-home-', dir=self.root))
         library = home/'.local/lib/pao-pueue-desk'; library.mkdir(parents=True)
         target = library/'control.py'
         old = load_source(target, 'desk_before', pre_caja_source() if old_source is None else old_source)
         if old_source is None:
             self.assertEqual(old.DESK_POLICY_HASH, control.PRE_CAJA_DESK_POLICY_HASH)
         directory = home/'.local/state/pao/pueue-desk'
-        self.now = utc('2026-11-15T16:00:00')
+        self.now = utc(when)
         for g in set().union(*control.DESK_TABLES.values()) - old.GROUP_LIMITS.keys():
             self.p.groups.pop(g, None)
         for g, n in old.desk_profile(self.now).items():
@@ -683,7 +683,7 @@ class DeskInstallTests(DeskFixture):
                        expected={k:v[k] for k in ('revision','policy_hash','generation','mode','slots')},
                        change=dict(group='otros', delta=-1))
         self.assertEqual(engine.handle(request)['status'], 'applied')
-        candidate = self.root/'candidate'; candidate.mkdir()
+        candidate = Path(tempfile.mkdtemp(prefix='candidate-', dir=self.root))
         new = load_source(candidate/'control.py', 'candidate_r1', new_source)
         import shutil
         shutil.copytree(Path(control.__file__).parent/'units', candidate/'units')
@@ -831,30 +831,34 @@ class DeskInstallTests(DeskFixture):
         self.assertTrue((engine.directory/'slots.disabled').exists())
 
     def test_migracion_caja_a_mitote_tren_seco_e_instalar(self):
-        installer, new, home, old, engine, target, commands = self.migration_fixture(
-            old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'))
-        self.assertEqual(new.GROUP_LIMITS, MITOTE_TREN_TABLE)
-        self.assertEqual(new.DESK_POLICY_HASH, '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc')
-        with old.connect() as db:
-            before = old.state(db)
-        self.assertEqual(before['policy_hash'], control.DESK_POLICY_HASH)
-        self.p.calls.clear()
-        fingerprint = self.fingerprint()
-        with redirect_stdout(io.StringIO()) as out:
-            installer.install(home, self.root/'pid', new, dry_run=True)
-        self.assertIn('migración de tabla', out.getvalue())
-        self.assertIn(new.DESK_POLICY_HASH, out.getvalue())
-        self.assertEqual(changed_files(fingerprint, self.fingerprint()), [])
-        self.assertEqual(self.p.calls, [])
-        with redirect_stdout(io.StringIO()):
-            installer.install(home, self.root/'pid', new)
-        with engine.connect() as db:
-            after = engine.state(db)
-        self.assertEqual(after['desired'], {g: row['dia'] for g, row in MITOTE_TREN_TABLE.items()})
-        self.assertEqual((after['overrides'], after['policy_hash'], after['revision']),
-                         ({}, new.DESK_POLICY_HASH, before['revision'] + 1))
-        self.assertEqual(engine.view()['slots'], after['desired'])
-        self.assertEqual(self.p.calls, [('parallel', 'jale', 2), ('parallel', 'otros', 2)])
+        # De día hasito se queda en 3 y jale baja a 2; de noche hasito baja a 2 y jale no cambia.
+        for when, mode, calls in (('2026-11-15T16:00:00', 'dia', [('parallel', 'jale', 2), ('parallel', 'otros', 2)]),
+                                  ('2026-11-16T06:00:00', 'noche', [('parallel', 'hasito', 2), ('parallel', 'otros', 2)])):
+            with self.subTest(mode=mode):
+                installer, new, home, old, engine, target, commands = self.migration_fixture(
+                    old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'), when=when)
+                self.assertEqual(new.GROUP_LIMITS, MITOTE_TREN_TABLE)
+                self.assertEqual(new.DESK_POLICY_HASH, '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc')
+                with old.connect() as db:
+                    before = old.state(db)
+                self.assertEqual(before['policy_hash'], control.DESK_POLICY_HASH)
+                self.p.calls.clear()
+                fingerprint = self.fingerprint()
+                with redirect_stdout(io.StringIO()) as out:
+                    installer.install(home, self.root/'pid', new, dry_run=True)
+                self.assertIn('migración de tabla', out.getvalue())
+                self.assertIn(new.DESK_POLICY_HASH, out.getvalue())
+                self.assertEqual(changed_files(fingerprint, self.fingerprint()), [])
+                self.assertEqual(self.p.calls, [])
+                with redirect_stdout(io.StringIO()):
+                    installer.install(home, self.root/'pid', new)
+                with engine.connect() as db:
+                    after = engine.state(db)
+                self.assertEqual(after['desired'], {g: row[mode] for g, row in MITOTE_TREN_TABLE.items()})
+                self.assertEqual((after['overrides'], after['policy_hash'], after['revision']),
+                                 ({}, new.DESK_POLICY_HASH, before['revision'] + 1))
+                self.assertEqual(engine.view()['slots'], after['desired'])
+                self.assertEqual(self.p.calls, calls)
 
     def test_migracion_inversa_mitote_tren_a_caja(self):
         installer, new, home, old, engine, target, commands = self.migration_fixture(
