@@ -82,6 +82,8 @@ KNOWN_DESK_GROUPS = {PRE_CAJA_DESK_POLICY_HASH: frozenset(DESK_TABLES["caja@1"])
                      **{desk_policy_hash(t): frozenset(t) for t in DESK_TABLES.values()}}
 # Only empty groups outside the active table can be retired explicitly.
 RETIRABLE_DESK_GROUPS = frozenset({"suites", "pg5434"}).union(*DESK_TABLES.values()) - GROUP_LIMITS.keys()
+# The admission permit outlives a table change: its group may come from any known table.
+PERMIT_GROUPS = frozenset().union(*DESK_TABLES.values()) - {"rapidas"}
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
 LOG_MAX_BYTES = 1024 * 1024
@@ -1298,7 +1300,7 @@ def validate_admission(value):
     attempt, confirmed = value['last_attempt'], value['last_confirmed']
     def identity(row):
         if (type(row['id']) is not int or not 0 <= row['id'] < 2**64 or type(row['grupo']) is not str
-                or row['grupo'] not in GROUP_LIMITS or row['grupo'] == 'rapidas'):
+                or row['grupo'] not in PERMIT_GROUPS):
             raise ValueError('Identidad de permiso inválida')
         validate_timestamp(row['at'])
         if not row['at'].endswith(('+00:00','Z')):

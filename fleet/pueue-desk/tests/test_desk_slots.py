@@ -889,6 +889,74 @@ class DeskInstallTests(DeskFixture):
         self.assertEqual(engine.view()['slots'], control.desk_profile(self.now))
         self.assertEqual(engine.foreign_work, 0)
 
+    def test_migracion_inversa_con_permiso_de_la_guardia_en_mitote_tren(self):
+        # R1-1: the mitote-tren@1 guard admits one suite in mitote-tren; caja@1 must still migrate and admit.
+        boot = '12345678-1234-1234-1234-123456789abc'
+        mid, low = dict(io=0, cpu=22, memory=8*1024**3), self.low
+        tasks = {}
+        status, call = self.p.status, self.p.call
+        def with_tasks():
+            value = status(); value['tasks'] = copy.deepcopy(tasks); return value
+        def start(*args):
+            if args[0] != 'start' or len(args) != 2:
+                return call(*args)
+            self.p.calls.append(args)
+            task = tasks[str(args[1])]
+            task['status'] = {'Running': dict(enqueued_at=task['status']['Queued']['enqueued_at'], start=control.utc_at(self.now))}
+        self.enter_context(patch.object(self.p, 'status', side_effect=with_tasks))
+        self.enter_context(patch.object(self.p, 'call', side_effect=start))
+        def queue(engine, ident, group):
+            tasks[str(ident)] = dict(id=ident, group=group, created_at=control.utc_at(self.now-100), dependencies=[],
+                                     status={'Queued': {'enqueued_at': control.utc_at(self.now-90)}}, envs={}, command='suite')
+            self.p.groups[group]['status'] = 'Paused'
+            with engine.connect() as db:
+                state = engine.state(db)
+            state['reasons'][group] = ['pressure']
+            with engine.connect(write=True) as db:
+                engine.store(db, state)
+        def guard(engine, sample, ns):
+            engine.boot_clock = lambda: (boot, ns)
+            with patch.dict(type(engine).guard.__globals__, pressure=lambda *a: sample), control.locked(engine.directory):
+                engine.guard(sample)
+        def permit(engine):
+            with engine.connect() as db:
+                return type(engine).guard.__globals__['admission_state'](db)['last_confirmed']
+        for when, mode in (('2026-11-15T16:00:00', 'dia'), ('2026-11-16T06:00:00', 'noche')):
+            with self.subTest(mode=mode):
+                installer, new, home, old, engine, target, commands = self.migration_fixture(
+                    old_source=table_source('mitote-tren@1'), new_source=CONTROL_SOURCE, when=when)
+                tasks.clear(); queue(old, 7, 'mitote-tren'); self.p.calls.clear()
+                guard(old, mid, 100_000_000_000)
+                self.assertEqual(self.p.calls, [('start', 7)])
+                self.assertEqual(permit(old), dict(at=control.utc_at(self.now), grupo='mitote-tren', id=7))
+                # «Revertir», paso 2: the suite ends, pressure drops and mitote-tren is left empty.
+                tasks.clear(); guard(old, low, 160_000_000_000)
+                self.assertEqual(self.p.groups['mitote-tren']['status'], 'Running')
+                self.p.calls.clear()
+                for dry_run in (True, False):
+                    with redirect_stdout(io.StringIO()):
+                        try:
+                            installer.install(home, self.root/'pid', new, dry_run=dry_run)
+                        except ValueError as error:
+                            self.fail('la vuelta a caja@1 debe aceptar el permiso en mitote-tren: ' + str(error))
+                    if dry_run:
+                        self.assertEqual(self.p.calls, [])
+                with engine.connect() as db:
+                    after = engine.state(db)
+                self.assertEqual(after['policy_hash'], control.DESK_POLICY_HASH)
+                self.assertEqual(after['desired'], {g: row[mode] for g, row in control.GROUP_LIMITS.items()})
+                self.assertEqual(target.read_text(), CONTROL_SOURCE)
+                # The installed caja@1 controller keeps the permit and reads it on every path.
+                self.assertEqual(permit(engine)['grupo'], 'mitote-tren')
+                self.assertEqual(new.admission_evidence(engine.directory), set())
+                queue(engine, 8, 'otros'); self.p.calls.clear()
+                guard(engine, mid, 220_000_000_000)
+                self.assertEqual(self.p.calls, [('start', 8)])
+                self.assertEqual(permit(engine), dict(at=control.utc_at(self.now), grupo='otros', id=8))
+                (engine.directory/'maintenance').touch()
+                with self.assertRaisesRegex(ValueError, 'No hay admisión incierta'):
+                    engine.resolve_admission(no_effect=True)
+
     def test_migracion_sin_grupo_mitote_tren_falla_el_preflight(self):
         installer, new, home, old, engine, target, commands = self.migration_fixture(
             old_source=CONTROL_SOURCE, new_source=table_source('mitote-tren@1'), create_groups=False)

@@ -293,6 +293,8 @@ DESK_CASES += [
   'DeskRetireTests.test_retirar_mitote_tren_solo_fuera_de_tabla'),
  ('pueue-desk','remote.py',"engine.state(db, policy_migration=True)['pid_file']","engine.state(db)['pid_file']",
   'DeskInstallTests.test_deploy_remoto_instala_autoridad_por_migrar'),
+ ('pueue-desk','control.py',"or row['grupo'] not in PERMIT_GROUPS):","or row['grupo'] not in GROUP_LIMITS or row['grupo'] == 'rapidas'):",
+  'DeskInstallTests.test_migracion_inversa_con_permiso_de_la_guardia_en_mitote_tren'),
 ]
 
 

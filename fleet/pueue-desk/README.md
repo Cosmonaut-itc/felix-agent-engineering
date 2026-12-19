@@ -558,7 +558,9 @@ pruebas compartida. Revertir no lo pide.
 4. Con `actions.disabled` en la Mini, corre el ensayo y la instalación de esta
    sección. La migración fija el deseo de `caja@1`, deja `mitote-tren` en Pueue
    fuera del reparto y conserva sus tareas. Lee la autoridad: `policy_hash`
-   empieza por `06149091`. Retira `actions.disabled`.
+   empieza por `06149091`. Retira `actions.disabled`. Si la última admisión de
+   la guardia fue de `mitote-tren`, el permiso sigue nombrándolo y la migración
+   lo conserva tal cual (ver abajo).
 5. Cuando el grupo no tenga tareas, ni siquiera terminales, retíralo con
    `control.py retirar mitote-tren --host desk`. Con tareas, el retiro se rechaza
    sin efectos. La poda borra las `Done` a las 24 h y las `Killed` a los 7 días,
@@ -586,6 +588,17 @@ Cambiar `DESK_TABLE` sigue el mismo camino en los dos sentidos. El instalador
 reconoce el hash de cada tabla de `DESK_TABLES` y valida el deseo guardado con
 los grupos de la tabla que sustituye. Si a Pueue le falta un grupo de la tabla
 nueva, el ensayo y la instalación se detienen sin efectos y piden crearlo vacío.
+
+El permiso de admisión de la guardia sobrevive al cambio de tabla. Su grupo es
+historia: el de la última tarea admitida de una en una, que puede ser de la
+tabla sustituida, como `mitote-tren` al volver a `caja@1`. El controlador acepta
+en el permiso cualquier grupo de `DESK_TABLES` salvo `rapidas`, y el instalador
+lo conserva sin reescribirlo ni descartarlo. Es seguro porque la guardia sólo
+elige candidatos de la tabla activa y la espera entre admisiones no depende del
+grupo. Del grupo del permiso sólo lee una cosa: si el intento quedó incierto,
+busca en Pueue esa tarea en ese grupo como evidencia. La poda protege esa tarea
+y `retirar` rechaza un grupo con tareas, así que el grupo sigue en Pueue
+mientras haya algo que resolver.
 
 Para revertir la entrega, deshacer el recibo antes de su evento, o apagar cuotas
 con `slots.disabled` y volver al panel anterior, **conservando este controlador y
