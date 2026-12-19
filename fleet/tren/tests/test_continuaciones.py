@@ -119,7 +119,8 @@ def resultado(decision):
 class DecisionTests(unittest.TestCase):
     def test_tabla_de_todas_las_combinaciones(self):
         dimensiones = ("base_igual", "verificable", "ci", "miembro_cambiado",
-                       "autorizacion_retirada", "huella_usada", "limite", "saldo_agotado")
+                       "autorizacion_retirada", "huella_usada", "limite", "saldo_agotado",
+                       "ventana")
         for valores in product((False, True), repeat=len(dimensiones)):
             caso = dict(zip(dimensiones, valores))
             with self.subTest(**caso):
@@ -138,7 +139,8 @@ class DecisionTests(unittest.TestCase):
                     fila = replace(fila, gastado_s=fila.tope_s)
                 obs = previa(base, candidato_verificable=caso["verificable"],
                              ci_vigente=caso["ci"], conjunto_vigente=not caso["miembro_cambiado"],
-                             autorizado=not caso["autorizacion_retirada"])
+                             autorizado=not caso["autorizacion_retirada"],
+                             ventana=caso["ventana"])
                 self.assertEqual(resultado(decidir_continuacion(fila, exp, obs, PRESUPUESTO)),
                                  self.esperado(caso))
 
@@ -153,6 +155,8 @@ class DecisionTests(unittest.TestCase):
             return ("Retener", "continuaciones-agotadas")
         if caso["saldo_agotado"]:
             return ("Retener", "presupuesto-de-conjunto-agotado")
+        if caso["ventana"]:
+            return None
         if caso["huella_usada"]:
             return ("Retener", "sin-informacion-nueva")
         if caso["base_igual"] and caso["verificable"] and caso["ci"]:
@@ -162,8 +166,10 @@ class DecisionTests(unittest.TestCase):
     def test_motivos_restantes_y_filas_sin_decision(self):
         fila, exp = apartado()
         base = exp.tren.fase.candidato.B
-        self.assertEqual(resultado(decidir_continuacion(fila, exp, previa(base, ventana=True),
-                                                        PRESUPUESTO)), ("Retener", "ventana"))
+        # La ventana espera sin tocar la fila; al cerrarse, la misma fila continúa.
+        self.assertIsNone(decidir_continuacion(fila, exp, previa(base, ventana=True), PRESUPUESTO))
+        self.assertEqual(resultado(decidir_continuacion(fila, exp, previa(base), PRESUPUESTO)),
+                         "reanudar")
         self.assertEqual(resultado(decidir_continuacion(fila, exp, previa(base), 0)),
                          ("Retener", "presupuesto-de-conjunto-agotado"))
         for estado in ("en-curso", "retenida", "cerrada"):
@@ -261,18 +267,18 @@ class DecisionTests(unittest.TestCase):
 
     def test_retener_y_cerrar(self):
         fila, exp = apartado()
-        retenida = aplicar_continuacion(fila, Retener("ventana"), 9.0)
+        retenida = aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 9.0)
         self.assertEqual((retenida.estado, retenida.motivo, retenida.retenida_desde),
-                         ("retenida", "ventana", 9.0))
+                         ("retenida", "sin-informacion-nueva", 9.0))
         cerrada = aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 9.0)
         self.assertEqual((cerrada.estado, cerrada.motivo), ("cerrada", "conjunto-cambiado"))
-        for ajena in (Retener("otro"), Cerrar("otro"), replace(
+        for ajena in (Retener("otro"), Retener("ventana"), Cerrar("otro"), replace(
                 decidir_continuacion(fila, exp, previa("e" * 40), PRESUPUESTO), modo="otro")):
             with self.assertRaises(ValueError):
                 aplicar_continuacion(fila, ajena, 9.0)
         for terminal in (retenida, cerrada):
             with self.assertRaises(ValueError):
-                aplicar_continuacion(terminal, Retener("ventana"), 10.0)
+                aplicar_continuacion(terminal, Retener("sin-informacion-nueva"), 10.0)
 
 
 class HuellaTests(unittest.TestCase):
@@ -544,6 +550,9 @@ class PropiedadesTests(unittest.TestCase):
                 decision = decidir_continuacion(fila, exp, obs, PRESUPUESTO)
                 # Doble despertar: el segundo ve la misma fila y decide lo mismo.
                 self.assertEqual(decision, decidir_continuacion(fila, exp, obs, PRESUPUESTO))
+                if obs.ventana:
+                    self.assertNotIsInstance(decision, Continuar)
+                    self.ventanas += decision is None
                 if decision is None:
                     continue
                 filas[k] = aplicar_continuacion(fila, decision, float(paso_traza))
@@ -556,6 +565,7 @@ class PropiedadesTests(unittest.TestCase):
 
     def setUp(self):
         self.decisiones = {}
+        self.ventanas = 0
 
     def comprobar(self, historia):
         for k, filas in historia.items():
@@ -595,6 +605,9 @@ class PropiedadesTests(unittest.TestCase):
                          ("retenida", "continuaciones-agotadas"),
                          ("retenida", "sin-informacion-nueva"), ("retenida", "fallo-persistente")):
             self.assertIn(esperado, estados)
+        # Ninguna fila queda retenida por ventana, y las trazas sí esperan por ella.
+        self.assertNotIn("ventana", {m for _, m in estados})
+        self.assertGreater(self.ventanas, 0)
 
     def test_fallo_persistente_termina_retenido(self):
         for semilla in self.SEMILLAS:

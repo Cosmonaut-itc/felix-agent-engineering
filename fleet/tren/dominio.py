@@ -1987,7 +1987,7 @@ ClaseFin = Literal["producto", "infraestructura"]
 MotivoRetencion = Literal[
     "continuaciones-agotadas", "presupuesto-de-conjunto-agotado", "sin-informacion-nueva",
     "fallo-persistente", "conjunto-cambiado", "autorizacion-retirada",
-    "candidato-no-verificable", "ventana"]
+    "candidato-no-verificable"]
 
 
 @dataclass(frozen=True)
@@ -2104,7 +2104,7 @@ def abrir_continuacion(repo, exp, en_paralelo, clase_fin):
 
 
 def decidir_continuacion(fila, exp, previa, presupuesto_s):
-    """Pura y total. None: la fila no espera decisión, o el destino aún no está listo.
+    """Pura y total. None: la fila no espera decisión, hay ventana o el destino no está listo.
 
     exp es el expediente del último APARTADO del conjunto y presupuesto_s el de
     la política vigente.
@@ -2132,9 +2132,8 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s):
     saldo = min(presupuesto_s, fila.tope_s - fila.gastado_s)
     if saldo <= 0:
         return Retener("presupuesto-de-conjunto-agotado")
-    if previa.ventana:
-        return Retener("ventana")
-    if infra and not previa.destino_listo:
+    # La ventana y el destino son pasajeros: se espera, porque de una retención sólo se sale por juicio.
+    if previa.ventana or infra and not previa.destino_listo:
         return None
     huella = huella_continuacion(previa.base, fase, fila.recibos, exp.identidad_politica,
                                  ("tras-infra", ultimo.numero) if infra else None)
