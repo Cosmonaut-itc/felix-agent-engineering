@@ -246,8 +246,9 @@ class ContinuidadTests(unittest.TestCase):
         if caso in ("registro-ausente", "sin-checkout"):
             bare.rename(t.raiz / "anterior")
             t.comando(t.fuente, "init", "--bare", str(bare))
-            t.comando(bare, "fetch", str(t.origen), C + ":refs/tren/candidatos/" + C)
-            t.comando(bare, "fetch", str(t.origen), "refs/pull/3/head")
+            # Sin mantenimiento en segundo plano, cuyo maintenance.lock pasajero rompería el inventario.
+            t.comando(bare, "fetch", "--no-auto-maintenance", str(t.origen), C + ":refs/tren/candidatos/" + C)
+            t.comando(bare, "fetch", "--no-auto-maintenance", str(t.origen), "refs/pull/3/head")
             self.assertFalse(registro.exists())
             if caso == "sin-checkout":
                 wt.rename(t.raiz / "retirado")
