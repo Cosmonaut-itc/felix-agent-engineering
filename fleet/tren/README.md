@@ -1782,10 +1782,13 @@ ledger con `versión de ledger no soportada`. Apagar la opción no baja la
 versión.
 
 La tabla guarda una fila por vuelta de un conjunto apartado, con su historial
-de intentos. Sus disparadores rechazan una fila cuyo contenido no coincide con
-sus columnas y un cambio que reescribe el historial: un intento cerrado no
-cambia, el gasto no baja, cada intento nuevo trae su huella y una fila cerrada
-es final. La fila no se borra.
+de intentos. La vuelta cuenta las filas que el conjunto ya tenía, cerradas
+incluidas, y entra en la identidad de la fila y de sus lotes: tras cerrarse
+una vuelta, el mismo APARTADO abre la siguiente. Sus disparadores rechazan una
+fila cuyo contenido no coincide con sus columnas, una vuelta mal contada y un
+cambio que reescribe el historial: un intento cerrado no cambia, el gasto no
+baja, cada intento nuevo trae su huella y una fila cerrada es final. La fila
+no se borra.
 
 **Antes de revertir a un programa sin `continuar_diagnosticos` es obligatorio
 bajar el ledger:**

@@ -14,7 +14,7 @@ import uuid
 from dominio import (Candidato, Completo, ConflictoCadena, Continuacion, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
                      Entrada, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
-                     desde_datos, inicial)
+                     desde_datos, id_fila_continuacion, inicial)
 from almacenamiento_eventos import (CONTINUACIONES, RECUPERACION, VERSION_ACTUAL, VERSION_ESCRITOR,
                                     VERSION_ESCRITOR_V3, capacidades, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
@@ -233,12 +233,21 @@ COHERENCIA = (
                                 f"WHERE i.key < {_N_NUEVA} - 1 AND json_extract(i.value, '$.fin') IS NOT 'apartado')"),
 )
 
+# Al insertar, la vuelta cuenta las filas que el (repo, conjunto) ya tiene,
+# cerradas incluidas, dentro de la misma sentencia: dos vueltas no comparten
+# identidad y una cerrada no se reabre.
+ALTA = COHERENCIA + (
+    ("incoherente: vuelta", "json_extract(NEW.payload, '$.vuelta') IS NOT (SELECT count(*) FROM continuaciones c "
+                            "WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto)"),
+)
+
 # I8: el historial sólo crece y una fila cerrada es final.
 SOLO_AGREGAR = (
     ("cerrada", "OLD.estado = 'cerrada'"),
     ("regresiva: identidad", "NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto"),
-    ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') IS NOT json_extract(OLD.payload, '$.{campo}')"
-                                     for campo in ("recibos", "antiguedad", "tope_s"))),
+    ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') "
+                                     f"IS NOT json_extract(OLD.payload, '$.{campo}')"
+                                     for campo in ("vuelta", "recibos", "antiguedad", "tope_s"))),
     ("regresiva: gasto", "json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')"),
     ("regresiva: intentos", f"{_N_NUEVA} NOT BETWEEN {_N_VIEJA} AND {_N_VIEJA} + 1"),
     # Un intento cerrado no cambia. Del último, vivo o no, sólo cambia lo que
@@ -269,7 +278,7 @@ def crear_continuaciones(db):
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_en_curso "
                "ON continuaciones(repo) WHERE estado='en-curso'")
     db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_alta BEFORE INSERT ON continuaciones "
-               f"BEGIN {guardas(COHERENCIA)} END")
+               f"BEGIN {guardas(ALTA)} END")
     db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_cambio BEFORE UPDATE ON continuaciones "
                f"BEGIN {guardas(COHERENCIA + SOLO_AGREGAR)} END")
     db.execute("CREATE TRIGGER IF NOT EXISTS continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
@@ -301,11 +310,6 @@ def actualizar_escritor(db, version, bits=None):
     base = VERSION_ESCRITOR + 10 * bits
     nueva = base + (fisico if fisico in (1, 2) else formato(VERSION_ACTUAL))
     db.execute(f"PRAGMA user_version={nueva}")
-
-
-def id_fila(fila):
-    """Una fila por vuelta del conjunto: el lote del intento 0 distingue las vueltas."""
-    return clave("fila-continuacion", fila.repo, fila.conjunto, fila.intentos[0].tren)
 
 
 def marca_continuacion(valor):
@@ -918,22 +922,33 @@ class Ledger:
             "SELECT payload FROM continuaciones WHERE repo=? AND estado!='cerrada' ORDER BY rowid",
             (repo,)))
 
+    def vueltas(self, repo, conjunto):
+        """Filas que el (repo, conjunto) ya tiene, cerradas incluidas: la vuelta de la siguiente.
+
+        Quien abre la fila la cuenta antes de guardar_paso; el disparador de alta la
+        vuelve a contar dentro del INSERT y deshace el paso si otro abrió entre medio.
+        """
+        if not self.existe_tabla("continuaciones"):
+            return 0
+        return self.db.execute("SELECT count(*) FROM continuaciones WHERE repo=? AND conjunto=?",
+                               (repo, conjunto)).fetchone()[0]
+
     def guardar_continuacion(self, repo, anterior, nueva):
         """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""
         if not self.existe_tabla("continuaciones"):
             raise ValueError("continuación sin el escritor de continuaciones")
         if (not isinstance(nueva, Continuacion) or nueva.version != VERSION_CONTINUACION
                 or nueva.repo != repo or not nueva.intentos
-                or anterior is not None and id_fila(anterior) != id_fila(nueva)):
+                or anterior is not None and id_fila_continuacion(anterior) != id_fila_continuacion(nueva)):
             raise ValueError("continuación discordante")
         valores = (nueva.repo, nueva.conjunto, nueva.estado, nueva.intentos[-1].tren, codificar(nueva))
         if anterior is None:
             self.db.execute("INSERT INTO continuaciones VALUES (?, ?, ?, ?, ?, ?)",
-                            (id_fila(nueva), *valores))
+                            (id_fila_continuacion(nueva), *valores))
             return
         cambio = self.db.execute(
             "UPDATE continuaciones SET repo=?, conjunto=?, estado=?, tren=?, payload=? "
-            "WHERE id=? AND payload=?", (*valores, id_fila(nueva), codificar(anterior)))
+            "WHERE id=? AND payload=?", (*valores, id_fila_continuacion(nueva), codificar(anterior)))
         if cambio.rowcount != 1:
             raise ValueError("continuación cambiada por otro ejecutor")
 

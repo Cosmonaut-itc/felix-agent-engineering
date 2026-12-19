@@ -22,7 +22,7 @@ from test_escritor_v3 import escritor_de_main
 from test_ledger_compactar import INSERTAR
 from compactacion_ledger import bajar_continuaciones, bajar_recuperacion, compactar
 from dominio import (Cerrar, Efecto, Retener, Terminal, Tren, abrir_continuacion, aplicar_continuacion,
-                     cerrar_intento, datos, decidir_continuacion)
+                     cerrar_intento, datos, decidir_continuacion, id_fila_continuacion)
 from ledger import Ledger, codificar
 
 # Lo que abre cdef1dc3: sin las decenas 4 y 5, y sin escritor_tren_v4.
@@ -46,12 +46,12 @@ def esquema(db):
     return {(t, n) for t, n in db.execute("SELECT type, name FROM sqlite_master")}
 
 
-def vuelta(tren, n=2):
-    """Un conjunto apartado en el lote `tren`. Con n=2 es el conjunto de apartado()."""
+def vuelta(tren, n=2, orden=0):
+    """Un conjunto apartado en el lote `tren`, en su vuelta `orden`. Con n=2 es el conjunto de apartado()."""
     entregas = miembros(n)
     c = candidato("b" * 40, entregas)
     exp = expediente(diagnostico(c, evidencias=(evidencia(c, fallo(), "C"),)), entregas, tren=tren)
-    return abrir_continuacion(REPO, exp, False, "producto"), exp
+    return abrir_continuacion(REPO, exp, False, "producto", vuelta=orden), exp
 
 
 def copia(fila):
@@ -268,8 +268,8 @@ class FilaTests(Base):
         with closing(Ledger()) as l:
             self.guardar(l, None, fila)
             antes = self.cantidad_eventos(l)
-            for anterior, nueva in ((fila, otra), (None, replace(fila, repo="otro/repo")),
-                                    (None, replace(fila, version=2)), (None, replace(fila, intentos=())),
+            for anterior, nueva in ((fila, otra), (fila, replace(fila, vuelta=1)),
+                                    (None, replace(fila, repo="otro/repo")), (None, replace(fila, version=2)), (None, replace(fila, intentos=())),
                                     (fila, datos(fila))):
                 with self.subTest(nueva=nueva), self.assertRaisesRegex(ValueError, "discordante"):
                     self.guardar(l, anterior, nueva)
@@ -282,12 +282,12 @@ class FilaTests(Base):
             self.guardar(l, None, fila)
             antes = self.cantidad_eventos(l)
             # Otra vuelta del mismo conjunto mientras la primera sigue abierta, apartada o retenida.
-            with self.assertRaises(sqlite3.IntegrityError):
-                self.guardar(l, None, vuelta("vuelta-2")[0])
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "continuaciones.repo, continuaciones.conjunto"):
+                self.guardar(l, None, vuelta("vuelta-2", orden=1)[0])
             retenida = aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 5.0)
             self.guardar(l, fila, retenida)
-            with self.assertRaises(sqlite3.IntegrityError):
-                self.guardar(l, None, vuelta("vuelta-2")[0])
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "continuaciones.repo, continuaciones.conjunto"):
+                self.guardar(l, None, vuelta("vuelta-2", orden=1)[0])
             self.guardar(l, retenida, replace(retenida, estado="apartada", motivo=None, retenida_desde=None))
             self.assertEqual(self.cantidad_eventos(l), antes + 2)
             # Otro conjunto puede estar apartado, pero no en curso a la vez.
@@ -303,11 +303,12 @@ class FilaTests(Base):
             devuelta, _ = reapartar(curso, exp, decision)
             self.guardar(l, curso, devuelta)
             self.guardar(l, devuelta, aplicar_continuacion(devuelta, Cerrar("autorizacion-retirada"), 60.0))
-            nueva, _ = vuelta("vuelta-2")
+            nueva, _ = vuelta("vuelta-2", orden=l.vueltas(REPO, fila.conjunto))
+            self.assertEqual(nueva.vuelta, 1)
             self.guardar(l, None, nueva)
             self.assertEqual(l.continuaciones(REPO), (ajena, nueva))
-            # La misma vuelta no se reabre: el lote del intento 0 es la llave.
-            with self.assertRaises(sqlite3.IntegrityError):
+            # La misma vuelta no se reabre: ya hay dos filas del conjunto.
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "incoherente: vuelta"):
                 self.guardar(l, None, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0))
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 3)
 
@@ -351,6 +352,7 @@ class FilaTests(Base):
             ("estado", copia(fila), dict(estado="retenida")),
             ("intentos", con(fila, lambda d: d.update(intentos=[], huellas=[])), {}),
             ("intentos", con(fila, lambda d: d.update(intentos={})), {}),
+            ("intentos", con(fila, lambda d: d.pop("intentos")), {}),
             ("tren", copia(fila), dict(tren="otro")),
             ("numero", con(devuelta, ultimo("numero", 7)), {}),
             ("numero", con(devuelta, lambda d: d["intentos"][0].update(numero=1)), {}),
@@ -367,6 +369,9 @@ class FilaTests(Base):
             ("fin", con(devuelta, lambda d: d.update(estado="retenida") or d["intentos"][-1].update(
                 fin="certificado")), {}),
             ("fin previo", con(devuelta, lambda d: d["intentos"][0].update(fin="certificado")), {}),
+            ("vuelta", con(fila, lambda d: d.update(vuelta=1)), {}),
+            ("vuelta", con(fila, lambda d: d.update(vuelta="0")), {}),
+            ("vuelta", con(fila, lambda d: d.pop("vuelta")), {}),
         )
         with closing(Ledger()) as l:
             for legitima in (fila, curso, devuelta, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0)):
@@ -405,6 +410,7 @@ class FilaTests(Base):
             regresiva(l, "regresiva: identidad", copia(fila), id="otro")
             regresiva(l, "regresiva: identidad", con(fila, lambda d: d.update(repo="otro/repo")))
             regresiva(l, "regresiva: identidad", con(fila, lambda d: d.update(conjunto="otro")))
+            regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(vuelta=1)))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(recibos=d["recibos"][:1])))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(antiguedad=0.0)))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(tope_s=d["tope_s"] * 2)))
@@ -468,7 +474,7 @@ class FilaTests(Base):
             "retenida-apartada-por-juicio": (fila, retenida, replace(retenida, estado="apartada", motivo=None,
                                                                      retenida_desde=None)),
             "otra-vuelta-tras-cerrar": (fila, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 20.0),
-                                        None, vuelta("vuelta-2")[0]),
+                                        None, vuelta("vuelta-2", orden=1)[0]),
             "dos-retenidas": (fila, aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0),
                               None, otra, aplicar_continuacion(otra, Retener("sin-informacion-nueva"), 20.0)),
         }
@@ -689,21 +695,35 @@ class BajadaTests(Base):
 class VueltaTests(Base):
     """El conjunto vuelve sobre el mismo APARTADO tras cerrarse su fila (sonda S7 de la revisión A)."""
 
-    # C6: pasa cuando la identidad de la fila venga de U1 y distinga la vuelta.
-    @unittest.expectedFailure
     def test_el_mismo_apartado_abre_otra_fila_tras_cerrarse(self):
         self.subir(False, True)
         fila, exp = apartado()
         cerrada = aplicar_continuacion(fila, Cerrar("autorizacion-retirada"), 11.0)
-        nueva = abrir_continuacion(REPO, exp, False, "producto")
         with closing(Ledger()) as l:
+            self.assertEqual(l.vueltas(REPO, exp.conjunto), 0)
             self.guardar(l, None, fila)
             self.guardar(l, fila, cerrada, ahora=11)
+            vueltas = l.vueltas(REPO, exp.conjunto)
+            self.assertEqual(vueltas, 1)
+            # Una vuelta mal contada deshace el paso: la de la cerrada o una que salta.
+            antes = self.cantidad_eventos(l)
+            for mal in (0, 2):
+                with self.subTest(vuelta=mal), self.assertRaisesRegex(sqlite3.IntegrityError, "incoherente: vuelta"):
+                    self.guardar(l, None, abrir_continuacion(REPO, exp, False, "producto", vuelta=mal), ahora=12)
+            self.assertEqual(self.cantidad_eventos(l), antes)
+            nueva = abrir_continuacion(REPO, exp, False, "producto", vuelta=vueltas)
             self.guardar(l, None, nueva, ahora=12)
             self.assertEqual(l.continuaciones(REPO), (nueva,))
-            self.assertEqual([(e, json.loads(p)) for e, p in l.db.execute(
-                "SELECT estado, payload FROM continuaciones ORDER BY rowid")],
-                [("cerrada", copia(cerrada)), ("apartada", copia(nueva))])
+            self.assertEqual([(i, e, json.loads(p)) for i, e, p in l.db.execute(
+                "SELECT id, estado, payload FROM continuaciones ORDER BY rowid")],
+                [(id_fila_continuacion(fila), "cerrada", copia(cerrada)),
+                 (id_fila_continuacion(nueva), "apartada", copia(nueva))])
+            self.assertEqual(copia(nueva)["vuelta"], 1)
+            # La vuelta nueva sigue su ciclo con lotes propios, distintos de los de la primera.
+            curso, decision = en_curso(nueva, exp)
+            self.guardar(l, nueva, curso, ahora=13)
+            self.assertNotEqual(decision.tren, en_curso(fila, exp)[1].tren)
+            self.assertEqual(l.continuaciones(REPO), (curso,))
 
 
 class InterrupcionTests(Base):
