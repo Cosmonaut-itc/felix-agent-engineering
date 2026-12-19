@@ -13,9 +13,10 @@ import subprocess
 import sys
 import time
 
-from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, clave_iniciada,
-                                       clave_registro, guardar, identidad_boat as identidad_publicada,
-                                       pie, publicacion, recuperacion, tramo_final)
+from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, PLAZO_79_MAX_S,
+                                       SALIDA_ESPERA, clave_iniciada, clave_registro, guardar,
+                                       identidad_boat as identidad_publicada, pie, publicacion,
+                                       recuperacion, tramo_final)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
 from adaptadores.salud_desk import GRUPOS_DESK, sondear
 from atribucion import id_reproduccion, identidad
@@ -31,9 +32,12 @@ HOSTS = ('auto', 'mini', 'desktop', 'boat')
 ESPERA_BOAT_S = 180
 PLAZO_PRELANZAMIENTO_S = 5
 PLAZO_CANCELACION_S = 30
+PLAZO_79_S = 1800
 SIN_IMPEDIMENTO = object()
 EN_CURSO = object()
 FIN_PUEUE_75 = object()
+# 79 en codigo.json: la espera venció o no se pudo reenganchar, y la corrida puede seguir viva.
+ESPERA_VENCIDA = object()
 CAMPO_DUPLICADO = object()
 
 
@@ -239,6 +243,8 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
     exigir(type(codigo) is int, 'salida-no-utilizable')
     if codigo == 64:
         return RechazoLanzador(str(Path(log).with_name('coordinador.log')))
+    if codigo == SALIDA_ESPERA:
+        return ESPERA_VENCIDA
     if lineas is None:
         # Boat y un 75 del desk pueden traer salida de pruebas con bytes no UTF-8.
         errores = 'replace' if host == 'boat' or codigo == 75 else 'strict'
@@ -386,6 +392,8 @@ def corrida_puede_seguir_viva(registro, commit, modo, filtros, registro_absuelto
         resultado, pendiente = leer_salida_con_pendiente(registro, log, codigo, commit, modo, filtros)
         if resultado is FIN_PUEUE_75:
             return False
+        if resultado is ESPERA_VENCIDA:
+            return True
         if resultado is None:
             return recuperacion(registro) != 'terminal'
     except ResultadoInvalido:
@@ -453,7 +461,8 @@ class Jale:
     def __init__(self, lanzador, git=None, host='auto', modos=MODOS, estado=None, *,
                  resolver_lanzador=True, prelanzar=False, boat_esperar_s=ESPERA_BOAT_S,
                  repeticiones_paralelas=1, boat_esperar_no_sano_s=None, desk_host='desk',
-                 desk_grupos=GRUPOS_DESK, sonda_desk=subprocess.check_output):
+                 desk_grupos=GRUPOS_DESK, sonda_desk=subprocess.check_output,
+                 deduplica_clave=(), plazo_79_s=PLAZO_79_S):
         if not (isinstance(modos, (tuple, list)) and modos and
                 all(m in MODOS for m in modos) and len(set(modos)) == len(modos)):
             raise ValueError('modos-invalidos')
@@ -477,6 +486,14 @@ class Jale:
                 raise ValueError('desk-grupos-invalidos')
         if type(repeticiones_paralelas) is not int or not 1 <= repeticiones_paralelas <= 8:
             raise ValueError('repeticiones-paralelas-invalidas')
+        if not (isinstance(deduplica_clave, (tuple, list)) and
+                all(isinstance(h, str) and h in HOSTS for h in deduplica_clave) and
+                len(set(deduplica_clave)) == len(deduplica_clave)):
+            raise ValueError('deduplica-clave-invalida')
+        if type(plazo_79_s) is not int or not 0 <= plazo_79_s <= PLAZO_79_MAX_S:
+            raise ValueError('plazo-79-invalido')
+        self.deduplica_clave = tuple(deduplica_clave)
+        self.plazo_79_s = plazo_79_s
         self.prelanzar_habilitado = prelanzar
         self.boat_esperar_s = boat_esperar_s
         self.boat_esperar_no_sano_s = boat_esperar_no_sano_s
@@ -925,6 +942,9 @@ class Jale:
                 guardar(registro / 'prelanzada.json', True)
             guardado = argv
             guardar(solicitud, argv)
+            # Dato del destino declarado al enviar; sin él, un 79 no se reengancha.
+            if host in self.deduplica_clave:
+                guardar(registro / DEDUPLICA, {'plazo_79_s': self.plazo_79_s})
         # codigo.json se publica de forma atómica al terminar. La lectura
         # también sirve si el coordinador aún está soltando su candado.
         if solo_recibos:
@@ -1087,6 +1107,9 @@ class Jale:
         if any(proceso is False and reenganche_local
                for _, _, proceso, reenganche_local in lanzadas):
             return None
+        # Una corrida que puede seguir viva no admite otra clave ni relanzamientos.
+        if ESPERA_VENCIDA in recibos:
+            return str(raiz), Incompleto(SALIDA_ESPERA, str(raiz))
         if rechazos:
             # Prioriza el envío incierto: con reanudar conserva su identidad.
             prioridad = {'salida-sin-recibo': 0, 'recibo-malformado': 2}
@@ -1269,6 +1292,7 @@ class Jale:
         # válido quede en la caché y el intento siguiente no lo vuelva a lanzar.
         impedimento = SIN_IMPEDIMENTO
         en_curso = False
+        espera_vencida = False
         rechazos = []
         for n, cache, cache_disponible, desde_base, ultimo, proceso in lanzadas:
             try:
@@ -1284,6 +1308,7 @@ class Jale:
                             guardar(cache, str(ultimo.relative_to(self.estado)))
             except ResultadoInvalido as exc:
                 r = exc
+            espera_vencida = espera_vencida or r is ESPERA_VENCIDA
             if isinstance(r, RechazoLanzador):
                 rechazos.append(r)
             if r is EN_CURSO:
@@ -1322,6 +1347,8 @@ class Jale:
         if impedimento is False:
             return None
         if impedimento is not SIN_IMPEDIMENTO:
+            if espera_vencida:
+                return Incompleto(SALIDA_ESPERA, str(raiz))
             for rechazo in rechazos:
                 if not admite_relanzamiento(rechazo):
                     return rechazo

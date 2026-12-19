@@ -16,6 +16,15 @@ SALIDAS_TRANSPORTE = {255, 127}
 CANCELAR = 'cancelar.json'
 ACUSE_CANCELACION = 'cancelacion.json'
 SONDEO_CANCELACION_S = .1
+REENVIO_INT_S = 1
+# Jale sale con 79 cuando suelta la espera y la corrida sigue viva en el host.
+SALIDA_ESPERA = 79
+# El adaptador lo escribe sólo si el destino declarado deduplica por clave.
+DEDUPLICA = 'deduplica.json'
+ESPERA_79 = 'espera-79.json'
+PAUSA_79_S = 1
+TOPE_PAUSA_79_S = 60
+PLAZO_79_MAX_S = 7200
 
 
 def clave_registro(registro):
@@ -269,6 +278,13 @@ def esperar_prueba(registro):
     guardar(registro / 'codigo.json', 75)
 
 
+def senal_cancelacion(registro, entorno):
+    # En un destino que deduplica por clave, TERM sólo suelta la espera de una
+    # tarea en ejecución (79) y la corrida sigue en el host. INT la cancela en
+    # cualquier estado.
+    return signal.SIGINT if plazo_reenganche(registro, entorno) is not None else signal.SIGTERM
+
+
 def ejecutar(registro, argv, entorno, salida):
     pedido = registro / CANCELAR
     if pedido.exists():
@@ -278,15 +294,76 @@ def ejecutar(registro, argv, entorno, salida):
     with subprocess.Popen(argv, env=entorno, stdout=salida, stderr=salida) as lanzador:
         while lanzador.poll() is None:
             if pedido.exists():
+                senal = senal_cancelacion(registro, entorno)
                 try:
-                    lanzador.send_signal(signal.SIGTERM)
+                    lanzador.send_signal(senal)
                     acuse = 'senal-enviada' if lanzador.returncode is None else 'lanzador-terminado'
                 except OSError as error:
                     acuse = type(error).__name__
                 guardar(registro / ACUSE_CANCELACION, acuse)
+                # bash descarta un INT que llega mientras espera a un hijo en primer plano
+                # antes de instalar sus trampas; repetido, lo atiende la trampa.
+                while senal == signal.SIGINT and lanzador.poll() is None:
+                    try:
+                        return lanzador.wait(REENVIO_INT_S)
+                    except subprocess.TimeoutExpired:
+                        lanzador.send_signal(senal)
                 return lanzador.wait()
             time.sleep(SONDEO_CANCELACION_S)
         return lanzador.returncode
+
+
+def plazo_reenganche(registro, entorno):
+    """Segundos para reengancharse tras un 79; None si el destino no garantiza deduplicar."""
+    try:
+        datos = json.loads((registro / DEDUPLICA).read_text())
+    except (OSError, ValueError):
+        return None
+    plazo = datos.get('plazo_79_s') if isinstance(datos, dict) else None
+    # Sin la clave en el entorno del lanzador no hay con qué deduplicar.
+    if type(plazo) is int and 0 <= plazo <= PLAZO_79_MAX_S and entorno.get('REMOTE_RUN_CLAVE'):
+        return plazo
+
+
+def leer_espera(ruta):
+    try:
+        espera = json.loads(ruta.read_text())
+    except (OSError, ValueError):
+        return None
+    if (isinstance(espera, dict) and type(espera.get('desde')) in (int, float)
+            and type(espera.get('reenganches')) is int and espera['reenganches'] >= 0
+            and type(espera.get('plazo_s')) is int and type(espera.get('vencida')) is bool):
+        return espera
+
+
+def reenganchar(registro, argv, entorno, salida, plazo):
+    """Tras un 79 vuelve a lanzar el mismo argv con la misma clave hasta un terminal o el plazo.
+
+    Devuelve el código del último lanzamiento, o 79 si venció el plazo o se pidió cancelar.
+    """
+    ruta = registro / ESPERA_79
+    # La ventana sobrevive a un coordinador muerto; una vencida no se reabre.
+    espera = leer_espera(ruta) or dict(desde=time.time(), reenganches=0, plazo_s=plazo, vencida=False)
+    guardar(ruta, espera)
+    pedido = registro / CANCELAR
+    while not espera['vencida']:
+        limite = time.monotonic() + min(TOPE_PAUSA_79_S, PAUSA_79_S * 2 ** min(espera['reenganches'], 6))
+        while time.monotonic() < limite and not pedido.exists():
+            time.sleep(SONDEO_CANCELACION_S)
+        if pedido.exists():
+            # La corrida sigue en el host y ninguna señal la alcanza desde aquí.
+            guardar(registro / ACUSE_CANCELACION, 'espera-soltada')
+            return SALIDA_ESPERA
+        if time.time() >= espera['desde'] + espera['plazo_s']:
+            espera = dict(espera, vencida=True)
+            guardar(ruta, espera)
+            continue
+        espera = dict(espera, reenganches=espera['reenganches'] + 1)
+        guardar(ruta, espera)
+        codigo = ejecutar(registro, argv, entorno, salida)
+        if codigo != SALIDA_ESPERA:
+            return codigo
+    return SALIDA_ESPERA
 
 
 def coordinar(registro, descriptor=None):
@@ -304,12 +381,9 @@ def coordinar(registro, descriptor=None):
         iniciado = registro / 'iniciado.json'
         argv = json.loads((registro / 'solicitud.json').read_text())
         modo = None
-        if iniciado.exists():
+        reanudado = iniciado.exists()
+        if reanudado:
             clave = clave_iniciada(json.loads(iniciado.read_text()))
-            modo = recuperacion(registro)
-            if modo not in ('consulta', 'sin-despacho', 'desk'):
-                esperar_prueba(registro)
-                return
         else:
             clave = variables.get('SEN_RUN_ID') or clave_registro(registro)
             guardar(registro / 'destino.json', destino(argv, variables, clave))
@@ -320,6 +394,14 @@ def coordinar(registro, descriptor=None):
                 entorno.pop(nombre, None)
             else:
                 entorno[nombre] = valor
+        plazo = plazo_reenganche(registro, entorno)
+        if reanudado:
+            # Tras un 79 en un destino que deduplica, reengancharse no vuelve a enviar.
+            modo = ('espera-79' if plazo is not None and (registro / ESPERA_79).exists()
+                    else recuperacion(registro))
+            if modo not in ('consulta', 'sin-despacho', 'desk', 'espera-79'):
+                esperar_prueba(registro)
+                return
         try:
             with (registro / 'coordinador.log').open('a') as salida:
                 for _ in range(INTENTOS_TRANSPORTE):
@@ -327,7 +409,10 @@ def coordinar(registro, descriptor=None):
                         intencion = json.loads((registro / 'destino.json').read_text())
                         codigo = consultar(registro, argv, intencion, entorno, salida)
                     else:
-                        codigo = ejecutar(registro, argv, entorno, salida)
+                        codigo = (SALIDA_ESPERA if modo == 'espera-79'
+                                  else ejecutar(registro, argv, entorno, salida))
+                        if codigo == SALIDA_ESPERA and plazo is not None:
+                            codigo = reenganchar(registro, argv, entorno, salida, plazo)
                     if codigo not in SALIDAS_TRANSPORTE or (registro / CANCELAR).exists():
                         break
                     modo = recuperacion(registro)

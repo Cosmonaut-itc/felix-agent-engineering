@@ -2944,6 +2944,28 @@ Sin la clave `boat_esperar_no_sano_s`, se usa directamente `boat_esperar_s`.
 publica C y pide su CI. La clave es booleana, vale `false` por omisión y se
 lee en cada tick. Apagarla surte efecto en el tick siguiente sin instalar.
 
+`"deduplica_clave"` lista los hosts de Jale cuyo destino deduplica por
+`REMOTE_RUN_CLAVE`. Vale `[]` por omisión. Hoy sólo el desk deduplica. La Mini
+y Boat rechazan la clave con 2, y Boat la recibe como `SEN_RUN_ID` y no como
+`REMOTE_RUN_CLAVE`. Al crear un registro de un host declarado, el adaptador
+escribe `deduplica.json` con el plazo. Jale sale con 79 cuando suelta la espera y
+la tarea sigue en ejecución en el desk. Con `deduplica.json` y la clave en el
+entorno del lanzador, el coordinador relanza el mismo argv con la misma clave.
+Entre un intento y el siguiente espera 1 s, y la espera se duplica hasta un tope
+de 60 s. Sigue así hasta una salida distinta de 79 o hasta agotar
+`"plazo_79_s"`, que acepta enteros de 0 a 7200 y vale 1800 por omisión. Mientras
+espera, el registro no tiene `codigo.json` y el vigía no adelanta el tick. La
+ventana queda en `espera-79.json`. Si el coordinador muere en la ventana, el
+siguiente se reengancha sin consultar `recuperacion`. Si vence el plazo, o el
+destino no deduplica, el coordinador guarda 79 en `codigo.json`. El adaptador lo
+lee como `Incompleto(79)`, que pausa el tren con `necesita-juicio`
+(`incompleto-invalido`) sin gastar relanzamientos automáticos ni abrir otra
+clave. El 79 tiene prioridad sobre los rechazos y los 75 de los otros modos o
+intentos. La tarea puede seguir viva en el host. Antes de `absolver`, que abre
+una suite nueva, confirma en el desk que terminó o cancélala. Una cancelación
+pedida en la pausa entre reenganches no alcanza la tarea. El coordinador deja
+el acuse `espera-soltada` y el aviso lo registra como `error_cancelacion`.
+
 `"repeticiones_paralelas"` acepta enteros de 1 a 8 y se lee en cada tick.
 Con 1, el valor por omisión, los intentos corren en serie. Con un valor N
 mayor, cada efecto `repetir` adelanta reproducciones de la tanda hasta
@@ -3155,8 +3177,15 @@ Si falla el prelanzamiento, `prelanzamiento-fallido` registra el tren y
 el error, y la solicitud de CI se completa. Cuando el tren pasa a
 `Terminal`, el tick pide cancelar sus suites y repeticiones vivas, tanto
 confirmadas como especulativas. Cada coordinador lee la solicitud durable
-bajo el candado de su corrida, manda TERM al lanzador que creó y conserva
-el candado hasta que éste sale. La corrida pedida para cancelación queda fuera de los reintentos
+bajo el candado de su corrida, señala al lanzador que creó y conserva
+el candado hasta que éste sale. En un destino que deduplica por clave
+(`deduplica_clave`, con `REMOTE_RUN_CLAVE` en el entorno) manda INT y lo
+repite cada segundo mientras el lanzador vive. Ahí Jale responde a un TERM
+recibido después de «Running» soltando la espera (79), y la tarea sigue en el
+desk. INT cancela en cualquier estado. bash descarta un INT dirigido a su PID
+que llega antes de sus trampas, mientras espera a un hijo en primer plano. Por
+eso se repite. En los demás destinos manda TERM una vez, como antes.
+La corrida pedida para cancelación queda fuera de los reintentos
 y su salida queda sin consumir. Los eventos `suite-prelanzada-sin-leer` y
 `suite-sin-leer` registran en el mismo paso el modo, la clave (si llegó a
 escribirse), si ya había terminado al observarla, si se pidió cancelar y si
@@ -3180,8 +3209,8 @@ con los miembros admitidos.
 
 Boat atrapa TERM, pide la cancelación de la corrida despachada y al salir
 llama a `pool.soltar`. Si el pool no confirma la liberación, el arriendo
-vence por su TTL. En `desktop`, TERM pide cancelar la tarea identificada
-de Pueue. Si Boat ya cayó a `desktop`, la corrida sigue en el desk
+vence por su TTL. En `desktop`, INT pide cancelar la tarea identificada
+de Pueue; TERM sólo la cancela antes de «Running». Si Boat ya cayó a `desktop`, la corrida sigue en el desk
 (SEN-7715). `auto` hereda el comportamiento del host que elige. El
 lanzador de `mini` usa transporte SSH directo y carece de cancelación en
 el host. Los coordinadores de la versión anterior sólo leen `cancelar.json`
@@ -3249,6 +3278,7 @@ guarda un 125 con interrupción final de la tarea publicada,
 su diagnóstico y `PUEUE_INTERRUPTED=1` sin recibo, el
 detalle es `corrida-interrumpida`. Las demás salidas enteras sin recibo
 llevan el detalle `salida-sin-recibo`, también en Boat y en su caída al desk.
+La excepción es 79, que se lee como `Incompleto(79)` (ver `deduplica_clave`).
 Un 125 con `PUEUE_INTERRUPTED=1` pero sin `PUEUE_ID` y `PUEUE_REF`, como el
 de una corrida lanzada antes del relevo, no acredita la interrupción. Sigue
 la política de `salida-sin-recibo`: dos reenganches sin otra clave ni
