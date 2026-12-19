@@ -121,6 +121,7 @@ class SubidaTests(Base):
                                       or "continuacion" in n})
                     self.assertEqual(l.continuaciones(REPO), ())
                     fila, _ = apartado()
+                    self.assertEqual(l.vueltas(REPO, fila.conjunto), 0)
                     antes = self.cantidad_eventos(l), l.estado(REPO)
                     with self.assertRaisesRegex(ValueError, "sin el escritor de continuaciones"):
                         self.guardar(l, None, fila)
