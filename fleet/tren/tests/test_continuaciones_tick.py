@@ -70,6 +70,8 @@ class Base(unittest.TestCase):
 
     def avanzar_main(self):
         self.mains += 1
+        # Un aterrizaje deja en el origen un main que la fuente no tiene.
+        self.comando(self.fuente, "fetch", "--quiet", str(self.origen), "+refs/heads/main:refs/remotes/origen/main")
         main = self.commit({"comun": "base\n", f"ajeno-{self.mains}": "cambio\n"}, (self.remoto(),))
         self.push(main, "refs/heads/main")
         # El lanzador falso corre sobre config["base"] cuando el argv no la trae.
@@ -243,8 +245,12 @@ class Escenarios(Base):
         self.assertEqual(lote.fase.candidato.B, main)
         self.hasta(lambda e, f: f[0].estado != "en-curso")
         fila, = self.filas()
-        # El rearmado corrió la suite: el rojo volvió y se diagnosticó de cero.
+        # El rearmado corrió la suite: el rojo volvió y se diagnosticó de cero,
+        # con el presupuesto del intento y no con el saldo de la fila abierta.
         self.assertEqual((fila.intentos[-1].fin, fila.estado), ("apartado", "apartada"))
+        lote = next(t for t in self.estado().trenes if t.id == fila.intentos[-1].tren)
+        self.assertEqual(lote.fase.expediente.tren.fase.presupuesto_s, fila.intentos[-1].presupuesto_s)
+        self.assertGreater(fila.intentos[-1].presupuesto_s, 0)
         self.contabilidad()
 
     def test_main_avanza_durante_la_continuacion(self):

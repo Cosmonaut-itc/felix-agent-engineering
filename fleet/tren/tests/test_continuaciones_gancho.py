@@ -189,7 +189,9 @@ class Reglas(Base):
             def escribir(anterior, nueva):
                 with l.transaccion():
                     l.guardar_continuacion(REPO, anterior, nueva)
+            # Base sin candidato, otro presupuesto, un candidato que no es texto o un intento cerrado.
             for ilegal in (con(fila, base="e" * 40), con(fila, presupuesto_s=31.0),
+                           con(fila, base="e" * 40, candidato=5), con(fila, base="e" * 40, candidato=["f" * 40]),
                            replace(fila, intentos=(replace(fila.intentos[0], base="e" * 40),) + fila.intentos[1:])):
                 with self.assertRaises(sqlite3.IntegrityError):
                     escribir(fila, ilegal)
@@ -276,9 +278,12 @@ class Guardas(Base):
     def quieto(self, ticks=4):
         """Ningún tick cambia la fila ni crea un lote."""
         filas, trenes = self.filas(), [t.id for t in self.estado().trenes]
+        sin_fila = self.eventos("continuacion-sin-fila")
         for _ in range(ticks):
             self.tick()
             self.assertEqual((self.filas(), [t.id for t in self.estado().trenes]), (filas, trenes))
+        # Una fila que espera no deja que su APARTADO se adopte como si no la tuviera.
+        self.assertEqual(self.eventos("continuacion-sin-fila"), sin_fila)
 
     def test_espera_con_pausa_y_no_actua_en_el_tick_de_una_orden(self):
         self.hasta(apartada)
@@ -307,7 +312,191 @@ class Guardas(Base):
         self.ctx.config["continuar_diagnosticos"] = True
         self.hasta(en_curso, maximo=3)
 
-    def forzar(self, hecho, antes=lambda: None):
+    def test_espera_mientras_vive_otro_lote(self):
+        """Con un lote vivo el gancho no actúa: ni lanza ni retiene. Sigue cuando todos terminan."""
+        self.hasta(apartada)
+        self.ctx.config["continuar_diagnosticos"] = False
+        self.agregar(4)
+        self.hasta(lambda e, f: any(not isinstance(t.fase, Terminal) for t in e.trenes))
+        self.ctx.config["continuar_diagnosticos"] = True
+        filas, vivos = self.filas(), 0
+        for _ in range(40):
+            self.tick()
+            estado = self.estado()
+            if all(isinstance(t.fase, Terminal) for t in estado.trenes):
+                break
+            vivos += 1
+            self.assertEqual(self.filas(), filas)
+            self.assertEqual(sum(not isinstance(t.fase, Terminal) for t in estado.trenes), 1)
+        else:
+            self.fail("el lote del PR nuevo no terminó")
+        self.assertGreater(vivos, 0)
+        self.hasta(lambda e, f: f[0].estado != "apartada", maximo=3)
+
+    def test_espera_con_una_preparacion_sin_cancelar(self):
+        """Un pre-aterrizaje pendiente del lote apartado es asunto de otro tick: la fila espera."""
+        import sys
+        self.hasta(apartada)
+        apartado = self.estado().trenes[-1]
+        # Como la de un lote que llegó a promover con pre-aterrizaje: su C no está en main.
+        C = self.miembros[0][1]
+        registro = {"solicitud": {"id": "previo-u3", "tren": apartado.id, "B": self.remoto(), "C": C},
+                    "arbol": self.comando(self.origen, "rev-parse", C + "^{tree}"), "heads": [C],
+                    "gancho": {"comando": [sys.executable], "plazo_s": 10}}
+        with closing(Ledger()) as l, l.transaccion():
+            l.db.execute("INSERT INTO pre_aterrizajes VALUES (?, ?, ?, 1)",
+                         ("previo-u3", REPO, json.dumps(registro)))
+        acciones = []
+
+        def invocar(config, solicitud, accion):
+            acciones.append(accion)
+            return "fallo"
+        with patch("preaterrizaje.invocar", side_effect=invocar):
+            self.quieto()
+        self.assertIn("cancelar", acciones)
+        with patch("preaterrizaje.invocar", return_value="cancelado"):
+            self.hasta(en_curso, maximo=3)
+        with closing(Ledger()) as l:
+            self.assertFalse(l.db.execute("SELECT 1 FROM pre_aterrizajes WHERE pendiente").fetchone())
+
+    def test_continuacion_que_no_paga_una_repeticion_se_retiene(self):
+        """El dominio no lanza un intento sin nada que pedir; el tick retiene con su motivo y no deja pausa."""
+        self.hasta(apartada)
+        trenes = [t.id for t in self.estado().trenes]
+        real = continuaciones.decidir_continuacion
+
+        def decidir(*args, **kwargs):
+            # Como un saldo del conjunto de 5 s: más que un ulp, menos que una repetición (20 s).
+            decision = real(*args, **kwargs)
+            return replace(decision, presupuesto_s=5.0) if isinstance(decision, Continuar) else decision
+        with patch.object(continuaciones, "decidir_continuacion", decidir):
+            self.hasta(retenida, maximo=3)
+        fila, = self.filas()
+        self.assertEqual((fila.motivo, len(fila.intentos)), ("presupuesto-de-conjunto-agotado", 1))
+        estado = self.estado()
+        self.assertEqual(([t.id for t in estado.trenes], estado.pausa), (trenes, None))
+
+    def leer_miembros(self, error=None, **cambio):
+        """Sólo la lectura de los miembros de un lote terminal, la del gancho, falla o cambia."""
+        real = self.ctx.observador.refrescar
+
+        def refrescar(foto, ahora):
+            if foto.trenes:
+                return real(foto, ahora)
+            if error is not None:
+                raise error
+            return replace(real(foto, ahora), **cambio)
+        return patch.object(self.ctx.observador, "refrescar", side_effect=refrescar)
+
+    def test_lectura_incierta_espera(self):
+        self.hasta(apartada)
+        with self.leer_miembros(lectura_incierta=True):
+            self.quieto(ticks=2)
+        self.hasta(en_curso, maximo=3)
+
+    def test_lectura_sobre_otro_main_espera(self):
+        """Main se movió entre la observación del tick y la de los miembros: no se juzga con dos bases."""
+        self.hasta(apartada)
+        with self.leer_miembros(base="0" * 40):
+            self.quieto(ticks=2)
+        self.hasta(en_curso, maximo=3)
+
+    def test_un_limite_de_github_en_la_lectura_sube_al_tick(self):
+        from observador import LimiteGitHub
+        self.hasta(apartada)
+        filas = self.filas()
+        with self.leer_miembros(LimiteGitHub("core", self.ahora + 3600)):
+            self.ahora += 10
+            with self.assertRaises(LimiteGitHub):
+                self.ctx.tick(self.ahora)
+        self.assertEqual(self.filas(), filas)
+        self.hasta(en_curso, maximo=3)
+
+    def test_una_lectura_fallida_espera(self):
+        self.hasta(apartada)
+        with self.leer_miembros(OSError("red")):
+            self.quieto(ticks=2)
+        self.hasta(en_curso, maximo=3)
+
+    def test_decide_primero_la_fila_mas_antigua(self):
+        """P7: con dos filas apartadas decide la de miembros más antiguos, no la primera escrita."""
+        self.hasta(apartada)
+        real, = self.filas()
+        otra = replace(real, conjunto="c" * 64, antiguedad=real.antiguedad - 1,
+                       intentos=(replace(real.intentos[0], tren="lote-de-otro-conjunto"),))
+        self.ajenas.add((otra.conjunto, otra.vuelta))
+        with closing(Ledger()) as l, l.transaccion():
+            l.guardar_continuacion(REPO, None, otra)
+        self.tick()
+        filas = {f.conjunto: f for f in self.filas()}
+        # Su lote no está en el ledger: se retiene, y la del lote real espera su turno.
+        self.assertEqual((filas[otra.conjunto].estado, filas[otra.conjunto].motivo),
+                         ("retenida", "candidato-no-verificable"))
+        self.assertEqual(filas[real.conjunto], real)
+        self.tick()
+        self.assertEqual({f.conjunto: f.estado for f in self.filas()}[real.conjunto], "en-curso")
+
+    def test_cabeza_fifo_mas_antigua_gana_y_la_fila_no_se_escribe(self):
+        """P7 en el paso: si la cabeza FIFO es más antigua arma su lote, y la fila sigue apartada."""
+        self.hasta(apartada)
+        filas = self.filas()
+        real = continuaciones.preparar
+
+        def preparar(*args, **kwargs):
+            # Como un conjunto más nuevo que el PR que acaba de entrar.
+            accion = real(*args, **kwargs)
+            if accion is not None and accion.lanzamiento is not None:
+                accion = replace(accion, lanzamiento=replace(accion.lanzamiento, antiguedad=float("inf")))
+            return accion
+        self.agregar(4)
+        with patch.object(continuaciones, "preparar", preparar):
+            self.tick()
+        vivo, = [t for t in self.estado().trenes if not isinstance(t.fase, Terminal)]
+        self.assertEqual(len(vivo.recibos), 1)
+        self.assertEqual(self.filas(), filas)
+
+    def test_continuar_lote_exige_la_custodia_y_la_base(self):
+        """El lote se continúa sólo con la custodia entera del APARTADO y sobre la base de la decisión."""
+        import operativo
+        from dominio import paso
+        self.hasta(apartada)
+        capturas = []
+        real = operativo.continuar_lote
+
+        def continuar_lote(*args):
+            capturas.append(args)
+            return real(*args)
+        with patch.object(operativo, "continuar_lote", continuar_lote):
+            self.hasta(en_curso, maximo=3)
+        estado, observacion, lanzamiento = capturas[-1]
+        miembros = [e for e in estado.entradas if e.tren == lanzamiento.apartado]
+        self.assertGreater(len(miembros), 1)
+        self.assertIsNotNone(real(estado, observacion, lanzamiento)[0])
+        for entradas in (tuple(e for e in estado.entradas if e is not miembros[0]),
+                         tuple(replace(e, tren=None) if e is miembros[0] else e for e in estado.entradas)):
+            self.assertEqual(real(replace(estado, entradas=entradas), observacion, lanzamiento),
+                             (None, "candidato-no-verificable"))
+        nuevo, _ = paso(estado, observacion)
+        self.assertIn(lanzamiento.decision.tren, {t.id for t in nuevo.trenes})
+        otro, _ = paso(estado, replace(observacion, base="0" * 40))
+        self.assertNotIn(lanzamiento.decision.tren, {t.id for t in otro.trenes})
+
+    def test_el_seguimiento_parte_de_lo_guardado(self):
+        """Un tick con orden da dos pasos: el segundo compara con la fila que guardó el primero."""
+        self.hasta(en_curso)
+        fila, = self.filas()
+        estado = self.estado()
+        seguimiento = continuaciones.Seguimiento([fila], (), False)
+        ultimo = fila.intentos[-1]
+        nueva = replace(fila, intentos=fila.intentos[:-1] + (replace(ultimo, gastado_s=ultimo.gastado_s + 1),))
+        seguimiento.guardado(estado, (fila, nueva))
+        self.assertEqual((seguimiento.fila, seguimiento.trenes), (nueva, estado.trenes))
+        seguimiento.guardado(estado, None)
+        self.assertEqual(seguimiento.fila, nueva)
+        seguimiento.guardado(estado, (nueva, replace(nueva, estado="retenida")))
+        self.assertIsNone(seguimiento.fila)
+
+    def sin_su_paso(self, hecho, antes=lambda: None):
         """hecho() con un Seguimiento que no cierra: el lote de la fila en curso termina sin su paso."""
         self.hasta(en_curso)
         antes()
@@ -322,6 +511,29 @@ class Guardas(Base):
             else:
                 self.fail("el lote no terminó")
         self.assertEqual(self.filas()[0].estado, "en-curso")
+        return fila
+
+    def test_no_reconcilia_en_el_tick_de_una_orden(self):
+        """El tick que aplica una orden es del control: el gancho espera al siguiente (E10)."""
+        fila = self.sin_su_paso(lambda: None)
+
+        def crudo():
+            # Sin invariantes: la fila en curso de un lote terminado es el estado que se reconcilia.
+            self.ahora += 10
+            self.ctx.tick(self.ahora)
+        self.control("pausa")
+        crudo()
+        self.assertIsNotNone(self.estado().pausa)
+        self.assertEqual((self.filas(), self.eventos(continuaciones.EVENTO_RECONCILIADA)), ([fila], []))
+        self.control("pausa", "--levantar")
+        crudo()
+        self.assertEqual(self.eventos(continuaciones.EVENTO_RECONCILIADA), [])
+        self.tick()
+        evento, = self.eventos(continuaciones.EVENTO_RECONCILIADA)
+        self.assertEqual(evento["tren"], fila.intentos[-1].tren)
+
+    def forzar(self, hecho, antes=lambda: None):
+        fila = self.sin_su_paso(hecho, antes)
         self.tick()
         evento, = self.eventos(continuaciones.EVENTO_RECONCILIADA)
         nueva, = self.filas()

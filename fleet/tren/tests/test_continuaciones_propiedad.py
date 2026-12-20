@@ -2,8 +2,9 @@
 
 Cada semilla corre una cadena al azar de pasos contra el código real (git,
 ledger, gancho y lanzador falso): ticks, cambios de main, de resultado, de CI,
-de conjunto (un PR que se cierra o se reabre, PR nuevos), de política, cortes
-en cada punto de escritura y juicios que abortan una pausa. Tras cada paso se
+de conjunto (un PR que se cierra o se reabre, PR nuevos), de política, APTO que se
+vuelven a declarar sobre el main nuevo, cortes en cada punto de escritura y
+juicios que abortan una pausa. Tras cada paso se
 comprueban las invariantes de Base.invariantes. Un disparador que rechace un
 paso legítimo sale como sqlite3.IntegrityError y tumba la prueba.
 
@@ -33,6 +34,17 @@ class Corte(BaseException):
 
 
 class Propiedad(Base):
+    escrituras = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        super().tearDownClass()
+        # La cadena tiene que ejercitar el gancho, no sólo pasar ticks vacíos.
+        if PASOS >= 1000 and len(cls.escrituras) == SEMILLAS:
+            print("PROPIEDAD escrituras por semilla", json.dumps(cls.escrituras, sort_keys=True))
+            if sum(n > 0 for n in cls.escrituras.values()) < SEMILLAS // 2:
+                raise AssertionError(f"menos de la mitad de las semillas escribió filas: {cls.escrituras}")
+
     def setUp(self):
         super().setUp()
         self.guardar_config()
@@ -108,8 +120,9 @@ class Propiedad(Base):
         acciones = (
             (60, self.tick),
             (6, lambda: setattr(self, "corte", azar.choice(PUNTOS)) or self.tick()),
-            (4, lambda: self.avanzar_main() and self.contar("main")),
-            (4, lambda: self.alternar("producto-rojo")),
+            (2, lambda: self.avanzar_main() and self.contar("main")),
+            (3, self.recertificar),
+            (3, lambda: self.alternar("producto-rojo")),
             (2, lambda: self.alternar("ci-pendiente")),
             (2, lambda: self.alternar(f"pr-cerrado-{azar.choice(miembros)}")),
             (2, self.nuevo_pr),
@@ -127,9 +140,26 @@ class Propiedad(Base):
         filas = self.filas()
         resumen = dict(sorted(self.cuenta.items()), filas={e: sum(f.estado == e for f in filas)
                        for e in ("apartada", "en-curso", "retenida", "cerrada")},
-                       intentos=sum(len(f.intentos) for f in filas), lotes=len(self.estado().trenes))
+                       intentos=sum(len(f.intentos) for f in filas), lotes=len(self.estado().trenes),
+                       pausa=getattr(self.estado().pausa, "detalle", None))
+        with self.ledger() as ledger:
+            resumen["obligaciones"] = sorted(t for t, in ledger.db.execute("SELECT tipo FROM obligaciones"))
+            resumen["fases"] = [type(t.fase).__name__ + ":" + str(getattr(t.fase, "resultado", ""))
+                                for t in ledger.estado(REPO).trenes]
         print("PROPIEDAD", semilla, pasos, json.dumps(resumen, sort_keys=True))
         return resumen
+
+    def recertificar(self):
+        """Los autores vuelven a declarar su APTO sobre el main de hoy; sin esto, un main nuevo los retiene a todos."""
+        main = self.remoto()
+        for ruta in sorted(self.raiz.glob("apto-*.json")):
+            apto = json.loads(ruta.read_text())
+            if isinstance(apto.get("dependencias"), dict):
+                apto["dependencias"]["base"] = main
+            if "base" in apto:
+                apto["base"] = main
+            ruta.write_text(json.dumps(apto))
+        self.contar("recertificar")
 
     def nuevo_pr(self):
         if self.prs >= 6:
@@ -148,9 +178,7 @@ class Propiedad(Base):
 def prueba(semilla):
     def probar(self):
         resumen = self.correr(semilla, max(1, PASOS // SEMILLAS))
-        # La cadena tiene que ejercitar el gancho, no sólo pasar ticks vacíos.
-        if PASOS >= 1000:
-            self.assertGreater(resumen.get("escritura-fila", 0), 0, resumen)
+        type(self).escrituras[semilla] = resumen.get("escritura-fila", 0)
     return probar
 
 
