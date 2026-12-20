@@ -1797,9 +1797,8 @@ tope, su gasto, sus huellas y su antigüedad. Sobre el mismo APARTADO, el
 intento 0 es el último de la anterior, vuelve con los mismos recibos y no se
 cobra otra vez. Otro lote se cobra y no puede repetir uno de la cadena. Entra
 sólo si a la vuelta anterior le quedaba tope, y el presupuesto de su intento 0
-no pasa de ese saldo. El presupuesto de la política no está en la base, así
-que el disparador sólo refleja la parte del tope de `saldo_conjunto`. La otra
-parte, no pasar de la política, la comprueba `abrir_continuacion`.
+no pasa de ese saldo. Es la misma cota que pone `abrir_continuacion`: la
+política acota al sembrar el diagnóstico (`saldo_conjunto`), no al apartar.
 
 Cada gasto, el de la fila y el de cada intento, sea de esta vuelta o heredado,
 es un número finito y no negativo. Una fila que se cierra desde apartada lleva

@@ -310,8 +310,8 @@ ALTA = COHERENCIA + (
         f"CASE WHEN p.key < {_largo_anterior('previos')} THEN {_anterior_en('previos', 'p.key')} "
         f"ELSE {_anterior_en('intentos', 'p.key - ' + _largo_anterior('previos'))} END))")),
     ("herencia: tope", f"{_VUELTA} > 0 AND {_nueva('$.tope_s')} IS NOT {_anterior('$.tope_s')}"),
-    # Otro lote diagnosticó con lo que quedaba del tope. La política no está en
-    # la base: su parte de saldo_conjunto la comprueba abrir_continuacion.
+    # Otro lote diagnosticó con lo que quedaba del tope: la misma cota que
+    # abrir_continuacion, porque la política acota al sembrar, no al apartar.
     ("herencia: saldo", f"{_VUELTA} > 0 AND NOT {_MISMO} AND NOT coalesce({_SALDO_ANTERIOR} > 0 "
                         f"AND {_nueva('$.intentos[0].presupuesto_s')} <= {_SALDO_ANTERIOR} "
                         f"+ {_holgura(_SALDO_ANTERIOR)}, 0)"),

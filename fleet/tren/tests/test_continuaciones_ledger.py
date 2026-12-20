@@ -985,11 +985,10 @@ class VueltaTests(Base):
             self.guardar(l, None, leve)
             self.guardar(l, leve, cerrar(leve))
             malformada(cerrar(leve), lote)
-        # El presupuesto del lote nuevo. Con la política holgada, uno dentro de la
-        # holgura del tope; con la de siempre, uno que pasa de la política y no del
-        # tope. El disparador sólo ve la parte del tope.
+        # El presupuesto del lote nuevo dentro de la holgura del tope: abrir lo
+        # rechaza y el disparador, que relee el double, lo deja.
         saldo = cerrada.tope_s - cerrada.gastado_s
-        for presupuesto_s, politica in ((saldo * (1 + 1e-12), 2 * saldo), (PRESUPUESTO + 1, PRESUPUESTO)):
+        for presupuesto_s, politica in ((saldo * (1 + 1e-12), 2 * saldo),):
             with self.subTest(presupuesto_s=presupuesto_s, politica=politica):
                 self.setUp()
                 self.subir(False, True)
