@@ -389,8 +389,46 @@ SOLO_AGREGAR = (
 )
 
 
+def disparadores_continuaciones():
+    """Texto vigente de cada disparador, tal como lo guarda sqlite_master.
+
+    Sin «IF NOT EXISTS» y con un espacio entre palabras: SQLite guarda así el
+    texto, y compararlo con el guardado dice si la regla de un ledger ya subido
+    es la de este código.
+    """
+    return {
+        "continuaciones_alta": "CREATE TRIGGER continuaciones_alta BEFORE INSERT ON continuaciones "
+                               f"BEGIN {guardas(ALTA)} END",
+        "continuaciones_cambio": "CREATE TRIGGER continuaciones_cambio BEFORE UPDATE ON continuaciones "
+                                 f"BEGIN {guardas(COHERENCIA + SOLO_AGREGAR)} END",
+        "continuaciones_sin_borrado": "CREATE TRIGGER continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
+                                      "BEGIN SELECT RAISE(ABORT, 'continuación sin borrado'); END",
+    }
+
+
+def reglas_desfasadas(db):
+    """Los disparadores que faltan o cuyo texto no es el vigente, por nombre."""
+    vigentes = disparadores_continuaciones()
+    guardados = dict(db.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN ({','.join('?' * len(vigentes))})",
+        tuple(vigentes)).fetchall())
+    return {nombre: sql for nombre, sql in vigentes.items() if guardados.get(nombre) != sql}
+
+
+def instalar_reglas(db):
+    """Reemplaza sólo lo que difiere, dentro de la transacción del llamador.
+
+    El DDL de SQLite es transaccional: si una sentencia falla, el ROLLBACK
+    deja los disparadores anteriores. Las filas ya guardadas no se revalidan;
+    la regla nueva frena el siguiente cambio que la incumpla.
+    """
+    for nombre, sql in reglas_desfasadas(db).items():
+        db.execute(f"DROP TRIGGER IF EXISTS {nombre}")
+        db.execute(sql)
+
+
 def crear_continuaciones(db):
-    """Tabla de SEN-9726 con sus guardas. Sólo la crea la subida al bit de continuaciones."""
+    """Tabla de SEN-9726 con sus guardas vigentes. Sólo la crea la subida al bit de continuaciones."""
     db.execute("CREATE TABLE IF NOT EXISTS continuaciones (id TEXT PRIMARY KEY, "
                "repo TEXT NOT NULL, conjunto TEXT NOT NULL, estado TEXT NOT NULL CHECK("
                "estado IN ('apartada','en-curso','retenida','cerrada')), tren TEXT NOT NULL, "
@@ -400,12 +438,7 @@ def crear_continuaciones(db):
                "ON continuaciones(repo, conjunto) WHERE estado!='cerrada'")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_en_curso "
                "ON continuaciones(repo) WHERE estado='en-curso'")
-    db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_alta BEFORE INSERT ON continuaciones "
-               f"BEGIN {guardas(ALTA)} END")
-    db.execute(f"CREATE TRIGGER IF NOT EXISTS continuaciones_cambio BEFORE UPDATE ON continuaciones "
-               f"BEGIN {guardas(COHERENCIA + SOLO_AGREGAR)} END")
-    db.execute("CREATE TRIGGER IF NOT EXISTS continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
-               "BEGIN SELECT RAISE(ABORT, 'continuación sin borrado'); END")
+    instalar_reglas(db)
 
 
 def actualizar_escritor(db, version, bits=None):
@@ -983,13 +1016,19 @@ class Ledger:
         return None
 
     def subir_continuaciones(self):
-        """Sólo un tick con continuar_diagnosticos encendida sube el ledger al bit de continuaciones."""
-        if self.existe_tabla("continuaciones"):
+        """Sólo un tick con continuar_diagnosticos encendida sube el ledger al bit de continuaciones.
+
+        Un ledger ya subido recibe las reglas vigentes si las suyas difieren;
+        con las vigentes, no escribe.
+        """
+        if self.existe_tabla("continuaciones") and not reglas_desfasadas(self.db):
             return
         with nullcontext() if self.db.in_transaction else self.transaccion():
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
             if not capacidades(version) & CONTINUACIONES:
                 actualizar_escritor(self.db, version, capacidades(version) | CONTINUACIONES)
+            else:
+                crear_continuaciones(self.db)
 
     def bajar_continuaciones(self, ahora):
         """Quita el bit de continuaciones: 44 vuelve a 24 y 54 a 34. None, o el motivo que lo impide.
@@ -1066,6 +1105,9 @@ class Ledger:
         """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""
         if not self.existe_tabla("continuaciones"):
             raise ValueError("continuación sin el escritor de continuaciones")
+        # Quien escribe una fila la escribe con sus reglas, aunque ningún
+        # tick con la opción encendida las haya puesto todavía.
+        instalar_reglas(self.db)
         if (not isinstance(nueva, Continuacion) or nueva.version != VERSION_CONTINUACION
                 or nueva.repo != repo or not nueva.intentos
                 or anterior is not None and id_fila_continuacion(anterior) != id_fila_continuacion(nueva)):

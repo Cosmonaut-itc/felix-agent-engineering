@@ -24,7 +24,8 @@ from compactacion_ledger import bajar_continuaciones, bajar_recuperacion, compac
 from dominio import (Cerrar, Continuar, Efecto, Retener, Terminal, Tren, abrir_continuacion,
                      aplicar_continuacion, cerrar_intento, datos, decidir_continuacion,
                      id_fila_continuacion, vuelta_cerrada_valida)
-from ledger import Ledger, codificar
+import ledger as modulo_ledger
+from ledger import Ledger, codificar, disparadores_continuaciones, reglas_desfasadas
 
 # Lo que abre cdef1dc3: sin las decenas 4 y 5, y sin escritor_tren_v4.
 VERSIONES_CDEF = (1, 2, 3, 4, 11, 12, 14, 21, 22, 24, 31, 32, 34)
@@ -130,6 +131,37 @@ class Base(base.Aislado):
         """Guarda cada fila sobre la anterior, desde el alta: una fila nace apartada."""
         for anterior, nueva in zip((None,) + filas, filas):
             self.guardar(l, anterior, nueva)
+
+    def probar(self, l, sql, valores):
+        """Corre una escritura y la deshace. El mensaje con que SQLite la frenó, o None."""
+        l.db.execute("SAVEPOINT caso")
+        try:
+            l.db.execute(sql, valores)
+            return None
+        except sqlite3.DatabaseError as exc:
+            return str(exc)
+        finally:
+            l.db.execute("ROLLBACK TO caso")
+            l.db.execute("RELEASE caso")
+
+    def sin_alta(self, l, d):
+        """El mensaje con que frena el INSERT de `d` sin el disparador de alta."""
+        l.db.execute("SAVEPOINT sin_alta")
+        try:
+            l.db.execute("DROP TRIGGER continuaciones_alta")
+            return self.insertar(l, d)
+        finally:
+            l.db.execute("ROLLBACK TO sin_alta")
+            l.db.execute("RELEASE sin_alta")
+
+    def insertar(self, l, d, **cambios):
+        return self.probar(l, "INSERT INTO continuaciones VALUES (:id, :repo, :conjunto, :estado, :tren, :payload)",
+                           columnas(d, **cambios))
+
+    def cambiar(self, l, d, **cambios):
+        cambios.setdefault("id", l.db.execute("SELECT id FROM continuaciones").fetchone()[0])
+        return self.probar(l, "UPDATE continuaciones SET id=:id, repo=:repo, conjunto=:conjunto, "
+                              "estado=:estado, tren=:tren, payload=:payload", columnas(d, **cambios))
 
 
 class SubidaTests(Base):
@@ -254,6 +286,137 @@ class SubidaTests(Base):
                 previa_conexion.execute("INSERT INTO trains VALUES (?, ?, ?)", ("x", REPO, "{}"))
 
 
+def reglas_viejas():
+    """Las reglas de un programa anterior: «incoherente: motivo» no frena nada (revisión B, S7)."""
+    viejas = modulo_ledger.COHERENCIA[:-1] + (("incoherente: motivo", "0"),)
+    alta = viejas + modulo_ledger.ALTA[len(modulo_ledger.COHERENCIA):]
+    return patch.multiple(modulo_ledger, COHERENCIA=viejas, ALTA=alta)
+
+
+def disparadores(db):
+    return dict(db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                           "AND tbl_name='continuaciones' AND name LIKE 'continuaciones_%'").fetchall())
+
+
+def schema_version(db):
+    return db.execute("PRAGMA schema_version").fetchone()[0]
+
+
+class ReglasVigentesTests(Base):
+    """Un ledger que ya tiene el bit de continuaciones recibe las reglas de este código."""
+
+    def subir_con_viejas(self, recuperacion):
+        with reglas_viejas():
+            self.subir(recuperacion, True)
+            with closing(Ledger()) as l:
+                viejos = disparadores(l.db)
+        self.assertEqual(set(viejos), set(disparadores_continuaciones()))
+        self.assertNotEqual(viejos, disparadores_continuaciones())
+        return viejos
+
+    def assertVigentes(self, esperado):
+        with closing(Ledger()) as l:
+            self.assertEqual(version(l.db), esperado)
+            self.assertEqual(disparadores(l.db), disparadores_continuaciones())
+            self.assertEqual(reglas_desfasadas(l.db), {})
+            # La regla que el programa anterior no tenía frena otra vez.
+            fila, _ = apartado()
+            cerrado = con(aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0),
+                          lambda d: d.update(motivo=None))
+            self.assertEqual(self.insertar(l, cerrado), "continuación incoherente: motivo")
+
+    def test_cada_camino_con_el_bit_instala_las_reglas_vigentes(self):
+        caminos = (
+            ("volver a subir", False, lambda: self.subir(False, True), 44),
+            ("volver a subir con recuperación", True, lambda: self.subir(True, True), 54),
+            ("fijar_recuperacion 44→54", False, lambda: self.subir(True, False), 54),
+            ("bajar_recuperacion 54→44", True,
+             lambda: self.assertEqual(bajar_recuperacion()[1]["user_version"], 44), 44),
+        )
+        for nombre, recuperacion, camino, esperado in caminos:
+            with self.subTest(camino=nombre):
+                self.setUp()
+                self.subir_con_viejas(recuperacion)
+                camino()
+                self.assertVigentes(esperado)
+
+    def test_escribir_una_fila_instala_las_reglas_vigentes(self):
+        self.subir_con_viejas(False)
+        fila, _ = apartado()
+        with closing(Ledger()) as l:
+            self.guardar(l, None, fila)
+        self.assertVigentes(44)
+
+    def test_compactar_un_formato_viejo_instala_las_reglas_vigentes(self):
+        for fisico in (1, 2):
+            with self.subTest(fisico=fisico):
+                self.setUp()
+                with closing(Ledger()) as l:
+                    db = l.db
+                    db.execute("DROP VIEW events")
+                    db.execute("DROP TABLE event_rows")
+                    db.execute("DROP TABLE event_payloads")
+                    if fisico == 2:
+                        from test_ledger_compactar import crear_eventos_v2
+                        crear_eventos_v2(db)
+                    else:
+                        db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                                   "repo TEXT NOT NULL, tipo TEXT NOT NULL, instante REAL NOT NULL, "
+                                   "payload TEXT NOT NULL)")
+                        db.execute("PRAGMA user_version=1")
+                with reglas_viejas():
+                    self.assertEqual(self.subir(False, True), 40 + fisico)
+                self.assertEqual(compactar(), (0, {"estado": "compactado"}))
+                self.assertVigentes(44)
+
+    def test_con_la_opcion_apagada_no_escribe(self):
+        """Ni un tick apagado ni la compactación de un ledger al día tocan sus reglas."""
+        viejos = self.subir_con_viejas(False)
+        with closing(Ledger()) as l:
+            antes = schema_version(l.db)
+        self.assertEqual(self.subir(False, False), 44)
+        self.assertEqual(compactar(), (0, {"estado": "ya-compactado"}))
+        with closing(Ledger()) as l:
+            self.assertEqual(schema_version(l.db), antes)
+            self.assertEqual(disparadores(l.db), viejos)
+        # El primer tick encendido las pone antes de cualquier escritura.
+        self.subir(False, True)
+        self.assertVigentes(44)
+
+    def test_con_las_reglas_vigentes_no_reescribe(self):
+        self.subir(False, True)
+        with closing(Ledger()) as l:
+            antes = schema_version(l.db)
+            l.subir_continuaciones()
+            fila, _ = apartado()
+            self.guardar(l, None, fila)
+            self.assertEqual(schema_version(l.db), antes)
+            # Un ledger subido por un programa anterior con las mismas reglas
+            # guarda el texto sin «IF NOT EXISTS»: tampoco se reescribe.
+            l.db.execute("BEGIN IMMEDIATE")
+            for nombre, sql in disparadores_continuaciones().items():
+                l.db.execute(f"DROP TRIGGER {nombre}")
+                l.db.execute(sql.replace("CREATE TRIGGER ", "CREATE  TRIGGER  IF NOT EXISTS ", 1))
+            l.db.execute("COMMIT")
+            self.assertEqual(reglas_desfasadas(l.db), {})
+            antes = schema_version(l.db)
+            l.subir_continuaciones()
+            self.assertEqual(schema_version(l.db), antes)
+
+    def test_un_fallo_al_instalar_deja_las_reglas_anteriores(self):
+        viejos = self.subir_con_viejas(False)
+        vigentes = disparadores_continuaciones()
+        rotas = dict(vigentes, continuaciones_sin_borrado=vigentes["continuaciones_sin_borrado"].replace(
+            "SELECT RAISE", "SELECT nada_de_nada(", 1))
+        with closing(Ledger()) as l, patch.object(modulo_ledger, "disparadores_continuaciones", lambda: rotas):
+            with self.assertRaises(sqlite3.OperationalError):
+                l.subir_continuaciones()
+            self.assertFalse(l.db.in_transaction)
+        with closing(Ledger()) as l:
+            self.assertEqual(disparadores(l.db), viejos)
+            self.assertEqual(version(l.db), 44)
+
+
 class FilaTests(Base):
     RECUPERACION = False
 
@@ -347,37 +510,6 @@ class FilaTests(Base):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "incoherente: vuelta"):
                 self.guardar(l, None, aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0))
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 3)
-
-    def probar(self, l, sql, valores):
-        """Corre una escritura y la deshace. El mensaje con que SQLite la frenó, o None."""
-        l.db.execute("SAVEPOINT caso")
-        try:
-            l.db.execute(sql, valores)
-            return None
-        except sqlite3.DatabaseError as exc:
-            return str(exc)
-        finally:
-            l.db.execute("ROLLBACK TO caso")
-            l.db.execute("RELEASE caso")
-
-    def sin_alta(self, l, d):
-        """El mensaje con que frena el INSERT de `d` sin el disparador de alta."""
-        l.db.execute("SAVEPOINT sin_alta")
-        try:
-            l.db.execute("DROP TRIGGER continuaciones_alta")
-            return self.insertar(l, d)
-        finally:
-            l.db.execute("ROLLBACK TO sin_alta")
-            l.db.execute("RELEASE sin_alta")
-
-    def insertar(self, l, d, **cambios):
-        return self.probar(l, "INSERT INTO continuaciones VALUES (:id, :repo, :conjunto, :estado, :tren, :payload)",
-                           columnas(d, **cambios))
-
-    def cambiar(self, l, d, **cambios):
-        cambios.setdefault("id", l.db.execute("SELECT id FROM continuaciones").fetchone()[0])
-        return self.probar(l, "UPDATE continuaciones SET id=:id, repo=:repo, conjunto=:conjunto, "
-                              "estado=:estado, tren=:tren, payload=:payload", columnas(d, **cambios))
 
     def test_cada_regla_de_coherencia_frena_por_su_nombre(self):
         fila, exp = apartado()

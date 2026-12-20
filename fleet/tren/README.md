@@ -1787,8 +1787,8 @@ incluidas, y entra en la identidad de la fila y de sus lotes: tras cerrarse
 una vuelta, el mismo APARTADO u otro lote del conjunto abre la siguiente. Sus
 disparadores rechazan una fila cuyo contenido no coincide con sus columnas,
 una vuelta mal contada y un cambio que reescribe el historial: un intento
-cerrado no cambia, el gasto sigue al de sus intentos, cada intento nuevo trae su huella y una
-fila cerrada es final. La fila no se borra.
+cerrado no cambia, el gasto sigue al de sus intentos, cada intento nuevo trae
+su huella y una fila cerrada es final. La fila no se borra.
 
 Una fila nace apartada con un solo lote. La vuelta 0 empieza de cero. Las
 siguientes sólo se abren tras una vuelta cerrada, nunca tras una retenida, y
@@ -1804,9 +1804,18 @@ Cada gasto, el de la fila y el de cada intento, sea de esta vuelta o heredado,
 es un número finito y no negativo. El de la fila sube exactamente lo que gasta
 el intento que se cierra, y nada en otro cambio. Las comparaciones con sumas o
 restas llevan una holgura relativa de 1e-9, porque SQLite relee el double del
-texto JSON y algunas versiones, como la 3.45, no lo releen bit a bit. Una fila que se cierra desde apartada lleva
-un motivo de cierre, `conjunto-cambiado` o `autorizacion-retirada`. Una que se
-cierra al terminar su intento en curso no lleva motivo.
+texto JSON y algunas versiones, como la 3.45, no lo releen bit a bit. Una fila
+que se cierra desde apartada lleva un motivo de cierre, `conjunto-cambiado` o
+`autorizacion-retirada`. Una que se cierra al terminar su intento en curso no
+lleva motivo.
+
+Las reglas son las del programa que escribe. Si las de un ledger ya subido
+difieren, se reemplazan en la misma transacción antes de escribir: al volver a
+subir, al subir o bajar la recuperación, al compactar y al guardar una fila.
+Si coinciden, no se toca el esquema. Con la opción apagada no se reemplazan:
+el primer tick encendido lo hace antes de cualquier escritura. Las filas ya
+guardadas no se revalidan; la regla nueva frena el siguiente cambio que la
+incumpla.
 
 **Antes de revertir a un programa sin `continuar_diagnosticos` es obligatorio
 bajar el ledger:**
@@ -1817,11 +1826,12 @@ pao-tren ledger bajar-continuaciones
 
 La orden toma `programa.lock` en exclusivo y sale con 75 si está ocupado.
 Rechaza la bajada con salida 2 y el motivo si una continuación está en curso,
-si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un
-lote `CONTINUADO` o un diagnóstico que continúa otro. Si puede, copia las
-filas de cada repo en un evento `continuaciones-bajadas`, borra la tabla y
-quita el bit: 44 vuelve a 24 y 54 a 34. Sobre un ledger sin ese bit no hace
-nada y sale con 0.
+si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un lote
+`CONTINUADO` o un diagnóstico que continúa otro. Desde que una continuación
+abre un lote, la bajada queda rechazada para siempre: las filas no se borran y
+los eventos sólo crecen. Si puede, copia las filas de cada repo en un evento
+`continuaciones-bajadas`, borra la tabla y quita el bit: 44 vuelve a 24 y 54
+a 34. Sobre un ledger sin ese bit no hace nada y sale con 0.
 
 ## Feedback al dueño (U14, D6)
 
