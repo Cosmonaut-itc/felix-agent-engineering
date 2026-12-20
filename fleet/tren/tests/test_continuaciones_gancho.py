@@ -610,7 +610,6 @@ class Guardas(Base):
 class Vigencia(unittest.TestCase):
     def test_una_negativa_incompleta_es_cierta(self):
         """El observador marca incompleta la vista de un PR cerrado, movido o con otra base; lo leído vale."""
-        from types import SimpleNamespace
         from dominio import VistaPR
         entrada = SimpleNamespace(entrega=SimpleNamespace(pr=7, head="h"))
         lectura = SimpleNamespace(lectura_incierta=False, base="b")
@@ -628,7 +627,6 @@ class Vigencia(unittest.TestCase):
 
     def test_apto_en_otra_base_espera(self):
         """FA-01: sólo un APTO vigente salvo por la base espera; el NO APTO o la falta de APTO retiran."""
-        from types import SimpleNamespace
         from dominio import VistaPR
         observacion = SimpleNamespace(excluir_alto_riesgo=True)
         lista = dict(apto=True, hallazgos=0, dirigida=True, ci="verde", conflicto=False)
@@ -651,22 +649,20 @@ class Orden(unittest.TestCase):
     """P7 en preparar, con dobles: qué fila o APARTADO decide primero."""
 
     def preparar(self, filas, trenes, leer):
-        from types import SimpleNamespace as N
-        ledger = N(sin_fila=lambda repo: set())
-        estado = N(trenes=tuple(trenes), costo_suite_sana_s=60)
-        return continuaciones.preparar(ledger, REPO, estado, N(ahora=1.0, base="b" * 40), filas,
+        ledger = SimpleNamespace(sin_fila=lambda repo: set())
+        estado = SimpleNamespace(trenes=tuple(trenes), costo_suite_sana_s=60)
+        observacion = SimpleNamespace(ahora=1.0, base="b" * 40)
+        return continuaciones.preparar(ledger, REPO, estado, observacion, filas,
                                        {"costo_suite_sana_s": 60}, None, None, False, leer)
 
     @staticmethod
     def apartado(ident, *entradas):
-        from types import SimpleNamespace as N
-        return N(id=ident, fase=Terminal("APARTADO", N(entradas=tuple(N(recibida=r, admitida=a)
-                                                                    for r, a in entradas))))
+        miembros = tuple(SimpleNamespace(recibida=r, admitida=a) for r, a in entradas)
+        return SimpleNamespace(id=ident, fase=Terminal("APARTADO", SimpleNamespace(entradas=miembros)))
 
     @staticmethod
     def fila(antiguedad, tren):
-        from types import SimpleNamespace as N
-        return N(estado="apartada", antiguedad=antiguedad, intentos=(N(tren=tren),))
+        return SimpleNamespace(estado="apartada", antiguedad=antiguedad, intentos=(SimpleNamespace(tren=tren),))
 
     def test_un_apartado_sin_fila_compite_con_su_entrega_mas_antigua(self):
         """FA-09 (RA08): la antigüedad de un APARTADO sin fila es la de su entrega más antigua."""

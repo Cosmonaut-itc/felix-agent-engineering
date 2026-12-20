@@ -263,7 +263,7 @@ class Escenarios(Base):
                                             dict(heredadas=0),
                                             dict(evidencias=tren.fase.evidencias[1:2] + tren.fase.evidencias[:1]
                                                  + tren.fase.evidencias[2:]),
-                                            # Una heredada con el sha del origen que el CONTINUADO no tenía.
+                                            # Una heredada que el CONTINUADO no tenía: la suya con otro comando.
                                             dict(evidencias=(ajena,) + tren.fase.evidencias[1:]))]
                 # Un diario de continuación sólo tiene repeticiones: una suite propia no casa.
                 alterados.append(con_suite_propia(db, repo, tren, consumido))
