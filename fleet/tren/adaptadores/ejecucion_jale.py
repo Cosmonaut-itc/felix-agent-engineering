@@ -16,6 +16,22 @@ SALIDAS_TRANSPORTE = {255, 127}
 CANCELAR = 'cancelar.json'
 ACUSE_CANCELACION = 'cancelacion.json'
 SONDEO_CANCELACION_S = .1
+REENVIO_INT_S = 1
+# Jale sale con 79 cuando suelta la espera y la corrida sigue viva en el host.
+SALIDA_ESPERA = 79
+# Jale sale con 130 tras cancelar la tarea por INT y confirmarlo.
+CANCELADA = 130
+# El adaptador lo escribe sólo si el destino declarado deduplica por clave.
+DEDUPLICA = 'deduplica.json'
+ESPERA_79 = 'espera-79.json'
+# Copia del log del 79: prueba la tarea viva aunque un relanzamiento trunque corrida.log.
+RESPALDO_79 = 'corrida-79.log'
+ESPERA_SOLTADA = 'REMOTE_RUN_ESPERA=soltada'
+# Salidas de un relanzamiento sin prueba de reenganche tras las que vale volver a intentar.
+SIN_PRUEBA_REINTENTABLES = {255, 127, 75}
+PAUSA_79_S = 1
+TOPE_PAUSA_79_S = 60
+PLAZO_79_MAX_S = 7200
 
 
 def clave_registro(registro):
@@ -29,9 +45,13 @@ def clave_iniciada(anterior, campo='clave'):
 
 
 def guardar(ruta, valor):
+    escribir(ruta, json.dumps(valor, sort_keys=True).encode())
+
+
+def escribir(ruta, datos):
     temporal = ruta.with_suffix('.tmp')
-    with temporal.open('w', encoding='utf-8') as archivo:
-        json.dump(valor, archivo, sort_keys=True)
+    with temporal.open('wb') as archivo:
+        archivo.write(datos)
         archivo.flush()
         os.fsync(archivo.fileno())
     os.replace(str(temporal), str(ruta))
@@ -269,6 +289,13 @@ def esperar_prueba(registro):
     guardar(registro / 'codigo.json', 75)
 
 
+def senal_cancelacion(registro, entorno):
+    # En un destino que deduplica por clave, TERM sólo suelta la espera de una
+    # tarea en ejecución (79) y la corrida sigue en el host. INT la cancela en
+    # cualquier estado.
+    return signal.SIGINT if plazo_reenganche(registro, entorno) is not None else signal.SIGTERM
+
+
 def ejecutar(registro, argv, entorno, salida):
     pedido = registro / CANCELAR
     if pedido.exists():
@@ -278,15 +305,202 @@ def ejecutar(registro, argv, entorno, salida):
     with subprocess.Popen(argv, env=entorno, stdout=salida, stderr=salida) as lanzador:
         while lanzador.poll() is None:
             if pedido.exists():
+                senal = senal_cancelacion(registro, entorno)
                 try:
-                    lanzador.send_signal(signal.SIGTERM)
+                    lanzador.send_signal(senal)
                     acuse = 'senal-enviada' if lanzador.returncode is None else 'lanzador-terminado'
                 except OSError as error:
                     acuse = type(error).__name__
                 guardar(registro / ACUSE_CANCELACION, acuse)
+                # bash descarta un INT que llega mientras espera a un hijo en primer plano
+                # antes de instalar sus trampas; repetido, lo atiende la trampa.
+                while senal == signal.SIGINT and lanzador.poll() is None:
+                    try:
+                        return lanzador.wait(REENVIO_INT_S)
+                    except subprocess.TimeoutExpired:
+                        lanzador.send_signal(senal)
                 return lanzador.wait()
             time.sleep(SONDEO_CANCELACION_S)
         return lanzador.returncode
+
+
+def plazo_reenganche(registro, entorno):
+    """Segundos para reengancharse tras un 79; None si el destino no garantiza deduplicar."""
+    try:
+        datos = json.loads((registro / DEDUPLICA).read_text())
+    except (OSError, ValueError):
+        return None
+    plazo = datos.get('plazo_79_s') if isinstance(datos, dict) else None
+    # Sin la clave en el entorno del lanzador no hay con qué deduplicar.
+    if type(plazo) is int and 0 <= plazo <= PLAZO_79_MAX_S and entorno.get('REMOTE_RUN_CLAVE'):
+        return plazo
+
+
+def leer_espera(ruta):
+    try:
+        espera = json.loads(ruta.read_text())
+    except (OSError, ValueError):
+        return None
+    tarea = espera.get('tarea') if isinstance(espera, dict) else None
+    if (isinstance(espera, dict) and type(espera.get('desde')) in (int, float)
+            and type(espera.get('reenganches')) is int and espera['reenganches'] >= 0
+            and type(espera.get('plazo_s')) is int and type(espera.get('vencida')) is bool
+            and espera.get('estado') in ('pausa', 'relanzando', 'cerrada')
+            and (espera.get('ultimo') is None or type(espera['ultimo']) is int)
+            and isinstance(tarea, list) and len(tarea) == 2 and all(isinstance(t, str) for t in tarea)):
+        return espera
+
+
+def lineas_log(log):
+    try:
+        return Path(log).read_text(errors='replace').splitlines()
+    except OSError:
+        return None
+
+
+def tarea_del_log(log, soltada=False):
+    """La tarea (PUEUE_ID, PUEUE_REF) publicada en el log; con soltada, sólo si Jale soltó su espera."""
+    lineas = lineas_log(log)
+    if lineas is None or soltada and ESPERA_SOLTADA not in lineas:
+        return None
+    return publicacion(lineas)
+
+
+def huella(log):
+    """Identidad del archivo: el contenido de dos 79 seguidos puede repetirse byte a byte."""
+    try:
+        estado = os.stat(log)
+    except OSError:
+        return None
+    return estado.st_ino, estado.st_size, estado.st_mtime_ns, estado.st_ctime_ns
+
+
+def tarea_reenganchada(lineas, tarea):
+    """La tarea vigente de un log que run-suite.sh reenganchó a `tarea`, o None.
+
+    El reenganche imprime PUEUE_REENGANCHE=<id> tras publicar la tarea registrada. Si esa tarea
+    pasa el tope de rápidas, run-remote.sh la releva al carril normal y la vigente es la del relevo.
+    """
+    vigente = publicacion(lineas)
+    if vigente is None:
+        return None
+    marca = 'PUEUE_REENGANCHE=' + tarea[0]
+    if vigente == tarea:
+        return tarea if marca in lineas else None
+    relevos = [i for i, l in enumerate(lineas) if l.startswith('REMOTE_RUN_RELEVO:')]
+    rapida = lineas[:relevos[0]] if relevos else []
+    return vigente if par_unico(rapida) == tarea and marca in rapida else None
+
+
+def restaurar_respaldo(registro, log, tarea, prefijo):
+    """Aparta el log de un relanzamiento que no deja ninguna tarea viva a la vista y repone el del 79.
+
+    Conserva el que sigue publicando la tarea, el que prueba su reenganche aunque haya relevado a
+    otra y el que soltó la espera de otra tarea, que sigue viva.
+    """
+    lineas = lineas_log(log)
+    if lineas is not None and (publicacion(lineas) == tarea or tarea_reenganchada(lineas, tarea) or
+                               ESPERA_SOLTADA in lineas and publicacion(lineas)):
+        return
+    log = Path(log)
+    if log.exists():
+        n = 1
+        while (registro / ('%s-%d.log' % (prefijo, n))).exists():
+            n += 1
+        os.replace(str(log), str(registro / ('%s-%d.log' % (prefijo, n))))
+    escribir(log, (registro / RESPALDO_79).read_bytes())
+
+
+def reenganchar(registro, argv, entorno, salida, plazo):
+    """Tras un 79 vuelve a lanzar el mismo argv con la misma clave hasta un terminal o el plazo.
+
+    Cierra con la salida de un relanzamiento que reescribió el log y prueba el reenganche a la
+    tarea de la ventana, o al relevo de esa tarea, y con un 130 de una cancelación confirmada.
+    Devuelve 79 si venció el plazo, si se pidió cancelar sin confirmación o si un relanzamiento
+    sin prueba no admite reintento.
+    """
+    ruta = registro / ESPERA_79
+    log = Path(argv[3])
+    if ruta.exists():
+        espera = leer_espera(ruta)
+        # Una ventana ilegible o con un relanzamiento sin cerrar no se reabre.
+        if espera is None or espera['estado'] != 'pausa':
+            return SALIDA_ESPERA
+    else:
+        tarea = tarea_del_log(log, soltada=True)
+        # Un 79 sin espera soltada ni tarea publicada no prueba que la tarea siga viva.
+        if tarea is None:
+            return SALIDA_ESPERA
+        escribir(registro / RESPALDO_79, log.read_bytes())
+        espera = dict(desde=time.time(), reenganches=0, plazo_s=plazo, vencida=False,
+                      estado='pausa', ultimo=SALIDA_ESPERA, tarea=list(tarea))
+        guardar(ruta, espera)
+    tarea = tuple(espera['tarea'])
+    pedido = registro / CANCELAR
+    while not espera['vencida']:
+        limite = time.monotonic() + min(TOPE_PAUSA_79_S, PAUSA_79_S * 2 ** min(espera['reenganches'], 6))
+        while time.monotonic() < limite and not pedido.exists():
+            time.sleep(SONDEO_CANCELACION_S)
+        if pedido.exists():
+            # La corrida sigue en el host y ninguna señal la alcanza desde aquí.
+            guardar(registro / ACUSE_CANCELACION, 'espera-soltada')
+            return SALIDA_ESPERA
+        if time.time() >= espera['desde'] + espera['plazo_s']:
+            espera = dict(espera, vencida=True)
+            guardar(ruta, espera)
+            continue
+        espera = dict(espera, reenganches=espera['reenganches'] + 1, estado='relanzando')
+        guardar(ruta, espera)
+        # Un lanzador desfasado sale 64 sin abrir el log.
+        antes = huella(log)
+        codigo = ejecutar(registro, argv, entorno, salida)
+        vigente = tarea_reenganchada(lineas_log(log) or [], tarea) if huella(log) != antes else None
+        if vigente is not None and codigo != SALIDA_ESPERA:
+            guardar(ruta, dict(espera, estado='cerrada', ultimo=codigo, tarea=list(vigente)))
+            return codigo
+        if vigente is not None:
+            # Otro 79 reenganchado: su log y su tarea, quizá la de un relevo, son la referencia.
+            escribir(registro / RESPALDO_79, log.read_bytes())
+            tarea = vigente
+        else:
+            # 64 de un lanzador desfasado, transporte o 75 sin ID: nada liga la salida a la
+            # tarea, que puede seguir viva. El log del 79 conserva su recuperación.
+            restaurar_respaldo(registro, log, tarea, 'reenganche')
+            if pedido.exists() and codigo == CANCELADA:
+                # El INT llegó durante el envío por clave: cancel_launcher tomó el ID del envío y
+                # confirmó la cancelación. Con 75 no la confirmó y la tarea puede seguir viva.
+                guardar(ruta, dict(espera, estado='cerrada', ultimo=codigo))
+                return codigo
+        vencida = vigente is None and codigo not in SIN_PRUEBA_REINTENTABLES
+        espera = dict(espera, estado='pausa', ultimo=codigo, vencida=vencida, tarea=list(tarea))
+        guardar(ruta, espera)
+        if pedido.exists():
+            guardar(registro / ACUSE_CANCELACION, 'espera-soltada')
+            return SALIDA_ESPERA
+    return SALIDA_ESPERA
+
+
+def modo_reanudado(registro, argv, variables, clave, plazo):
+    """Al reanudar, sigue la ventana del 79 sólo si quedó en pausa y el destino no cambió."""
+    ruta = registro / ESPERA_79
+    if not ruta.exists():
+        return recuperacion(registro)
+    espera = leer_espera(ruta)
+    try:
+        mismo = destino(argv, variables, clave) == json.loads((registro / 'destino.json').read_text())
+    except (OSError, ValueError):
+        mismo = False
+    if plazo is not None and espera is not None and espera['estado'] == 'pausa' and mismo:
+        return 'espera-79'
+    # Un relanzamiento cortado pudo truncar el log: la recuperación lee el del 79.
+    try:
+        respaldo = registro / RESPALDO_79
+        tarea = tuple(espera['tarea']) if espera is not None else tarea_del_log(respaldo)
+        if tarea is not None and respaldo.exists():
+            restaurar_respaldo(registro, argv[3], tarea, 'reenganche-cortado')
+    except OSError:
+        pass
+    return recuperacion(registro)
 
 
 def coordinar(registro, descriptor=None):
@@ -304,12 +518,9 @@ def coordinar(registro, descriptor=None):
         iniciado = registro / 'iniciado.json'
         argv = json.loads((registro / 'solicitud.json').read_text())
         modo = None
-        if iniciado.exists():
+        reanudado = iniciado.exists()
+        if reanudado:
             clave = clave_iniciada(json.loads(iniciado.read_text()))
-            modo = recuperacion(registro)
-            if modo not in ('consulta', 'sin-despacho', 'desk'):
-                esperar_prueba(registro)
-                return
         else:
             clave = variables.get('SEN_RUN_ID') or clave_registro(registro)
             guardar(registro / 'destino.json', destino(argv, variables, clave))
@@ -320,6 +531,13 @@ def coordinar(registro, descriptor=None):
                 entorno.pop(nombre, None)
             else:
                 entorno[nombre] = valor
+        plazo = plazo_reenganche(registro, entorno)
+        if reanudado:
+            # Tras un 79 en un destino que deduplica, reengancharse no vuelve a enviar.
+            modo = modo_reanudado(registro, argv, variables, clave, plazo)
+            if modo not in ('consulta', 'sin-despacho', 'desk', 'espera-79'):
+                esperar_prueba(registro)
+                return
         try:
             with (registro / 'coordinador.log').open('a') as salida:
                 for _ in range(INTENTOS_TRANSPORTE):
@@ -327,7 +545,10 @@ def coordinar(registro, descriptor=None):
                         intencion = json.loads((registro / 'destino.json').read_text())
                         codigo = consultar(registro, argv, intencion, entorno, salida)
                     else:
-                        codigo = ejecutar(registro, argv, entorno, salida)
+                        codigo = (SALIDA_ESPERA if modo == 'espera-79'
+                                  else ejecutar(registro, argv, entorno, salida))
+                        if codigo == SALIDA_ESPERA and plazo is not None:
+                            codigo = reenganchar(registro, argv, entorno, salida, plazo)
                     if codigo not in SALIDAS_TRANSPORTE or (registro / CANCELAR).exists():
                         break
                     modo = recuperacion(registro)

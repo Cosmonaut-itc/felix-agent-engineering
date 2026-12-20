@@ -25,7 +25,7 @@ def seleccionar(config, git):
                       reserva_boat=config.get('reserva_boat', False) if nombre == 'hasito' else False,
                       boat_esperar_s=config.get('boat_esperar_s', ESPERA_BOAT_HASITO_S)
                       if nombre == 'hasito' else ESPERA_BOAT_HASITO_S)
-    from adaptadores.jale import ESPERA_BOAT_S, Jale, MODOS
+    from adaptadores.jale import ESPERA_BOAT_S, PLAZO_79_S, Jale, MODOS
     from adaptadores.salud_desk import GRUPOS_DESK
     return Jale(lanzador, git, host=config.get('host', 'auto'), modos=config.get('modos', MODOS),
                 resolver_lanzador=resolver, prelanzar=config.get('prelanzar', False),
@@ -33,4 +33,6 @@ def seleccionar(config, git):
                 boat_esperar_no_sano_s=config.get('boat_esperar_no_sano_s'),
                 desk_host=config.get('desk_host', 'desk'),
                 desk_grupos=config.get('desk_grupos', GRUPOS_DESK),
-                repeticiones_paralelas=config.get('repeticiones_paralelas', 1))
+                repeticiones_paralelas=config.get('repeticiones_paralelas', 1),
+                deduplica_clave=config.get('deduplica_clave', ()),
+                plazo_79_s=config.get('plazo_79_s', PLAZO_79_S))
