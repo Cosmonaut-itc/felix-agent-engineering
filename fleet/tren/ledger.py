@@ -392,9 +392,9 @@ SOLO_AGREGAR = (
 def disparadores_continuaciones():
     """Texto vigente de cada disparador, tal como lo guarda sqlite_master.
 
-    Sin «IF NOT EXISTS» y con un espacio entre palabras: SQLite guarda así el
-    texto, y compararlo con el guardado dice si la regla de un ledger ya subido
-    es la de este código.
+    Sin «IF NOT EXISTS» y con un espacio entre las palabras de la cabecera:
+    SQLite la guarda así y el cuerpo tal cual. Compararlo con el guardado dice
+    si la regla de un ledger ya subido es la de este código.
     """
     return {
         "continuaciones_alta": "CREATE TRIGGER continuaciones_alta BEFORE INSERT ON continuaciones "

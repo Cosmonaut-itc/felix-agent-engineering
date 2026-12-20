@@ -1811,7 +1811,9 @@ lleva motivo.
 
 Las reglas son las del programa que escribe. Si las de un ledger ya subido
 difieren, se reemplazan en la misma transacción antes de escribir: al volver a
-subir, al subir o bajar la recuperación, al compactar y al guardar una fila.
+subir, al subir o bajar la recuperación, al compactar un ledger de formato 1 o
+2 y al guardar una fila, sea alta o cambio. Compactar un ledger que ya está en
+el formato actual no lo convierte y no toca sus reglas.
 Si coinciden, no se toca el esquema. Con la opción apagada no se reemplazan:
 el primer tick encendido lo hace antes de cualquier escritura. Las filas ya
 guardadas no se revalidan; la regla nueva frena el siguiente cambio que la
