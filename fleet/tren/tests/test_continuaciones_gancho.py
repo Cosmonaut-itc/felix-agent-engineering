@@ -455,6 +455,19 @@ class Guardas(Base):
         self.assertEqual(len(vivo.recibos), 1)
         self.assertEqual(self.filas(), filas)
 
+    def test_miembro_cerrado_deshace_el_conjunto(self):
+        """Un PR del conjunto cerrado sin merge: la fila se cierra y la custodia vuelve a la cola."""
+        self.hasta(apartada)
+        (self.raiz / f"pr-cerrado-{self.miembros[0][0]}").touch()
+        self.hasta(lambda e, f: f[0].estado == "cerrada", maximo=5)
+        fila, = self.filas()
+        self.assertEqual(fila.motivo, "conjunto-cambiado")
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase.resultado, LIBERADO)
+        self.assertEqual(apartados(estado), ())
+        # Los miembros vuelven a la cola, sin lote.
+        self.assertEqual([e for e in estado.entradas if e.tren == estado.trenes[0].id], [])
+
     def test_continuar_lote_exige_la_custodia_y_la_base(self):
         """El lote se continúa sólo con la custodia entera del APARTADO y sobre la base de la decisión."""
         import operativo
@@ -563,6 +576,26 @@ class Guardas(Base):
         self.assertEqual((evento["fin"], cerrado.fin, cerrado.clase_fin), ("cancelado", "cancelado", "infraestructura"))
         self.assertEqual(cerrado.gastado_s, max(intento.gastado_s, intento.presupuesto_s))
         self.assertEqual(cerrado.gastado_s, 30.0)
+
+
+class Vigencia(unittest.TestCase):
+    def test_una_negativa_incompleta_es_cierta(self):
+        """El observador marca incompleta la vista de un PR cerrado, movido o con otra base; lo leído vale."""
+        from types import SimpleNamespace
+        from dominio import VistaPR
+        entrada = SimpleNamespace(entrega=SimpleNamespace(pr=7, head="h"))
+        lectura = SimpleNamespace(lectura_incierta=False, base="b")
+        casos = ((VistaPR(7, "h"), True), (VistaPR(7, "h", completa=False), continuaciones.INCIERTO),
+                 (None, continuaciones.INCIERTO), (VistaPR(7, "otro", completa=False), False),
+                 (VistaPR(7, "h", abierto=False, completa=False), False),
+                 (VistaPR(7, "h", base="otra", completa=False), False))
+        for vista, esperado in casos:
+            with self.subTest(vista=vista):
+                self.assertEqual(continuaciones._miembro_vigente(entrada, vista, lectura, "b"), esperado)
+        for cambio in ({"lectura_incierta": True}, {"base": "otra"}):
+            self.assertEqual(continuaciones._miembro_vigente(entrada, VistaPR(7, "otro"),
+                                                             SimpleNamespace(**{**vars(lectura), **cambio}), "b"),
+                             continuaciones.INCIERTO)
 
 
 class Subida(Base):

@@ -129,10 +129,14 @@ def _combinar(lecturas):
 
 
 def _miembro_vigente(entrada, vista, lectura, base):
-    if lectura.lectura_incierta or lectura.base != base or vista is None or not vista.completa:
+    if lectura.lectura_incierta or lectura.base != base or vista is None:
         return INCIERTO
     entrega = entrada.entrega
-    return (vista.pr, vista.head, vista.abierto, vista.base) == (entrega.pr, entrega.head, True, "main")
+    if (vista.pr, vista.head, vista.abierto, vista.base) != (entrega.pr, entrega.head, True, "main"):
+        # Otro head, otra base o cerrado: el observador deja de leer y marca la
+        # vista incompleta, pero lo leído es cierto, como en la admisión.
+        return False
+    return True if vista.completa else INCIERTO
 
 
 def _miembro_autorizado(vista, observacion):
