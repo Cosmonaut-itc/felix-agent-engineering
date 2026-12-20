@@ -7,6 +7,7 @@ from contextlib import closing
 from dataclasses import replace
 import json
 import sqlite3
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -77,6 +78,15 @@ class Apertura(Base):
 
     def test_politica_sin_presupuesto_apagada_es_main(self):
         self.ctx.config.update(costo_suite_sana_s=0, continuar_diagnosticos=False)
+        self.sin_presupuesto_es_main()
+
+    def test_politica_sin_presupuesto_con_la_opcion_omitida_es_main(self):
+        """RA01: omitida es apagada, como en main; sólo True aparta sin evidencia."""
+        self.ctx.config.update(costo_suite_sana_s=0)
+        self.ctx.config.pop("continuar_diagnosticos")
+        self.sin_presupuesto_es_main()
+
+    def sin_presupuesto_es_main(self):
         self.hasta(lambda e, f: e.pausa is not None)
         estado = self.estado()
         self.assertEqual(estado.pausa.detalle, "sin-costo-de-suite-sana")
@@ -616,6 +626,74 @@ class Vigencia(unittest.TestCase):
                                                              SimpleNamespace(**{**vars(lectura), **cambio}), "b"),
                              continuaciones.INCIERTO)
 
+    def test_apto_en_otra_base_espera(self):
+        """FA-01: sólo un APTO vigente salvo por la base espera; el NO APTO o la falta de APTO retiran."""
+        from types import SimpleNamespace
+        from dominio import VistaPR
+        observacion = SimpleNamespace(excluir_alto_riesgo=True)
+        lista = dict(apto=True, hallazgos=0, dirigida=True, ci="verde", conflicto=False)
+        casos = ((VistaPR(7, "h", **lista), True), (VistaPR(7, "h"), False),
+                 (VistaPR(7, "h", apto_en_otra_base=True), continuaciones.INCIERTO),
+                 (VistaPR(7, "h", **{**lista, "hallazgos": 2}), False),
+                 (VistaPR(7, "h", **{**lista, "ci": "pendiente"}), continuaciones.INCIERTO),
+                 (VistaPR(7, "h", **{**lista, "ci": "rojo"}), False))
+        for vista, esperado in casos:
+            with self.subTest(vista=vista):
+                self.assertEqual(continuaciones._miembro_autorizado(vista, observacion), esperado)
+
+    def test_la_marca_no_cambia_los_bytes(self):
+        from dominio import VistaPR, datos
+        self.assertNotIn("apto_en_otra_base", datos(VistaPR(7, "h")))
+        self.assertIs(datos(VistaPR(7, "h", apto_en_otra_base=True))["apto_en_otra_base"], True)
+
+
+class Orden(unittest.TestCase):
+    """P7 en preparar, con dobles: qué fila o APARTADO decide primero."""
+
+    def preparar(self, filas, trenes, leer):
+        from types import SimpleNamespace as N
+        ledger = N(sin_fila=lambda repo: set())
+        estado = N(trenes=tuple(trenes), costo_suite_sana_s=60)
+        return continuaciones.preparar(ledger, REPO, estado, N(ahora=1.0, base="b" * 40), filas,
+                                       {"costo_suite_sana_s": 60}, None, None, False, leer)
+
+    @staticmethod
+    def apartado(ident, *entradas):
+        from types import SimpleNamespace as N
+        return N(id=ident, fase=Terminal("APARTADO", N(entradas=tuple(N(recibida=r, admitida=a)
+                                                                    for r, a in entradas))))
+
+    @staticmethod
+    def fila(antiguedad, tren):
+        from types import SimpleNamespace as N
+        return N(estado="apartada", antiguedad=antiguedad, intentos=(N(tren=tren),))
+
+    def test_un_apartado_sin_fila_compite_con_su_entrega_mas_antigua(self):
+        """FA-09 (RA08): la antigüedad de un APARTADO sin fila es la de su entrega más antigua."""
+        sin_fila = self.apartado("sin-fila", (5, 10), (6, 100), (70, None))
+        self.assertEqual(continuaciones.antiguedad_de(sin_fila.fase.expediente), 10)
+        accion = self.preparar([self.fila(50, "otro")], [sin_fila], leer=None)
+        self.assertEqual(accion.apertura, (sin_fila.fase.expediente, False))
+
+    def test_una_fila_que_no_se_lee_no_detiene_a_las_demas(self):
+        """FA-04: la lectura de la más antigua falla siempre; la siguiente decide."""
+        vieja, joven = self.apartado("a-vieja", (1, 1)), self.apartado("a-joven", (2, 2))
+        decision = Continuar("reanudar", 1, "lote-nuevo", "b" * 40, "c" * 40, "h", 10.0, ())
+
+        def leer(exp):
+            if exp is vieja.fase.expediente:
+                raise continuaciones.LecturaFallida("siempre")
+            return "lectura"
+        with patch.object(continuaciones, "previa", return_value="previa") as previa, \
+                patch.object(continuaciones, "decidir", return_value=decision):
+            accion = self.preparar([self.fila(1, "a-vieja"), self.fila(2, "a-joven")], [vieja, joven], leer)
+        self.assertEqual((accion.lanzamiento.apartado, accion.lanzamiento.antiguedad), ("a-joven", 2))
+        self.assertEqual(previa.call_count, 1)
+        # Sin otra fila, la que no se lee espera: no se retiene ni se cierra.
+        with patch.object(continuaciones, "previa") as previa:
+            self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja], leer))
+        previa.assert_not_called()
+
 
 class Subida(Base):
     def subir(self, recuperacion):
@@ -638,6 +716,110 @@ class Subida(Base):
 
     def test_primer_tick_sobre_34(self):
         self.subir(True)
+
+
+class Cobro(unittest.TestCase):
+    """FB-03 y FA-03: lo que cobra el intento que cierra sin expediente (Certificado, DEVUELTO, cancelado).
+
+    La fixture del tick no saca un lote de Diagnosticando sin apartarlo; estas
+    van sobre el dominio con los ayudantes de test_continuaciones.
+    """
+
+    def setUp(self):
+        import test_continuaciones as u1
+        from dominio import Observacion, aplicar_continuacion, decidir_continuacion, sembrar_reanudacion
+        self.u1 = u1
+        fila, exp = u1.apartado()
+        c = exp.tren.fase.candidato
+        decision = decidir_continuacion(fila, exp, u1.previa(c.B), u1.PRESUPUESTO)
+        self.assertEqual(decision.modo, "reanudar")
+        self.fila = aplicar_continuacion(fila, decision, 5.0)
+        self.lote, self.recibos = decision.tren, exp.tren.recibos
+        self.sembrada = sembrar_reanudacion(exp, decision, False)
+        self.e1 = u1.evidencia(c, u1.fallo(2), costo=30.0)
+        self.e2 = u1.evidencia(c, u1.fallo(3), costo=40.0)
+
+        def llegada(e, **kw):
+            valores = dict(ahora=1.0, base=c.B, prs=(), tren_id=self.lote,
+                           reproduccion_id=e.solicitud.id, suite_intento=0, repeticion=e.resultado)
+            valores.update(kw)
+            return Observacion(**valores)
+        self.llegada = llegada
+
+    def estado(self, fase):
+        from dominio import Estado, Tren
+        return Estado(self.u1.REPO, trenes=(Tren(self.lote, self.recibos, fase),))
+
+    def test_cobra_la_repeticion_que_consume_el_paso_que_cierra(self):
+        from dominio import Certificado
+        fase = replace(self.sembrada, evidencias=self.sembrada.evidencias + (self.e1,),
+                       pendiente=self.e2.solicitud)
+        self.assertEqual(self.sembrada.heredadas, 1)
+        self.assertEqual(continuaciones.gasto_al_cerrar(fase, self.llegada(self.e2), self.lote), 70.0)
+        # Sólo la repetición pendiente de ese lote, en ese intento de la suite y sin espera.
+        for otra in (self.llegada(self.e2, tren_id="otro"), self.llegada(self.e1),
+                     self.llegada(self.e2, suite_intento=1), self.llegada(self.e2, repeticion=None)):
+            self.assertEqual(continuaciones.gasto_al_cerrar(fase, otra, self.lote), 30.0)
+        self.assertEqual(continuaciones.gasto_al_cerrar(replace(fase, esperar_hasta=9.0),
+                                                        self.llegada(self.e2), self.lote), 30.0)
+        self.assertEqual(continuaciones.gasto_al_cerrar(Certificado("c", "a", "s", "verde"),
+                                                        self.llegada(self.e2), self.lote), 0.0)
+
+    def test_al_vencer_cobra_desde_lo_que_junto_el_tick(self):
+        """El tick avanzó el lote sin guardarlo: el paso cobra desde ahí y con la llegada que cierra."""
+        from dominio import Terminal
+        inicio = replace(self.sembrada, pendiente=self.e1.solicitud)
+        juntado = replace(self.sembrada, evidencias=self.sembrada.evidencias + (self.e1,),
+                          pendiente=self.e2.solicitud)
+        nuevo = self.estado(Terminal("DEVUELTO"))
+
+        def cierre(previo):
+            seguimiento = continuaciones.Seguimiento([self.fila], self.estado(inicio).trenes, False)
+            _, (anterior, nueva) = seguimiento.paso(nuevo, self.llegada(self.e1), previo)
+            self.assertEqual(anterior, self.fila)
+            ultimo = nueva.intentos[-1]
+            self.assertEqual((nueva.estado, ultimo.fin, ultimo.clase_fin), ("cerrada", "devuelto", "producto"))
+            return ultimo.gastado_s
+        # Sin previo cobra sólo la repetición de la observación del tick: 30 de 70.
+        self.assertEqual(cierre(None), 30.0)
+        self.assertEqual(cierre((self.estado(juntado), self.llegada(self.e2))), 70.0)
+
+
+class Previa(unittest.TestCase):
+    """FB-02: la previa del gancho con dobles de git y adaptador, sobre un expediente de U1."""
+
+    def setUp(self):
+        import test_continuaciones as u1
+        from dominio import Observacion
+        self.u1 = u1
+        _, self.exp = u1.apartado()
+        self.base = self.exp.tren.fase.candidato.B
+        self.lectura = Observacion(ahora=1.0, base=self.base, prs=())
+        self.git = SimpleNamespace(verificar=lambda *a: None)
+
+    def previa(self, exp=None, config=None, integro=True):
+        with patch.object(continuaciones, "integro", lambda suite, sha: integro):
+            return continuaciones.previa(exp or self.exp, self.base, self.lectura, config or {},
+                                         self.git, SimpleNamespace())
+
+    def test_una_ventana_del_head_detiene_la_continuacion(self):
+        """Un head con ventana de preaterrizaje es del control, como en la cola (§2.2)."""
+        self.assertFalse(self.previa().ventana)
+        head = self.exp.entradas[1].entrega.head
+        ventana = {"inicio": "2026-12-20T00:00:00Z", "fin": "2026-12-21T00:00:00Z"}
+        self.assertTrue(self.previa(config={"heads_autorizados": [{"head": head, "ventana": ventana}]}).ventana)
+        self.assertFalse(self.previa(config={"heads_autorizados": [head]}).ventana)
+
+    def test_el_candidato_se_verifica_contra_la_suite_y_el_sha(self):
+        """Sin el sha de la suite apartada, o con la suite cambiada, el candidato no es verificable."""
+        self.assertTrue(self.previa().candidato_verificable)
+        self.assertFalse(self.previa(integro=False).candidato_verificable)
+        self.assertFalse(self.previa(exp=replace(self.exp, sha256="otro")).candidato_verificable)
+
+        def falla(*a):
+            raise continuaciones.FalloGit("sin el candidato")
+        self.git = SimpleNamespace(verificar=falla)
+        self.assertFalse(self.previa().candidato_verificable)
 
 
 if __name__ == "__main__":

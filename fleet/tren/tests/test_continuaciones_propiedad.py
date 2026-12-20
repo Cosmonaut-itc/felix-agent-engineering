@@ -51,6 +51,7 @@ class Propiedad(Base):
         self.cuenta = {}
         self.corte = None
         self.prs = 0
+        self.retiradas = set()
         real_continuacion, real_paso = Ledger.guardar_continuacion, Ledger.guardar_paso
         prueba = self
 
@@ -122,6 +123,7 @@ class Propiedad(Base):
             (6, lambda: setattr(self, "corte", azar.choice(PUNTOS)) or self.tick()),
             (2, lambda: self.avanzar_main() and self.contar("main")),
             (3, self.recertificar),
+            (1, lambda: self.retirar(azar.choice(miembros))),
             (3, lambda: self.alternar("producto-rojo")),
             (2, lambda: self.alternar("ci-pendiente")),
             (2, lambda: self.alternar(f"pr-cerrado-{azar.choice(miembros)}")),
@@ -148,6 +150,29 @@ class Propiedad(Base):
                                 for t in ledger.estado(REPO).trenes]
         print("PROPIEDAD", semilla, pasos, json.dumps(resumen, sort_keys=True))
         return resumen
+
+    def invariantes(self):
+        super().invariantes()
+        # FA-01: sólo un APTO retirado de verdad cierra por autorizacion-retirada; uno
+        # que quedó en la base anterior espera a recertificarse, que aquí puede tardar.
+        trenes = {t.id: t for t in self.estado().trenes}
+        for f in self.filas():
+            llave = (f.conjunto, f.vuelta)
+            if f.motivo != "autorizacion-retirada" or llave in self.retiradas:
+                continue
+            lote = trenes[f.intentos[-1].tren]
+            rutas = [self.raiz / f"apto-{e.entrega.pr}.json" for e in lote.fase.expediente.entradas]
+            vistos = [json.loads(r.read_text()).get("veredicto") if r.exists() else None for r in rutas]
+            self.assertTrue(any(v != "APTO" for v in vistos), (f, vistos))
+            self.retiradas.add(llave)
+
+    def retirar(self, pr):
+        """Un revisor cambia de veredicto: NO APTO, o vuelve a APTO."""
+        ruta = self.raiz / f"apto-{pr}.json"
+        apto = json.loads(ruta.read_text())
+        apto["veredicto"] = "NO APTO" if apto.get("veredicto") == "APTO" else "APTO"
+        ruta.write_text(json.dumps(apto))
+        self.contar("veredicto:" + apto["veredicto"])
 
     def recertificar(self):
         """Los autores vuelven a declarar su APTO sobre el main de hoy; sin esto, un main nuevo los retiene a todos."""
