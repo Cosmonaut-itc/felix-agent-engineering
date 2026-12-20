@@ -2022,6 +2022,11 @@ MOTIVOS_CIERRE = ("conjunto-cambiado", "autorizacion-retirada")
 # Lectura con IO de la previa: True, False o INCIERTO. Con INCIERTO se espera.
 INCIERTO = "incierto"
 Lectura = Literal[True, False, "incierto"]
+# Sólo de la autorización (SEN-9726 C-U3-2): todos los miembros tienen APTO del
+# head, y alguno sólo quedó en la base anterior. No es una lectura incierta: no
+# retira el conjunto ni impide retenerlo por agotado; si nada lo retiene, se
+# espera a que se recertifique sobre el main nuevo, que rearma.
+APTO_EN_OTRA_BASE = "apto-en-otra-base"
 
 
 @dataclass(frozen=True)
@@ -2082,13 +2087,13 @@ class PreviaContinuacion:
     candidato_verificable: bool  # árbol del candidato y suite de origen íntegros
     ci_vigente: bool
     conjunto_vigente: Union[bool, str]  # Lectura; cada miembro con el mismo head, abierto y sobre main
-    autorizado: Union[bool, str]  # Lectura
+    autorizado: Union[bool, str]  # Lectura o APTO_EN_OTRA_BASE
     ventana: bool
     destino_listo: bool  # sólo cuenta tras un cierre por infraestructura
 
     def __post_init__(self):
-        for lectura in (self.conjunto_vigente, self.autorizado):
-            if not (type(lectura) is bool or lectura == INCIERTO):
+        for lectura, propios in ((self.conjunto_vigente, ()), (self.autorizado, (APTO_EN_OTRA_BASE,))):
+            if not (type(lectura) is bool or lectura == INCIERTO or lectura in propios):
                 raise ValueError("lectura fuera de True, False o incierto")
 
 
@@ -2281,7 +2286,9 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     Orden: conjunto cambiado, lecturas inciertas, lo agotado del conjunto
     (fallo persistente, continuaciones, tope) y después la autorización
     retirada. Un conjunto agotado se retiene aunque la autorización falte:
-    cerrarlo dejaría reingresar un lote nuevo.
+    cerrarlo dejaría reingresar un lote nuevo. Un APTO que sólo quedó en la
+    base anterior (APTO_EN_OTRA_BASE) no es una lectura incierta: deja pasar
+    lo agotado y, si nada retiene, espera.
 
     fallo-persistente: el último intento repite los fallos de uno anterior en
     otra base, de esta vuelta o de las previas. Cuenta cualquier clase de
@@ -2315,6 +2322,8 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     # Detrás de lo agotado del conjunto: cerrar abriría una vuelta que el conjunto ya no tiene.
     if previa.autorizado is False:
         return Cerrar("autorizacion-retirada")
+    if previa.autorizado == APTO_EN_OTRA_BASE:
+        return None
     # El tope del conjunto se agota; la política sin presupuesto (o NaN) se espera.
     if not presupuesto_s > 0:
         return None

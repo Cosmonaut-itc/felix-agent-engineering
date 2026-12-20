@@ -507,6 +507,64 @@ class BaseVieja(Base):
         fila, = self.filas()
         self.assertEqual((fila.estado, fila.motivo), ("cerrada", "autorizacion-retirada"))
 
+    def test_agotado_se_retiene_aunque_el_apto_sea_de_la_base_anterior(self):
+        """C-U3-2 (FA-01 de A, FB-01 de B, ronda 2): sin continuaciones, retiene; no espera la recertificación."""
+        def a_punto(estado, filas):
+            return bool(filas) and filas[0].estado == "apartada" and len(filas[0].intentos) == 3
+        self.hasta(a_punto, 160)
+        self.declarar(self.remoto())
+        self.avanzar_main()
+        for _ in range(6):
+            self.tick()
+        fila, = self.filas()
+        self.assertEqual((fila.estado, fila.motivo), ("retenida", "continuaciones-agotadas"))
+        # Retenida conserva la custodia: el conjunto no vuelve a la cola.
+        self.assertEqual(self.estado().trenes[-1].fase.resultado, "APARTADO")
+        self.assertTrue(all(e.tren is not None for e in self.estado().entradas))
+
+
+def duraciones(prueba, duracion_s):
+    """Cada intento de la repetición dura duracion_s: dos intentos cuestan max(20, 2 × duracion_s)."""
+    real = test_hasito.repeticion_fixture
+
+    def larga(*args, **kwargs):
+        resultado = real(*args, **kwargs)
+        for unidad in resultado["unidades"]:
+            for intento in unidad["intentos"]:
+                intento["duracion_s"] = duracion_s
+        return resultado
+    parche = patch.object(test_hasito, "repeticion_fixture", larga)
+    parche.start()
+    prueba.addCleanup(parche.stop)
+
+
+class TopeConBaseVieja(Base):
+    """C-U3-2: el tope del conjunto se agota y main avanza con un APTO de la base anterior."""
+    declarar = BaseVieja.declarar
+
+    def setUp(self):
+        # Antes de la fixture, que fija el lanzador falso con la repetición de test_hasito.
+        duraciones(self, 15)
+        super().setUp()
+
+    def test_tope_agotado_se_retiene_aunque_el_apto_sea_de_la_base_anterior(self):
+        from dominio import LIMITE_CONTINUACIONES, continuaciones_usadas
+        self.hasta(apartada)
+        # Otra política rearma con el saldo del tope (90 − 30): dos repeticiones de 30 s lo agotan.
+        self.ctx.config["costo_suite_sana_s"] = 120
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        self.hasta(lambda e, f: f[0].estado == "apartada" and len(f[0].intentos) == 2)
+        fila, = self.filas()
+        self.assertEqual((fila.gastado_s, fila.tope_s), (90.0, 90.0))
+        self.assertEqual(fila.intentos[-1].modo, "rearmar")
+        self.assertLess(continuaciones_usadas(fila), LIMITE_CONTINUACIONES)
+        self.declarar(self.remoto())
+        self.avanzar_main()
+        for _ in range(6):
+            self.tick()
+        fila, = self.filas()
+        self.assertEqual((fila.estado, fila.motivo), ("retenida", "presupuesto-de-conjunto-agotado"))
+
 
 class Apagada(Base):
     def test_apagada_no_crea_la_tabla_ni_continua(self):

@@ -8,11 +8,11 @@ Cada paso escribe a lo sumo una fila, dentro del guardar_paso que guarda el
 paso que la justifica: el armado o el cierre del intento en curso
 (Seguimiento), o, con el carril libre, una sola acción del gancho (preparar).
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 from apartados import integro, politica, presupuesto_politica
-from dominio import (INCIERTO, Admitido, Armado, Certificado, Cerrar, Continuar, Corriendo,
+from dominio import (APTO_EN_OTRA_BASE, INCIERTO, Admitido, Armado, Certificado, Cerrar, Continuar, Corriendo,
                      Diagnosticando, EsperandoCI, Lanzamiento, Motivo, PreviaContinuacion, Promoviendo,
                      Retener, Retenido, Terminal, admision, aplicar_continuacion, apartados,
                      armar_intento, cerrar_intento, clave, decidir_continuacion, fin_de_intento,
@@ -130,10 +130,9 @@ class Accion:
 
 
 def _combinar(lecturas):
+    """La lectura del conjunto: gana la más fuerte, False > INCIERTO > APTO_EN_OTRA_BASE > True."""
     lecturas = tuple(lecturas)
-    if False in lecturas:
-        return False
-    return INCIERTO if INCIERTO in lecturas else True
+    return next((v for v in (False, INCIERTO, APTO_EN_OTRA_BASE) if v in lecturas), True)
 
 
 def _miembro_vigente(entrada, vista, lectura, base):
@@ -154,12 +153,14 @@ def _miembro_autorizado(vista, observacion):
     if isinstance(decision, Admitido):
         return True
     # Un CI del PR que vuelve a correr es pasajero: se espera, no se deshace el conjunto.
-    # También un APTO del head que sólo quedó en la base anterior: tras recertificarse,
-    # la base nueva rearma (§2.2, §2.5); un NO APTO o un APTO ausente sí lo retiran.
     if isinstance(decision, Retenido) and (decision.motivo == Motivo.INCIERTO
-                                           or decision.motivo == Motivo.CI and vista.ci == "pendiente"
-                                           or decision.motivo == Motivo.APTO and vista.apto_en_otra_base):
+                                           or decision.motivo == Motivo.CI and vista.ci == "pendiente"):
         return INCIERTO
+    # Un APTO del head que sólo quedó en la base anterior no se resuelve solo: no retira
+    # el conjunto (FA-01 de C-U3-1), ni le impide retenerse por agotado (C-U3-2). Tras
+    # recertificarse, la base nueva rearma (§2.2, §2.5); un NO APTO o un APTO ausente retiran.
+    if isinstance(decision, Retenido) and decision.motivo == Motivo.APTO and vista.apto_en_otra_base:
+        return APTO_EN_OTRA_BASE
     return False
 
 
@@ -197,11 +198,20 @@ def previa(exp, base, lectura, config, git, adaptador):
 
 
 def decidir(fila, exp, lectura, presupuesto_s, identidad_politica):
-    """decidir_continuacion, con el resto de un ulp tratado como saldo 0 (pendiente 11)."""
+    """decidir_continuacion, con el resto de un ulp tratado como saldo 0 (pendiente 11).
+
+    Con un APTO de la base anterior, decidir_continuacion espera antes de llegar
+    a Continuar. Un resto de ulp del tope es tope agotado igual (C-U3-2): se mira
+    como con el APTO al día y sólo se toma esa retención; lo demás espera.
+    """
     decision = decidir_continuacion(fila, exp, lectura, presupuesto_s, identidad_politica)
+    vieja = decision is None and lectura.autorizado == APTO_EN_OTRA_BASE
+    if vieja:
+        decision = decidir_continuacion(fila, exp, replace(lectura, autorizado=True), presupuesto_s,
+                                        identidad_politica)
     if isinstance(decision, Continuar) and sin_saldo(decision.presupuesto_s, fila.tope_s):
         return Retener("presupuesto-de-conjunto-agotado")
-    return decision
+    return None if vieja else decision
 
 
 def retener(fila, motivo, ahora):

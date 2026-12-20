@@ -20,7 +20,8 @@ from unittest.mock import patch
 import test_activo as activo
 from test_activo import REPO
 from test_continuaciones_tick import Base
-from dominio import Terminal
+import continuaciones
+from dominio import LIMITE_CONTINUACIONES, Terminal, continuaciones_usadas, sin_saldo
 from ledger import Ledger
 
 SEMILLAS = 10
@@ -75,6 +76,18 @@ class Propiedad(Base):
             parche = patch.object(Ledger, nombre, fn)
             parche.start()
             self.addCleanup(parche.stop)
+        # Lo que el gancho vio y decidió en el tick: (filas, acción) por llamada.
+        self.gancho = []
+        real_preparar = continuaciones.preparar
+
+        def preparar(ledger, repo, estado, observacion, filas, *args, **kwargs):
+            accion = real_preparar(ledger, repo, estado, observacion, filas, *args, **kwargs)
+            if prueba.gancho is not None:
+                prueba.gancho.append((tuple(filas), accion))
+            return accion
+        parche = patch.object(continuaciones, "preparar", preparar)
+        parche.start()
+        self.addCleanup(parche.stop)
 
     def contar(self, clave):
         self.cuenta[clave] = self.cuenta.get(clave, 0) + 1
@@ -88,12 +101,15 @@ class Propiedad(Base):
 
     def tick(self):
         self.ahora += 10
+        self.gancho = []
         try:
             self.ctx.tick(self.ahora, frontera=self.frontera)
         except Corte:
             self.contar("corte:" + str(self.corte))
             # Un proceso nuevo: sin cachés ni objetos del anterior.
             self.ctx = self.contexto = activo.Contexto(self.ruta_contexto)
+            # Un tick cortado no dice qué habría decidido el gancho.
+            self.gancho = None
         self.corte = None
         self.invariantes()
 
@@ -139,6 +155,12 @@ class Propiedad(Base):
             (self.raiz / nombre).unlink(missing_ok=True)
         for _ in range(20):
             self.tick()
+        # C-U3-2: los APTO declaran el main de hoy y main avanza sin recertificar. Toda
+        # fila agotada se retiene igual; las demás esperan con la custodia.
+        self.declarar(self.remoto())
+        self.avanzar_main() and self.contar("main-final")
+        for _ in range(20):
+            self.tick()
         filas = self.filas()
         resumen = dict(sorted(self.cuenta.items()), filas={e: sum(f.estado == e for f in filas)
                        for e in ("apartada", "en-curso", "retenida", "cerrada")},
@@ -153,6 +175,16 @@ class Propiedad(Base):
 
     def invariantes(self):
         super().invariantes()
+        # C-U3-2: un tick en que el gancho decidió y no actuó no deja una fila apartada
+        # agotada sin motivo. Con un CI pendiente las lecturas son inciertas y se espera.
+        if self.gancho and not (self.raiz / "ci-pendiente").exists():
+            for filas, accion in self.gancho:
+                if accion is not None or any(f.estado == "en-curso" for f in filas):
+                    continue
+                agotadas = [f for f in filas if f.estado == "apartada" and (
+                    continuaciones_usadas(f) >= LIMITE_CONTINUACIONES or sin_saldo(f.tope_s - f.gastado_s, f.tope_s))]
+                self.assertEqual(agotadas, [], "fila agotada apartada sin motivo tras un tick del gancho")
+                self.contar("gancho-quieto")
         # FA-01: sólo un APTO retirado de verdad cierra por autorizacion-retirada; uno
         # que quedó en la base anterior espera a recertificarse, que aquí puede tardar.
         trenes = {t.id: t for t in self.estado().trenes}
@@ -165,6 +197,13 @@ class Propiedad(Base):
             vistos = [json.loads(r.read_text()).get("veredicto") if r.exists() else None for r in rutas]
             self.assertTrue(any(v != "APTO" for v in vistos), (f, vistos))
             self.retiradas.add(llave)
+
+    def declarar(self, base):
+        """Cada APTO declara su base, como pide el README con apartados."""
+        for ruta in sorted(self.raiz.glob("apto-*.json")):
+            apto = json.loads(ruta.read_text())
+            apto["dependencias"] = dict(apto.get("dependencias") or dict(completa=True, directas=[]), base=base)
+            ruta.write_text(json.dumps(apto))
 
     def retirar(self, pr):
         """Un revisor cambia de veredicto: NO APTO, o vuelve a APTO."""

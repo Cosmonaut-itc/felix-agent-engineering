@@ -626,12 +626,15 @@ class Vigencia(unittest.TestCase):
                              continuaciones.INCIERTO)
 
     def test_apto_en_otra_base_espera(self):
-        """FA-01: sólo un APTO vigente salvo por la base espera; el NO APTO o la falta de APTO retiran."""
+        """FA-01: sólo un APTO vigente salvo por la base espera; el NO APTO o la falta de APTO retiran.
+
+        C-U3-2: esa espera tiene su valor, distinto de INCIERTO: no impide retener lo agotado.
+        """
         from dominio import VistaPR
         observacion = SimpleNamespace(excluir_alto_riesgo=True)
         lista = dict(apto=True, hallazgos=0, dirigida=True, ci="verde", conflicto=False)
         casos = ((VistaPR(7, "h", **lista), True), (VistaPR(7, "h"), False),
-                 (VistaPR(7, "h", apto_en_otra_base=True), continuaciones.INCIERTO),
+                 (VistaPR(7, "h", apto_en_otra_base=True), continuaciones.APTO_EN_OTRA_BASE),
                  (VistaPR(7, "h", **{**lista, "hallazgos": 2}), False),
                  (VistaPR(7, "h", **{**lista, "ci": "pendiente"}), continuaciones.INCIERTO),
                  (VistaPR(7, "h", **{**lista, "ci": "rojo"}), False))
@@ -779,6 +782,75 @@ class Cobro(unittest.TestCase):
         # Sin previo cobra sólo la repetición de la observación del tick: 30 de 70.
         self.assertEqual(cierre(None), 30.0)
         self.assertEqual(cierre((self.estado(juntado), self.llegada(self.e2))), 70.0)
+
+
+class AptoEnOtraBase(unittest.TestCase):
+    """C-U3-2 (FA-01 de A, FB-01 de B, ronda 2): el APTO de la base anterior no impide retener lo agotado."""
+
+    def setUp(self):
+        import test_continuaciones as u1
+        self.u1 = u1
+
+    def decisiones(self, fila, exp, base, **kw):
+        """(decidir_continuacion, continuaciones.decidir) con el APTO en la base anterior."""
+        from dominio import APTO_EN_OTRA_BASE, decidir_continuacion
+        previa = self.u1.previa(base, autorizado=APTO_EN_OTRA_BASE, **kw)
+        return (self.u1.resultado(decidir_continuacion(fila, exp, previa, self.u1.PRESUPUESTO)),
+                self.u1.resultado(continuaciones.decidir(fila, exp, previa, self.u1.PRESUPUESTO, None)))
+
+    def test_lo_agotado_se_retiene(self):
+        from dominio import aplicar_continuacion, decidir_continuacion
+        u1 = self.u1
+        fila, exp = u1.apartado()
+        d = decidir_continuacion(fila, exp, u1.previa("e" * 40), u1.PRESUPUESTO)
+        persistente, pexp = u1.reapartar(aplicar_continuacion(fila, d, 1.0), exp, d)
+        d2 = decidir_continuacion(fila, exp, u1.previa("b" * 40), u1.PRESUPUESTO)
+        uno, uexp = u1.reapartar(aplicar_continuacion(fila, d2, 1.0), exp, d2, fallos=(u1.fallo(2),))
+        d3 = decidir_continuacion(uno, uexp, u1.previa("f" * 40), u1.PRESUPUESTO)
+        limite, lexp = u1.reapartar(aplicar_continuacion(uno, d3, 2.0), uexp, d3, fallos=(u1.fallo(3),))
+        casos = ((persistente, pexp, "f" * 40, "fallo-persistente"),
+                 (limite, lexp, "9" * 40, "continuaciones-agotadas"),
+                 (u1.con_gasto(fila, fila.tope_s), exp, "e" * 40, "presupuesto-de-conjunto-agotado"))
+        for agotada, aexp, base, motivo in casos:
+            with self.subTest(motivo=motivo):
+                self.assertEqual(self.decisiones(agotada, aexp, base), (("Retener", motivo),) * 2)
+                # El conjunto cambiado cierra igual; una lectura incierta del conjunto espera.
+                self.assertEqual(self.decisiones(agotada, aexp, base, conjunto_vigente=False),
+                                 (("Cerrar", "conjunto-cambiado"),) * 2)
+                self.assertEqual(self.decisiones(agotada, aexp, base, conjunto_vigente=u1.INCIERTO),
+                                 (None, None))
+
+    def test_sin_nada_agotado_espera(self):
+        from dominio import decidir_continuacion
+        u1 = self.u1
+        fila, exp = u1.apartado()
+        for base in (exp.tren.fase.candidato.B, "e" * 40):
+            with self.subTest(base=base):
+                self.assertEqual(self.decisiones(fila, exp, base), (None, None))
+                # Con el APTO al día, la misma fila continúa.
+                self.assertIn(u1.resultado(decidir_continuacion(fila, exp, u1.previa(base), u1.PRESUPUESTO)),
+                              ("reanudar", "rearmar"))
+        # Tampoco retiene por lo que sólo se sabría con el APTO al día: sin información nueva espera.
+        d = decidir_continuacion(fila, exp, u1.previa("e" * 40), u1.PRESUPUESTO)
+        sabida = replace(fila, huellas=fila.huellas + (d.huella,))
+        self.assertEqual(u1.resultado(decidir_continuacion(sabida, exp, u1.previa("e" * 40), u1.PRESUPUESTO)),
+                         ("Retener", "sin-informacion-nueva"))
+        self.assertEqual(self.decisiones(sabida, exp, "e" * 40), (None, None))
+
+    def test_un_resto_de_ulp_del_tope_es_tope_agotado(self):
+        """Pendiente 11 con el APTO en la base anterior: el resto de un ulp retiene igual."""
+        u1 = self.u1
+        fila, exp = u1.apartado()
+        resto = u1.con_gasto(fila, fila.tope_s * (1 - 1e-12))
+        self.assertGreater(resto.tope_s - resto.gastado_s, 0)
+        self.assertEqual(self.decisiones(resto, exp, "e" * 40),
+                         (None, ("Retener", "presupuesto-de-conjunto-agotado")))
+
+    def test_solo_la_autorizacion_lo_admite(self):
+        from dominio import APTO_EN_OTRA_BASE
+        with self.assertRaises(ValueError):
+            self.u1.previa("e" * 40, conjunto_vigente=APTO_EN_OTRA_BASE)
+        self.assertEqual(self.u1.previa("e" * 40, autorizado=APTO_EN_OTRA_BASE).autorizado, APTO_EN_OTRA_BASE)
 
 
 class Previa(unittest.TestCase):
