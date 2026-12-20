@@ -64,7 +64,7 @@ def absolucion(fallo, caso, uc, ub):
 
 
 def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=False,
-               firma_distingue_fallo=False, en_paralelo=False):
+               firma_distingue_fallo=False, en_paralelo=False, heredadas=0):
     """Una repetición = dos intentos de una unidad; N <= LIMITE_LOTE.
 
     Costo: 2 * máximo(segundos del check de origen, duraciones observadas).
@@ -72,6 +72,7 @@ def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=
     Archivos sólo prioriza tickets: (PR, rutas). Nunca es evidencia causal.
     Con absolver, devuelve None si un fallo exige atribución al lote.
     La absolución con B mixto requiere una firma que identifique el fallo.
+    Heredadas: prefijo de evidencias pagado por otro intento (véase costo_atribucion).
     """
     prs = tuple(prs)
     if not 1 <= len(prs) <= LIMITE_LOTE or len(set(prs)) != len(prs):
@@ -93,7 +94,8 @@ def planificar(fallos, prs, evidencias, presupuesto_s, archivos=(), *, absolver=
             tanda = tuple(Reproduccion(
                 id_reproduccion(fallo, objetivo, miembros),
                 fallo, objetivo, miembros, costo) for objetivo, miembros in objetivos)
-            if costo_atribucion(evidencias, en_paralelo, siguiente=tanda[0]) > presupuesto_s:
+            if costo_atribucion(evidencias, en_paralelo, siguiente=tanda[0],
+                                heredadas=heredadas) > presupuesto_s:
                 return Plan(incierto="presupuesto-agotado:" + fallo.unidad)
             return Plan(siguiente=tanda[0], tanda=() if absolver else tanda)
 
