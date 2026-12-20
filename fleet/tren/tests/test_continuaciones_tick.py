@@ -498,6 +498,15 @@ class BaseVieja(Base):
         fila, = self.filas()
         self.assertEqual((fila.estado, fila.motivo), ("cerrada", "autorizacion-retirada"))
 
+    def test_apto_de_otro_head_en_otra_base_retira(self):
+        """Un APTO de otro head no autoriza al miembro, aunque también haya quedado en la base anterior."""
+        self.hasta(apartada)
+        self.declarar(self.remoto(), head="0" * 40)
+        self.avanzar_main()
+        self.tick()
+        fila, = self.filas()
+        self.assertEqual((fila.estado, fila.motivo), ("cerrada", "autorizacion-retirada"))
+
 
 class Apagada(Base):
     def test_apagada_no_crea_la_tabla_ni_continua(self):
