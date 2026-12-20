@@ -1,0 +1,337 @@
+"""SEN-9726 U3: el gancho de continuaciones en el tick real. Git temporal y dobles locales.
+
+La fixture parte de la de apartados con un solo fallo y un presupuesto de
+30 s por intento (costo_suite_sana_s = 60): cada repetición cuesta 20 s, así
+que cada intento junta una evidencia más y vuelve a apartarse por
+presupuesto. La repetición falla en C y pasa en B, como el lanzador falso.
+"""
+from dataclasses import replace
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+import test_activo as activo
+import test_apartados
+import test_hasito
+from test_activo import REPO
+from dominio import RESULTADOS_CUSTODIA, Terminal, desde_datos
+
+HOLGURA = 1e-9
+
+
+def filas_de(ledger):
+    if not ledger.existe_tabla("continuaciones"):
+        return []
+    return [desde_datos(json.loads(r[0])) for r in ledger.db.execute(
+        "SELECT payload FROM continuaciones ORDER BY rowid")]
+
+
+class Base(unittest.TestCase):
+    comando, commit = test_apartados.Apartados.comando, test_apartados.Apartados.commit
+    push, remoto = test_apartados.Apartados.push, test_apartados.Apartados.remoto
+    ledger, estado = test_apartados.Apartados.ledger, test_apartados.Apartados.estado
+    agregar = test_apartados.Apartados.agregar
+    eventos = test_apartados.Apartados.eventos
+    lineas = activo.ActivoTests.lineas
+
+    def setUp(self):
+        test_apartados.Apartados.setUp(self)
+        self.fallos = (activo.F,)
+        self.ctx.config.update(continuar_diagnosticos=True, costo_suite_sana_s=60)
+        # El lanzador falso decide rojo o verde; la fixture de apartados lo fuerza a pasar.
+        real = activo.Contexto.lanzador
+
+        def lanzador(ctx, argv, **kwargs):
+            # El falso corre la repetición sobre config["base"]; la real, sobre la
+            # base de su origen. Con main movido conviven lotes de las dos bases.
+            if "--repetir" in argv and "--base" not in argv:
+                fuente = json.loads(Path(argv[argv.index("--repetir") + 1]).read_text())
+                with patch.dict(ctx.config, base=fuente["base"]):
+                    return real(ctx, argv, **kwargs)
+            return real(ctx, argv, **kwargs)
+        for objeto, nombre, valor in ((activo, "repeticion_fixture", test_hasito.repeticion_fixture),
+                                      (activo.Contexto, "lanzador", lanzador)):
+            parche = patch.object(objeto, nombre, valor)
+            parche.start()
+            self.addCleanup(parche.stop)
+        # El adaptador guarda el lanzador del contexto al construirse: uno nuevo, con la config de apartados.
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        self.ctx = self.contexto = activo.Contexto(self.ruta_contexto)
+        self.ahora = 90
+        self.gastos = {}
+        # (conjunto, vuelta) de filas escritas por la prueba con un lote que este ledger no tiene.
+        self.ajenas = set()
+        self.mains = 0
+
+    def filas(self):
+        with self.ledger() as ledger:
+            return filas_de(ledger)
+
+    def avanzar_main(self):
+        self.mains += 1
+        main = self.commit({"comun": "base\n", f"ajeno-{self.mains}": "cambio\n"}, (self.remoto(),))
+        self.push(main, "refs/heads/main")
+        # El lanzador falso corre sobre config["base"] cuando el argv no la trae.
+        self.ctx.config["base"] = main
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        return main
+
+    def tick(self):
+        self.ahora += 10
+        self.ctx.tick(self.ahora)
+        self.invariantes()
+
+    def hasta(self, condicion, maximo=80):
+        for _ in range(maximo):
+            self.tick()
+            if condicion(self.estado(), self.filas()):
+                return
+        self.fail("no se llegó a la condición: " + repr(self.filas()))
+
+    def invariantes(self):
+        """§1.8 sobre el ledger real tras cada tick."""
+        estado, filas = self.estado(), self.filas()
+        trenes = {t.id: t for t in estado.trenes}
+        abiertas = [f for f in filas if f.estado != "cerrada"]
+        self.assertEqual(len({(f.repo, f.conjunto) for f in abiertas}), len(abiertas), filas)
+        self.assertLessEqual(sum(f.estado == "en-curso" for f in filas), 1, filas)
+        for f in filas:
+            cadena = f.previos + f.intentos
+            self.assertAlmostEqual(f.gastado_s, sum(i.gastado_s for i in cadena), delta=HOLGURA * f.tope_s)
+            self.assertLessEqual(f.gastado_s, f.tope_s * (1 + HOLGURA), f)
+            llave = (f.conjunto, f.vuelta)
+            self.assertGreaterEqual(f.gastado_s, self.gastos.get(llave, 0), f)
+            self.gastos[llave] = f.gastado_s
+            if llave in self.ajenas:
+                continue
+            # La custodia sigue a la fila: la cadena anterior queda en CONTINUADO
+            # mientras la fila vive y la suelta al cerrarse.
+            for i in f.intentos[:-1]:
+                resultado = trenes[i.tren].fase.resultado
+                self.assertEqual(resultado, "CONTINUADO" if f.estado != "cerrada" else "LIBERADO", f)
+            ultimo = trenes.get(f.intentos[-1].tren)
+            self.assertIsNotNone(ultimo, f)
+            if f.estado == "en-curso":
+                self.assertNotIsInstance(ultimo.fase, Terminal, f)
+            elif f.estado in ("apartada", "retenida"):
+                self.assertEqual(ultimo.fase.resultado, "APARTADO", f)
+            else:
+                self.assertFalse(isinstance(ultimo.fase, Terminal)
+                                 and ultimo.fase.resultado in RESULTADOS_CUSTODIA, f)
+        con_fila = {i.tren for f in filas for i in f.intentos}
+        for t in estado.trenes:
+            if isinstance(t.fase, Terminal) and t.fase.resultado == "CONTINUADO":
+                self.assertIn(t.id, con_fila)
+        # Un miembro está en un solo lote: el vivo o el APARTADO que lo custodia.
+        for e in estado.entradas:
+            if e.tren is not None and e.tren in trenes:
+                fase = trenes[e.tren].fase
+                self.assertTrue(not isinstance(fase, Terminal) or fase.resultado != "CONTINUADO",
+                                (e, fase))
+
+    def contabilidad(self):
+        """Con todo cerrado: cada trabajo remoto es una suite de un lote armado o una evidencia propia.
+
+        El nombre remoto no lleva el lote (como en main), así que dos lotes
+        pueden repetir nombre; un lanzamiento doble deja una línea de más.
+        """
+        suites = evidencias = 0
+        for t in self.estado().trenes:
+            fase = t.fase
+            self.assertIsInstance(fase, Terminal)
+            diagnostico = fase.expediente.tren.fase
+            suites += diagnostico.continua is None
+            evidencias += len(diagnostico.evidencias) - diagnostico.heredadas
+        trabajos = self.lineas("trabajos.log")
+        self.assertEqual(sum(t.startswith("suite-") for t in trabajos), suites, trabajos)
+        self.assertEqual(sum(not t.startswith("suite-") for t in trabajos), evidencias, trabajos)
+
+    def resumen(self, fila):
+        return [(i.numero, i.modo, i.fin, i.gastado_s, i.presupuesto_s) for i in fila.intentos]
+
+
+def apartada(estado, filas):
+    return any(f.estado == "apartada" for f in filas)
+
+
+def en_curso(estado, filas):
+    return any(f.estado == "en-curso" for f in filas)
+
+
+def retenida(estado, filas):
+    return any(f.estado == "retenida" for f in filas)
+
+
+class Escenarios(Base):
+    def test_reanuda_hasta_agotar_las_continuaciones(self):
+        """§4.5 escenario 4 sin cambio de base: el mismo rojo en cada intento."""
+        self.hasta(retenida)
+        fila, = self.filas()
+        self.assertEqual((fila.vuelta, fila.estado, fila.motivo), (0, "retenida", "continuaciones-agotadas"))
+        self.assertEqual(self.resumen(fila), [(0, None, "apartado", 20, 30.0),
+                                              (1, "reanudar", "apartado", 20, 30.0),
+                                              (2, "reanudar", "apartado", 20, 30.0)])
+        self.assertEqual((fila.tope_s, fila.gastado_s), (90.0, 60))
+        self.assertIsNotNone(fila.retenida_desde)
+        estado = self.estado()
+        self.assertEqual([t.fase.resultado for t in estado.trenes], ["CONTINUADO", "CONTINUADO", "APARTADO"])
+        self.assertEqual([t.id for t in estado.trenes], [i.tren for i in fila.intentos])
+        ultimo = estado.trenes[-1]
+        self.assertEqual({e.tren for e in estado.entradas}, {ultimo.id})
+        # Cada intento hereda lo pagado y cobra aparte sólo lo suyo.
+        fase = ultimo.fase.expediente.tren.fase
+        self.assertEqual((len(fase.evidencias), fase.heredadas, fase.continua),
+                         (3, 2, estado.trenes[1].id))
+        # Retenida no sale sola (P4): más ticks no cambian nada.
+        antes = self.filas(), self.estado()
+        for _ in range(5):
+            self.tick()
+        self.assertEqual((self.filas(), self.estado()), antes)
+        self.assertEqual(len(self.eventos("diagnostico-apartado")), 3)
+        self.contabilidad()
+
+    def test_diario_encadenado(self):
+        """§4.3: el lote que reanuda vuelve a apartarse y su diario sigue continua.
+
+        El diario sólo se puede juzgar en el paso que aparta, con el ACK sin
+        consumir: se intercepta ahí y se prueban también diarios alterados.
+        """
+        import apartados
+        real = apartados.diario
+        vistos = []
+
+        def diario(db, repo, tren, consumido):
+            origen = real(db, repo, tren, consumido)
+            if tren.fase.continua is not None:
+                alterados = [real(db, repo, replace(tren, fase=replace(tren.fase, **cambio)), consumido)
+                             for cambio in (dict(continua=tren.id), dict(continua="otro"),
+                                            dict(heredadas=0),
+                                            dict(evidencias=tren.fase.evidencias[1:2] + tren.fase.evidencias[:1]
+                                                 + tren.fase.evidencias[2:]))]
+                vistos.append((tren, origen, alterados))
+            return origen
+        with patch.object(apartados, "diario", diario):
+            self.hasta(lambda e, f: bool(f) and len(f[0].intentos) == 2)
+            self.hasta(apartada)
+        estado = self.estado()
+        continuado, apartado = estado.trenes
+        validos = [v for v in vistos if v[1] is not None]
+        self.assertTrue(validos)
+        # Otro origen, ninguna heredada o una heredada que el CONTINUADO no tenía, no casan.
+        self.assertTrue(all(alterados == [None] * 4 for _, _, alterados in validos))
+        tren, origen, _ = validos[-1]
+        self.assertEqual(apartado.fase.expediente.tren, tren)
+        self.assertEqual(tren.fase.continua, continuado.id)
+        self.assertEqual((origen["presupuesto_s"], origen["detectado"], origen["sha256"]),
+                         (tren.fase.presupuesto_s, continuado.fase.expediente.detectado,
+                          continuado.fase.expediente.sha256))
+
+    def test_main_avanza_antes_de_continuar(self):
+        """§4.5 escenario 3: con otra base, la continuación rearma y guarda la base y el candidato reales."""
+        self.hasta(apartada)
+        main = self.avanzar_main()
+        self.hasta(en_curso)
+        fila, = self.filas()
+        intento = fila.intentos[-1]
+        self.assertEqual((intento.modo, intento.base, intento.candidato), ("rearmar", main, None))
+        self.hasta(lambda e, f: f[0].intentos[-1].candidato is not None)
+        fila, = self.filas()
+        lote = next(t for t in self.estado().trenes if t.id == fila.intentos[-1].tren)
+        self.assertEqual((fila.intentos[-1].base, fila.intentos[-1].candidato),
+                         (lote.fase.candidato.B, lote.fase.candidato.C))
+        self.assertEqual(lote.fase.candidato.B, main)
+        self.hasta(lambda e, f: f[0].estado != "en-curso")
+        fila, = self.filas()
+        # El rearmado corrió la suite: el rojo volvió y se diagnosticó de cero.
+        self.assertEqual((fila.intentos[-1].fin, fila.estado), ("apartado", "apartada"))
+        self.contabilidad()
+
+    def test_main_avanza_durante_la_continuacion(self):
+        """§4.5 escenario 3: el intento en curso sigue con su candidato.
+
+        Como en main, un diagnóstico cuya base se movió no se aparta: se pausa
+        para juicio y la fila sigue en curso con su lote vivo. El juicio que
+        aborta el lote cierra el intento en el mismo paso y la cadena suelta
+        la custodia (pendiente 9).
+        """
+        from test_juicio import JuicioTests
+        self.hasta(en_curso)
+        self.avanzar_main()
+        self.hasta(lambda e, f: e.pausa is not None)
+        estado, (fila,) = self.estado(), self.filas()
+        self.assertTrue(estado.pausa.detalle.startswith("presupuesto-agotado:"), estado.pausa)
+        self.assertEqual(fila.estado, "en-curso")
+        continuado, lote = estado.trenes
+        self.assertEqual(continuado.fase.resultado, "CONTINUADO")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.filas(), [fila])
+        self.ahora += 10
+        codigo, salida = JuicioTests.cli(self, "juicio", "--decision", "abortar", "--motivo", "prueba",
+                                         "--tren", lote.id, ahora=self.ahora)
+        self.assertEqual(codigo, 0, salida)
+        self.tick()
+        fila, = self.filas()
+        self.assertEqual((fila.estado, fila.intentos[-1].fin, fila.intentos[-1].clase_fin),
+                         ("cerrada", "cancelado", "infraestructura"))
+        estado = self.estado()
+        self.assertEqual(estado.trenes[0].fase.resultado, "LIBERADO")
+        self.assertEqual(estado.trenes[0].fase.expediente, continuado.fase.expediente)
+        from dominio import apartados as custodia
+        self.assertEqual(custodia(estado), ())
+        # Los miembros vuelven a la cola y el tren sigue: el conjunto forma otro lote.
+        for _ in range(10):
+            self.tick()
+
+    def test_fallo_persistente_con_cambio_de_base(self):
+        """§4.5 escenario 4 con cambio de base: cada intento rearma y el rojo vuelve."""
+        for _ in range(3):
+            self.hasta(lambda e, f: bool(f) and f[0].estado in ("apartada", "retenida"))
+            if self.filas()[0].estado == "retenida":
+                break
+            self.avanzar_main()
+            self.hasta(lambda e, f: f[0].estado != "apartada")
+        self.hasta(retenida)
+        fila, = self.filas()
+        self.assertIn(fila.motivo, ("fallo-persistente", "continuaciones-agotadas"))
+        self.assertTrue(all(i.modo == "rearmar" for i in fila.intentos[1:]), self.resumen(fila))
+        self.assertLessEqual(len(fila.intentos), 3)
+        self.contabilidad()
+
+
+class Apagada(Base):
+    def test_apagada_no_crea_la_tabla_ni_continua(self):
+        self.ctx.config["continuar_diagnosticos"] = False
+        for _ in range(40):
+            self.tick()
+        self.assertEqual([t.fase.resultado for t in self.estado().trenes], ["APARTADO"])
+        with self.ledger() as ledger:
+            self.assertFalse(ledger.existe_tabla("continuaciones"))
+        self.assertFalse(self.eventos("continuacion-sin-fila"))
+
+    def test_omitida_es_apagada(self):
+        del self.ctx.config["continuar_diagnosticos"]
+        for _ in range(40):
+            self.tick()
+        with self.ledger() as ledger:
+            self.assertFalse(ledger.existe_tabla("continuaciones"))
+
+    def test_apartado_previo_se_adopta_al_encender(self):
+        """Un APARTADO de antes de encender abre su fila por el camino de apartar, con su tope."""
+        self.ctx.config["continuar_diagnosticos"] = False
+        for _ in range(40):
+            self.tick()
+        apartado, = self.estado().trenes
+        presupuesto = apartado.fase.expediente.tren.fase.presupuesto_s
+        self.ctx.config.update(continuar_diagnosticos=True, costo_suite_sana_s=600)
+        self.tick()
+        fila, = self.filas()
+        # El tope es el de la política que acotó el diagnóstico (pendiente 3), no la vigente.
+        self.assertEqual((fila.estado, fila.tope_s, fila.intentos[0].presupuesto_s),
+                         ("apartada", 3 * presupuesto, presupuesto))
+        self.assertEqual(fila.intentos[0].tren, apartado.id)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -40,12 +40,24 @@ def integro(ruta, esperado):
         return False
 
 
-def deteccion(resultado, instante, config, costo_foto=0):
+def presupuesto_politica(config, costo_foto=0):
+    """Presupuesto de un diagnóstico según la política: la mitad de una suite sana, hasta una hora."""
+    return min(3600, 0.5 * (config.get("costo_suite_sana_s") or costo_foto))
+
+
+def deteccion(resultado, instante, config, costo_foto=0, saldo=None):
+    """Marca del rojo que abre un diagnóstico. saldo, si no es None, sustituye a la política.
+
+    Lo pasa el tick con continuar_diagnosticos para un lote que ya pertenece a un
+    conjunto con historia (SEN-9726): el intento rearmado con lo concedido, el
+    lote nuevo de un conjunto cerrado con lo que queda de su tope.
+    """
     rojo = resultado.resultado_suite
     if isinstance(rojo, Completo) and rojo.veredicto == "rojo" and rojo.fallos:
         try:
+            presupuesto = presupuesto_politica(config, costo_foto) if saldo is None else saldo
             return {"politica": POLITICA, "identidad": politica(config),
-                    "presupuesto_s": min(3600, 0.5 * (config.get("costo_suite_sana_s") or costo_foto)),
+                    "presupuesto_s": presupuesto,
                     "detectado": instante, "sha256": huella(resultado.suite)}
         except (OSError, TypeError, ValueError):
             return None
@@ -75,7 +87,40 @@ def diario(db, repo, tren, consumido):
         return None
 
 
+def expediente_continuado(db, repo, tren):
+    """El expediente del CONTINUADO del que siembra tren, si casa con su diagnóstico."""
+    fase = tren.fase
+    fila = db.execute("SELECT payload FROM trains WHERE id=? AND repo=?", (fase.continua, repo)).fetchone()
+    if fila is None:
+        return None
+    origen = desde_datos(json.loads(fila[0]))
+    exp = getattr(origen.fase, "expediente", None)
+    if (not isinstance(origen.fase, Terminal) or origen.fase.resultado != "CONTINUADO" or exp is None
+            or exp.tren.id != fase.continua or exp.politica != POLITICA
+            or not isinstance(exp.tren.fase, Diagnosticando)):
+        return None
+    previa = exp.tren.fase
+    if ((previa.candidato, previa.suite, previa.fallos, previa.restantes, previa.origen_sha256)
+            != (fase.candidato, fase.suite, fase.fallos, fase.restantes, fase.origen_sha256)
+            or exp.sha256 != fase.origen_sha256 or tren.recibos != exp.tren.recibos
+            or any(e not in previa.evidencias for e in fase.evidencias[:fase.heredadas])):
+        return None
+    return exp
+
+
 def comprobar_diario(db, repo, tren, consumido):
+    """El diario del diagnóstico de tren: de qué rojo salió y qué repeticiones lo sostienen.
+
+    Un diagnóstico que continúa otro (SEN-9726) no arma, no pide CI ni corre
+    la suite: su origen es el expediente del CONTINUADO, y su diario sólo tiene
+    sus propias repeticiones. Las heredadas ya las comprobó el diario del
+    CONTINUADO al apartarlo.
+    """
+    continuado = None
+    if tren.fase.continua is not None:
+        continuado = expediente_continuado(db, repo, tren)
+        if continuado is None:
+            return None
     # Sólo en la transición. Incluir cancelados, completos y efectos sin outbox.
     if db.execute("SELECT 1 FROM pre_aterrizajes WHERE repo=? AND "
                   "(pendiente=1 OR json_extract(payload, '$.solicitud.tren')=?) LIMIT 1",
@@ -104,6 +149,8 @@ def comprobar_diario(db, repo, tren, consumido):
             return None
         if efecto.tipo == "avisar-en-tren":
             continue
+        if continuado is not None and efecto.tipo not in ("repetir", "armar-subconjunto"):
+            return None
         obs = registro["observacion"]
         if obs["tren_id"] != tren.id:
             return None
@@ -144,18 +191,26 @@ def comprobar_diario(db, repo, tren, consumido):
                 return None
             origen = registro["deteccion"]
             intentos["suite"] = seleccion
-    if not (armado and ci and ack and origen) or origen["politica"] != POLITICA:
+    if continuado is not None:
+        if not ack or len(ejecuciones) != 1:
+            return None
+        origen = {"politica": continuado.politica, "identidad": continuado.identidad_politica,
+                  "presupuesto_s": fase.presupuesto_s, "detectado": continuado.detectado,
+                  "sha256": continuado.sha256, "ejecucion": next(iter(ejecuciones))}
+    elif not (armado and ci and ack and origen):
+        return None
+    if origen["politica"] != POLITICA:
         return None
     if ejecuciones - {origen["ejecucion"]} or fase.presupuesto_s != origen["presupuesto_s"]:
         return None
     if fase.origen_sha256 != origen["sha256"] or not integro(fase.suite, fase.origen_sha256):
         return None
-    for evidencia in fase.evidencias:
+    for n, evidencia in enumerate(fase.evidencias):
         pedido = evidencia.solicitud
         if (pedido.fallo not in fase.fallos
                 or pedido.id != id_reproduccion(pedido.fallo, pedido.objetivo, pedido.prs)
                 or evidencia.resultado.origen_sha256 != origen["sha256"]
-                or repeticiones.pop(pedido.id, None) != evidencia.resultado):
+                or n >= fase.heredadas and repeticiones.pop(pedido.id, None) != evidencia.resultado):
             return None
     # La inspección previa al paso todavía puede tener un resultado sin incorporar.
     if fase.pendiente:
@@ -177,8 +232,14 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git, rel
     tren = activos[0]
     fase = tren.fase
     motivos = ("presupuesto-agotado:", "confirmacion-candidato:", "confirmacion-base:")
+    # Con continuaciones, un diagnóstico sin presupuesto (política en 0 o un
+    # conjunto en su tope) se aparta sin evidencia; abrir_fila lo retiene con
+    # registro (SEN-9726 U3, pendiente 4). Apagada, sigue en pausa como en main.
+    sin_presupuesto = (config.get("continuar_diagnosticos") is True and not fase.evidencias
+                       and pausa.detalle == "sin-costo-de-suite-sana")
     if (fase.pendiente or fase.esperar_hasta is not None or fase.candidato.B != obs.base
-            or pausa.detalle not in {m + f.unidad for m in motivos for f in fase.fallos}):
+            or pausa.detalle not in {m + f.unidad for m in motivos for f in fase.fallos}
+            and not sin_presupuesto):
         return nuevo, None
     entradas = {e.entrega.recibo: e for e in anterior.entradas if e.tren == tren.id}
     vistas = {v.recibo: v for v in obs.prs}
