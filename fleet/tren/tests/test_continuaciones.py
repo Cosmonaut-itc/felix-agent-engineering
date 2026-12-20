@@ -3,6 +3,7 @@ from dataclasses import fields, replace
 import hashlib
 from itertools import product
 import json
+import math
 from pathlib import Path
 import random
 import sys
@@ -213,6 +214,10 @@ class DecisionTests(unittest.TestCase):
         # S05 de A: sin costo de suite sana en la política se espera, como en el tren.
         for sin_presupuesto in (0, -1.0, float("nan")):
             self.assertIsNone(decidir_continuacion(fila, exp, previa(base), sin_presupuesto))
+            # MZ03 de A y MB4-06 de B: la autorización retirada cierra antes de esperar a la política.
+            self.assertEqual(decidir_continuacion(fila, exp, previa(base, autorizado=False),
+                                                  sin_presupuesto),
+                             Cerrar("autorizacion-retirada"))
         self.assertEqual(resultado(decidir_continuacion(replace(fila, gastado_s=fila.tope_s), exp,
                                                         previa(base), 0)),
                          ("Retener", "presupuesto-de-conjunto-agotado"))
@@ -314,6 +319,20 @@ class DecisionTests(unittest.TestCase):
                          dict(conjunto_vigente=INCIERTO, autorizado=False)):
             self.assertIsNone(decidir_continuacion(fila, exp, previa("f" * 40, **incierta),
                                                    PRESUPUESTO))
+
+    def test_incierto_se_compara_por_valor(self):
+        # MZ01 de A y MB4-05 de B: la lectura llega de fuera y no tiene por qué ser el mismo objeto.
+        fila, exp = apartado()
+        base = exp.tren.fase.candidato.B
+        incierto = "".join(["in", "cierto"])
+        obs = previa(base, autorizado=incierto)
+        self.assertEqual(obs.autorizado, INCIERTO)
+        self.assertIsNot(obs.autorizado, INCIERTO)
+        self.assertIsNone(decidir_continuacion(fila, exp, obs, PRESUPUESTO))
+        self.assertIsNone(decidir_continuacion(replace(fila, gastado_s=fila.tope_s), exp, obs,
+                                               PRESUPUESTO))
+        self.assertEqual(resultado(decidir_continuacion(fila, exp, previa(base), PRESUPUESTO)),
+                         "reanudar")
 
     def test_lo_agotado_se_retiene_aunque_la_autorizacion_falte(self):
         # FA-01 de A y FB de B (ronda 3): cerrar una fila agotada dejaría reingresar otro lote.
@@ -487,11 +506,15 @@ class DecisionTests(unittest.TestCase):
                          ("retenida", "sin-informacion-nueva", 9.0))
         cerrada = aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 9.0)
         self.assertEqual((cerrada.estado, cerrada.motivo), ("cerrada", "conjunto-cambiado"))
+        # MB4-11 y MB4-12 de B: ningún motivo sólo de retención cierra la fila.
+        solo_retencion = ("continuaciones-agotadas", "presupuesto-de-conjunto-agotado",
+                          "sin-informacion-nueva", "fallo-persistente", "candidato-no-verificable")
         for ajena in (Retener("otro"), Retener("ventana"), Cerrar("otro"),
-                      Cerrar("continuaciones-agotadas"), Cerrar("candidato-no-verificable"), replace(
+                      *(Cerrar(m) for m in solo_retencion), replace(
                 decidir_continuacion(fila, exp, previa("e" * 40), PRESUPUESTO), modo="otro")):
-            with self.assertRaises(ValueError):
-                aplicar_continuacion(fila, ajena, 9.0)
+            with self.subTest(ajena=ajena):
+                with self.assertRaises(ValueError):
+                    aplicar_continuacion(fila, ajena, 9.0)
         for terminal in (retenida, cerrada):
             with self.assertRaises(ValueError):
                 aplicar_continuacion(terminal, Retener("sin-informacion-nueva"), 10.0)
@@ -575,10 +598,13 @@ class VueltasTests(unittest.TestCase):
         c = candidato("e" * 40, entregas, ronda=4)
         fase = diagnostico(c, fallos=(fallo(3),), evidencias=(evidencia(c, fallo(3), costo=70.0),))
         lote = expediente(fase, entregas, tren="lote-nuevo", admitidas=(40.0, 41.0))
-        # C2: el lote diagnosticó con 600 y la política de ahora deja menos.
-        with self.assertRaises(ValueError):
-            abrir(lote, vuelta=1, anterior=cerrada, presupuesto_s=1.0)
         nueva = abrir(lote, vuelta=1, anterior=cerrada)
+        # C-U1-5: el lote diagnosticó con 600 y la política bajó después; cabe en el
+        # tope y entra igual, porque la política acotó al sembrar, no al apartar.
+        for politica in (1.0, 0.0, -5.0, float("nan")):
+            with self.subTest(politica=politica):
+                self.assertEqual(abrir(lote, vuelta=1, anterior=cerrada, presupuesto_s=politica),
+                                 nueva)
         self.assertEqual(nueva.vuelta, 1)
         self.assertNotEqual(id_fila_continuacion(nueva), id_fila_continuacion(cerrada))
         self.assertEqual((nueva.tope_s, nueva.gastado_s, nueva.antiguedad, nueva.previos),
@@ -605,6 +631,32 @@ class VueltasTests(unittest.TestCase):
         self.assertEqual(resultado(decidir_continuacion(persistente, repetido, previa(c2.B),
                                                         PRESUPUESTO)),
                          ("Retener", "fallo-persistente"))
+
+    def test_el_lote_nuevo_cabe_en_el_resto_del_tope_con_cualquier_politica(self):
+        # C-U1-5: la cota de otro lote es el resto del tope de la anterior; la política no la mueve.
+        fila, exp = apartado()
+        entregas = tuple(e.entrega for e in exp.entradas)
+        cerrada = aplicar_continuacion(con_gasto(fila, fila.tope_s - 30),
+                                       Cerrar("autorizacion-retirada"), 1.0)
+        encima = math.nextafter(30.0, math.inf)
+        for politica in (1.0, 29.0, 30.0, PRESUPUESTO, 2 * PRESUPUESTO, 0.0, float("nan")):
+            with self.subTest(politica=politica):
+                justo = abrir(lote_nuevo(entregas, 1, 30.0, gasto=30.0), vuelta=1,
+                              anterior=cerrada, presupuesto_s=politica)
+                self.assertEqual((justo.gastado_s, justo.tope_s),
+                                 (cerrada.tope_s, cerrada.tope_s))
+                for presupuesto in (encima, 30.1, PRESUPUESTO, float("nan"), math.inf):
+                    with self.assertRaises(ValueError):
+                        abrir(lote_nuevo(entregas, 1, presupuesto), vuelta=1, anterior=cerrada,
+                              presupuesto_s=politica)
+        # Sin resto no entra ni un lote de presupuesto cero.
+        for gastado in (fila.tope_s, fila.tope_s + 50):
+            agotada = aplicar_continuacion(con_gasto(fila, gastado),
+                                           Cerrar("autorizacion-retirada"), 1.0)
+            for presupuesto in (0.0, 1.0):
+                with self.assertRaises(ValueError):
+                    abrir(lote_nuevo(entregas, 1, presupuesto), vuelta=1, anterior=agotada,
+                          presupuesto_s=PRESUPUESTO)
 
     def test_saldo_conjunto(self):
         fila, exp = apartado()
@@ -758,6 +810,15 @@ class VueltasTests(unittest.TestCase):
             "fin ajeno": (replace(cancelada, intentos=cancelada.intentos[:-1] + (
                 replace(cancelada.intentos[-1], fin="raro"),)), (otro,)),
             "numeración rota": (replace(cerrada, intentos=(replace(cero, numero=7),)), (exp, otro)),
+            # MZ21 de A: el intento 0 en su sitio no basta, la numeración sigue sin huecos.
+            "numeración con hueco": (replace(c1, intentos=(c1.intentos[0],
+                                                           replace(c1.intentos[1], numero=2))),
+                                     (e1, otro)),
+            # MZ19 de A y MB4-35 de B: el gasto cuadra exacto, sin tolerancia.
+            "gasto a un ulp": (replace(cerrada, gastado_s=math.nextafter(cerrada.gastado_s,
+                                                                         math.inf)), (exp, otro)),
+            "gasto de dos intentos a un ulp": (replace(c1, gastado_s=math.nextafter(
+                c1.gastado_s, -math.inf)), (e1, otro)),
             "numeración desplazada": (replace(c1, intentos=tuple(
                 replace(i, numero=i.numero + 3) for i in c1.intentos)), (e1, otro)),
             "intermedio no apartado": (replace(c1, intentos=(replace(c1.intentos[0], fin="devuelto"),)
@@ -765,7 +826,10 @@ class VueltasTests(unittest.TestCase):
             "huellas vacías": (replace(cerrada, huellas=()), (exp, otro)),
             "huella de la cadena ausente": (replace(c1, huellas=c1.huellas[1:]), (e1, otro)),
             "sin motivo de cierre": (replace(cerrada, motivo=None), (exp, otro)),
-            "motivo de retención": (replace(cerrada, motivo="continuaciones-agotadas"), (exp, otro)),
+            **{f"motivo de retención {m}": (replace(cerrada, motivo=m), (exp, otro))
+               for m in ("continuaciones-agotadas", "presupuesto-de-conjunto-agotado",
+                         "sin-informacion-nueva", "fallo-persistente",
+                         "candidato-no-verificable")},
             "motivo tras un cierre en curso": (replace(cancelada, motivo="autorizacion-retirada"),
                                                (otro,)),
             "retenida desde": (replace(cerrada, retenida_desde=3.0), (exp, otro)),
@@ -782,6 +846,23 @@ class VueltasTests(unittest.TestCase):
                 with self.subTest(anterior=nombre, lote=lote.tren.id):
                     with self.assertRaises(ValueError):
                         abrir(lote, vuelta=1, anterior=anterior)
+        # MZ22 y MZ25 de A, MB4-29 y MB4-33 de B: los previos también se validan.
+        v1 = aplicar_continuacion(abrir(otro, vuelta=1, anterior=cerrada),
+                                  Cerrar("conjunto-cambiado"), 6.0)
+        self.assertEqual(v1.previos, cerrada.intentos)
+        tercero = lote_nuevo(tuple(e.entrega for e in exp.entradas), 3)
+        self.assertEqual(abrir(tercero, vuelta=2, anterior=v1).vuelta, 2)
+        previo = v1.previos[0]
+        self.assertNotEqual(previo.huella, v1.intentos[0].huella)
+        for nombre, anterior in (
+                ("previo con fin ajeno", replace(v1, previos=(replace(previo, fin="raro"),))),
+                ("previo sin clase de cierre", replace(v1, previos=(replace(previo,
+                                                                            clase_fin=None),))),
+                ("huella de un previo ausente", replace(v1, huellas=tuple(
+                    h for h in v1.huellas if h != previo.huella)))):
+            with self.subTest(anterior=nombre):
+                with self.assertRaises(ValueError):
+                    abrir(tercero, vuelta=2, anterior=anterior)
         # Y2 de B: un gasto negativo no entra en ninguna vuelta.
         negativo = lote_nuevo(tuple(e.entrega for e in exp.entradas), 2, gasto=-100.0)
         gastada = aplicar_continuacion(con_gasto(fila, 500.0), Cerrar("autorizacion-retirada"), 4.0)
@@ -1428,9 +1509,11 @@ class PropiedadesTests(unittest.TestCase):
                         lote.tren.fase, presupuesto_s=presupuesto))), **siguiente)
             self.sin_saldo.add(k)
             return
+        # C-U1-5: la cota al apartar es el resto del tope, no el saldo con la política.
+        encima = math.nextafter(cerrada.tope_s - cerrada.gastado_s, math.inf)
         with self.assertRaises(ValueError):
             abrir(replace(lote, tren=replace(lote.tren, fase=replace(
-                lote.tren.fase, presupuesto_s=saldo + 1))), **siguiente)
+                lote.tren.fase, presupuesto_s=encima))), **siguiente)
         filas[k], expedientes[k] = abrir(lote, **siguiente), lote
         historia[k].append(filas[k])
         self.reingresos[k] = self.reingresos.get(k, 0) + 1

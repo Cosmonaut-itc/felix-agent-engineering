@@ -2136,12 +2136,14 @@ def gasto_propio(fase, en_paralelo):
 
 
 def saldo_conjunto(anterior, presupuesto_s):
-    """Presupuesto de un lote nuevo del conjunto: la política, sin pasar de lo que queda del tope.
+    """Con qué presupuesto se siembra el diagnóstico de un lote nuevo del conjunto.
 
-    anterior es la última fila cerrada del conjunto (None si no tiene). Da 0.0,
-    también con NaN, cuando el lote no debe diagnosticar: si lo agotado es el
-    tope de la fila anterior, quien aparta retiene; si es la política, espera,
-    como decidir_continuacion ante una política sin presupuesto.
+    Es la política, sin pasar de lo que queda del tope. anterior es la última
+    fila cerrada del conjunto (None si no tiene). Da 0.0, también con NaN, cuando
+    el lote no debe diagnosticar: si lo agotado es el tope de la fila anterior,
+    quien aparta retiene; si es la política, espera, como decidir_continuacion
+    ante una política sin presupuesto. Al apartar, abrir_continuacion no mira
+    la política: sólo exige que el lote quepa en lo que queda del tope.
     """
     saldo = (presupuesto_s if anterior is None
              else min(presupuesto_s, anterior.tope_s - anterior.gastado_s))
@@ -2181,13 +2183,15 @@ def abrir_continuacion(repo, exp, en_paralelo, clase_fin, *, vuelta, anterior, p
 
     vuelta es el número de filas que el (repo, conjunto) ya tiene; quien abre
     lo cuenta en la misma transacción que inserta. anterior es la fila de la
-    vuelta - 1 (None en la vuelta 0) y presupuesto_s el de la política vigente.
+    vuelta - 1 (None en la vuelta 0). presupuesto_s es el de la política
+    vigente y sólo cuenta en la vuelta 0, donde fija el tope del conjunto.
 
-    La vuelta 0 abre sobre un lote original y fija el tope del conjunto con la
-    política. Las siguientes heredan tope, gasto, huellas y la cadena de lotes.
+    Las vueltas siguientes heredan tope, gasto, huellas y la cadena de lotes.
     Reabrir sobre el mismo APARTADO mueve su lote al intento 0 sin cobrarlo de
     nuevo; otro lote del conjunto es un lote original más, que se cobra y cuenta,
-    y sólo entra si diagnosticó con saldo_conjunto(anterior, presupuesto_s).
+    y sólo entra si su presupuesto cabe en lo que queda del tope de la anterior.
+    La política vigente no lo rechaza: acotó al sembrar (saldo_conjunto), y si
+    bajó después, el lote ya gastó dentro del tope.
     """
     fase = exp.tren.fase
     if (not isinstance(fase, Diagnosticando) or not exp.conjunto
@@ -2214,8 +2218,8 @@ def abrir_continuacion(repo, exp, en_paralelo, clase_fin, *, vuelta, anterior, p
         raise ValueError("lote de otra vuelta del conjunto")
     # Cerrar y reabrir no da presupuesto: el lote nuevo diagnosticó con lo que quedaba.
     if anterior is not None:
-        saldo = saldo_conjunto(anterior, presupuesto_s)
-        if not (saldo > 0 and fase.presupuesto_s <= saldo):
+        resto = anterior.tope_s - anterior.gastado_s
+        if not (resto > 0 and fase.presupuesto_s <= resto):
             raise ValueError("lote nuevo con más presupuesto que el saldo del conjunto")
     gastado = gasto_propio(fase, en_paralelo)
     inicio = huella_continuacion(c.B, replace(fase, evidencias=()), exp.tren.recibos,
