@@ -1679,9 +1679,9 @@ dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
 resolverlas. También la rechaza si el ledger no está en el formato físico 4.
 Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
 main no lee. No borra eventos: cada fila conserva su secuencia, tipo e instante.
-Después borra las dos tablas de la recuperación y vuelve al escritor 24 con
-los disparadores de main. Sobre un ledger que ya está en 24 no hace nada y sale
-con 0.
+Después borra las dos tablas de la recuperación y quita su bit: 34 vuelve a
+24, con los disparadores de main, y 54 vuelve a 44, con los de las
+continuaciones. Sobre un ledger sin ese bit no hace nada y sale con 0.
 Al habilitarlo, `estado` y el tick muestran `recuperacion_main` ante un fallo
 de API, referencia Git, lectura del operador o promoción incierta. El primer
 tick admisible tras cada espera de 120, 240 y 480 segundos hace la relectura.
@@ -1770,6 +1770,68 @@ temporales, muertes reales en fronteras de COMMIT/IO y dos procesos con flock.
 Se ejecutan con el mismo guion remoto del tren, sin pruebas en la máquina
 coordinadora ni escrituras a repos externos durante esa verificación.
 
+
+### Continuar un diagnóstico apartado (SEN-9726)
+
+`continuar_diagnosticos` es un booleano opcional por repositorio, apagado por
+defecto. Con la opción apagada el ledger no cambia. El primer tick de un repo
+con la opción encendida sube el ledger compartido al bit de continuaciones:
+24 pasa a 44 y 34 a 54. La subida crea la tabla `continuaciones` y exige
+`escritor_tren_v4` en sus disparadores. Desde ese momento main rechaza el
+ledger con `versión de ledger no soportada`. Apagar la opción no baja la
+versión.
+
+La tabla guarda una fila por vuelta de un conjunto apartado, con su historial
+de intentos. La vuelta cuenta las filas que el conjunto ya tenía, cerradas
+incluidas, y entra en la identidad de la fila y de sus lotes: tras cerrarse
+una vuelta, el mismo APARTADO u otro lote del conjunto abre la siguiente. Sus
+disparadores rechazan una fila cuyo contenido no coincide con sus columnas,
+una vuelta mal contada y un cambio que reescribe el historial: un intento
+cerrado no cambia, el gasto sigue al de sus intentos, cada intento nuevo trae
+su huella y una fila cerrada es final. La fila no se borra.
+
+Una fila nace apartada con un solo lote. La vuelta 0 empieza de cero. Las
+siguientes sólo se abren tras una vuelta cerrada, nunca tras una retenida, y
+el disparador las compara con la anterior: heredan su cadena de lotes, su
+tope, su gasto, sus huellas y su antigüedad. Sobre el mismo APARTADO, el
+intento 0 es el último de la anterior, vuelve con los mismos recibos y no se
+cobra otra vez. Otro lote se cobra y no puede repetir uno de la cadena. Entra
+sólo si a la vuelta anterior le quedaba tope, y el presupuesto de su intento 0
+no pasa de ese saldo. Es la misma cota que pone `abrir_continuacion`: la
+política acota al sembrar el diagnóstico (`saldo_conjunto`), no al apartar.
+
+Cada gasto, el de la fila y el de cada intento, sea de esta vuelta o heredado,
+es un número finito y no negativo. El de la fila sube exactamente lo que gasta
+el intento que se cierra, y nada en otro cambio. Las comparaciones con sumas o
+restas llevan una holgura relativa de 1e-9, porque SQLite relee el double del
+texto JSON y algunas versiones, como la 3.45, no lo releen bit a bit. Una fila
+que se cierra desde apartada lleva un motivo de cierre, `conjunto-cambiado` o
+`autorizacion-retirada`. Una que se cierra al terminar su intento en curso no
+lleva motivo.
+
+Las reglas son las del programa que escribe. Si las de un ledger ya subido
+difieren, se reemplazan en la misma transacción antes de escribir: al volver a
+subir, al subir o bajar la recuperación, al compactar y al guardar una fila.
+Si coinciden, no se toca el esquema. Con la opción apagada no se reemplazan:
+el primer tick encendido lo hace antes de cualquier escritura. Las filas ya
+guardadas no se revalidan; la regla nueva frena el siguiente cambio que la
+incumpla.
+
+**Antes de revertir a un programa sin `continuar_diagnosticos` es obligatorio
+bajar el ledger:**
+
+```sh
+pao-tren ledger bajar-continuaciones
+```
+
+La orden toma `programa.lock` en exclusivo y sale con 75 si está ocupado.
+Rechaza la bajada con salida 2 y el motivo si una continuación está en curso,
+si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un lote
+`CONTINUADO` o un diagnóstico que continúa otro. Desde que una continuación
+abre un lote, la bajada queda rechazada para siempre: las filas no se borran y
+los eventos sólo crecen. Si puede, copia las filas de cada repo en un evento
+`continuaciones-bajadas`, borra la tabla y quita el bit: 44 vuelve a 24 y 54
+a 34. Sobre un ledger sin ese bit no hace nada y sale con 0.
 
 ## Feedback al dueño (U14, D6)
 

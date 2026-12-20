@@ -9,14 +9,20 @@ from sqlar import _sqlar_uncompress, registrar_sqlar
 # las versiones con obligaciones incluso si la política está apagada.
 VERSION_ESCRITOR = 20
 VERSION_ACTUAL = VERSION_ESCRITOR + 4
-# La decena 3 marca un ledger con la recuperación de main encendida en algún
-# repo: un escritor v2 no lo abre. Sólo la sube un tick con recuperar_main y
-# sólo la baja `pao-tren bajar-recuperacion`.
-VERSION_ESCRITOR_V3 = 30
+# Desde el escritor v2, la decena es 2 más una máscara de capacidades. Cada
+# bit lo sube sólo un tick con su política encendida y lo baja sólo su orden
+# `pao-tren ledger bajar-*`. Un programa que no conoce un bit no abre el ledger.
+RECUPERACION = 1  # recuperar_main: decenas 3 y 5
+CONTINUACIONES = 2  # continuar_diagnosticos: decenas 4 y 5
+VERSION_ESCRITOR_V3 = VERSION_ESCRITOR + 10 * RECUPERACION
 
 
 def formato(version):
     return version % 10
+
+
+def capacidades(version):
+    return max(version // 10 - VERSION_ESCRITOR // 10, 0)
 
 
 def conectar_ledger(ruta, **opciones):

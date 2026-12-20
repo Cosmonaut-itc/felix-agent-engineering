@@ -3,7 +3,7 @@
 import json
 
 from almacenamiento_eventos import formato
-from dominio import LIMITE_RELEGACIONES_SIN_ATRIBUCION, clave, datos
+from dominio import LIMITE_RELEGACIONES_SIN_ATRIBUCION, RESULTADOS_CUSTODIA, clave, datos
 
 
 VENTANA_FOTO_S = 24 * 60 * 60
@@ -58,7 +58,7 @@ def separar_foto(estado, anterior, antigua, efectos_pendientes, referencias=()):
         return vigentes
 
     retirados = {}
-    referencias.update(t["id"] for t in trenes if t["fase"].get("resultado") == "APARTADO")
+    referencias.update(t["id"] for t in trenes if t["fase"].get("resultado") in RESULTADOS_CUSTODIA)
     retirables = terminales - referencias
     vigentes = separar("trenes", lambda t: t["id"], lambda t: t["id"] in retirables)
     protegidos = referencias | {r for t in vigentes for r in t["recibos"]}

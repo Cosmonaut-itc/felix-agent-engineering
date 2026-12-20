@@ -11,7 +11,11 @@ from dominio import (Certificado, Efecto, EsperandoCI, Motivo, Promoviendo, Rech
 ORIGEN_PREVIO = "version-previa"
 
 
-def instalar(db, v3=False):
+ESCRITORES = ("v2", "v3", "v4")
+
+
+def instalar(db, propio, recuperacion, continuaciones):
+    """`propio` es el escritor que exigen los disparadores; ver ledger.escritor."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='obligaciones'").fetchone():
         db.execute("CREATE TABLE obligaciones (repo TEXT, tipo TEXT, identidad TEXT, "
                    "payload TEXT NOT NULL, PRIMARY KEY(repo,tipo,identidad)) WITHOUT ROWID")
@@ -23,19 +27,23 @@ def instalar(db, v3=False):
               ("requests", "INSERT"), ("pre_aterrizajes", "INSERT"),
               ("pre_aterrizajes", "UPDATE"), ("obligaciones", "INSERT"),
               ("obligaciones", "UPDATE"), ("obligaciones", "DELETE")]
-    if v3:
+    if recuperacion:
         # Sólo el escritor v3 relee main tras un corte. Un v2 no las conoce.
         db.execute("CREATE TABLE IF NOT EXISTS recuperacion_main (repo TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS recuperacion_repos (repo TEXT PRIMARY KEY)")
         tablas += [(tabla, accion) for tabla in ("recuperacion_main", "recuperacion_repos")
                    for accion in ("INSERT", "UPDATE", "DELETE")]
+    if continuaciones:
+        # La tabla la crea ledger.crear_continuaciones; su DELETE ya está vedado.
+        tablas += [("continuaciones", "INSERT"), ("continuaciones", "UPDATE")]
     # Una conexión anterior pudo haber leído user_version antes del cambio.
     # Impedir que confirme un efecto o un paso incluso sin volver a abrir.
-    propio, ajeno = ("v3", "v2") if v3 else ("v2", "v3")
     for tabla, accion in tablas:
         nombre = f"compatible_{tabla}_{accion}"
         db.execute(f"DROP TRIGGER IF EXISTS {nombre}")
-        db.execute(f"DROP TRIGGER IF EXISTS {ajeno}_{nombre}")
+        for ajeno in ESCRITORES:
+            if ajeno != propio:
+                db.execute(f"DROP TRIGGER IF EXISTS {ajeno}_{nombre}")
         db.execute(f"CREATE TRIGGER IF NOT EXISTS {propio}_{nombre} BEFORE {accion} ON {tabla} "
                    f"BEGIN SELECT escritor_tren_{propio}(); END")
 

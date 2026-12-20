@@ -11,7 +11,7 @@ import stat
 import subprocess
 import time
 
-from dominio import clave
+from dominio import RESULTADOS_CUSTODIA, clave
 from git_ops import FalloGit, GitTren, sha
 from instalar import atomico
 from ledger import (CandadoOcupado, EventosHistoria, candado_programa, candado_repo,
@@ -127,7 +127,7 @@ def cierres(eventos, pendientes):
 def referencias_vivas(raiz, db, trenes, carpetas, efectos, repo):
     """Rutas originales y SHAs que todavía puede abrir el tren."""
     vivos = {tren for tren, fase in trenes.items() if fase["_tipo"] != "Terminal"
-             or fase.get("resultado") == "APARTADO"}
+             or fase.get("resultado") in RESULTADOS_CUSTODIA}
     rutas = {ruta for ruta, tren in carpetas.items() if tren in vivos}
     shas = set()
     datos = [trenes[tren] for tren in vivos]

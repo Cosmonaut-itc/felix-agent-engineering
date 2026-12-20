@@ -1873,6 +1873,30 @@ for n in range(15):
                 gestor.limpiar(cerrado, [])
             self.assertFalse(anterior.exists())
 
+    def test_snapshot_de_un_lote_en_custodia_no_vence(self):
+        # SEN-9726: un CONTINUADO conserva sus snapshots como un APARTADO.
+        self.hasta_fase(EsperandoCI)
+        estado = self.estado()
+        tren = estado.trenes[0]
+        plazo = 24 * 60 * 60
+        with self.ledger() as ledger:
+            gestor = Snapshots(ledger, activo.REPO, self.contexto.git, self.config)
+            _, anterior = gestor.preparar(self.nuevo)
+            siguiente = self.version('tercero', self.nuevo)
+            self.push(siguiente, 'refs/heads/main')
+            gestor.preparar(siguiente)
+            ledger.db.execute('INSERT INTO snapshots_usados VALUES (?, ?)', (str(anterior), tren.id))
+            cierre = time.time()
+            for n, resultado in enumerate(('APARTADO', 'CONTINUADO')):
+                with self.subTest(resultado=resultado):
+                    custodia = replace(estado, trenes=(replace(tren, fase=Terminal(resultado)),))
+                    inicio = cierre + 2 * n * plazo
+                    ledger.guardar_paso(custodia, (), inicio)
+                    ledger.guardar_paso(custodia, (), inicio + plazo)
+                    with patch.object(time, 'time', return_value=inicio + plazo):
+                        gestor.limpiar(custodia, [])
+                    self.assertTrue(anterior.exists(), f'la limpieza borró el snapshot de un {resultado}')
+
     def test_limpiar_no_poda_worktrees_ajenos(self):
         # Un worktree ajeno sin directorio puede ser la única referencia a commits locales.
         ajeno = self.raiz / 'ajeno-del-operador'

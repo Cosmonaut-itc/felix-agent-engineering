@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from dominio import (FASES_CON_PLAZO_DE_PROGRESO, MAX_MINUTOS_PAUSA, Admitido, Armado, Aterrizado, BloqueoPrevia, Congelado, Corriendo, Diagnosticando, Efecto, EnBase, EscritorExterno, EsperaPrevia, EsperandoCI, Incierto, NoLlegado,
-                     Motivo, Observacion, Pausa, Promoviendo, Rechazado, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
+                     Motivo, Observacion, Pausa, Promoviendo, RESULTADOS_CUSTODIA, Rechazado, Terminal, actualizar_tren, admision_entrada, aterrizaje, avanzar_ci_promocion, avanzar_suite, base_vieja, certificado_de, clave,
                      cambiar_plazo_ci_promocion, cerrar_barrera, cerrar_por_ci_rojo, rearmar,
                      datos, desde_datos, efecto_diagnostico, efecto_promover, efecto_reanudar_suite, lectura_ci, paso, plazo_progreso_vencido, puede_reenganchar,
                      exigir_custodia, rama_ci, RamaOcupada, recibo_ci, sin_acreditacion, reiniciar_plazo_tras_pausa)
@@ -239,7 +239,11 @@ def tick(ledger, repo, observador, ahora, git, adaptador=None, frontera=None,
     por tick. Feedback no requiere tren vivo ni carril sin pausa.
     """
     # Sólo la opción encendida sube el ledger al escritor v3 (FA-01).
-    ledger.fijar_recuperacion(repo, getattr(observador, "config", {}).get("recuperar_main") is True)
+    config = getattr(observador, "config", {})
+    ledger.fijar_recuperacion(repo, config.get("recuperar_main") is True)
+    # Igual con las continuaciones (SEN-9726, P2 = B): apagada, ni se crea la tabla.
+    if config.get("continuar_diagnosticos") is True:
+        ledger.subir_continuaciones()
     lecturas = Lecturas(ledger, repo, ahora)
     try:
         return _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor,
@@ -663,7 +667,7 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
     def guardar_paso(nuevo, efectos, consumido=None, fallo=None, *, instante=ahora, expediente=None,
                      reconciliacion=None):
         cerrados = {t.id for t in nuevo.trenes if isinstance(t.fase, Terminal)
-                    and t.fase.resultado != "APARTADO"}
+                    and t.fase.resultado not in RESULTADOS_CUSTODIA}
         terminales = [t for t in trenes_antes if t.id in cerrados and
                       not isinstance(t.fase, Terminal)]
         # Captura las corridas sin leer sólo de los trenes que este paso cierra.

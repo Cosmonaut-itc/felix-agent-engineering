@@ -11,10 +11,12 @@ import sqlite3
 import time
 import uuid
 
-from dominio import (Candidato, Completo, ConflictoCadena, Armado, Congelado, Incompleto,
+from dominio import (Candidato, Completo, ConflictoCadena, Continuacion, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
-                     Entrada, Terminal, clave, datos, desde_datos, inicial)
-from almacenamiento_eventos import (VERSION_ACTUAL, VERSION_ESCRITOR, VERSION_ESCRITOR_V3, formato, conectar_ledger,
+                     Entrada, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
+                     desde_datos, id_fila_continuacion, inicial)
+from almacenamiento_eventos import (CONTINUACIONES, RECUPERACION, VERSION_ACTUAL, VERSION_ESCRITOR,
+                                    VERSION_ESCRITOR_V3, capacidades, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
 import obligaciones
 from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
@@ -173,38 +175,313 @@ def candado_repo(directorio, repo, plazo=None, al_esperar=None, solo_lectura=Fal
         yield handle.fileno()
 
 
-def escritor_v3(version):
-    return version // 10 == VERSION_ESCRITOR_V3 // 10
+def escritor(bits):
+    """Sufijo de la función que exigen los disparadores.
+
+    Las capacidades se acumulan en el código: quien conoce las continuaciones
+    conoce la recuperación, así que las decenas 4 y 5 exigen la misma función.
+    """
+    return "v4" if bits & CONTINUACIONES else "v3" if bits & RECUPERACION else "v2"
 
 
-def actualizar_escritor(db, version, v3=None):
+def guardas(reglas):
+    """Una sentencia por regla, en orden: el mensaje dice cuál frenó la escritura."""
+    return " ".join(f"SELECT RAISE(ABORT, 'continuación {motivo}') WHERE {condicion};"
+                    for motivo, condicion in reglas)
+
+
+def _intento(fila, indice=None):
+    ruta = "'$.intentos[#-1]'" if indice is None else f"'$.intentos[' || ({indice}) || ']'"
+    return f"json_extract({fila}.payload, {ruta})"
+
+
+_N_NUEVA = "json_array_length(NEW.payload, '$.intentos')"
+_N_VIEJA = "json_array_length(OLD.payload, '$.intentos')"
+_M_NUEVA = "json_array_length(NEW.payload, '$.huellas')"
+_M_VIEJA = "json_array_length(OLD.payload, '$.huellas')"
+_FIN = "json_extract(NEW.payload, '$.intentos[#-1].fin')"
+_MUTABLES = "'$.gastado_s', '$.fin', '$.clase_fin', '$.fallos'"
+_NUMERO = "typeof({}) NOT IN ('integer', 'real')"
+_PRESUPUESTO = "json_extract(NEW.payload, '$.intentos[#-1].presupuesto_s')"
+_SALDO = "json_extract(OLD.payload, '$.tope_s') - json_extract(OLD.payload, '$.gastado_s')"
+# 9e999 es el infinito de SQLite. Un texto o un NULL tampoco quedan en el rango.
+_EN_RANGO = "coalesce({0} >= 0 AND {0} < 9e999, 0)"
+_CIERRES = ", ".join(f"'{motivo}'" for motivo in MOTIVOS_CIERRE)
+_MOTIVO = "json_extract(NEW.payload, '$.motivo')"
+
+
+def _holgura(valor):
+    """Margen relativo de las comparaciones de sumas: el texto JSON se relee como double."""
+    return f"1e-9 * max(1.0, abs({valor}))"
+
+# Lo que debe cumplir cualquier fila, nueva o cambiada. La regla del JSON va
+# primero: después, json_extract sobre un texto roto daría otro error.
+COHERENCIA = (
+    ("incoherente: json", "NOT json_valid(NEW.payload)"),
+    ("incoherente: version", "json_extract(NEW.payload, '$.version') IS NOT 1"),
+    ("incoherente: repo", "json_extract(NEW.payload, '$.repo') IS NOT NEW.repo"),
+    ("incoherente: conjunto", "json_extract(NEW.payload, '$.conjunto') IS NOT NEW.conjunto"),
+    ("incoherente: estado", "json_extract(NEW.payload, '$.estado') IS NOT NEW.estado"),
+    ("incoherente: intentos", f"json_type(NEW.payload, '$.intentos') IS NOT 'array' OR {_N_NUEVA} = 0"),
+    ("incoherente: previos", "json_type(NEW.payload, '$.previos') IS NOT 'array'"),
+    ("incoherente: tren", "json_extract(NEW.payload, '$.intentos[#-1].tren') IS NOT NEW.tren"),
+    ("incoherente: numero", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                            "WHERE json_extract(i.value, '$.numero') IS NOT i.key)"),
+    ("incoherente: gasto", _NUMERO.format("json_extract(NEW.payload, '$.gastado_s')")
+     + " OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i WHERE "
+     + _NUMERO.format("json_extract(i.value, '$.gastado_s')") + ")"),
+    # Un gasto negativo devolvería saldo al conjunto, y uno infinito lo agotaría sin medida.
+    ("incoherente: gasto fuera de rango", "NOT " + _EN_RANGO.format("json_extract(NEW.payload, '$.gastado_s')")
+     + "".join(f" OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.{lista}') i WHERE NOT "
+               + _EN_RANGO.format("json_extract(i.value, '$.gastado_s')") + ")"
+               for lista in ("intentos", "previos"))),
+    # Las huellas terminan con las de los intentos 1.. de esta vuelta, en
+    # orden. La del intento 0 va antes, entre las heredadas de las vueltas
+    # anteriores; si no está ahí, o las huellas no son una lista, frena.
+    ("incoherente: huellas", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                             "WHERE i.key > 0 AND json_extract(i.value, '$.huella') IS NOT json_extract("
+                             f"NEW.payload, '$.huellas[#-' || ({_N_NUEVA} - i.key) || ']')) "
+                             "OR NOT EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.huellas') h "
+                             f"WHERE h.key <= {_M_NUEVA} - {_N_NUEVA} "
+                             "AND h.value IS json_extract(NEW.payload, '$.intentos[0].huella'))"),
+    ("incoherente: huella repetida", "(SELECT count(DISTINCT value) FROM json_each(NEW.payload, '$.huellas')) "
+                                     "IS NOT json_array_length(NEW.payload, '$.huellas')"),
+    # Sólo el último intento puede seguir vivo, y sólo en una fila en curso.
+    ("incoherente: fin", f"CASE NEW.estado WHEN 'en-curso' THEN {_FIN} IS NOT NULL "
+                         f"WHEN 'cerrada' THEN {_FIN} IS NULL ELSE {_FIN} IS NOT 'apartado' END"),
+    ("incoherente: fin previo", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
+                                f"WHERE i.key < {_N_NUEVA} - 1 AND json_extract(i.value, '$.fin') IS NOT 'apartado')"),
+    # Desde apartada sólo se cierra por un motivo de cierre; desde en curso, sin motivo.
+    ("incoherente: motivo", f"NEW.estado = 'cerrada' AND CASE WHEN {_FIN} = 'apartado' "
+                            f"THEN coalesce({_MOTIVO} NOT IN ({_CIERRES}), 1) ELSE {_MOTIVO} IS NOT NULL END"),
+)
+
+_VUELTA = "json_extract(NEW.payload, '$.vuelta')"
+# La fila de la vuelta anterior del mismo (repo, conjunto); NULL en la vuelta 0.
+_ANTERIOR = ("(SELECT c.payload FROM continuaciones c WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto "
+             f"AND json_extract(c.payload, '$.vuelta') = {_VUELTA} - 1)")
+
+
+def _nueva(ruta):
+    return f"json_extract(NEW.payload, '{ruta}')"
+
+
+def _anterior(ruta):
+    return f"json_extract({_ANTERIOR}, '{ruta}')"
+
+
+def _anterior_en(lista, indice):
+    return f"json_extract({_ANTERIOR}, '$.{lista}[' || ({indice}) || ']')"
+
+
+def _largo_anterior(lista):
+    return f"json_array_length({_ANTERIOR}, '$.{lista}')"
+
+
+# 1 si la vuelta nueva recoge el último lote de la anterior; 0 si es otro lote.
+_MISMO = f"({_anterior('$.intentos[#-1].tren')} IS {_nueva('$.intentos[0].tren')})"
+_SALDO_ANTERIOR = f"({_anterior('$.tope_s')} - {_anterior('$.gastado_s')})"
+
+
+def _herencia(vuelta_cero, siguiente):
+    """La condición de la vuelta 0 y la de las siguientes, que comparan con la anterior."""
+    return f"CASE WHEN {_VUELTA} = 0 THEN {vuelta_cero} ELSE {siguiente} END"
+
+
+# Al insertar, la vuelta cuenta las filas que el (repo, conjunto) ya tiene,
+# cerradas incluidas, dentro de la misma sentencia: dos vueltas no comparten
+# identidad y una cerrada no se reabre. La fila nace apartada con un solo
+# lote. La vuelta 0 empieza de cero; las siguientes heredan de la anterior lo
+# que abrir_continuacion les pasa: la cadena de lotes, el tope, el gasto, las
+# huellas y la antigüedad. Sobre el mismo APARTADO el intento 0 es el último
+# de la anterior, con sus recibos, y no se cobra otra vez; otro lote se cobra,
+# no repite uno de la cadena y no trae más presupuesto que el saldo del tope.
+ALTA = COHERENCIA + (
+    ("incoherente: vuelta", f"{_VUELTA} IS NOT (SELECT count(*) FROM continuaciones c "
+                            "WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto)"),
+    ("alta: apartada", f"NEW.estado IS NOT 'apartada' OR {_N_NUEVA} IS NOT 1"),
+    # Una retenida tampoco se reabre: de ella se sale por juicio.
+    ("herencia: anterior", f"{_VUELTA} > 0 AND {_anterior('$.estado')} IS NOT 'cerrada'"),
+    ("herencia: previos", _herencia(
+        "json_array_length(NEW.payload, '$.previos') IS NOT 0",
+        f"json_array_length(NEW.payload, '$.previos') "
+        f"IS NOT {_largo_anterior('previos')} + {_largo_anterior('intentos')} - {_MISMO} "
+        "OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.previos') p WHERE json(p.value) IS NOT json("
+        f"CASE WHEN p.key < {_largo_anterior('previos')} THEN {_anterior_en('previos', 'p.key')} "
+        f"ELSE {_anterior_en('intentos', 'p.key - ' + _largo_anterior('previos'))} END))")),
+    ("herencia: tope", f"{_VUELTA} > 0 AND {_nueva('$.tope_s')} IS NOT {_anterior('$.tope_s')}"),
+    # Otro lote diagnosticó con lo que quedaba del tope: la misma cota que
+    # abrir_continuacion, porque la política acota al sembrar, no al apartar.
+    # «Quedaba tope» compara los dos valores, sin restar: tope − gastado > 0
+    # es tope > gastado para doubles, y así no depende de cómo se relea la resta.
+    ("herencia: saldo", f"{_VUELTA} > 0 AND NOT {_MISMO} AND NOT coalesce({_anterior('$.tope_s')} "
+                        f"> {_anterior('$.gastado_s')} "
+                        f"AND {_nueva('$.intentos[0].presupuesto_s')} <= {_SALDO_ANTERIOR} "
+                        f"+ {_holgura(_SALDO_ANTERIOR)}, 0)"),
+    ("herencia: gasto", "NOT coalesce(abs({nuevo} - ({esperado})) <= {holgura}, 0)".format(
+        nuevo=_nueva("$.gastado_s"), holgura=_holgura(_nueva("$.gastado_s")),
+        esperado=_herencia(_nueva("$.intentos[0].gastado_s"),
+                           f"{_anterior('$.gastado_s')} + (1 - {_MISMO}) * {_nueva('$.intentos[0].gastado_s')}"))),
+    # El mismo APARTADO vuelve con las entregas que tenía.
+    ("herencia: recibos", f"{_VUELTA} > 0 AND {_MISMO} AND {_nueva('$.recibos')} IS NOT {_anterior('$.recibos')}"),
+    # Otro lote agrega su huella de inicio si no estaba.
+    ("herencia: huellas", _herencia(
+        f"{_M_NUEVA} IS NOT 1",
+        f"{_M_NUEVA} - {_largo_anterior('huellas')} NOT BETWEEN 0 AND 1 - {_MISMO} "
+        f"OR {_M_NUEVA} > {_largo_anterior('huellas')} "
+        f"AND {_nueva('$.huellas[#-1]')} IS NOT {_nueva('$.intentos[0].huella')} "
+        f"OR EXISTS (SELECT 1 FROM json_each({_ANTERIOR}, '$.huellas') h "
+        "WHERE h.value IS NOT json_extract(NEW.payload, '$.huellas[' || h.key || ']'))")),
+    ("herencia: antiguedad", f"{_VUELTA} > 0 AND CASE WHEN {_MISMO} "
+                             f"THEN {_nueva('$.antiguedad')} IS NOT {_anterior('$.antiguedad')} "
+                             f"ELSE NOT coalesce({_nueva('$.antiguedad')} <= {_anterior('$.antiguedad')}, 0) END"),
+    ("herencia: intento 0", f"json_type(NEW.payload, '$.intentos[0].modo') IS NOT 'null' OR {_VUELTA} > 0 "
+                            f"AND {_MISMO} AND json_remove({_nueva('$.intentos[0]')}, '$.numero', '$.modo') "
+                            f"IS NOT json_remove({_anterior('$.intentos[#-1]')}, '$.numero', '$.modo')"),
+    ("herencia: lote repetido", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.previos') p "
+                                f"WHERE json_extract(p.value, '$.tren') IS {_nueva('$.intentos[0].tren')})"),
+)
+
+_FILA_NUEVA = "json_extract(NEW.payload, '$.gastado_s')"
+_FILA_VIEJA = "json_extract(OLD.payload, '$.gastado_s')"
+
+
+def _cerrados(fila):
+    """Suma del gasto de los intentos con fin. El vivo no cuenta hasta cerrarse."""
+    return (f"(SELECT total(json_extract(i.value, '$.gastado_s')) FROM json_each({fila}.payload, '$.intentos') i "
+            "WHERE json_extract(i.value, '$.fin') IS NOT NULL)")
+
+
+# I8: el historial sólo crece y una fila cerrada es final.
+SOLO_AGREGAR = (
+    ("cerrada", "OLD.estado = 'cerrada'"),
+    ("regresiva: identidad", "NEW.id IS NOT OLD.id OR NEW.repo IS NOT OLD.repo OR NEW.conjunto IS NOT OLD.conjunto"),
+    ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') "
+                                     f"IS NOT json_extract(OLD.payload, '$.{campo}')"
+                                     for campo in ("vuelta", "recibos", "antiguedad", "tope_s", "previos"))),
+    ("regresiva: intentos", f"{_N_NUEVA} NOT BETWEEN {_N_VIEJA} AND {_N_VIEJA} + 1"),
+    # Las huellas sólo crecen, una por intento nuevo.
+    ("regresiva: huellas", f"{_M_NUEVA} - {_M_VIEJA} IS NOT {_N_NUEVA} - {_N_VIEJA} "
+                           "OR EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.huellas') o "
+                           "WHERE o.value IS NOT json_extract(NEW.payload, '$.huellas[' || o.key || ']'))"),
+    # Un intento cerrado no cambia. Del último, vivo o no, sólo cambia lo que
+    # fija su cierre, y su gasto no baja.
+    ("regresiva: historial", "EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.intentos') o "
+                             "WHERE json_extract(o.value, '$.fin') IS NOT NULL "
+                             f"AND json(o.value) IS NOT json({_intento('NEW', 'o.key')}))"),
+    ("regresiva: último intento", f"json_remove({_intento('OLD')}, {_MUTABLES}) "
+                                f"IS NOT json_remove({_intento('NEW', _N_VIEJA + ' - 1')}, {_MUTABLES}) "
+                                f"OR json_extract({_intento('NEW', _N_VIEJA + ' - 1')}, '$.gastado_s') "
+                                f"< json_extract({_intento('OLD')}, '$.gastado_s')"),
+    # El gasto de la fila sube lo que suben sus intentos cerrados: nada al abrir
+    # uno, su gasto al cerrarlo, como cerrar_intento. Un gasto que no sube al
+    # cerrar devolvería saldo igual que uno que baja. Va tras las del historial,
+    # que nombran el intento que cambió.
+    ("regresiva: gasto", f"NOT coalesce(abs({_FILA_NUEVA} - {_FILA_VIEJA} - ({_cerrados('NEW')} "
+                         f"- {_cerrados('OLD')})) <= {_holgura(_FILA_NUEVA)}, 0)"),
+    # Un intento nuevo sale de una fila apartada, vivo y con presupuesto dentro
+    # del tope. U1 concede tope − gastado exacto en Python; la resta releída del
+    # JSON puede quedar un ulp por debajo (SQLite 3.45), de ahí la holgura.
+    ("regresiva: intento nuevo", f"{_N_NUEVA} = {_N_VIEJA} + 1 AND (OLD.estado IS NOT 'apartada' "
+                                 "OR NEW.estado IS NOT 'en-curso' "
+                                 f"OR NOT coalesce({_PRESUPUESTO} > 0 AND {_PRESUPUESTO} <= {_SALDO} "
+                                 f"+ {_holgura(_SALDO)}, 0))"),
+)
+
+
+def disparadores_continuaciones():
+    """Texto vigente de cada disparador, tal como lo guarda sqlite_master.
+
+    Sin «IF NOT EXISTS» y con un espacio entre palabras: SQLite guarda así el
+    texto, y compararlo con el guardado dice si la regla de un ledger ya subido
+    es la de este código.
+    """
+    return {
+        "continuaciones_alta": "CREATE TRIGGER continuaciones_alta BEFORE INSERT ON continuaciones "
+                               f"BEGIN {guardas(ALTA)} END",
+        "continuaciones_cambio": "CREATE TRIGGER continuaciones_cambio BEFORE UPDATE ON continuaciones "
+                                 f"BEGIN {guardas(COHERENCIA + SOLO_AGREGAR)} END",
+        "continuaciones_sin_borrado": "CREATE TRIGGER continuaciones_sin_borrado BEFORE DELETE ON continuaciones "
+                                      "BEGIN SELECT RAISE(ABORT, 'continuación sin borrado'); END",
+    }
+
+
+def reglas_desfasadas(db):
+    """Los disparadores que faltan o cuyo texto no es el vigente, por nombre."""
+    vigentes = disparadores_continuaciones()
+    guardados = dict(db.execute(
+        f"SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name IN ({','.join('?' * len(vigentes))})",
+        tuple(vigentes)).fetchall())
+    return {nombre: sql for nombre, sql in vigentes.items() if guardados.get(nombre) != sql}
+
+
+def instalar_reglas(db):
+    """Reemplaza sólo lo que difiere, dentro de la transacción del llamador.
+
+    El DDL de SQLite es transaccional: si una sentencia falla, el ROLLBACK
+    deja los disparadores anteriores. Las filas ya guardadas no se revalidan;
+    la regla nueva frena el siguiente cambio que la incumpla.
+    """
+    for nombre, sql in reglas_desfasadas(db).items():
+        db.execute(f"DROP TRIGGER IF EXISTS {nombre}")
+        db.execute(sql)
+
+
+def crear_continuaciones(db):
+    """Tabla de SEN-9726 con sus guardas vigentes. Sólo la crea la subida al bit de continuaciones."""
+    db.execute("CREATE TABLE IF NOT EXISTS continuaciones (id TEXT PRIMARY KEY, "
+               "repo TEXT NOT NULL, conjunto TEXT NOT NULL, estado TEXT NOT NULL CHECK("
+               "estado IN ('apartada','en-curso','retenida','cerrada')), tren TEXT NOT NULL, "
+               "payload TEXT NOT NULL)")
+    # Una cerrada no cuenta: un conjunto que vuelve abre una fila nueva.
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_abiertas "
+               "ON continuaciones(repo, conjunto) WHERE estado!='cerrada'")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS continuaciones_en_curso "
+               "ON continuaciones(repo) WHERE estado='en-curso'")
+    instalar_reglas(db)
+
+
+def actualizar_escritor(db, version, bits=None):
     """Bajo la misma transacción que crea o convierte el almacenamiento.
 
-    Sin v3 explícito conserva la decena de la versión: sólo activar_recuperacion
-    la sube y sólo bajar_recuperacion la baja.
+    Sin bits explícitos conserva los de la versión: sólo un tick con la política
+    encendida sube un bit y sólo su bajada lo quita.
     """
     fisico = formato(version)
-    v3 = escritor_v3(version) if v3 is None else v3
+    bits = capacidades(version) if bits is None else bits
     tabla = "events" if fisico == 1 else "event_rows"
     db.execute(f"CREATE INDEX IF NOT EXISTS eventos_tipo ON {tabla}(repo,tipo,seq)")
-    obligaciones.instalar(db, v3)
+    if bits & CONTINUACIONES:
+        crear_continuaciones(db)
+    obligaciones.instalar(db, escritor(bits), bool(bits & RECUPERACION), bool(bits & CONTINUACIONES))
     # SQLite resuelve las funciones al preparar la sentencia, incluso si el
     # WHEN es falso. Consultar el registro permite las órdenes administrativas
     # de una conexión anterior sin darle autoridad para confirmar una foto.
-    funcion = "escritor_tren_v3" if v3 else "escritor_tren_v2"
+    funcion = "escritor_tren_" + escritor(bits)
     db.execute("DROP TRIGGER IF EXISTS compatible_operativo")
     db.execute(f"""CREATE TRIGGER compatible_operativo BEFORE INSERT ON {tabla}
         WHEN NEW.tipo='operativo' AND NOT EXISTS (
             SELECT 1 FROM pragma_function_list WHERE name='{funcion}')
         BEGIN SELECT RAISE(ABORT, 'escritor operativo incompatible'); END""")
-    base = VERSION_ESCRITOR_V3 if v3 else VERSION_ESCRITOR
+    base = VERSION_ESCRITOR + 10 * bits
     nueva = base + (fisico if fisico in (1, 2) else formato(VERSION_ACTUAL))
     db.execute(f"PRAGMA user_version={nueva}")
 
 
+def marca_continuacion(valor):
+    """Un dato que cdef1dc3 no sabe leer: `continua` lanza TypeError y CONTINUADO pierde su custodia."""
+    if isinstance(valor, dict):
+        if valor.get("_tipo") == "Terminal" and valor.get("resultado") == "CONTINUADO":
+            return True
+        if valor.get("_tipo") == "Diagnosticando" and valor.get("continua") is not None:
+            return True
+        return any(map(marca_continuacion, valor.values()))
+    return isinstance(valor, list) and any(map(marca_continuacion, valor))
+
+
 class Ledger:
     VERSION = VERSION_ACTUAL
-    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION, 31, 32, 34)
+    VERSIONES = (1, 2, 3, 4, 11, 12, 14, 21, 22, VERSION, 31, 32, 34, 41, 42, 44, 51, 52, 54)
 
     def __init__(self, directorio=None):
         self.directorio = Path(directorio) if directorio is not None else directorio_estado()
@@ -215,6 +492,7 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.db.create_function("escritor_tren_v2", 0, lambda: VERSION_ESCRITOR)
         self.db.create_function("escritor_tren_v3", 0, lambda: VERSION_ESCRITOR_V3)
+        self.db.create_function("escritor_tren_v4", 0, lambda: VERSION_ESCRITOR + 10 * CONTINUACIONES)
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA synchronous=FULL")
         try:
@@ -432,9 +710,15 @@ class Ledger:
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
                      cierres_sin_relevo=(), reloj=None, lecturas=None, cuota=None,
-                     cancelar_preparacion=False, reconciliacion=None):
-        """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT."""
+                     cancelar_preparacion=False, reconciliacion=None, continuacion=None):
+        """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT.
+
+        `continuacion` es (anterior, nueva): la fila tal como se leyó, o None
+        si es nueva, y la que queda.
+        """
         with self.transaccion():
+            if continuacion is not None:
+                self.guardar_continuacion(estado.repo, *continuacion)
             if reconciliacion:
                 self.evento(estado.repo, "promocion-reconciliada", ahora, reconciliacion)
             if cancelar_preparacion:
@@ -523,7 +807,7 @@ class Ledger:
                     and self.armado_consumido(estado, consumido)):
                 self.primer_avance(estado, reloj() if reloj else ahora)
             terminales = {t.id for t in estado.trenes if isinstance(t.fase, Terminal)
-                          and t.fase.resultado != "APARTADO"}
+                          and t.fase.resultado not in RESULTADOS_CUSTODIA}
             cancelados = []
             pendientes = []
             for fila in self.outbox(estado.repo):
@@ -686,22 +970,22 @@ class Ledger:
             return
         with nullcontext() if self.db.in_transaction else self.transaccion():
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if activa and not escritor_v3(version):
-                actualizar_escritor(self.db, version, v3=True)
+            if activa and not capacidades(version) & RECUPERACION:
+                actualizar_escritor(self.db, version, capacidades(version) | RECUPERACION)
             if activa:
                 self.db.execute("INSERT OR IGNORE INTO recuperacion_repos VALUES (?)", (repo,))
             else:
                 self.db.execute("DELETE FROM recuperacion_repos WHERE repo=?", (repo,))
 
     def bajar_recuperacion(self):
-        """Devuelve el ledger al escritor v2 que main abre. None, o el motivo que lo impide.
+        """Quita el bit de recuperación: 34 vuelve a 24 y 54 a 44. None, o el motivo que lo impide.
 
         No pierde filas: quita de las fotos los campos que main no lee y
         borra sólo las tablas de la recuperación, que deben estar vacías.
         """
         with self.transaccion():
             version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if not escritor_v3(version):
+            if not capacidades(version) & RECUPERACION:
                 return None
             if formato(version) != formato(VERSION_ACTUAL):
                 return "compacta el ledger antes de bajar"
@@ -728,8 +1012,116 @@ class Ledger:
                 self.db.execute("UPDATE event_rows SET payload_id=last_insert_rowid() WHERE seq=?", (seq,))
             self.db.execute("DROP TABLE IF EXISTS recuperacion_repos")
             self.db.execute("DROP TABLE IF EXISTS recuperacion_main")
-            actualizar_escritor(self.db, version, v3=False)
+            actualizar_escritor(self.db, version, capacidades(version) & ~RECUPERACION)
         return None
+
+    def subir_continuaciones(self):
+        """Sólo un tick con continuar_diagnosticos encendida sube el ledger al bit de continuaciones.
+
+        Un ledger ya subido recibe las reglas vigentes si las suyas difieren;
+        con las vigentes, no escribe.
+        """
+        if self.existe_tabla("continuaciones") and not reglas_desfasadas(self.db):
+            return
+        with nullcontext() if self.db.in_transaction else self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not capacidades(version) & CONTINUACIONES:
+                actualizar_escritor(self.db, version, capacidades(version) | CONTINUACIONES)
+            else:
+                crear_continuaciones(self.db)
+
+    def bajar_continuaciones(self, ahora):
+        """Quita el bit de continuaciones: 44 vuelve a 24 y 54 a 34. None, o el motivo que lo impide.
+
+        Sólo baja si cdef1dc3 sabe leer todo lo que queda: ninguna continuación
+        abrió nunca un lote. Copia las filas, todas del intento 0, a un evento
+        y borra la tabla.
+        """
+        with self.transaccion():
+            version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if not capacidades(version) & CONTINUACIONES:
+                return None
+            filas = self.db.execute("SELECT repo, estado, payload FROM continuaciones ORDER BY rowid").fetchall()
+            for repo, estado, payload in filas:
+                if estado == "en-curso":
+                    return f"{repo}: continuación en curso"
+                if len(json.loads(payload)["intentos"]) > 1:
+                    return f"{repo}: una continuación ya abrió un lote"
+            # Toda tabla o vista con payload: fotos, archivo, outbox, obligaciones.
+            # event_payloads guarda bytes comprimidos; su texto se lee por events.
+            tablas = self.db.execute(
+                "SELECT m.name, EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name='repo') "
+                "FROM sqlite_master m WHERE m.type IN ('table', 'view') "
+                "AND m.name NOT IN ('continuaciones', 'event_payloads') "
+                "AND EXISTS (SELECT 1 FROM pragma_table_info(m.name) c WHERE c.name='payload')").fetchall()
+            for tabla, con_repo in tablas:
+                columna = "repo" if con_repo else "NULL"
+                for repo, payload in self.db.execute(
+                        f"SELECT {columna}, payload FROM \"{tabla}\" "
+                        "WHERE typeof(payload)='text' AND "
+                        "(instr(payload, '\"CONTINUADO\"') OR instr(payload, '\"continua\"'))"):
+                    try:
+                        valor = json.loads(payload)
+                    except ValueError:
+                        continue
+                    if marca_continuacion(valor):
+                        # Una tabla sin repo, como effect_results, se nombra a sí misma.
+                        return f"{repo or tabla}: el ledger guarda una continuación que main no lee"
+            por_repo = {}
+            for repo, _, payload in filas:
+                por_repo.setdefault(repo, []).append(json.loads(payload))
+            for repo, copias in por_repo.items():
+                self.evento(repo, "continuaciones-bajadas", ahora, {"filas": copias})
+            self.db.execute("DROP TABLE continuaciones")
+            actualizar_escritor(self.db, version, capacidades(version) & ~CONTINUACIONES)
+        return None
+
+    def continuaciones(self, repo):
+        """Filas no cerradas del repo, en orden de creación. Sin el bit de continuaciones no hay ninguna."""
+        if not self.existe_tabla("continuaciones"):
+            return ()
+        return tuple(desde_datos(json.loads(fila[0])) for fila in self.db.execute(
+            "SELECT payload FROM continuaciones WHERE repo=? AND estado!='cerrada' ORDER BY rowid",
+            (repo,)))
+
+    def apertura(self, repo, conjunto):
+        """(vuelta, anterior) de la fila que abriría el (repo, conjunto), en una sola lectura.
+
+        vuelta cuenta las filas que el conjunto ya tiene, cerradas incluidas, y
+        anterior es la de la vuelta - 1 (None en la vuelta 0). Quien abre las lee
+        antes de guardar_paso; el disparador de alta vuelve a contar y a comparar
+        la herencia dentro del INSERT y deshace el paso si otro abrió entre medio.
+        """
+        if not self.existe_tabla("continuaciones"):
+            return 0, None
+        vuelta, payload = self.db.execute(
+            "SELECT n, (SELECT payload FROM continuaciones WHERE repo=? AND conjunto=? "
+            "AND json_extract(payload, '$.vuelta') = n - 1) "
+            "FROM (SELECT count(*) AS n FROM continuaciones WHERE repo=? AND conjunto=?)",
+            (repo, conjunto, repo, conjunto)).fetchone()
+        return vuelta, None if payload is None else desde_datos(json.loads(payload))
+
+    def guardar_continuacion(self, repo, anterior, nueva):
+        """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""
+        if not self.existe_tabla("continuaciones"):
+            raise ValueError("continuación sin el escritor de continuaciones")
+        # Quien escribe una fila la escribe con sus reglas, aunque ningún
+        # tick con la opción encendida las haya puesto todavía.
+        instalar_reglas(self.db)
+        if (not isinstance(nueva, Continuacion) or nueva.version != VERSION_CONTINUACION
+                or nueva.repo != repo or not nueva.intentos
+                or anterior is not None and id_fila_continuacion(anterior) != id_fila_continuacion(nueva)):
+            raise ValueError("continuación discordante")
+        valores = (nueva.repo, nueva.conjunto, nueva.estado, nueva.intentos[-1].tren, codificar(nueva))
+        if anterior is None:
+            self.db.execute("INSERT INTO continuaciones VALUES (?, ?, ?, ?, ?, ?)",
+                            (id_fila_continuacion(nueva), *valores))
+            return
+        cambio = self.db.execute(
+            "UPDATE continuaciones SET repo=?, conjunto=?, estado=?, tren=?, payload=? "
+            "WHERE id=? AND payload=?", (*valores, id_fila_continuacion(nueva), codificar(anterior)))
+        if cambio.rowcount != 1:
+            raise ValueError("continuación cambiada por otro ejecutor")
 
     def recuperacion_main(self, repo):
         if not self.existe_tabla("recuperacion_main"):
