@@ -682,8 +682,9 @@ class Paralelo(Base):
 
         Main avanza y la continuación rearma. Desde ahí la repetición también
         falla en B: el fallo es de la base y el diagnóstico certifica tras la
-        tanda C y B. C dura 30 s y B 20 s: la tanda cuesta 30 s, y 20 s si el
-        paso partiera del estado de antes de leer, sin C.
+        tanda C y B. C dura 30 s y B 20 s: la tanda cuesta 30 s. Si el paso
+        partiera del estado de antes de leer, su pendiente sería C, la llegada
+        de B no la consumiría y el intento cerraría con 0 s.
         """
         import continuaciones
         from dominio import Certificado, Promoviendo, costo_atribucion
@@ -744,13 +745,13 @@ class Paralelo(Base):
         self.assertEqual((fila.estado, ultimo.fin, ultimo.clase_fin), ("cerrada", "certificado", "producto"))
         self.assertIsInstance(next(t for t in self.estado().trenes if t.id == lote).fase,
                               (Certificado, Promoviendo))
+        self.assertEqual(ultimo.gastado_s, 30.0)
         # El paso parte de lo que juntó el bucle: C del outbox, con B por llegar.
         estado, llegada = next(p for p in previos if p is not None)
         juntado = next(t for t in estado.trenes if t.id == lote).fase
-        (c,) = juntado.evidencias[juntado.heredadas:]
-        self.assertEqual((c.solicitud.objetivo, juntado.pendiente.objetivo), ("C", "B"))
-        self.assertEqual(costo_atribucion((c,)), 30.0)
-        self.assertEqual(ultimo.gastado_s, 30.0)
+        self.assertEqual([e.solicitud.objetivo for e in juntado.evidencias[juntado.heredadas:]], ["C"])
+        self.assertEqual(juntado.pendiente.objetivo, "B")
+        self.assertEqual(costo_atribucion(juntado.evidencias[juntado.heredadas:]), 30.0)
 
 
 class Apagada(Base):
