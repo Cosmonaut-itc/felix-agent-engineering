@@ -15,7 +15,8 @@ import test_activo as activo
 import test_apartados
 import test_hasito
 from test_activo import REPO
-from dominio import RESULTADOS_CUSTODIA, Terminal, desde_datos
+from adaptadores.hasito import Hasito
+from dominio import RESULTADOS_CUSTODIA, Terminal, clave, desde_datos
 
 HOLGURA = 1e-9
 
@@ -34,6 +35,7 @@ class Base(unittest.TestCase):
     agregar = test_apartados.Apartados.agregar
     eventos = test_apartados.Apartados.eventos
     lineas = activo.ActivoTests.lineas
+    cobro_por_corrido = True
 
     def setUp(self):
         test_apartados.Apartados.setUp(self)
@@ -122,9 +124,10 @@ class Base(unittest.TestCase):
                 self.assertFalse(isinstance(ultimo.fase, Terminal)
                                  and ultimo.fase.resultado in RESULTADOS_CUSTODIA, f)
         # FB-03: lo cobrado a un intento que cerró por producto es lo que corrió su lote.
-        corrido = self.corrido()
+        # Con repeticiones en paralelo cada tanda cuesta su máximo: lo comprueba Paralelo.
+        corrido = self.corrido() if self.cobro_por_corrido else {}
         for f in filas:
-            if (f.conjunto, f.vuelta) in self.ajenas:
+            if (f.conjunto, f.vuelta) in self.ajenas or not self.cobro_por_corrido:
                 continue
             for i in f.intentos:
                 if i.fin in ("apartado", "certificado", "devuelto"):
@@ -522,6 +525,26 @@ class BaseVieja(Base):
         self.assertEqual(self.estado().trenes[-1].fase.resultado, "APARTADO")
         self.assertTrue(all(e.tren is not None for e in self.estado().entradas))
 
+    def test_apto_con_base_de_primer_nivel_en_la_anterior_espera(self):
+        """MR03 (FA-03 de A, ronda 2): un APTO sin dependencias, con base en la anterior, también espera."""
+        def con_base(base):
+            for ruta in sorted(self.raiz.glob("apto-*.json")):
+                apto = json.loads(ruta.read_text())
+                apto.pop("dependencias", None)
+                apto["base"] = base
+                ruta.write_text(json.dumps(apto))
+        self.hasta(apartada)
+        con_base(self.remoto())
+        fila, = self.filas()
+        main = self.avanzar_main()
+        for _ in range(6):
+            self.tick()
+        self.assertEqual(self.filas(), [fila])
+        con_base(main)
+        self.hasta(en_curso)
+        fila, = self.filas()
+        self.assertEqual((fila.intentos[-1].modo, fila.intentos[-1].base), ("rearmar", main))
+
 
 def duraciones(prueba, duracion_s):
     """Cada intento de la repetición dura duracion_s: dos intentos cuestan max(20, 2 × duracion_s)."""
@@ -566,6 +589,141 @@ class TopeConBaseVieja(Base):
         self.assertEqual((fila.estado, fila.motivo), ("retenida", "presupuesto-de-conjunto-agotado"))
 
 
+class SoloParalelo(Hasito):
+    """El Hasito falso con repeticiones_paralelas = 2 y sin adelantos: cada tanda cuesta su máximo."""
+    repeticiones_paralelas = 2
+
+
+class AdelantosParalelos(SoloParalelo):
+    """Además corre en el acto las adelantadas de la tanda, tras la vigente y con su intento de suite.
+
+    Su recibo queda en el registro del adaptador, como el de una repetición
+    prelanzada: el bucle del vencimiento lo lee con solo_recibos.
+    """
+
+    def adelanto(self, candidato, tren_id, solicitud):
+        raiz = self.estado / clave("repetir", tren_id, solicitud.id)
+        return "terminado" if any(raiz.glob("intento-*/recibo.json")) else ""
+
+    def adelantar_repeticiones(self, candidato, suite, pedidos, tren_id):
+        self.pedidos = (candidato, suite, tuple(pedidos), tren_id)
+
+    def repetir(self, candidato, suite, solicitud, commit, tren_id, intento=0, reanudar="",
+                permitir_lanzar=True, *, solo_recibos=False):
+        resultado = super().repetir(candidato, suite, solicitud, commit, tren_id, intento, reanudar,
+                                    permitir_lanzar, solo_recibos=solo_recibos)
+        pedidos, self.pedidos = getattr(self, "pedidos", None), None
+        if pedidos and permitir_lanzar and not solo_recibos:
+            c, s, lista, t = pedidos
+            for otra, otro_commit in lista:
+                super().repetir(c, s, otra, otro_commit, t, intento)
+        return resultado
+
+
+class Paralelo(Base):
+    """MR14 (FA-05 de A) y S05 (FB-02 de B), ronda 2: el cobro con repeticiones en paralelo en el tick."""
+    cobro_por_corrido = False
+    adaptador = SoloParalelo
+
+    def setUp(self):
+        super().setUp()
+        self.ctx.config.update(repeticiones_paralelas=2)
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        self.nuevo_contexto()
+
+    def nuevo_contexto(self):
+        self.ctx = self.contexto = activo.Contexto(self.ruta_contexto)
+        self.ctx.hasito.__class__ = self.adaptador
+
+    def test_el_apartado_cobra_la_tanda_por_su_maximo(self):
+        from dominio import costo_atribucion
+        self.hasta(apartada)
+        fila, = self.filas()
+        evidencias = self.estado().trenes[0].fase.expediente.tren.fase.evidencias
+        self.assertEqual([e.solicitud.objetivo for e in evidencias], ["C", "B"])
+        # C y B son una tanda: 20 s en paralelo, no los 40 s de la suma.
+        self.assertEqual((costo_atribucion(evidencias, True), costo_atribucion(evidencias, False)), (20.0, 40.0))
+        self.assertEqual((fila.gastado_s, fila.intentos[0].gastado_s), (20.0, 20.0))
+        self.hasta(lambda e, f: f[0].estado == "cerrada")
+        fila, = self.filas()
+        self.assertEqual(self.resumen(fila)[-1], (1, "reanudar", "devuelto", 20.0, 30.0))
+
+    def test_al_vencer_el_bucle_junta_la_tanda_y_cobra_lo_juntado(self):
+        """S05: el bucle del vencimiento lee C del outbox y B adelantada, y el mismo paso certifica.
+
+        Main avanza y la continuación rearma. Desde ahí la repetición también
+        falla en B: el fallo es de la base y el diagnóstico certifica tras la
+        tanda C y B. C dura 30 s y B 20 s: la tanda cuesta 30 s, y 20 s si el
+        paso partiera del estado de antes de leer, sin C.
+        """
+        import continuaciones
+        from dominio import Certificado, Promoviendo, costo_atribucion
+        self.adaptador = AdelantosParalelos
+        self.nuevo_contexto()
+        self.hasta(apartada)
+        real = activo.repeticion_fixture
+
+        def roja(origen, commit, candidato, fallo, valores, **kwargs):
+            resultado = real(origen, commit, candidato, fallo, ("falla", "falla"), **kwargs)
+            if commit == candidato.C:
+                for unidad in resultado["unidades"]:
+                    for intento in unidad["intentos"]:
+                        intento["duracion_s"] = 15
+            return resultado
+        parche = patch.object(activo, "repeticion_fixture", roja)
+        parche.start()
+        self.addCleanup(parche.stop)
+        main = self.avanzar_main()
+        self.hasta(en_curso)
+        fila, = self.filas()
+        lote = fila.intentos[-1].tren
+        self.assertEqual((fila.intentos[-1].modo, fila.intentos[-1].base), ("rearmar", main))
+
+        class Corte(BaseException):
+            pass
+
+        def frontera(nombre, efecto):
+            # La primera repetición del lote rearmado es la de C; su efecto adelanta B.
+            if (nombre == "resultado-guardado" and getattr(efecto, "tipo", None) == "repetir"
+                    and efecto.datos[0] == lote):
+                raise Corte()
+        for _ in range(20):
+            self.ahora += 10
+            try:
+                self.ctx.tick(self.ahora, frontera=frontera)
+            except Corte:
+                break
+            self.invariantes()
+        else:
+            self.fail("la repetición de C no llegó al outbox")
+        self.nuevo_contexto()
+        with self.ledger() as ledger:
+            self.assertIn("resultado", [f["estado"] for f in ledger.outbox(REPO)])
+        fase = next(t for t in self.estado().trenes if t.id == lote).fase
+        self.assertEqual((fase.pendiente.objetivo, fase.evidencias[fase.heredadas:]), ("C", ()))
+        real_paso, previos = continuaciones.Seguimiento.paso, []
+
+        def paso(seguimiento, nuevo, observacion, previo=None):
+            previos.append(previo)
+            return real_paso(seguimiento, nuevo, observacion, previo)
+        self.ahora += 100000
+        with patch.object(continuaciones.Seguimiento, "paso", paso):
+            self.ctx.tick(self.ahora)
+        self.invariantes()
+        fila, = self.filas()
+        ultimo = fila.intentos[-1]
+        self.assertEqual((fila.estado, ultimo.fin, ultimo.clase_fin), ("cerrada", "certificado", "producto"))
+        self.assertIsInstance(next(t for t in self.estado().trenes if t.id == lote).fase,
+                              (Certificado, Promoviendo))
+        # El paso parte de lo que juntó el bucle: C del outbox, con B por llegar.
+        estado, llegada = next(p for p in previos if p is not None)
+        juntado = next(t for t in estado.trenes if t.id == lote).fase
+        (c,) = juntado.evidencias[juntado.heredadas:]
+        self.assertEqual((c.solicitud.objetivo, juntado.pendiente.objetivo), ("C", "B"))
+        self.assertEqual(costo_atribucion((c,)), 30.0)
+        self.assertEqual(ultimo.gastado_s, 30.0)
+
+
 class Apagada(Base):
     def test_apagada_no_crea_la_tabla_ni_continua(self):
         self.ctx.config["continuar_diagnosticos"] = False
@@ -597,6 +755,17 @@ class Apagada(Base):
         self.assertEqual((fila.estado, fila.tope_s, fila.intentos[0].presupuesto_s),
                          ("apartada", 3 * presupuesto, presupuesto))
         self.assertEqual(fila.intentos[0].tren, apartado.id)
+
+    def test_continuar_sin_apartar_no_enciende_el_gancho(self):
+        """MR15 (A, ronda 2): continuar_diagnosticos sin apartar_diagnosticos no continúa nada."""
+        self.hasta(apartada)
+        filas = self.filas()
+        self.ctx.config["apartar_diagnosticos"] = False
+        self.ruta_contexto.write_text(json.dumps(self.ctx.config))
+        for _ in range(6):
+            self.tick()
+        self.assertEqual(self.filas(), filas)
+        self.assertEqual([t.fase.resultado for t in self.estado().trenes], ["APARTADO"])
 
 
 if __name__ == "__main__":

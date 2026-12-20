@@ -16,8 +16,9 @@ from test_activo import REPO
 from test_continuaciones_tick import Base, apartada, en_curso, retenida
 import continuaciones
 import ledger as modulo_ledger
+import operativo
 from dominio import (MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Continuar, LIBERADO, Retener, Terminal,
-                     apartados, cerrar_por_juicio, clave_aviso_continuacion, sin_saldo,
+                     apartados, cerrar_por_juicio, clave, clave_aviso_continuacion, sin_saldo,
                      vuelta_cerrada_valida)
 from ledger import Ledger
 
@@ -484,6 +485,33 @@ class Guardas(Base):
         self.assertEqual(len(vivo.recibos), 1)
         self.assertEqual(self.filas(), filas)
 
+    def test_cabeza_fifo_de_varias_entradas_compite_por_la_mas_antigua(self):
+        """MR06 (FA-02 de A, ronda 2): P7 compara con la entrada más antigua de la cabeza, no con la más nueva."""
+        self.hasta(apartada)
+        filas = self.filas()
+        recibos = {clave("entrega", REPO, pr, self.agregar(pr)): admitida for pr, admitida in ((4, 4.0), (5, 6.0))}
+        real_paso, real_preparar = operativo.paso, continuaciones.preparar
+
+        def paso(estado, observacion):
+            # Una cabeza de dos entradas admitidas en ticks distintos, como las que esperan tras otro lote.
+            return real_paso(replace(estado, entradas=tuple(
+                replace(e, admitida=recibos[e.entrega.recibo]) if e.entrega.recibo in recibos else e
+                for e in estado.entradas)), observacion)
+
+        def preparar(*args, **kwargs):
+            # Una continuación más nueva que la cabeza y más vieja que su última entrada.
+            accion = real_preparar(*args, **kwargs)
+            if accion is not None and accion.lanzamiento is not None:
+                accion = replace(accion, lanzamiento=replace(accion.lanzamiento, antiguedad=5.0))
+            return accion
+        with patch.object(operativo, "paso", paso), patch.object(continuaciones, "preparar", preparar):
+            self.tick()
+        vivo, = [t for t in self.estado().trenes if not isinstance(t.fase, Terminal)]
+        self.assertEqual(set(vivo.recibos), set(recibos))
+        self.assertEqual(sorted(e.admitida for e in self.estado().entradas if e.entrega.recibo in recibos),
+                         [4.0, 6.0])
+        self.assertEqual(self.filas(), filas)
+
     def test_miembro_cerrado_deshace_el_conjunto(self):
         """Un PR del conjunto cerrado sin merge: la fila se cierra y la custodia vuelve a la cola."""
         self.hasta(apartada)
@@ -642,6 +670,16 @@ class Vigencia(unittest.TestCase):
             with self.subTest(vista=vista):
                 self.assertEqual(continuaciones._miembro_autorizado(vista, observacion), esperado)
 
+    def test_gana_la_lectura_mas_fuerte(self):
+        """S21 (FB-03 de B, ronda 2) y C-U3-2: False > INCIERTO > APTO_EN_OTRA_BASE > True."""
+        from itertools import permutations
+        otra, incierto = continuaciones.APTO_EN_OTRA_BASE, continuaciones.INCIERTO
+        for lecturas, esperado in (((True, True), True), ((True, otra), otra), ((otra, incierto), incierto),
+                                   ((incierto, False), False), ((otra, incierto, False, True), False), ((), True)):
+            for orden in permutations(lecturas):
+                with self.subTest(orden=orden):
+                    self.assertEqual(continuaciones._combinar(iter(orden)), esperado)
+
     def test_la_marca_no_cambia_los_bytes(self):
         from dominio import VistaPR, datos
         self.assertNotIn("apto_en_otra_base", datos(VistaPR(7, "h")))
@@ -673,6 +711,19 @@ class Orden(unittest.TestCase):
         self.assertEqual(continuaciones.antiguedad_de(sin_fila.fase.expediente), 10)
         accion = self.preparar([self.fila(50, "otro")], [sin_fila], leer=None)
         self.assertEqual(accion.apertura, (sin_fila.fase.expediente, False))
+
+    def test_autorizaciones_ilegibles_detienen_todo_el_gancho(self):
+        """MR16 (ronda 2 de A): unas autorizaciones ilegibles valen para todas las filas, no sólo para la que se lee.
+
+        Una lectura fallida sólo salta su fila (FA-04); la configuración ilegible
+        tampoco deja abrir la fila de un APARTADO más joven.
+        """
+        vieja, joven = self.apartado("a-vieja", (1, 1)), self.apartado("a-joven", (2, 2))
+        for error in (ValueError("ventana"), TypeError("lista")):
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(continuaciones, "previa", side_effect=error) as previa:
+                self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja, joven], lambda exp: "lectura"))
+                previa.assert_called_once()
 
     def test_una_fila_que_no_se_lee_no_detiene_a_las_demas(self):
         """FA-04: la lectura de la más antigua falla siempre; la siguiente decide."""
@@ -877,6 +928,53 @@ class Previa(unittest.TestCase):
         ventana = {"inicio": "2026-12-20T00:00:00Z", "fin": "2026-12-21T00:00:00Z"}
         self.assertTrue(self.previa(config={"heads_autorizados": [{"head": head, "ventana": ventana}]}).ventana)
         self.assertFalse(self.previa(config={"heads_autorizados": [head]}).ventana)
+
+    def vistas(self, *cambios):
+        """Una vista por miembro del expediente, con cambios[i] aplicados al i-ésimo (None: sin vista)."""
+        from dominio import VistaPR, Observacion
+        vistas = []
+        for entrada, cambio in zip(self.exp.entradas, cambios):
+            if cambio is not None:
+                e = entrada.entrega
+                vistas.append(replace(VistaPR(e.pr, e.head, recibo=e.recibo), **cambio))
+        self.lectura = Observacion(ahora=1.0, base=self.base, prs=tuple(vistas))
+
+    def test_un_miembro_cambiado_cierra_aunque_otro_sea_incierto(self):
+        """S21 (FB-03 de B, ronda 2): un head movido junto a una lectura incierta cierra, no espera."""
+        movido = dict(head="0" * 40, completa=False)
+        for cambios, esperado in ((({}, {}), True), (({}, None), continuaciones.INCIERTO),
+                                  ((movido, None), False), ((None, movido), False),
+                                  ((movido, dict(completa=False)), False)):
+            with self.subTest(cambios=cambios):
+                self.vistas(*cambios)
+                self.assertEqual(self.previa().conjunto_vigente, esperado)
+
+    def test_un_destino_que_no_se_lee_no_esta_listo(self):
+        """S12 (FB-03 de B, ronda 2): tras un cierre por infraestructura sólo vale un destino que dice True."""
+        def lanza(error):
+            def destino():
+                raise error
+            return destino
+        casos = ((lambda: True, True), (lambda: "si", False), (lambda: False, False),
+                 (lanza(OSError("ssh")), False), (lanza(ValueError("json")), False))
+        for destino, esperado in casos:
+            with self.subTest(esperado=esperado), \
+                    patch.object(continuaciones, "integro", lambda suite, sha: True):
+                previa = continuaciones.previa(self.exp, self.base, self.lectura, {}, self.git,
+                                               SimpleNamespace(destino_listo=destino))
+                self.assertIs(previa.destino_listo, esperado)
+        # Un adaptador sin la consulta no tiene destino que esperar.
+        self.assertIs(self.previa().destino_listo, True)
+
+    def test_el_ci_vigente_exige_el_ci_del_candidato(self):
+        """S11 (FB-03 de B, ronda 2): sin CI del candidato no se reanuda, aunque la base sea la suya."""
+        fase = self.exp.tren.fase
+        self.assertTrue(fase.ci)
+        self.assertTrue(self.previa().ci_vigente)
+        sin_ci = replace(self.exp, tren=replace(self.exp.tren, fase=replace(fase, ci="")))
+        self.assertFalse(self.previa(exp=sin_ci).ci_vigente)
+        self.base = "0" * 40
+        self.assertFalse(self.previa().ci_vigente)
 
     def test_el_candidato_se_verifica_contra_la_suite_y_el_sha(self):
         """Sin el sha de la suite apartada, o con la suite cambiada, el candidato no es verificable."""
