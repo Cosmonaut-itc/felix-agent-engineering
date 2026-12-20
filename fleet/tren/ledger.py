@@ -342,6 +342,16 @@ ALTA = COHERENCIA + (
                                 f"WHERE json_extract(p.value, '$.tren') IS {_nueva('$.intentos[0].tren')})"),
 )
 
+_FILA_NUEVA = "json_extract(NEW.payload, '$.gastado_s')"
+_FILA_VIEJA = "json_extract(OLD.payload, '$.gastado_s')"
+
+
+def _cerrados(fila):
+    """Suma del gasto de los intentos con fin. El vivo no cuenta hasta cerrarse."""
+    return (f"(SELECT total(json_extract(i.value, '$.gastado_s')) FROM json_each({fila}.payload, '$.intentos') i "
+            "WHERE json_extract(i.value, '$.fin') IS NOT NULL)")
+
+
 # I8: el historial sólo crece y una fila cerrada es final.
 SOLO_AGREGAR = (
     ("cerrada", "OLD.estado = 'cerrada'"),
@@ -349,7 +359,6 @@ SOLO_AGREGAR = (
     ("regresiva: fijos", " OR ".join(f"json_extract(NEW.payload, '$.{campo}') "
                                      f"IS NOT json_extract(OLD.payload, '$.{campo}')"
                                      for campo in ("vuelta", "recibos", "antiguedad", "tope_s", "previos"))),
-    ("regresiva: gasto", "json_extract(NEW.payload, '$.gastado_s') < json_extract(OLD.payload, '$.gastado_s')"),
     ("regresiva: intentos", f"{_N_NUEVA} NOT BETWEEN {_N_VIEJA} AND {_N_VIEJA} + 1"),
     # Las huellas sólo crecen, una por intento nuevo.
     ("regresiva: huellas", f"{_M_NUEVA} - {_M_VIEJA} IS NOT {_N_NUEVA} - {_N_VIEJA} "
@@ -364,6 +373,12 @@ SOLO_AGREGAR = (
                                 f"IS NOT json_remove({_intento('NEW', _N_VIEJA + ' - 1')}, {_MUTABLES}) "
                                 f"OR json_extract({_intento('NEW', _N_VIEJA + ' - 1')}, '$.gastado_s') "
                                 f"< json_extract({_intento('OLD')}, '$.gastado_s')"),
+    # El gasto de la fila sube lo que suben sus intentos cerrados: nada al abrir
+    # uno, su gasto al cerrarlo, como cerrar_intento. Un gasto que no sube al
+    # cerrar devolvería saldo igual que uno que baja. Va tras las del historial,
+    # que nombran el intento que cambió.
+    ("regresiva: gasto", f"NOT coalesce(abs({_FILA_NUEVA} - {_FILA_VIEJA} - ({_cerrados('NEW')} "
+                         f"- {_cerrados('OLD')})) <= {_holgura(_FILA_NUEVA)}, 0)"),
     # Un intento nuevo sale de una fila apartada, vivo y con presupuesto dentro
     # del tope. U1 concede tope − gastado exacto en Python; la resta releída del
     # JSON puede quedar un ulp por debajo (SQLite 3.45), de ahí la holgura.

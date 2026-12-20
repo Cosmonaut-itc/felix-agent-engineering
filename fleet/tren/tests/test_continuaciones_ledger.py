@@ -21,9 +21,9 @@ from test_continuaciones import (PRESUPUESTO, REPO, apartado, candidato, diagnos
 from test_escritor_v3 import escritor_de_main
 from test_ledger_compactar import INSERTAR
 from compactacion_ledger import bajar_continuaciones, bajar_recuperacion, compactar
-from dominio import (Cerrar, Efecto, Retener, Terminal, Tren, abrir_continuacion, aplicar_continuacion,
-                     cerrar_intento, datos, decidir_continuacion, id_fila_continuacion,
-                     vuelta_cerrada_valida)
+from dominio import (Cerrar, Continuar, Efecto, Retener, Terminal, Tren, abrir_continuacion,
+                     aplicar_continuacion, cerrar_intento, datos, decidir_continuacion,
+                     id_fila_continuacion, vuelta_cerrada_valida)
 from ledger import Ledger, codificar
 
 # Lo que abre cdef1dc3: sin las decenas 4 y 5, y sin escritor_tren_v4.
@@ -521,6 +521,8 @@ class FilaTests(Base):
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(antiguedad=0.0)))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(tope_s=d["tope_s"] * 2)))
             regresiva(l, "regresiva: gasto", con(fila, lambda d: d.update(gastado_s=d["gastado_s"] - 1)))
+            # Sin cerrar un intento, el gasto de la fila tampoco sube.
+            regresiva(l, "regresiva: gasto", con(fila, lambda d: d.update(gastado_s=d["gastado_s"] + 1)))
             regresiva(l, "regresiva: fijos", con(fila, lambda d: d.update(
                 previos=[dict(d["intentos"][0], tren="otro")])))
             regresiva(l, "regresiva: intentos", copia(curso1))
@@ -546,8 +548,13 @@ class FilaTests(Base):
             l.db.execute("ROLLBACK TO vivo")
             l.db.execute("RELEASE vivo")
 
+            # Al cerrar el intento, la fila suma su gasto: ni nada, ni de más.
+            regresiva(l, "regresiva: gasto", copia(replace(devuelta, gastado_s=curso.gastado_s)))
+            regresiva(l, "regresiva: gasto", copia(replace(devuelta, gastado_s=devuelta.gastado_s + 0.001)))
             self.guardar(l, curso, devuelta)
             self.assertIsNone(self.cambiar(l, copia(curso1)))
+            # Al abrir uno, el vivo todavía no cuenta.
+            regresiva(l, "regresiva: gasto", copia(replace(curso1, gastado_s=curso1.gastado_s + 1)))
             regresiva(l, "regresiva: historial", con(devuelta, vivo("fallos", [])))
             regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", 0)))
             regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", saldo + 1)))
@@ -570,6 +577,30 @@ class FilaTests(Base):
             self.assertEqual(self.probar(l, "DELETE FROM continuaciones", ()), "continuación sin borrado")
             self.assertEqual(l.continuaciones(REPO), ())
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 1)
+
+    def test_cerrar_un_intento_sin_sumar_su_gasto_aborta(self):
+        """FB-02 de la revisión B, ronda 2 (sonda S6): la fila no recupera el saldo que gastó su intento.
+
+        El intento gasta todo lo que le quedaba al tope. Un escritor que deja el
+        gasto de la fila sin cambiar le daría a U1 saldo para otro intento.
+        """
+        fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        legitima, exp1 = reapartar(curso, exp, decision, gasto=fila.tope_s - fila.gastado_s)
+        self.assertEqual(legitima.gastado_s, legitima.tope_s)
+        falsa = replace(legitima, gastado_s=curso.gastado_s)
+        self.assertIsInstance(decidir_continuacion(falsa, exp1, previa("c" * 40), PRESUPUESTO), Continuar)
+        with closing(Ledger()) as l:
+            self.recorrer(l, fila, curso)
+            antes = self.cantidad_eventos(l), l.estado(REPO)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "^continuación regresiva: gasto$"):
+                self.guardar(l, curso, falsa, ahora=20)
+            self.assertEqual((self.cantidad_eventos(l), l.estado(REPO)), antes)
+            self.assertEqual(l.continuaciones(REPO), (curso,))
+            self.guardar(l, curso, legitima, ahora=20)
+            self.assertEqual(l.continuaciones(REPO), (legitima,))
+        self.assertEqual(decidir_continuacion(legitima, exp1, previa("c" * 40), PRESUPUESTO),
+                         Retener("presupuesto-de-conjunto-agotado"))
 
     def test_el_saldo_que_limita_con_un_gasto_real_continua(self):
         """FA-01 (A) y FB-01 (B), ronda 2: U1 concede tope − gastado exacto en Python.
@@ -1034,9 +1065,9 @@ class VueltaTests(Base):
                     sobrada = replace(sobrada, intentos=(replace(i0, presupuesto_s=presupuesto_s),))
                     self.guardar(l, None, sobrada)
                     self.assertEqual(l.apertura(REPO, sobrada.conjunto), (2, sobrada))
-        # Al cambiar, el disparador no rehace la suma, no valida fin ni clase_fin,
-        # no compara el lote de un intento nuevo con los anteriores y deja cerrar
-        # por juicio una retenida sin limpiar retenida_desde.
+        # Al cambiar, el disparador rehace la suma sólo con holgura, no valida fin
+        # ni clase_fin, no compara el lote de un intento nuevo con los anteriores
+        # y deja cerrar por juicio una retenida sin limpiar retenida_desde.
         fila, exp = apartado()
         curso, _ = en_curso(fila, exp)
         terminado = cerrar_intento(curso, "certificado", "producto", 5.0, ())
@@ -1045,7 +1076,8 @@ class VueltaTests(Base):
         repetido = replace(curso, intentos=(primero, replace(curso.intentos[-1], tren=primero.tren)))
         retenida = aplicar_continuacion(fila, Retener("sin-informacion-nueva"), 20.0)
         for nombre, camino in (
-                ("gasto que no es la suma", (curso, replace(terminado, gastado_s=terminado.gastado_s + 1))),
+                ("gasto dentro de la holgura de la suma", (curso, replace(
+                    terminado, gastado_s=terminado.gastado_s * (1 + 1e-12)))),
                 ("fin desconocido", (curso, replace(terminado, intentos=(primero, replace(ultimo, fin="inventado"))))),
                 ("clase_fin desconocida", (curso, replace(terminado, intentos=(
                     primero, replace(ultimo, clase_fin="inventada"))))),

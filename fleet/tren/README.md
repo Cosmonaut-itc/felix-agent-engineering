@@ -1787,7 +1787,7 @@ incluidas, y entra en la identidad de la fila y de sus lotes: tras cerrarse
 una vuelta, el mismo APARTADO u otro lote del conjunto abre la siguiente. Sus
 disparadores rechazan una fila cuyo contenido no coincide con sus columnas,
 una vuelta mal contada y un cambio que reescribe el historial: un intento
-cerrado no cambia, el gasto no baja, cada intento nuevo trae su huella y una
+cerrado no cambia, el gasto sigue al de sus intentos, cada intento nuevo trae su huella y una
 fila cerrada es final. La fila no se borra.
 
 Una fila nace apartada con un solo lote. La vuelta 0 empieza de cero. Las
@@ -1801,7 +1801,10 @@ no pasa de ese saldo. Es la misma cota que pone `abrir_continuacion`: la
 política acota al sembrar el diagnóstico (`saldo_conjunto`), no al apartar.
 
 Cada gasto, el de la fila y el de cada intento, sea de esta vuelta o heredado,
-es un número finito y no negativo. Una fila que se cierra desde apartada lleva
+es un número finito y no negativo. El de la fila sube exactamente lo que gasta
+el intento que se cierra, y nada en otro cambio. Las comparaciones con sumas o
+restas llevan una holgura relativa de 1e-9, porque SQLite relee el double del
+texto JSON y algunas versiones, como la 3.45, no lo releen bit a bit. Una fila que se cierra desde apartada lleva
 un motivo de cierre, `conjunto-cambiado` o `autorizacion-retirada`. Una que se
 cierra al terminar su intento en curso no lleva motivo.
 
