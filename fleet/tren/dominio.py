@@ -534,6 +534,7 @@ class VistaPR:
     alto_riesgo_en_lote: bool = False
     dependencias: Optional[Tuple[Tuple[int, str], ...]] = None
     base_dependencias: str = ""
+    apto_en_otra_base: bool = False
 
     @property
     def requiere_solo(self):
@@ -2570,6 +2571,8 @@ def datos(valor):
                                 and getattr(valor, f.name) in (None, ""))
                        and not (isinstance(valor, VistaPR) and f.name == "ventana"
                                 and valor.ventana is None)
+                       and not (isinstance(valor, VistaPR) and f.name == "apto_en_otra_base"
+                                and not valor.apto_en_otra_base)
                        and not (isinstance(valor, Certificado) and f.name in
                                 ("ci_pendiente_desde", "ci_ilegible_desde") and getattr(valor, f.name) is None)
                        and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)

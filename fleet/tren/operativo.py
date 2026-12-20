@@ -678,14 +678,14 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
         previo.limpiar(estado, observacion)
 
     def guardar_paso(nuevo, efectos, consumido=None, fallo=None, *, instante=ahora, expediente=None,
-                     reconciliacion=None, accion=None):
+                     reconciliacion=None, accion=None, previo=None):
         """Devuelve el estado guardado: con la opción, una fila cerrada suelta la custodia de su cadena."""
         continuacion = apertura = None
         eventos = ()
         if seguimiento is not None:
             fila = seguimiento.fila
             propio = expediente is not None and fila is not None and fila.intentos[-1].tren == expediente.tren.id
-            nuevo, continuacion = seguimiento.paso(nuevo, observacion)
+            nuevo, continuacion = seguimiento.paso(nuevo, observacion, previo)
             if expediente is not None and not propio:
                 apertura = (expediente, en_paralelo)
             if accion is not None:
@@ -1190,7 +1190,7 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
                 estado = actualizar_tren(estado, tren)
         nuevo, efectos = paso(estado, llegada)
         nuevo = limpiar(nuevo)
-        nuevo = guardar_paso(nuevo, efectos, consumido)
+        nuevo = guardar_paso(nuevo, efectos, consumido, previo=(estado, llegada))
         frontera("paso-guardado", None)
         return terminar(nuevo, efectos)
     # La limpieza no crea pausas: sólo retiene el push, incluso al reanudar.

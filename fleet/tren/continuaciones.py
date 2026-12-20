@@ -74,8 +74,13 @@ class Seguimiento:
         self.trenes = trenes
         self.en_paralelo = en_paralelo
 
-    def paso(self, nuevo, observacion):
-        """(nuevo, continuacion): con la fila cerrada, nuevo ya suelta la custodia de su cadena."""
+    def paso(self, nuevo, observacion, previo=None):
+        """(nuevo, continuacion): con la fila cerrada, nuevo ya suelta la custodia de su cadena.
+
+        previo es (estado, observación) con que se dio el paso cuando el tick avanzó
+        el lote sin guardarlo, como al vencer el plazo (FA-03): el gasto se cobra
+        desde ahí, con lo que el lote juntó en el tick y la llegada que lo cerró.
+        """
         fila = self.fila
         if fila is None:
             return nuevo, None
@@ -85,6 +90,9 @@ class Seguimiento:
         # Un lote ya cerrado antes del paso, o ausente, lo concilia el gancho.
         if antes is None or despues is None or fin_de_intento(antes.fase) is not None:
             return nuevo, None
+        if previo is not None:
+            antes = next((t for t in previo[0].trenes if t.id == lote), antes)
+            observacion = previo[1]
         nueva = fila
         armado = candidato_de(despues.fase)
         if fila.intentos[-1].candidato is None and armado is not None:
@@ -146,8 +154,11 @@ def _miembro_autorizado(vista, observacion):
     if isinstance(decision, Admitido):
         return True
     # Un CI del PR que vuelve a correr es pasajero: se espera, no se deshace el conjunto.
+    # También un APTO del head que sólo quedó en la base anterior: tras recertificarse,
+    # la base nueva rearma (§2.2, §2.5); un NO APTO o un APTO ausente sí lo retiran.
     if isinstance(decision, Retenido) and (decision.motivo == Motivo.INCIERTO
-                                           or decision.motivo == Motivo.CI and vista.ci == "pendiente"):
+                                           or decision.motivo == Motivo.CI and vista.ci == "pendiente"
+                                           or decision.motivo == Motivo.APTO and vista.apto_en_otra_base):
         return INCIERTO
     return False
 
@@ -225,7 +236,7 @@ def antiguedad_de(exp):
 def preparar(ledger, repo, estado, observacion, filas, config, git, adaptador, en_paralelo, leer):
     """La acción del gancho con el carril libre: la más antigua que decide (P7). None si ninguna.
 
-    leer(exp) observa los miembros del APARTADO; si falla, el gancho no decide en este tick.
+    leer(exp) observa los miembros del APARTADO; si falla, esa fila no decide en este tick.
     """
     ahora = observacion.ahora
     trenes = {t.id: t for t in estado.trenes}
@@ -255,7 +266,12 @@ def preparar(ledger, repo, estado, observacion, filas, config, git, adaptador, e
         exp = apartado.fase.expediente
         try:
             lectura = previa(exp, observacion.base, leer(exp), config, git, adaptador)
-        except (TypeError, ValueError, LecturaFallida):
+        except LecturaFallida:
+            # FA-04: como una lectura incierta, esta fila no decide en este tick y la
+            # siguiente sí; una fila que nunca se lee no detiene a las demás (P7).
+            continue
+        except (TypeError, ValueError):
+            # Autorizaciones ilegibles: valen para todas las filas.
             return None
         decision = decidir(fila, exp, lectura, presupuesto, identidad)
         if decision is None:

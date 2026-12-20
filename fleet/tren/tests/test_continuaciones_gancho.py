@@ -530,7 +530,7 @@ class Guardas(Base):
         self.hasta(en_curso)
         antes()
         fila, = self.filas()
-        with patch.object(continuaciones.Seguimiento, "paso", lambda self_, nuevo, obs: (nuevo, None)):
+        with patch.object(continuaciones.Seguimiento, "paso", lambda self_, nuevo, obs, previo=None: (nuevo, None)):
             hecho()
             for _ in range(40):
                 if isinstance({t.id: t for t in self.estado().trenes}[fila.intentos[-1].tren].fase, Terminal):

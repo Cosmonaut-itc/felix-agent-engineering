@@ -650,6 +650,10 @@ class GitHubGit:
                     self.config.get("etiquetas_alto_riesgo", ["alto-riesgo"]))),
                 alto_riesgo_en_lote=self.config.get("alto_riesgo_en_lote", False),
                 verificado=apto.get("verificado") == "Verificado" and apto.get("head") == head,
+                # Sólo para el gancho (SEN-9726 FA-01): un APTO del head que sólo
+                # quedó en otra base espera su recertificación, no retira el conjunto.
+                apto_en_otra_base=self.config.get("continuar_diagnosticos") is True and not base_valida
+                and apto.get("veredicto") == "APTO" and apto.get("head") == head,
                 autorizado=head in autorizados,
                 ventana=autorizados.get(head) if self.activo else None)
             return vista, partial(self._releer_vista, vista, repo, punta, payload)
