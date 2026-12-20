@@ -749,6 +749,17 @@ class FilaTests(Base):
         self.assertEqual(decidir_continuacion(legitima, exp1, previa("c" * 40), PRESUPUESTO),
                          Retener("presupuesto-de-conjunto-agotado"))
 
+    def test_una_fila_guardada_sin_gasto_no_cambia(self):
+        """Las filas guardadas no se revalidan: una que reglas anteriores dejaron sin
+        gasto frena el siguiente cambio, porque sin gasto viejo no se sabe cuánto subió."""
+        fila, _ = apartado()
+        with closing(Ledger()) as l:
+            l.db.execute("DROP TRIGGER continuaciones_alta")
+            l.db.execute("INSERT INTO continuaciones VALUES (:id, :repo, :conjunto, :estado, :tren, :payload)",
+                         columnas(con(fila, lambda d: d.update(gastado_s=None))))
+            modulo_ledger.crear_continuaciones(l.db)
+            self.assertEqual(self.cambiar(l, copia(fila)), "continuación regresiva: gasto")
+
     def test_el_saldo_que_limita_con_un_gasto_real_continua(self):
         """FA-01 (A) y FB-01 (B), ronda 2: U1 concede tope − gastado exacto en Python.
 
