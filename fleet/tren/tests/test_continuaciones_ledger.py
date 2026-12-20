@@ -854,7 +854,7 @@ class VueltaTests(Base):
             fase = diagnostico(c, fallos=(fallo(3),), evidencias=(evidencia(c, fallo(3), costo=70.0),))
             lote = expediente(fase, entregas, tren="lote-nuevo", admitidas=(40.0, 41.0))
             nueva = abrir_continuacion(REPO, lote, False, "producto", vuelta=1, anterior=cerrada,
-                                       presupuesto_s=1.0)
+                                       presupuesto_s=PRESUPUESTO)
             i0 = nueva.intentos[0]
             self.assertGreater(i0.gastado_s, 0)
             self.assertEqual((nueva.vuelta, nueva.tope_s, nueva.gastado_s, nueva.previos, nueva.antiguedad),
