@@ -312,7 +312,10 @@ ALTA = COHERENCIA + (
     ("herencia: tope", f"{_VUELTA} > 0 AND {_nueva('$.tope_s')} IS NOT {_anterior('$.tope_s')}"),
     # Otro lote diagnosticó con lo que quedaba del tope: la misma cota que
     # abrir_continuacion, porque la política acota al sembrar, no al apartar.
-    ("herencia: saldo", f"{_VUELTA} > 0 AND NOT {_MISMO} AND NOT coalesce({_SALDO_ANTERIOR} > 0 "
+    # «Quedaba tope» compara los dos valores, sin restar: tope − gastado > 0
+    # es tope > gastado para doubles, y así no depende de cómo se relea la resta.
+    ("herencia: saldo", f"{_VUELTA} > 0 AND NOT {_MISMO} AND NOT coalesce({_anterior('$.tope_s')} "
+                        f"> {_anterior('$.gastado_s')} "
                         f"AND {_nueva('$.intentos[0].presupuesto_s')} <= {_SALDO_ANTERIOR} "
                         f"+ {_holgura(_SALDO_ANTERIOR)}, 0)"),
     ("herencia: gasto", "NOT coalesce(abs({nuevo} - ({esperado})) <= {holgura}, 0)".format(
@@ -361,10 +364,13 @@ SOLO_AGREGAR = (
                                 f"IS NOT json_remove({_intento('NEW', _N_VIEJA + ' - 1')}, {_MUTABLES}) "
                                 f"OR json_extract({_intento('NEW', _N_VIEJA + ' - 1')}, '$.gastado_s') "
                                 f"< json_extract({_intento('OLD')}, '$.gastado_s')"),
-    # Un intento nuevo sale de una fila apartada, vivo y con presupuesto dentro del tope.
+    # Un intento nuevo sale de una fila apartada, vivo y con presupuesto dentro
+    # del tope. U1 concede tope − gastado exacto en Python; la resta releída del
+    # JSON puede quedar un ulp por debajo (SQLite 3.45), de ahí la holgura.
     ("regresiva: intento nuevo", f"{_N_NUEVA} = {_N_VIEJA} + 1 AND (OLD.estado IS NOT 'apartada' "
                                  "OR NEW.estado IS NOT 'en-curso' "
-                                 f"OR NOT coalesce({_PRESUPUESTO} > 0 AND {_PRESUPUESTO} <= {_SALDO}, 0))"),
+                                 f"OR NOT coalesce({_PRESUPUESTO} > 0 AND {_PRESUPUESTO} <= {_SALDO} "
+                                 f"+ {_holgura(_SALDO)}, 0))"),
 )
 
 

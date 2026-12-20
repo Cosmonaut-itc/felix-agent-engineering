@@ -97,6 +97,11 @@ def en_curso(fila, exp):
     return aplicar_continuacion(fila, decision, 50.0), decision
 
 
+# Gastos medidos que SQLite 3.45.1 relee del JSON un ulp por encima (revisión A,
+# ronda 2, sonda S5).
+GASTOS_RELEIDOS = (1488.894146562326, 1618.437530609286, 1506.698519055877,
+                   1428.321485599732, 1373.367455553789)
+
 class Base(base.Aislado):
     def setUp(self):
         super().setUp()
@@ -546,6 +551,10 @@ class FilaTests(Base):
             regresiva(l, "regresiva: historial", con(devuelta, vivo("fallos", [])))
             regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", 0)))
             regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", saldo + 1)))
+            # La holgura de la relectura no deja pasar 1 ms de más, ni 1e-7 relativo.
+            regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", saldo + 0.001)))
+            regresiva(l, "regresiva: intento nuevo", con(curso1, vivo("presupuesto_s", saldo * (1 + 1e-7))))
+            self.assertIsNone(self.cambiar(l, con(curso1, vivo("presupuesto_s", saldo * (1 + 1e-12)))))
             regresiva(l, "regresiva: intento nuevo", con(curso1, lambda d: d["intentos"][-1].pop("presupuesto_s")))
             regresiva(l, "regresiva: intento nuevo", con(curso1, lambda d: d.update(estado="cerrada") or d[
                 "intentos"][-1].update(fin="certificado", clase_fin="producto")))
@@ -561,6 +570,27 @@ class FilaTests(Base):
             self.assertEqual(self.probar(l, "DELETE FROM continuaciones", ()), "continuación sin borrado")
             self.assertEqual(l.continuaciones(REPO), ())
             self.assertEqual(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()[0], 1)
+
+    def test_el_saldo_que_limita_con_un_gasto_real_continua(self):
+        """FA-01 (A) y FB-01 (B), ronda 2: U1 concede tope − gastado exacto en Python.
+
+        SQLite 3.45.1 relee estos gastos del JSON un ulp por encima (sonda S5 de
+        A), y sin holgura la resta en SQL queda por debajo del presupuesto: el
+        paso abortaba con «regresiva: intento nuevo». Con SQLite 3.55 pasan igual.
+        """
+        fila, exp = apartado()
+        curso, decision = en_curso(fila, exp)
+        for gasto in GASTOS_RELEIDOS:
+            with self.subTest(gasto=gasto):
+                self.setUp()
+                devuelta, exp1 = reapartar(curso, exp, decision, gasto=gasto - curso.gastado_s)
+                self.assertEqual(devuelta.gastado_s, gasto)
+                continuar = decidir_continuacion(devuelta, exp1, previa("c" * 40), PRESUPUESTO)
+                self.assertEqual(continuar.presupuesto_s, devuelta.tope_s - gasto)
+                curso1 = aplicar_continuacion(devuelta, continuar, 70.0)
+                with closing(Ledger()) as l:
+                    self.recorrer(l, fila, curso, devuelta, curso1)
+                    self.assertEqual(l.continuaciones(REPO), (curso1,))
 
     def test_transiciones_legitimas(self):
         """Las de U1, por guardar_paso: el disparador no frena ninguna."""
