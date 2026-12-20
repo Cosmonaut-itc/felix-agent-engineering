@@ -99,6 +99,21 @@ class Apartados(unittest.TestCase):
         # SEN-9726: CONTINUADO sigue en custodia, como APARTADO.
         self.cerrar_como("CONTINUADO").assert_not_called()
 
+    def test_un_continuado_no_entra_en_la_custodia(self):
+        """Un CONTINUADO no retiene miembros: la custodia no lo nombra ni borra la independencia."""
+        from dominio import apartados, exigir_custodia
+        self.cerrar_como("CONTINUADO")
+        estado = self.estado()
+        obs = self.ctx.observador.observar(estado, self.deteccion + 400)
+        self.assertEqual(apartados(estado), ())
+        self.assertEqual(exigir_custodia(estado, obs), obs)
+        # El mismo lote como APARTADO sí entra.
+        lote = estado.trenes[0]
+        apartado = replace(estado, trenes=(replace(lote, fase=replace(lote.fase, resultado="APARTADO")),)
+                           + estado.trenes[1:])
+        self.assertEqual(tuple(t.id for t in apartados(apartado)), (lote.id,))
+        self.assertEqual(exigir_custodia(apartado, obs).custodia, (lote.id,))
+
     def test_un_lote_cerrado_fuera_de_custodia_captura_sus_corridas(self):
         self.assertEqual(self.cerrar_como("ABORTADO").call_count, 1)
 

@@ -250,6 +250,15 @@ class SubidaTests(Base):
                     self.assertEqual(l.continuaciones(REPO), (fila,))
                 self.assertEqual(compactar(), (0, {"estado": "ya-compactado"}))
 
+    def test_compactar_sube_un_formato_4_anterior_al_escritor(self):
+        """La versión 4 ya tiene el formato vigente, pero no el escritor: compactar no la da por hecha."""
+        with closing(sqlite3.connect(self.ruta)) as db:
+            db.execute("PRAGMA user_version=4")
+        self.assertEqual(compactar(), (0, {"estado": "compactado"}))
+        with closing(sqlite3.connect(self.ruta)) as db:
+            self.assertEqual(version(db), 24)
+        self.assertEqual(compactar(), (0, {"estado": "ya-compactado"}))
+
     def test_el_programa_viejo_no_abre_ni_escribe(self):
         for (r, c), esperado in COMBINACIONES.items():
             if not c:
@@ -546,6 +555,7 @@ class FilaTests(Base):
             ("gasto", con(fila, lambda d: d.pop("gastado_s")), {}),
             ("gasto", con(fila, ultimo("gastado_s", None)), {}),
             ("gasto fuera de rango", con(fila, lambda d: d.update(gastado_s=-1.0)), {}),
+            ("gasto fuera de rango", con(fila, lambda d: d.update(gastado_s=-0.5)), {}),
             ("gasto fuera de rango", con(fila, ultimo("gastado_s", -1.0)), {}),
             ("gasto fuera de rango", con(fila, lambda d: previo(d, -1.0)), {}),
             ("gasto fuera de rango", con(fila, lambda d: previo(d, "1")), {}),
@@ -661,6 +671,9 @@ class FilaTests(Base):
             regresiva(l, "regresiva: huellas", con(fila, lambda d: d["huellas"].append("otra")))
             regresiva(l, "incoherente: motivo", copia(replace(fila, estado="cerrada", motivo=None)))
             regresiva(l, "incoherente: motivo", copia(replace(fila, estado="cerrada", motivo="fallo-persistente")))
+            # Un estado que no existe pasa las guardas, coherente con su columna, y lo frena el CHECK.
+            self.assertRegex(self.cambiar(l, con(fila, lambda d: d.update(estado="inventado"))) or "",
+                             "^CHECK constraint failed")
 
             self.guardar(l, fila, curso)
             regresiva(l, "regresiva: huellas", con(curso, lambda d: d["huellas"].__setitem__(0, "otra")
@@ -670,6 +683,8 @@ class FilaTests(Base):
                 gastado_s=d["intentos"][0]["gastado_s"] + 1)))
             regresiva(l, "regresiva: último intento", con(curso, vivo("presupuesto_s", curso.tope_s * 10)))
             regresiva(l, "regresiva: último intento", con(curso, vivo("base", "c" * 40)))
+            # El lote del intento vivo es fijo aunque la columna cambie con él.
+            regresiva(l, "regresiva: último intento", con(curso, vivo("tren", "otro")))
             regresiva(l, "regresiva: intento nuevo", copia(curso1))
             # Del intento vivo cambia su gasto, pero no baja.
             l.db.execute("SAVEPOINT vivo")
@@ -1116,13 +1131,26 @@ class VueltaTests(Base):
             self.assertEqual(l.continuaciones(REPO), (curso,))
 
 
-    def otro_lote(self, exp1, presupuesto_s=PRESUPUESTO):
+    def otro_lote(self, exp1, presupuesto_s=PRESUPUESTO, admitidas=(41.0, 40.0)):
         """Otro lote del mismo conjunto, con sus entregas en otro orden."""
         entregas = tuple(e.entrega for e in exp1.entradas)[::-1]
         c = candidato("e" * 40, entregas, ronda=4)
         fase = replace(diagnostico(c, fallos=(fallo(3),), evidencias=(evidencia(c, fallo(3), costo=70.0),)),
                        presupuesto_s=presupuesto_s)
-        return expediente(fase, entregas, tren="lote-nuevo", admitidas=(41.0, 40.0))
+        return expediente(fase, entregas, tren="lote-nuevo", admitidas=admitidas)
+
+    def test_otro_lote_mas_antiguo_baja_la_antiguedad(self):
+        """La antigüedad es la de la entrega más antigua de la cadena: otro lote puede bajarla, no subirla."""
+        self.subir(False, True)
+        with closing(Ledger()) as l:
+            cerrada, exp1 = self.cerrada(l)
+            lote = self.otro_lote(exp1, admitidas=(cerrada.antiguedad - 5, cerrada.antiguedad + 30))
+            nueva = abrir_continuacion(REPO, lote, False, "producto", vuelta=1, anterior=cerrada,
+                                       presupuesto_s=PRESUPUESTO)
+            self.assertEqual(nueva.antiguedad, cerrada.antiguedad - 5)
+            self.reabrir(l, cerrada, nueva, (
+                ("herencia: antiguedad", replace(nueva, antiguedad=cerrada.antiguedad + 1)),
+            ))
 
     def test_con_el_tope_agotado_solo_vuelve_el_mismo_apartado(self):
         """El saldo por guardar_paso: sin tope no entra otro lote, y el mismo APARTADO sí."""
