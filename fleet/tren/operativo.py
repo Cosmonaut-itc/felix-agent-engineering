@@ -410,9 +410,10 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
     habilitado = (politica and decision is None and adaptador is not None
                   and not estado.pausa and not previo.pendientes(repo))
     # SEN-9726 U3: apagada, seguimiento es None y nada de continuaciones corre.
-    en_paralelo = getattr(adaptador, "repeticiones_paralelas", 1) > 1
-    seguimiento = (continuaciones.Seguimiento(ledger.continuaciones(repo), trenes_antes, en_paralelo)
-                   if continuaciones.activa(ledger, config) else None)
+    seguimiento = en_paralelo = None
+    if continuaciones.activa(ledger, config):
+        en_paralelo = getattr(adaptador, "repeticiones_paralelas", 1) > 1
+        seguimiento = continuaciones.Seguimiento(ledger.continuaciones(repo), trenes_antes, en_paralelo)
     activo = next((t for t in estado.trenes if not isinstance(t.fase, Terminal)), None)
     # Cancelar una preparación pendiente puede consultar Git. Si se ordenó
     # pausar la promoción, fijar primero el vencimiento y el consumo de la orden.
@@ -1316,9 +1317,10 @@ def _tick(ledger, repo, observador, ahora, git, adaptador, frontera, escritor, r
             and not ledger.db.execute("SELECT 1 FROM obligaciones WHERE repo=? AND tipo!='rechazo'",
                                       (repo,)).fetchone()):
         def leer_miembros(exp):
-            # El observador no lee las entregas de un lote terminal: se leen solas, como FIFO,
-            # sin reiniciar el presupuesto de transporte del tick.
-            foto = replace(estado, trenes=(), entradas=tuple(replace(e, tren=None) for e in exp.entradas))
+            # El observador no lee las entregas de un lote terminal de la foto: sin lotes,
+            # las del expediente se leen solas, como FIFO, sin reiniciar el presupuesto de
+            # transporte del tick.
+            foto = replace(estado, trenes=(), entradas=exp.entradas)
             try:
                 return refrescar(foto, ahora)
             except LimiteGitHub:
