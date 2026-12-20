@@ -192,6 +192,9 @@ class Reglas(Base):
             # Base sin candidato, otro presupuesto, un candidato que no es texto o un intento cerrado.
             for ilegal in (con(fila, base="e" * 40), con(fila, presupuesto_s=31.0),
                            con(fila, base="e" * 40, candidato=5), con(fila, base="e" * 40, candidato=["f" * 40]),
+                           # FB-04: base y candidato de texto no vacío.
+                           con(fila, base=5, candidato="f" * 40), con(fila, base=None, candidato="f" * 40),
+                           con(fila, base="", candidato="f" * 40), con(fila, base="e" * 40, candidato=""),
                            replace(fila, intentos=(replace(fila.intentos[0], base="e" * 40),) + fila.intentos[1:])):
                 with self.assertRaises(sqlite3.IntegrityError):
                     escribir(fila, ilegal)

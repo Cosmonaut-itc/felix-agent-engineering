@@ -361,6 +361,8 @@ _ULTIMO_NUEVO = _intento("NEW", _N_VIEJA + " - 1")
 # candidato, guarda la B y el C con que su lote se armó (SEN-9726 U3, FA-02).
 # Fuera de ella se quita una ruta que no existe y los dos quedan fijos.
 _ARMADO = (f"json_type({_ULTIMO_VIEJO}, '$.candidato') = 'null' AND json_type({_ULTIMO_VIEJO}, '$.fin') = 'null' "
+           f"AND json_type({_ULTIMO_NUEVO}, '$.base') = 'text' AND json_extract({_ULTIMO_NUEVO}, '$.base') != '' "
+           f"AND json_extract({_ULTIMO_NUEVO}, '$.candidato') != '' "
            f"AND json_type({_ULTIMO_NUEVO}, '$.candidato') = 'text'")
 _ARMABLES = ", ".join(f"CASE WHEN {_ARMADO} THEN '$.{campo}' ELSE '$.sin_campo' END" for campo in ("base", "candidato"))
 
