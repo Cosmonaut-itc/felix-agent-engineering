@@ -16,7 +16,9 @@ import test_apartados
 import test_hasito
 from test_activo import REPO
 from adaptadores.hasito import Hasito
-from dominio import RESULTADOS_CUSTODIA, Terminal, clave, desde_datos
+import continuaciones
+from dominio import (LIMITE_CONTINUACIONES, RESULTADOS_CUSTODIA, Terminal, clave, continuaciones_usadas,
+                     desde_datos, sin_saldo)
 
 HOLGURA = 1e-9
 
@@ -65,6 +67,19 @@ class Base(unittest.TestCase):
         # (conjunto, vuelta) de filas escritas por la prueba con un lote que este ledger no tiene.
         self.ajenas = set()
         self.mains = 0
+        # C-U3-2: lo que el gancho vio y decidió en el tick, (filas, acción) por llamada.
+        # Sólo se junta dentro de tick(); quietos cuenta los ticks en que el gancho no actuó.
+        self.gancho, self.quietos = None, 0
+        real_preparar, prueba = continuaciones.preparar, self
+
+        def preparar(ledger, repo, estado, observacion, filas, *args, **kwargs):
+            accion = real_preparar(ledger, repo, estado, observacion, filas, *args, **kwargs)
+            if prueba.gancho is not None:
+                prueba.gancho.append((tuple(filas), accion))
+            return accion
+        parche = patch.object(continuaciones, "preparar", preparar)
+        parche.start()
+        self.addCleanup(parche.stop)
 
     def filas(self):
         with self.ledger() as ledger:
@@ -83,8 +98,12 @@ class Base(unittest.TestCase):
 
     def tick(self):
         self.ahora += 10
-        self.ctx.tick(self.ahora)
-        self.invariantes()
+        self.gancho = []
+        try:
+            self.ctx.tick(self.ahora)
+            self.invariantes()
+        finally:
+            self.gancho = None
 
     def hasta(self, condicion, maximo=80):
         for _ in range(maximo):
@@ -96,6 +115,16 @@ class Base(unittest.TestCase):
     def invariantes(self):
         """§1.8 sobre el ledger real tras cada tick."""
         estado, filas = self.estado(), self.filas()
+        # C-U3-2: un tick en que el gancho decidió y no actuó no deja apartada una fila
+        # agotada. Con un CI pendiente las lecturas son inciertas y se espera.
+        for vistas, accion in self.gancho or ():
+            if (accion is not None or (self.raiz / "ci-pendiente").exists()
+                    or any(f.estado == "en-curso" for f in vistas)):
+                continue
+            agotadas = [f for f in vistas if f.estado == "apartada" and (
+                continuaciones_usadas(f) >= LIMITE_CONTINUACIONES or sin_saldo(f.tope_s - f.gastado_s, f.tope_s))]
+            self.assertEqual(agotadas, [], "fila agotada apartada sin motivo tras un tick del gancho")
+            self.quietos += 1
         trenes = {t.id: t for t in estado.trenes}
         abiertas = [f for f in filas if f.estado != "cerrada"]
         self.assertEqual(len({(f.repo, f.conjunto) for f in abiertas}), len(abiertas), filas)

@@ -20,8 +20,7 @@ from unittest.mock import patch
 import test_activo as activo
 from test_activo import REPO
 from test_continuaciones_tick import Base
-import continuaciones
-from dominio import LIMITE_CONTINUACIONES, Terminal, continuaciones_usadas, sin_saldo
+from dominio import Terminal
 from ledger import Ledger
 
 SEMILLAS = 10
@@ -76,18 +75,6 @@ class Propiedad(Base):
             parche = patch.object(Ledger, nombre, fn)
             parche.start()
             self.addCleanup(parche.stop)
-        # Lo que el gancho vio y decidió en el tick: (filas, acción) por llamada.
-        self.gancho = []
-        real_preparar = continuaciones.preparar
-
-        def preparar(ledger, repo, estado, observacion, filas, *args, **kwargs):
-            accion = real_preparar(ledger, repo, estado, observacion, filas, *args, **kwargs)
-            if prueba.gancho is not None:
-                prueba.gancho.append((tuple(filas), accion))
-            return accion
-        parche = patch.object(continuaciones, "preparar", preparar)
-        parche.start()
-        self.addCleanup(parche.stop)
 
     def contar(self, clave):
         self.cuenta[clave] = self.cuenta.get(clave, 0) + 1
@@ -139,6 +126,8 @@ class Propiedad(Base):
             (6, lambda: setattr(self, "corte", azar.choice(PUNTOS)) or self.tick()),
             (2, lambda: self.avanzar_main() and self.contar("main")),
             (3, self.recertificar),
+            # C-U3-2: los APTO declaran el main de hoy; si después main avanza, quedan en la base anterior.
+            (2, lambda: self.declarar(self.remoto()) or self.contar("declarar")),
             (1, lambda: self.retirar(azar.choice(miembros))),
             (3, lambda: self.alternar("producto-rojo")),
             (2, lambda: self.alternar("ci-pendiente")),
@@ -166,6 +155,8 @@ class Propiedad(Base):
                        for e in ("apartada", "en-curso", "retenida", "cerrada")},
                        intentos=sum(len(f.intentos) for f in filas), lotes=len(self.estado().trenes),
                        pausa=getattr(self.estado().pausa, "detalle", None))
+        # Los ticks en que el gancho decidió sin actuar, con la invariante de lo agotado de Base.
+        resumen["gancho-quieto"] = self.quietos
         with self.ledger() as ledger:
             resumen["obligaciones"] = sorted(t for t, in ledger.db.execute("SELECT tipo FROM obligaciones"))
             resumen["fases"] = [type(t.fase).__name__ + ":" + str(getattr(t.fase, "resultado", ""))
@@ -175,16 +166,6 @@ class Propiedad(Base):
 
     def invariantes(self):
         super().invariantes()
-        # C-U3-2: un tick en que el gancho decidió y no actuó no deja una fila apartada
-        # agotada sin motivo. Con un CI pendiente las lecturas son inciertas y se espera.
-        if self.gancho and not (self.raiz / "ci-pendiente").exists():
-            for filas, accion in self.gancho:
-                if accion is not None or any(f.estado == "en-curso" for f in filas):
-                    continue
-                agotadas = [f for f in filas if f.estado == "apartada" and (
-                    continuaciones_usadas(f) >= LIMITE_CONTINUACIONES or sin_saldo(f.tope_s - f.gastado_s, f.tope_s))]
-                self.assertEqual(agotadas, [], "fila agotada apartada sin motivo tras un tick del gancho")
-                self.contar("gancho-quieto")
         # FA-01: sólo un APTO retirado de verdad cierra por autorizacion-retirada; uno
         # que quedó en la base anterior espera a recertificarse, que aquí puede tardar.
         trenes = {t.id: t for t in self.estado().trenes}
