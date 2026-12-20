@@ -13,7 +13,7 @@ import uuid
 
 from dominio import (Candidato, Completo, ConflictoCadena, Continuacion, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
-                     Entrada, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
+                     Entrada, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
                      desde_datos, id_fila_continuacion, inicial)
 from almacenamiento_eventos import (CONTINUACIONES, RECUPERACION, VERSION_ACTUAL, VERSION_ESCRITOR,
                                     VERSION_ESCRITOR_V3, capacidades, formato, conectar_ledger,
@@ -204,6 +204,15 @@ _MUTABLES = "'$.gastado_s', '$.fin', '$.clase_fin', '$.fallos'"
 _NUMERO = "typeof({}) NOT IN ('integer', 'real')"
 _PRESUPUESTO = "json_extract(NEW.payload, '$.intentos[#-1].presupuesto_s')"
 _SALDO = "json_extract(OLD.payload, '$.tope_s') - json_extract(OLD.payload, '$.gastado_s')"
+# 9e999 es el infinito de SQLite. Un texto o un NULL tampoco quedan en el rango.
+_EN_RANGO = "coalesce({0} >= 0 AND {0} < 9e999, 0)"
+_CIERRES = ", ".join(f"'{motivo}'" for motivo in MOTIVOS_CIERRE)
+_MOTIVO = "json_extract(NEW.payload, '$.motivo')"
+
+
+def _holgura(valor):
+    """Margen relativo de las comparaciones de sumas: el texto JSON se relee como double."""
+    return f"1e-9 * max(1.0, abs({valor}))"
 
 # Lo que debe cumplir cualquier fila, nueva o cambiada. La regla del JSON va
 # primero: después, json_extract sobre un texto roto daría otro error.
@@ -221,6 +230,11 @@ COHERENCIA = (
     ("incoherente: gasto", _NUMERO.format("json_extract(NEW.payload, '$.gastado_s')")
      + " OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i WHERE "
      + _NUMERO.format("json_extract(i.value, '$.gastado_s')") + ")"),
+    # Un gasto negativo devolvería saldo al conjunto, y uno infinito lo agotaría sin medida.
+    ("incoherente: gasto fuera de rango", "NOT " + _EN_RANGO.format("json_extract(NEW.payload, '$.gastado_s')")
+     + "".join(f" OR EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.{lista}') i WHERE NOT "
+               + _EN_RANGO.format("json_extract(i.value, '$.gastado_s')") + ")"
+               for lista in ("intentos", "previos"))),
     # Las huellas terminan con las de los intentos 1.. de esta vuelta, en
     # orden. La del intento 0 va antes, entre las heredadas de las vueltas
     # anteriores; si no está ahí, o las huellas no son una lista, frena.
@@ -237,6 +251,9 @@ COHERENCIA = (
                          f"WHEN 'cerrada' THEN {_FIN} IS NULL ELSE {_FIN} IS NOT 'apartado' END"),
     ("incoherente: fin previo", "EXISTS (SELECT 1 FROM json_each(NEW.payload, '$.intentos') i "
                                 f"WHERE i.key < {_N_NUEVA} - 1 AND json_extract(i.value, '$.fin') IS NOT 'apartado')"),
+    # Desde apartada sólo se cierra por un motivo de cierre; desde en curso, sin motivo.
+    ("incoherente: motivo", f"NEW.estado = 'cerrada' AND CASE WHEN {_FIN} = 'apartado' "
+                            f"THEN coalesce({_MOTIVO} NOT IN ({_CIERRES}), 1) ELSE {_MOTIVO} IS NOT NULL END"),
 )
 
 _VUELTA = "json_extract(NEW.payload, '$.vuelta')"
@@ -263,6 +280,7 @@ def _largo_anterior(lista):
 
 # 1 si la vuelta nueva recoge el último lote de la anterior; 0 si es otro lote.
 _MISMO = f"({_anterior('$.intentos[#-1].tren')} IS {_nueva('$.intentos[0].tren')})"
+_SALDO_ANTERIOR = f"({_anterior('$.tope_s')} - {_anterior('$.gastado_s')})"
 
 
 def _herencia(vuelta_cero, siguiente):
@@ -276,8 +294,8 @@ def _herencia(vuelta_cero, siguiente):
 # lote. La vuelta 0 empieza de cero; las siguientes heredan de la anterior lo
 # que abrir_continuacion les pasa: la cadena de lotes, el tope, el gasto, las
 # huellas y la antigüedad. Sobre el mismo APARTADO el intento 0 es el último
-# de la anterior y no se cobra otra vez; otro lote se cobra y no repite uno
-# de la cadena.
+# de la anterior, con sus recibos, y no se cobra otra vez; otro lote se cobra,
+# no repite uno de la cadena y no trae más presupuesto que el saldo del tope.
 ALTA = COHERENCIA + (
     ("incoherente: vuelta", f"{_VUELTA} IS NOT (SELECT count(*) FROM continuaciones c "
                             "WHERE c.repo = NEW.repo AND c.conjunto = NEW.conjunto)"),
@@ -292,11 +310,17 @@ ALTA = COHERENCIA + (
         f"CASE WHEN p.key < {_largo_anterior('previos')} THEN {_anterior_en('previos', 'p.key')} "
         f"ELSE {_anterior_en('intentos', 'p.key - ' + _largo_anterior('previos'))} END))")),
     ("herencia: tope", f"{_VUELTA} > 0 AND {_nueva('$.tope_s')} IS NOT {_anterior('$.tope_s')}"),
-    # La suma se compara con margen relativo: el texto JSON se relee como double.
-    ("herencia: gasto", "NOT coalesce(abs({nuevo} - ({esperado})) <= 1e-9 * max(1.0, abs({nuevo})), 0)".format(
-        nuevo=_nueva("$.gastado_s"),
+    # Otro lote diagnosticó con lo que quedaba del tope. La política no está en
+    # la base: su parte de saldo_conjunto la comprueba abrir_continuacion.
+    ("herencia: saldo", f"{_VUELTA} > 0 AND NOT {_MISMO} AND NOT coalesce({_SALDO_ANTERIOR} > 0 "
+                        f"AND {_nueva('$.intentos[0].presupuesto_s')} <= {_SALDO_ANTERIOR} "
+                        f"+ {_holgura(_SALDO_ANTERIOR)}, 0)"),
+    ("herencia: gasto", "NOT coalesce(abs({nuevo} - ({esperado})) <= {holgura}, 0)".format(
+        nuevo=_nueva("$.gastado_s"), holgura=_holgura(_nueva("$.gastado_s")),
         esperado=_herencia(_nueva("$.intentos[0].gastado_s"),
                            f"{_anterior('$.gastado_s')} + (1 - {_MISMO}) * {_nueva('$.intentos[0].gastado_s')}"))),
+    # El mismo APARTADO vuelve con las entregas que tenía.
+    ("herencia: recibos", f"{_VUELTA} > 0 AND {_MISMO} AND {_nueva('$.recibos')} IS NOT {_anterior('$.recibos')}"),
     # Otro lote agrega su huella de inicio si no estaba.
     ("herencia: huellas", _herencia(
         f"{_M_NUEVA} IS NOT 1",

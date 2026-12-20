@@ -1794,8 +1794,17 @@ Una fila nace apartada con un solo lote. La vuelta 0 empieza de cero. Las
 siguientes sólo se abren tras una vuelta cerrada, nunca tras una retenida, y
 el disparador las compara con la anterior: heredan su cadena de lotes, su
 tope, su gasto, sus huellas y su antigüedad. Sobre el mismo APARTADO, el
-intento 0 es el último de la anterior y no se cobra otra vez. Otro lote se
-cobra y no puede repetir uno de la cadena.
+intento 0 es el último de la anterior, vuelve con los mismos recibos y no se
+cobra otra vez. Otro lote se cobra y no puede repetir uno de la cadena. Entra
+sólo si a la vuelta anterior le quedaba tope, y el presupuesto de su intento 0
+no pasa de ese saldo. El presupuesto de la política no está en la base, así
+que el disparador sólo refleja la parte del tope de `saldo_conjunto`. La otra
+parte, no pasar de la política, la comprueba `abrir_continuacion`.
+
+Cada gasto, el de la fila y el de cada intento, sea de esta vuelta o heredado,
+es un número finito y no negativo. Una fila que se cierra desde apartada lleva
+un motivo de cierre, `conjunto-cambiado` o `autorizacion-retirada`. Una que se
+cierra al terminar su intento en curso no lleva motivo.
 
 **Antes de revertir a un programa sin `continuar_diagnosticos` es obligatorio
 bajar el ledger:**
