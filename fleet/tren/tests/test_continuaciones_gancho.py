@@ -296,6 +296,19 @@ class Guardas(Base):
         self.tick()
         self.assertTrue(en_curso(self.estado(), self.filas()))
 
+    def test_no_cierra_en_el_tick_de_una_orden(self):
+        """El paso con una orden es del control: el gancho no decide en él, aunque fuera para cerrar."""
+        self.hasta(apartada)
+        (self.raiz / f"pr-cerrado-{self.miembros[0][0]}").touch()
+        self.control("pausa")
+        self.quieto(1)
+        self.assertIsNotNone(self.estado().pausa)
+        self.control("pausa", "--levantar")
+        self.quieto(1)
+        self.assertIsNone(self.estado().pausa)
+        self.hasta(lambda e, f: f[0].estado == "cerrada", maximo=2)
+        self.assertEqual(self.filas()[0].motivo, "conjunto-cambiado")
+
     def test_ci_pendiente_de_un_miembro_espera(self):
         """Un CI del PR que vuelve a correr es incierto: la fila espera y después continúa."""
         self.hasta(apartada)
@@ -313,12 +326,14 @@ class Guardas(Base):
         self.hasta(en_curso, maximo=3)
 
     def test_espera_mientras_vive_otro_lote(self):
-        """Con un lote vivo el gancho no actúa: ni lanza ni retiene. Sigue cuando todos terminan."""
+        """Con un lote vivo el gancho no actúa: ni lanza ni cierra. Sigue cuando todos terminan."""
         self.hasta(apartada)
         self.ctx.config["continuar_diagnosticos"] = False
         self.agregar(4)
         self.hasta(lambda e, f: any(not isinstance(t.fase, Terminal) for t in e.trenes))
         self.ctx.config["continuar_diagnosticos"] = True
+        # Un miembro cerrado: con el carril libre, la fila se cerraría en este tick.
+        (self.raiz / f"pr-cerrado-{self.miembros[0][0]}").touch()
         filas, vivos = self.filas(), 0
         for _ in range(40):
             self.tick()
@@ -332,6 +347,7 @@ class Guardas(Base):
             self.fail("el lote del PR nuevo no terminó")
         self.assertGreater(vivos, 0)
         self.hasta(lambda e, f: f[0].estado != "apartada", maximo=3)
+        self.assertEqual((self.filas()[0].estado, self.filas()[0].motivo), ("cerrada", "conjunto-cambiado"))
 
     def test_espera_con_una_preparacion_sin_cancelar(self):
         """Un pre-aterrizaje pendiente del lote apartado es asunto de otro tick: la fila espera."""
