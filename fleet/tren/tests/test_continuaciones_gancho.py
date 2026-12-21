@@ -904,6 +904,71 @@ class AptoEnOtraBase(unittest.TestCase):
         self.assertEqual(self.u1.previa("e" * 40, autorizado=APTO_EN_OTRA_BASE).autorizado, APTO_EN_OTRA_BASE)
 
 
+class RestoDeUlp(unittest.TestCase):
+    """FA-02 de la ronda 3 de U3 (= FB-01): un resto de ulp del tope se decide como el tope exacto.
+
+    El dominio puro sigue viendo el resto como saldo; continuaciones.decidir lo
+    lleva a 0 y deja que decidir_continuacion aplique su orden.
+    """
+
+    def setUp(self):
+        import test_continuaciones as u1
+        self.u1 = u1
+        self.fila, self.exp = u1.apartado()
+        self.base = self.exp.tren.fase.candidato.B
+        self.resto = u1.con_gasto(self.fila, self.fila.tope_s * (1 - 1e-12))
+        self.exacto = u1.con_gasto(self.fila, self.fila.tope_s)
+        self.assertGreater(self.resto.tope_s - self.resto.gastado_s, 0)
+
+    def decisiones(self, fila, **kw):
+        """(decidir_continuacion, continuaciones.decidir) con la previa de kw."""
+        from dominio import decidir_continuacion
+        u1, previa = self.u1, self.u1.previa(self.base, **kw)
+        return (u1.resultado(decidir_continuacion(fila, self.exp, previa, u1.PRESUPUESTO)),
+                u1.resultado(continuaciones.decidir(fila, self.exp, previa, u1.PRESUPUESTO, None)))
+
+    def test_sin_apto_retiene_por_tope_agotado(self):
+        agotado = ("Retener", "presupuesto-de-conjunto-agotado")
+        self.assertEqual(self.decisiones(self.exacto, autorizado=False), (agotado, agotado))
+        # El dominio puro llega a la autorización con el resto; decidir no.
+        self.assertEqual(self.decisiones(self.resto, autorizado=False),
+                         (("Cerrar", "autorizacion-retirada"), agotado))
+
+    def test_el_resto_sigue_el_orden_del_tope_exacto(self):
+        """Conjunto cambiado cierra; incierto espera antes de lo agotado (MA30); lo demás retiene."""
+        u1 = self.u1
+        casos = (dict(conjunto_vigente=False), dict(conjunto_vigente=False, autorizado=False),
+                 dict(conjunto_vigente=u1.INCIERTO, autorizado=False),
+                 dict(conjunto_vigente=u1.INCIERTO), dict(), dict(ventana=True))
+        for kw in casos:
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                self.assertEqual(self.decisiones(self.resto, **kw)[1], self.decisiones(self.exacto, **kw)[1])
+        self.assertEqual(self.decisiones(self.resto, conjunto_vigente=False)[1], ("Cerrar", "conjunto-cambiado"))
+        self.assertIsNone(self.decisiones(self.resto, conjunto_vigente=u1.INCIERTO, autorizado=False)[1])
+
+    def test_con_saldo_no_cambia(self):
+        """Un saldo de verdad, por chico que sea, no es un resto: decide el dominio tal cual."""
+        u1 = self.u1
+        chico = u1.con_gasto(self.fila, self.fila.tope_s - 1e-3)
+        for kw in (dict(autorizado=False), dict(), dict(conjunto_vigente=u1.INCIERTO)):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                pura, decidida = self.decisiones(chico, **kw)
+                self.assertEqual(decidida, pura)
+
+    def test_con_el_apto_viejo_solo_se_toma_el_tope_agotado(self):
+        """De la segunda decisión, la del APTO al día, sólo vale la retención por tope agotado."""
+        from dominio import APTO_EN_OTRA_BASE, Cerrar
+        u1 = self.u1
+        previa = u1.previa(self.base, autorizado=APTO_EN_OTRA_BASE)
+        agotado = Retener("presupuesto-de-conjunto-agotado")
+        for segunda, esperada in ((agotado, agotado), (Retener("sin-informacion-nueva"), None),
+                                  (Cerrar("conjunto-cambiado"), None), (None, None)):
+            with self.subTest(segunda=segunda), \
+                    patch.object(continuaciones, "decidir_continuacion", side_effect=[None, segunda]) as decidir:
+                self.assertEqual(continuaciones.decidir(self.fila, self.exp, previa, u1.PRESUPUESTO, None), esperada)
+                self.assertIs(decidir.call_args_list[1].args[2].autorizado, True)
+
+
 class Previa(unittest.TestCase):
     """FB-02: la previa del gancho con dobles de git y adaptador, sobre un expediente de U1."""
 

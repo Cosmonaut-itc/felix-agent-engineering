@@ -200,16 +200,25 @@ def previa(exp, base, lectura, config, git, adaptador):
 def decidir(fila, exp, lectura, presupuesto_s, identidad_politica):
     """decidir_continuacion, con el resto de un ulp tratado como saldo 0 (pendiente 11).
 
+    Un resto de ulp del tope se decide como el tope exacto, en el orden de
+    decidir_continuacion: el conjunto cambiado cierra, una lectura incierta
+    espera (MA30) y lo demás retiene por tope agotado, también sin el APTO
+    (SEN-9726 U4, FA-02 de la ronda 3 de U3). El dominio no cambia: su prueba
+    pura sigue viendo el resto como saldo.
+
     Con un APTO de la base anterior, decidir_continuacion espera antes de llegar
-    a Continuar. Un resto de ulp del tope es tope agotado igual (C-U3-2): se mira
-    como con el APTO al día y sólo se toma esa retención; lo demás espera.
+    a Continuar. Un tope agotado se retiene igual (C-U3-2): se mira como con el
+    APTO al día y sólo se toma esa retención; lo demás espera.
     """
+    if sin_saldo(fila.tope_s - fila.gastado_s, fila.tope_s):
+        fila = replace(fila, gastado_s=fila.tope_s)
     decision = decidir_continuacion(fila, exp, lectura, presupuesto_s, identidad_politica)
     vieja = decision is None and lectura.autorizado == APTO_EN_OTRA_BASE
     if vieja:
         decision = decidir_continuacion(fila, exp, replace(lectura, autorizado=True), presupuesto_s,
                                         identidad_politica)
-    if isinstance(decision, Continuar) and sin_saldo(decision.presupuesto_s, fila.tope_s):
+    if (isinstance(decision, Continuar) and sin_saldo(decision.presupuesto_s, fila.tope_s)
+            or decision == Retener("presupuesto-de-conjunto-agotado")):
         return Retener("presupuesto-de-conjunto-agotado")
     return None if vieja else decision
 
