@@ -271,13 +271,39 @@ class Hasito:
                 except (OSError, ResultadoInvalido, FalloSnapshot, subprocess.SubprocessError):
                     continue
 
-    def sin_adelantos_pendientes(self, tren, intentos=None):
+    def sin_adelantos_pendientes(self, tren, intentos=None, origen=None):
+        """origen: en una continuación, el lote que corrió la suite (SEN-9726 U4).
+
+        Los adelantos y la suite son del origen. Aunque no haya adelantos, la
+        suite del origen debe terminar en el rojo que la continuación
+        diagnostica. Su diario no trae la selección de esa suite: vale el
+        último intento, y la cadena exige que los anteriores dieran 75.
+        """
         from operador import lanzamiento_activo
-        raiz = self.adelantos(tren.id)
+        continuacion = getattr(tren.fase, "continua", None) is not None
+        if continuacion != (origen is not None):
+            return False
+        origen = origen or tren.id
+        raiz = self.adelantos(origen)
         candidato = tren.fase.candidato
+        suite = self.estado / clave("suite", origen)
+        if continuacion:
+            if (self.adelantos(tren.id).exists() or (self.estado / clave("suite", tren.id)).exists()
+                    or not (suite / "intento-0" / "solicitud.json").is_file()):
+                return False
+            orden = leer_json(suite / "intento-0" / "solicitud.json")
+            adelantar = isinstance(orden, list) and "--adelantar" in orden
+            if not self.argv_suite_valido(orden, candidato, suite, origen, adelantar):
+                return False
+            pasos = [r.name[8:] for r in suite.glob("intento-*")]
+            if not all(p.isdecimal() for p in pasos):
+                return False
+            intento = max(int(p) for p in pasos)
+            if not self.suite_terminada(suite, intento, orden, tren.fase.suite):
+                return False
         for registro in raiz.iterdir() if raiz.exists() else ():
             solicitud = leer_json(registro / "solicitud.json")
-            if (not isinstance(solicitud, dict) or solicitud.get("tren") != tren.id
+            if (not isinstance(solicitud, dict) or solicitud.get("tren") != origen
                     or (solicitud.get("B"), solicitud.get("C")) != (candidato.B, candidato.C)
                     or registro.name != clave(candidato.B, candidato.C)
                     or (registro / "cancelar.json").exists()
@@ -285,37 +311,45 @@ class Hasito:
                            for c in ("prelanzando", "cancelando", "candado"))):
                 return False
             argv = solicitud.get("argv")
-            suite = self.estado / clave("suite", tren.id)
-            if (not isinstance(argv, list) or len(argv) < 10 or argv[0] != "bash"
-                    or not isinstance(argv[1], str) or not Path(argv[1]).is_absolute()
-                    or not isinstance(argv[9], str) or Path(argv[9]).name != candidato.C
-                    or "--adelantar" not in argv
-                    or tuple(argv[2:]) != self.argv_suite(candidato, argv[9], suite / "evidencia",
-                                                          "suite-" + tren.id, adelantar=True)[2:]):
+            if not self.argv_suite_valido(argv, candidato, suite, origen, True):
                 return False
-            intento, _ = (intentos or {}).get("suite", (0, 0))
-            if any(not r.name[8:].isdecimal() or int(r.name[8:]) > intento
-                   for r in suite.glob("intento-*")):
-                return False
-            for paso in range(intento + 1):
-                carpeta = suite / f"intento-{paso}"
-                if lanzamiento_activo(carpeta / "candado"):
-                    return False
-                recibo = leer_json(carpeta / "recibo.json")
-                orden = leer_json(carpeta / "solicitud.json")
-                if (not isinstance(orden, list) or not all(isinstance(a, str) for a in orden)
-                        or not isinstance(recibo, dict) or recibo.get("argv") != orden
-                        or type(recibo.get("codigo")) is not int):
-                    return False
-                if paso == 0 and orden != argv:
-                    return False
-                if paso:
-                    self.reanudacion(shlex.join(orden), argv, argv)
-                if paso < intento and recibo["codigo"] != 75:
-                    return False
-            if recibo["codigo"] != 1 or recibo.get("ruta") != tren.fase.suite:
+            if not continuacion:
+                intento, _ = (intentos or {}).get("suite", (0, 0))
+            if not self.suite_terminada(suite, intento, argv, tren.fase.suite):
                 return False
         return True
+
+    def argv_suite_valido(self, argv, candidato, suite, tren_id, adelantar):
+        return (isinstance(argv, list) and len(argv) >= 10 and argv[0] == "bash"
+                and isinstance(argv[1], str) and Path(argv[1]).is_absolute()
+                and isinstance(argv[9], str) and Path(argv[9]).name == candidato.C
+                and (not adelantar or "--adelantar" in argv)
+                and tuple(argv[2:]) == self.argv_suite(candidato, argv[9], suite / "evidencia",
+                                                       "suite-" + tren_id, adelantar=adelantar)[2:])
+
+    def suite_terminada(self, suite, intento, argv, ruta):
+        """Los intentos 0..intento de la suite: empiezan por argv, reanudan con 75 y acaban en el rojo ruta."""
+        from operador import lanzamiento_activo
+        if any(not r.name[8:].isdecimal() or int(r.name[8:]) > intento
+               for r in suite.glob("intento-*")):
+            return False
+        for paso in range(intento + 1):
+            carpeta = suite / f"intento-{paso}"
+            if lanzamiento_activo(carpeta / "candado"):
+                return False
+            recibo = leer_json(carpeta / "recibo.json")
+            orden = leer_json(carpeta / "solicitud.json")
+            if (not isinstance(orden, list) or not all(isinstance(a, str) for a in orden)
+                    or not isinstance(recibo, dict) or recibo.get("argv") != orden
+                    or type(recibo.get("codigo")) is not int):
+                return False
+            if paso == 0 and orden != argv:
+                return False
+            if paso:
+                self.reanudacion(shlex.join(orden), argv, argv)
+            if paso < intento and recibo["codigo"] != 75:
+                return False
+        return recibo["codigo"] == 1 and recibo.get("ruta") == ruta
 
     def cancelar_corridas(self, terminales, confirmadas):
         # La clave sólo decide si nacen adelantos: los que ya existen se cancelan aunque se apague.

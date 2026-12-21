@@ -644,14 +644,27 @@ class Jale:
         if isinstance(recibido, dict) and recibido['codigo'] != 75:
             return recibido
 
-    def sin_adelantos_pendientes(self, tren, intentos=None):
-        if self.archivo_prelanzamiento_aplazado(tren.id).exists():
-            return False
+    def sin_adelantos_pendientes(self, tren, intentos=None, origen=None):
+        """origen: en una continuación, el lote que corrió la suite (SEN-9726 U4).
+
+        La suite es la del origen, y el diario de la continuación no trae su
+        selección: decide el completo.json que dejó la recogida del origen.
+        Las evidencias heredadas ya las comprobó el apartado de su lote; aquí
+        sólo cuentan las propias, y una heredada no puede tener registro propio.
+        """
         fase = tren.fase
+        continuacion = getattr(fase, 'continua', None) is not None
+        if continuacion != (origen is not None):
+            return False
+        origen = origen or tren.id
+        if self.archivo_prelanzamiento_aplazado(origen).exists():
+            return False
         candidato = fase.candidato
-        suite = self.estado / clave('suite', tren.id)
+        suite = self.estado / clave('suite', origen)
         intentos = intentos or {}
-        if suite.exists() or 'suite' in intentos:
+        if continuacion and (self.estado / clave('suite', tren.id)).exists():
+            return False
+        if continuacion or suite.exists() or 'suite' in intentos:
             if Path(fase.suite) != suite / 'suite.json':
                 return False
             recibos = leer_json(fase.suite)
@@ -666,7 +679,7 @@ class Jale:
             if any((suite / m).exists() for m in set(MODOS) - set(self.modos)):
                 return False
 
-        pedidos = {clave('repetir', tren.id, e.solicitud.id): e for e in fase.evidencias}
+        pedidos = {clave('repetir', tren.id, e.solicitud.id): e for e in fase.evidencias[fase.heredadas:]}
         bases = {clave('repetir', tren.id, id_reproduccion(f, 'B', ())): f
                  for f in fase.fallos if f.parte == 'jale'}
         indice = self.indice_adelantos(tren.id)

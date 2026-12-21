@@ -108,6 +108,29 @@ def expediente_continuado(db, repo, tren):
     return exp
 
 
+def origen_cadena(db, repo, tren):
+    """Id del lote que corrió la suite que diagnostica tren, o None si la cadena no casa.
+
+    continua es el predecesor inmediato, que es lo que sigue el diario. La
+    suite y sus adelantos son del primer lote de la cadena, el que no
+    continúa a nadie: a profundidad 2 el predecesor ya no los tiene
+    (SEN-9726 U4).
+    """
+    vistos = set()
+    while tren.fase.continua is not None:
+        if tren.id in vistos:
+            return None
+        vistos.add(tren.id)
+        try:
+            exp = expediente_continuado(db, repo, tren)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return None
+        if exp is None:
+            return None
+        tren = exp.tren
+    return tren.id
+
+
 def comprobar_diario(db, repo, tren, consumido):
     """El diario del diagnóstico de tren: de qué rojo salió y qué repeticiones lo sostienen.
 
@@ -265,10 +288,13 @@ def apartar(ledger, anterior, nuevo, obs, adaptador, consumido, config, git, rel
         git.verificar(c.B, c.C, c.arbol, tuple(h for _, h in identidad))
         origen = diario(ledger.db, nuevo.repo, tren, consumido)
         consulta = getattr(adaptador, "sin_adelantos_pendientes", None)
+        # Una continuación mira la suite y los adelantos en el lote que la corrió.
+        cadena = {} if fase.continua is None else {"origen": origen_cadena(ledger.db, nuevo.repo, tren)}
         if (not origen or origen["identidad"] != politica(config) or consulta is None
                 or origen["ejecucion"] != ejecucion_diagnostico(config, adaptador)
                 or config.get("repeticiones_paralelas", 1) != getattr(adaptador, "repeticiones_paralelas", 1)
-                or consulta(tren, origen["intentos"]) is not True):
+                or None in cadena.values()
+                or consulta(tren, origen["intentos"], **cadena) is not True):
             return nuevo, None
         exp = Expediente(tren, tuple(entradas[r] for r in tren.recibos), pausa,
                          origen["sha256"], origen["detectado"], reloj() if reloj else obs.ahora, POLITICA,
