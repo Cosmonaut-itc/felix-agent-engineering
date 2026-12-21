@@ -17,7 +17,8 @@ from test_continuaciones_tick import Base, apartada, en_curso, retenida
 import continuaciones
 import ledger as modulo_ledger
 import operativo
-from dominio import (MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Continuar, LIBERADO, Retener, Terminal,
+from dominio import (APTO_EN_OTRA_BASE, INCIERTO, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Continuar, LIBERADO,
+                     Retener, Terminal,
                      apartados, cerrar_por_juicio, clave, clave_aviso_continuacion, sin_saldo,
                      vuelta_cerrada_valida)
 from ledger import Ledger
@@ -744,6 +745,29 @@ class Orden(unittest.TestCase):
             self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja], leer))
         previa.assert_not_called()
 
+    def test_una_fila_que_espera_no_detiene_a_las_demas(self):
+        """FA-03 de la ronda 3 de U3 (MX18, MX19): la más antigua espera; la siguiente decide (P7).
+
+        Espera por un APTO de la base anterior o por una lectura incierta: en los
+        dos casos su decisión es None y el gancho pasa a la fila siguiente.
+        """
+        vieja, joven = self.apartado("a-vieja", (1, 1)), self.apartado("a-joven", (2, 2))
+        decision = Continuar("reanudar", 1, "lote-nuevo", "b" * 40, "c" * 40, "h", 10.0, ())
+
+        def decidir(fila, exp, lectura, *args):
+            return decision if lectura.autorizado is True else None
+        for espera in (APTO_EN_OTRA_BASE, INCIERTO):
+            previas = {id(vieja.fase.expediente): SimpleNamespace(autorizado=espera),
+                       id(joven.fase.expediente): SimpleNamespace(autorizado=True)}
+            with self.subTest(espera=espera), \
+                    patch.object(continuaciones, "previa", lambda exp, *a: previas[id(exp)]), \
+                    patch.object(continuaciones, "decidir", decidir):
+                accion = self.preparar([self.fila(1, "a-vieja"), self.fila(2, "a-joven")], [vieja, joven],
+                                       lambda exp: "lectura")
+                self.assertEqual((accion.lanzamiento.apartado, accion.lanzamiento.antiguedad), ("a-joven", 2))
+                # Sola, la que espera no hace nada.
+                self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja], lambda exp: "lectura"))
+
 
 class Subida(Base):
     def subir(self, recuperacion):
@@ -945,6 +969,27 @@ class RestoDeUlp(unittest.TestCase):
                 self.assertEqual(self.decisiones(self.resto, **kw)[1], self.decisiones(self.exacto, **kw)[1])
         self.assertEqual(self.decisiones(self.resto, conjunto_vigente=False)[1], ("Cerrar", "conjunto-cambiado"))
         self.assertIsNone(self.decisiones(self.resto, conjunto_vigente=u1.INCIERTO, autorizado=False)[1])
+
+    def test_autorizacion_incierta_espera(self):
+        """FA-01 de la ronda 3 de U3 (MX07): con el resto de ulp y la autorización incierta, la fila espera.
+
+        Sólo un APTO de la base anterior se mira como al día; una lectura
+        incierta no, aunque con ella al día el tope estaría agotado.
+        """
+        u1 = self.u1
+        for fila in (self.resto, self.exacto):
+            with self.subTest(gastado=fila.gastado_s):
+                self.assertEqual(self.decisiones(fila, autorizado=INCIERTO), (None, None))
+                agotado = ("Retener", "presupuesto-de-conjunto-agotado")
+                self.assertEqual(self.decisiones(fila, autorizado=APTO_EN_OTRA_BASE)[1], agotado)
+
+        # Un presupuesto de política de un ulp, con saldo de sobra: igual.
+        def diminuto(**kw):
+            previa = u1.previa(self.base, **kw)
+            return u1.resultado(continuaciones.decidir(self.fila, self.exp, previa, 1e-12, None))
+        self.assertIsNone(diminuto(autorizado=INCIERTO))
+        self.assertEqual(diminuto(), ("Retener", "presupuesto-de-conjunto-agotado"))
+        self.assertEqual(diminuto(autorizado=APTO_EN_OTRA_BASE), ("Retener", "presupuesto-de-conjunto-agotado"))
 
     def test_con_saldo_no_cambia(self):
         """Un saldo de verdad, por chico que sea, no es un resto: decide el dominio tal cual."""
