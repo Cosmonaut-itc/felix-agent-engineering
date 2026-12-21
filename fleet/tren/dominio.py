@@ -534,6 +534,7 @@ class VistaPR:
     alto_riesgo_en_lote: bool = False
     dependencias: Optional[Tuple[Tuple[int, str], ...]] = None
     base_dependencias: str = ""
+    apto_en_otra_base: bool = False
 
     @property
     def requiere_solo(self):
@@ -582,6 +583,9 @@ class Observacion:
     rechazos: Tuple[Tuple[str, Rechazado], ...] = ()
     # Rechazos de envío del lote, derivados del historial de la obligación.
     rechazos_push: Optional[int] = None
+    # Lanzamiento de una continuación (SEN-9726): sólo lo pasa el tick con la
+    # opción encendida, y reducir lo aplica en la rama sin tren activo.
+    continuacion: Optional[object] = None
 
     @cached_property
     def rechazados(self):
@@ -1972,6 +1976,13 @@ def reducir(estado, observacion):
                   key=orden_fifo)
     disponibles = [e for e in fila if e.relegada_en_base != observacion.base]
     lote = siguiente_lote(disponibles or fila, base=observacion.base)
+    lanzamiento = observacion.continuacion
+    # Una continuación compite por antigüedad con la cabeza FIFO (SEN-9726 P7).
+    if (lanzamiento is not None and observacion.base == lanzamiento.decision.base
+            and (not lote or lanzamiento.antiguedad <= min(e.admitida for e in lote))):
+        continuado, iniciales = continuar_lote(estado, observacion, lanzamiento)
+        if continuado is not None:
+            return continuado, tuple(efectos) + iniciales
     if not lote or not observacion.base:
         return estado, tuple(efectos)
     recibos = tuple(e.entrega.recibo for e in lote)
@@ -2011,6 +2022,11 @@ MOTIVOS_CIERRE = ("conjunto-cambiado", "autorizacion-retirada")
 # Lectura con IO de la previa: True, False o INCIERTO. Con INCIERTO se espera.
 INCIERTO = "incierto"
 Lectura = Literal[True, False, "incierto"]
+# Sólo de la autorización (SEN-9726 C-U3-2): todos los miembros tienen APTO del
+# head, y alguno sólo quedó en la base anterior. No es una lectura incierta: no
+# retira el conjunto ni impide retenerlo por agotado; si nada lo retiene, se
+# espera a que se recertifique sobre el main nuevo, que rearma.
+APTO_EN_OTRA_BASE = "apto-en-otra-base"
 
 
 @dataclass(frozen=True)
@@ -2071,13 +2087,13 @@ class PreviaContinuacion:
     candidato_verificable: bool  # árbol del candidato y suite de origen íntegros
     ci_vigente: bool
     conjunto_vigente: Union[bool, str]  # Lectura; cada miembro con el mismo head, abierto y sobre main
-    autorizado: Union[bool, str]  # Lectura
+    autorizado: Union[bool, str]  # Lectura o APTO_EN_OTRA_BASE
     ventana: bool
     destino_listo: bool  # sólo cuenta tras un cierre por infraestructura
 
     def __post_init__(self):
-        for lectura in (self.conjunto_vigente, self.autorizado):
-            if not (type(lectura) is bool or lectura == INCIERTO):
+        for lectura, propios in ((self.conjunto_vigente, ()), (self.autorizado, (APTO_EN_OTRA_BASE,))):
+            if not (type(lectura) is bool or lectura == INCIERTO or lectura in propios):
                 raise ValueError("lectura fuera de True, False o incierto")
 
 
@@ -2140,6 +2156,17 @@ def gasto_propio(fase, en_paralelo):
     Se suma lo propio en vez de restar lo heredado, así que sin gasto propio da 0 exacto.
     """
     return costo_atribucion(fase.evidencias[fase.heredadas:], en_paralelo) + fase.costo_infra_s
+
+
+# Un saldo por debajo de esto, relativo al tope, es el resto de un ulp de la
+# resta tope − gastado: cuenta como 0 (SEN-9726 U3, pendiente 11). Es la
+# holgura del disparador de gasto.
+RESTO_SALDO = 1e-9
+
+
+def sin_saldo(saldo, tope_s):
+    """El saldo no alcanza para nada: 0, negativo, NaN o el resto de un ulp."""
+    return not saldo > RESTO_SALDO * max(1.0, tope_s)
 
 
 def saldo_conjunto(anterior, presupuesto_s):
@@ -2259,7 +2286,9 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     Orden: conjunto cambiado, lecturas inciertas, lo agotado del conjunto
     (fallo persistente, continuaciones, tope) y después la autorización
     retirada. Un conjunto agotado se retiene aunque la autorización falte:
-    cerrarlo dejaría reingresar un lote nuevo.
+    cerrarlo dejaría reingresar un lote nuevo. Un APTO que sólo quedó en la
+    base anterior (APTO_EN_OTRA_BASE) no es una lectura incierta: deja pasar
+    lo agotado y, si nada retiene, espera.
 
     fallo-persistente: el último intento repite los fallos de uno anterior en
     otra base, de esta vuelta o de las previas. Cuenta cualquier clase de
@@ -2293,6 +2322,8 @@ def decidir_continuacion(fila, exp, previa, presupuesto_s, identidad_politica=No
     # Detrás de lo agotado del conjunto: cerrar abriría una vuelta que el conjunto ya no tiene.
     if previa.autorizado is False:
         return Cerrar("autorizacion-retirada")
+    if previa.autorizado == APTO_EN_OTRA_BASE:
+        return None
     # El tope del conjunto se agota; la política sin presupuesto (o NaN) se espera.
     if not presupuesto_s > 0:
         return None
@@ -2376,6 +2407,127 @@ def sembrar_reanudacion(exp, decision, en_paralelo):
                    registro_absuelto="", continua=exp.tren.id)
 
 
+@dataclass(frozen=True)
+class Lanzamiento:
+    """La continuación que el tick decidió lanzar, para la rama sin tren activo de reducir."""
+    decision: Continuar
+    apartado: str  # id del APARTADO que cede sus miembros
+    antiguedad: float  # la de la fila, frente al admitida de la cabeza FIFO
+
+
+# CONTINUADO conserva la custodia mientras su fila vive; al cerrarse la fila, o
+# al cerrar el conjunto desde apartada, el lote pasa a LIBERADO y la suelta.
+LIBERADO = "LIBERADO"
+
+
+def continuar_lote(estado, observacion, lanzamiento):
+    """(estado, efectos) con el lote de la continuación, o (None, motivo) si no procede.
+
+    El APARTADO pasa a CONTINUADO y sus miembros, con su admitida y su
+    recibida, al lote nuevo. Reanudar siembra el diagnóstico y emite su primera
+    repetición; si no puede (pausa, cierre o nada que pedir), no lanza, y el
+    motivo es el de la retención que el tick escribe. Rearmar recorre el camino
+    completo desde Congelado.
+    """
+    decision = lanzamiento.decision
+    apartado = next((t for t in estado.trenes if t.id == lanzamiento.apartado), None)
+    if (apartado is None or not isinstance(apartado.fase, Terminal)
+            or apartado.fase.resultado != "APARTADO" or apartado.fase.expediente is None
+            or any(t.id == decision.tren for t in estado.trenes)
+            or {e.entrega.recibo for e in estado.entradas if e.tren == apartado.id} != set(apartado.recibos)):
+        return None, "candidato-no-verificable"
+    exp = apartado.fase.expediente
+    estado = replace(estado, trenes=tuple(
+        replace(t, fase=Terminal("CONTINUADO", exp)) if t.id == apartado.id else t for t in estado.trenes),
+        entradas=tuple(replace(e, tren=decision.tren) if e.tren == apartado.id else e
+                       for e in estado.entradas))
+    if decision.modo == "rearmar":
+        efectos = []
+        estado = programar_armado(estado, Tren(decision.tren, apartado.recibos, Congelado(decision.base)),
+                                  efectos)
+        return estado, tuple(efectos)
+    fase = sembrar_reanudacion(exp, decision, observacion.repeticiones_en_paralelo)
+    tren = Tren(decision.tren, apartado.recibos, fase)
+    nuevo, iniciales = avanzar_suite(replace(estado, trenes=estado.trenes + (tren,)), tren, observacion)
+    sembrado = next(t for t in nuevo.trenes if t.id == tren.id)
+    if nuevo.pausa or not isinstance(sembrado.fase, Diagnosticando) or not iniciales:
+        agotado = nuevo.pausa is not None and (nuevo.pausa.detalle or "").startswith("presupuesto-agotado")
+        return None, "presupuesto-de-conjunto-agotado" if agotado else "sin-informacion-nueva"
+    return nuevo, tuple(iniciales)
+
+
+def liberar(estado, ids):
+    """Los lotes ids sueltan la custodia; los miembros de un APARTADO vuelven a la cola."""
+    apartados_ids = {t.id for t in estado.trenes if t.id in ids and isinstance(t.fase, Terminal)
+                     and t.fase.resultado == "APARTADO"}
+    return replace(estado, trenes=tuple(
+        replace(t, fase=Terminal(LIBERADO, t.fase.expediente)) if t.id in ids
+        and isinstance(t.fase, Terminal) and t.fase.resultado in RESULTADOS_CUSTODIA else t
+        for t in estado.trenes), entradas=tuple(
+        replace(e, tren=None) if e.tren in apartados_ids else e for e in estado.entradas))
+
+
+def fin_de_intento(fase):
+    """(fin, clase_fin) del intento cuyo lote quedó en fase; None si sigue diagnosticando."""
+    if isinstance(fase, (Certificado, Promoviendo)):
+        return "certificado", "producto"
+    if not isinstance(fase, Terminal):
+        return None
+    if fase.resultado == "APARTADO":
+        return "apartado", "producto"
+    if fase.resultado == "ATERRIZADO":
+        return "certificado", "producto"
+    if fase.resultado == "DEVUELTO":
+        return "devuelto", "producto"
+    return "cancelado", "infraestructura"
+
+
+def gasto_al_cerrar(fase, observacion, tren_id):
+    """Gasto propio del intento, con la repetición que este paso incorpora al cerrarlo.
+
+    fase es la del lote antes del paso. Si el paso consume la repetición
+    pendiente y el lote sale de Diagnosticando, esa evidencia ya no está en
+    ninguna fase: se cuenta aquí.
+    """
+    if not isinstance(fase, Diagnosticando):
+        return 0.0
+    evidencias = fase.evidencias
+    s, r = fase.pendiente, observacion.repeticion
+    if (s is not None and observacion.tren_id == tren_id and observacion.reproduccion_id == s.id
+            and observacion.suite_intento == intento_suite(fase) and isinstance(r, Repeticion)
+            and fase.esperar_hasta is None):
+        evidencias = evidencias + (Evidencia(s, r),)
+    return gasto_propio(replace(fase, evidencias=evidencias), observacion.repeticiones_en_paralelo)
+
+
+def armar_intento(fila, base, candidato):
+    """El intento rearmado guarda la B y el C con que su lote se armó."""
+    ultimo = fila.intentos[-1]
+    if (fila.estado != "en-curso" or ultimo.fin is not None or ultimo.candidato is not None
+            or not candidato):
+        raise ValueError("intento sin armar o ya armado")
+    return replace(fila, intentos=fila.intentos[:-1] + (replace(ultimo, base=base, candidato=candidato),))
+
+
+def cerrar_por_juicio(fila, motivo):
+    """Cierre de una fila apartada o retenida por juicio (U6). Limpia retenida_desde.
+
+    Una cerrada con retenida_desde no sirve de anterior (vuelta_cerrada_valida),
+    y el conjunto no podría volver a abrirse.
+    """
+    if fila.estado not in ("apartada", "retenida") or motivo not in MOTIVOS_CIERRE:
+        raise ValueError("cierre por juicio fuera de apartada o retenida, o sin motivo de cierre")
+    return replace(fila, estado="cerrada", motivo=motivo, retenida_desde=None)
+
+
+def clave_aviso_continuacion(repo, conjunto, tren, tipo):
+    """Clave del aviso de una continuación: por lote, no por número (FA-02 de U1 r3).
+
+    Dos vueltas del mismo conjunto repiten números; sus lotes no.
+    """
+    return clave("continuacion-aviso", repo, conjunto, tren, tipo)
+
+
 # Tagged encoding keeps the SQLite/event contract explicit and round-trippable.
 _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrada, Atasco,
           Pausa, Hueco, Decision, Candidato, ConflictoCadena, RamaOcupada, Aterrizado, EnBase, NoLlegado, EscritorExterno,
@@ -2383,7 +2535,7 @@ _TIPOS = {c.__name__: c for c in (Entrega, Admitido, Retenido, Rechazado, Entrad
           Armado, EsperandoCI, Corriendo, Certificado, Diagnosticando,
           Promoviendo, Terminal, Expediente, Tren, Estado, Efecto, Intento, UnidadRepetida,
           Repeticion, Reproduccion, Evidencia, Causa, ResultadoCI,
-          Continuacion, IntentoContinuacion)}
+          Continuacion, IntentoContinuacion, Continuar, Lanzamiento)}
 
 
 def datos(valor):
@@ -2428,6 +2580,8 @@ def datos(valor):
                                 and getattr(valor, f.name) in (None, ""))
                        and not (isinstance(valor, VistaPR) and f.name == "ventana"
                                 and valor.ventana is None)
+                       and not (isinstance(valor, VistaPR) and f.name == "apto_en_otra_base"
+                                and not valor.apto_en_otra_base)
                        and not (isinstance(valor, Certificado) and f.name in
                                 ("ci_pendiente_desde", "ci_ilegible_desde") and getattr(valor, f.name) is None)
                        and not (isinstance(valor, (EsperaPrevia, BloqueoPrevia)) and f.name == "ci" and valor.ci is None)
@@ -2439,6 +2593,8 @@ def datos(valor):
                                 and valor.existe)
                        and not (isinstance(valor, Observacion) and
                                 f.name == "rechazos_push" and valor.rechazos_push is None)
+                       and not (isinstance(valor, Observacion) and
+                                f.name == "continuacion" and valor.continuacion is None)
                        and not (f.name in ("hasta", "hueco", "minutos", "tren_pausa", "pausa_diferida", "aparicion")
                                 and getattr(valor, f.name) is None)})
     if isinstance(valor, tuple):

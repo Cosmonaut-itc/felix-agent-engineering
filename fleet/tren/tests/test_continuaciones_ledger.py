@@ -356,6 +356,41 @@ class ReglasVigentesTests(Base):
             self.guardar(l, None, fila)
         self.assertVigentes(44)
 
+    def sin_motivo(self, fila):
+        return replace(aplicar_continuacion(fila, Cerrar("conjunto-cambiado"), 1.0), motivo=None)
+
+    def intentar(self, anterior, nueva):
+        """Guarda por guardar_paso. El mensaje con que frenó, o None."""
+        with closing(Ledger()) as l:
+            try:
+                self.guardar(l, anterior, nueva)
+                return None
+            except sqlite3.DatabaseError as exc:
+                return str(exc)
+
+    def test_el_alta_se_juzga_con_las_reglas_vigentes(self):
+        """S7 de la ronda 3 de U2: se instala antes del INSERT, no después.
+
+        Las reglas viejas dejan pasar un cierre sin motivo y frenan el alta
+        por otra regla; las vigentes, por la de motivo.
+        """
+        self.subir_con_viejas(False)
+        fila, _ = apartado()
+        self.assertEqual(self.intentar(None, self.sin_motivo(fila)), "continuación incoherente: motivo")
+        with closing(Ledger()) as l:
+            self.assertEqual(tuple(l.db.execute("SELECT count(*) FROM continuaciones").fetchone()), (0,))
+
+    def test_el_cambio_se_juzga_con_las_reglas_vigentes(self):
+        """S7 con UPDATE: la fila la dio de alta un programa con reglas viejas."""
+        fila, _ = apartado()
+        with reglas_viejas():
+            self.subir(False, True)
+            with closing(Ledger()) as l:
+                self.guardar(l, None, fila)
+        self.assertEqual(self.intentar(fila, self.sin_motivo(fila)), "continuación incoherente: motivo")
+        with closing(Ledger()) as l:
+            self.assertEqual(tuple(l.db.execute("SELECT estado FROM continuaciones").fetchone()), ("apartada",))
+
     def test_compactar_un_formato_viejo_instala_las_reglas_vigentes(self):
         for fisico in (1, 2):
             with self.subTest(fisico=fisico):
@@ -698,6 +733,8 @@ class FilaTests(Base):
             # Al cerrar el intento, la fila suma su gasto: ni nada, ni de más.
             regresiva(l, "regresiva: gasto", copia(replace(devuelta, gastado_s=curso.gastado_s)))
             regresiva(l, "regresiva: gasto", copia(replace(devuelta, gastado_s=devuelta.gastado_s + 0.001)))
+            # La holgura de la suma es 1e-9 relativa: 1e-7 de más ya no entra (NB14 de U2 r3).
+            regresiva(l, "regresiva: gasto", copia(replace(devuelta, gastado_s=devuelta.gastado_s * (1 + 1e-7))))
             self.guardar(l, curso, devuelta)
             self.assertIsNone(self.cambiar(l, copia(curso1)))
             # Al abrir uno, el vivo todavía no cuenta.

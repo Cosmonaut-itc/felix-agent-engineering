@@ -5,6 +5,7 @@ from dataclasses import replace
 import fcntl
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -13,8 +14,9 @@ import uuid
 
 from dominio import (Candidato, Completo, ConflictoCadena, Continuacion, Armado, Congelado, Incompleto,
                      Observacion, RamaOcupada, RechazoLanzador, Repeticion, Promoviendo, EsperandoCI,
-                     Entrada, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Terminal, VERSION_CONTINUACION, clave, datos,
-                     desde_datos, id_fila_continuacion, inicial)
+                     Diagnosticando, Entrada, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Terminal,
+                     VERSION_CONTINUACION, abrir_continuacion, clave, datos, desde_datos, sin_saldo,
+                     id_fila_continuacion, inicial)
 from almacenamiento_eventos import (CONTINUACIONES, RECUPERACION, VERSION_ACTUAL, VERSION_ESCRITOR,
                                     VERSION_ESCRITOR_V3, capacidades, formato, conectar_ledger,
                                     crear_eventos, descomprimir_payload)
@@ -26,6 +28,7 @@ from archivo_foto import (TIPOS_FOTO, cambios_archivo, estado_completo,
 
 EVENTO_ABSOLUCION = "intermitente-absuelto"
 EVENTO_JUICIO_AUTOMATICO = "juicio-automatico"
+EVENTO_SIN_FILA = "continuacion-sin-fila"
 VENTANA_ABSOLUCION_S = 7 * 86400
 # Campos de Estado que sólo escribe el escritor v3. main no los lee.
 CAMPOS_SOLO_V3 = ("tren_pausa", "pausa_diferida", "aparicion")
@@ -352,6 +355,18 @@ def _cerrados(fila):
             "WHERE json_extract(i.value, '$.fin') IS NOT NULL)")
 
 
+_ULTIMO_VIEJO = _intento("OLD")
+_ULTIMO_NUEVO = _intento("NEW", _N_VIEJA + " - 1")
+# Única transición de base y candidato: el intento rearmado, vivo y sin
+# candidato, guarda la B y el C con que su lote se armó (SEN-9726 U3, FA-02).
+# Fuera de ella se quita una ruta que no existe y los dos quedan fijos.
+_ARMADO = (f"json_type({_ULTIMO_VIEJO}, '$.candidato') = 'null' AND json_type({_ULTIMO_VIEJO}, '$.fin') = 'null' "
+           f"AND json_type({_ULTIMO_NUEVO}, '$.base') = 'text' AND json_extract({_ULTIMO_NUEVO}, '$.base') != '' "
+           f"AND json_extract({_ULTIMO_NUEVO}, '$.candidato') != '' "
+           f"AND json_type({_ULTIMO_NUEVO}, '$.candidato') = 'text'")
+_ARMABLES = ", ".join(f"CASE WHEN {_ARMADO} THEN '$.{campo}' ELSE '$.sin_campo' END" for campo in ("base", "candidato"))
+
+
 # I8: el historial sólo crece y una fila cerrada es final.
 SOLO_AGREGAR = (
     ("cerrada", "OLD.estado = 'cerrada'"),
@@ -369,8 +384,8 @@ SOLO_AGREGAR = (
     ("regresiva: historial", "EXISTS (SELECT 1 FROM json_each(OLD.payload, '$.intentos') o "
                              "WHERE json_extract(o.value, '$.fin') IS NOT NULL "
                              f"AND json(o.value) IS NOT json({_intento('NEW', 'o.key')}))"),
-    ("regresiva: último intento", f"json_remove({_intento('OLD')}, {_MUTABLES}) "
-                                f"IS NOT json_remove({_intento('NEW', _N_VIEJA + ' - 1')}, {_MUTABLES}) "
+    ("regresiva: último intento", f"json_remove({_ULTIMO_VIEJO}, {_MUTABLES}, {_ARMABLES}) "
+                                f"IS NOT json_remove({_ULTIMO_NUEVO}, {_MUTABLES}, {_ARMABLES}) "
                                 f"OR json_extract({_intento('NEW', _N_VIEJA + ' - 1')}, '$.gastado_s') "
                                 f"< json_extract({_intento('OLD')}, '$.gastado_s')"),
     # El gasto de la fila sube lo que suben sus intentos cerrados: nada al abrir
@@ -392,9 +407,9 @@ SOLO_AGREGAR = (
 def disparadores_continuaciones():
     """Texto vigente de cada disparador, tal como lo guarda sqlite_master.
 
-    Sin «IF NOT EXISTS» y con un espacio entre palabras: SQLite guarda así el
-    texto, y compararlo con el guardado dice si la regla de un ledger ya subido
-    es la de este código.
+    Sin «IF NOT EXISTS» y con un espacio entre las palabras de la cabecera:
+    SQLite la guarda así y el cuerpo tal cual. Compararlo con el guardado dice
+    si la regla de un ledger ya subido es la de este código.
     """
     return {
         "continuaciones_alta": "CREATE TRIGGER continuaciones_alta BEFORE INSERT ON continuaciones "
@@ -710,11 +725,14 @@ class Ledger:
     def guardar_paso(self, estado, efectos, ahora, consumido=None, fallo_operador=None, *,
                      expediente=None, prelanzadas=(), suites_sin_leer=(), vencimientos=(),
                      cierres_sin_relevo=(), reloj=None, lecturas=None, cuota=None,
-                     cancelar_preparacion=False, reconciliacion=None, continuacion=None):
+                     cancelar_preparacion=False, reconciliacion=None, continuacion=None,
+                     apertura=None, eventos=()):
         """Snapshot, proyecciones, outbox y ACK del resultado: un solo COMMIT.
 
         `continuacion` es (anterior, nueva): la fila tal como se leyó, o None
-        si es nueva, y la que queda.
+        si es nueva, y la que queda. `apertura` es (expediente, en_paralelo):
+        abre la fila del APARTADO en este mismo COMMIT, o registra por qué no.
+        `eventos` son (tipo, payload) del gancho de continuaciones.
         """
         with self.transaccion():
             if continuacion is not None:
@@ -794,6 +812,10 @@ class Ledger:
                 elif ack.rowcount != 1:
                     # Un ACK sin resultado vigente no consume ni fecha nada.
                     consumido = None
+            if apertura is not None:
+                self.abrir_fila(estado.repo, *apertura, ahora)
+            for tipo, payload in eventos:
+                self.evento(estado.repo, tipo, ahora, payload)
             if fallo_operador is not None:
                 efecto, detalle = fallo_operador
                 self._guardar_resultado(estado.repo, efecto, ahora,
@@ -1100,6 +1122,45 @@ class Ledger:
             "FROM (SELECT count(*) AS n FROM continuaciones WHERE repo=? AND conjunto=?)",
             (repo, conjunto, repo, conjunto)).fetchone()
         return vuelta, None if payload is None else desde_datos(json.loads(payload))
+
+    def abrir_fila(self, repo, exp, en_paralelo, ahora):
+        """La fila de un APARTADO, dentro del COMMIT que lo guarda. None, o el motivo sin fila.
+
+        apertura, abrir_continuacion y el INSERT van en la misma transacción
+        (pendiente 1 de U3). Si la fila no se abre, el APARTADO conserva la
+        custodia y el evento continuacion-sin-fila guarda el motivo: el tick
+        no lo vuelve a intentar, y de ahí se sale por juicio.
+        """
+        fase = exp.tren.fase
+        vuelta, anterior = self.apertura(repo, exp.conjunto)
+        mismo = anterior is not None and anterior.intentos[-1].tren == exp.tren.id
+        if anterior is not None and anterior.estado != "cerrada":
+            motivo = "conjunto-con-fila-abierta"
+        elif anterior is not None and not mismo and sin_saldo(anterior.tope_s - anterior.gastado_s,
+                                                              anterior.tope_s):
+            motivo = "presupuesto-de-conjunto-agotado"
+        elif not mismo and not (isinstance(fase, Diagnosticando) and math.isfinite(fase.presupuesto_s)
+                                and fase.presupuesto_s > 0):
+            motivo = "diagnostico-sin-presupuesto"
+        else:
+            try:
+                # El tope de la vuelta 0 es el del presupuesto con que se diagnosticó.
+                fila = abrir_continuacion(repo, exp, en_paralelo, "producto", vuelta=vuelta,
+                                          anterior=anterior, presupuesto_s=getattr(fase, "presupuesto_s", 0))
+            except ValueError as exc:
+                motivo = "apertura-rechazada: " + str(exc)
+            else:
+                self.guardar_continuacion(repo, None, fila)
+                return None
+        self.evento(repo, EVENTO_SIN_FILA, ahora,
+                    {"tren": exp.tren.id, "conjunto": exp.conjunto, "motivo": motivo})
+        return motivo
+
+    def sin_fila(self, repo):
+        """Ids de los APARTADO que quedaron sin fila; el gancho no vuelve a abrirlas."""
+        return {fila[0] for fila in self.db.execute(
+            "SELECT json_extract(payload, '$.tren') FROM events WHERE repo=? AND tipo=?",
+            (repo, EVENTO_SIN_FILA))}
 
     def guardar_continuacion(self, repo, anterior, nueva):
         """Dentro del COMMIT de guardar_paso. Compara y sustituye: otro ejecutor deshace el paso entero."""

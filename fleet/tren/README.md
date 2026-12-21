@@ -1811,7 +1811,9 @@ lleva motivo.
 
 Las reglas son las del programa que escribe. Si las de un ledger ya subido
 difieren, se reemplazan en la misma transacción antes de escribir: al volver a
-subir, al subir o bajar la recuperación, al compactar y al guardar una fila.
+subir, al subir o bajar la recuperación, al compactar un ledger de formato 1 o
+2 y al guardar una fila, sea alta o cambio. Compactar un ledger que ya está en
+el formato actual no lo convierte y no toca sus reglas.
 Si coinciden, no se toca el esquema. Con la opción apagada no se reemplazan:
 el primer tick encendido lo hace antes de cualquier escritura. Las filas ya
 guardadas no se revalidan; la regla nueva frena el siguiente cambio que la
@@ -1832,6 +1834,16 @@ abre un lote, la bajada queda rechazada para siempre: las filas no se borran y
 los eventos sólo crecen. Si puede, copia las filas de cada repo en un evento
 `continuaciones-bajadas`, borra la tabla y quita el bit: 44 vuelve a 24 y 54
 a 34. Sobre un ledger sin ese bit no hace nada y sale con 0.
+
+Tras la primera continuación, volver atrás no pasa por la bajada. Es una de
+dos cosas: apagar la opción, en `false` o quitándola, o reinstalar un programa
+que ya lea el bit de continuaciones, como main desde SEN-9726 U2. Los dos
+abren el ledger y siguen con sus ticks. Sin la opción el gancho no corre: una
+fila apartada o retenida espera, y su `APARTADO` conserva la custodia como
+cualquier apartado. Un `CONTINUADO` sigue guardando su evidencia y no pasa a
+`LIBERADO`. El lote de una continuación en curso sigue como cualquier otro, y
+si se aparta queda en custodia. Al encender la opción, el gancho retoma cada
+fila donde quedó y cierra el intento de un lote que terminó mientras tanto.
 
 ## Feedback al dueño (U14, D6)
 
