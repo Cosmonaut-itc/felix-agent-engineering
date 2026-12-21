@@ -17,7 +17,8 @@ from test_continuaciones_tick import Base, apartada, en_curso, retenida
 import continuaciones
 import ledger as modulo_ledger
 import operativo
-from dominio import (MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Continuar, LIBERADO, Retener, Terminal,
+from dominio import (APTO_EN_OTRA_BASE, INCIERTO, MOTIVOS_CIERRE, RESULTADOS_CUSTODIA, Continuar, LIBERADO,
+                     Retener, Terminal,
                      apartados, cerrar_por_juicio, clave, clave_aviso_continuacion, sin_saldo,
                      vuelta_cerrada_valida)
 from ledger import Ledger
@@ -744,6 +745,29 @@ class Orden(unittest.TestCase):
             self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja], leer))
         previa.assert_not_called()
 
+    def test_una_fila_que_espera_no_detiene_a_las_demas(self):
+        """FA-03 de la ronda 3 de U3 (MX18, MX19): la más antigua espera; la siguiente decide (P7).
+
+        Espera por un APTO de la base anterior o por una lectura incierta: en los
+        dos casos su decisión es None y el gancho pasa a la fila siguiente.
+        """
+        vieja, joven = self.apartado("a-vieja", (1, 1)), self.apartado("a-joven", (2, 2))
+        decision = Continuar("reanudar", 1, "lote-nuevo", "b" * 40, "c" * 40, "h", 10.0, ())
+
+        def decidir(fila, exp, lectura, *args):
+            return decision if lectura.autorizado is True else None
+        for espera in (APTO_EN_OTRA_BASE, INCIERTO):
+            previas = {id(vieja.fase.expediente): SimpleNamespace(autorizado=espera),
+                       id(joven.fase.expediente): SimpleNamespace(autorizado=True)}
+            with self.subTest(espera=espera), \
+                    patch.object(continuaciones, "previa", lambda exp, *a: previas[id(exp)]), \
+                    patch.object(continuaciones, "decidir", decidir):
+                accion = self.preparar([self.fila(1, "a-vieja"), self.fila(2, "a-joven")], [vieja, joven],
+                                       lambda exp: "lectura")
+                self.assertEqual((accion.lanzamiento.apartado, accion.lanzamiento.antiguedad), ("a-joven", 2))
+                # Sola, la que espera no hace nada.
+                self.assertIsNone(self.preparar([self.fila(1, "a-vieja")], [vieja], lambda exp: "lectura"))
+
 
 class Subida(Base):
     def subir(self, recuperacion):
@@ -902,6 +926,92 @@ class AptoEnOtraBase(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.u1.previa("e" * 40, conjunto_vigente=APTO_EN_OTRA_BASE)
         self.assertEqual(self.u1.previa("e" * 40, autorizado=APTO_EN_OTRA_BASE).autorizado, APTO_EN_OTRA_BASE)
+
+
+class RestoDeUlp(unittest.TestCase):
+    """FA-02 de la ronda 3 de U3 (= FB-01): un resto de ulp del tope se decide como el tope exacto.
+
+    El dominio puro sigue viendo el resto como saldo; continuaciones.decidir lo
+    lleva a 0 y deja que decidir_continuacion aplique su orden.
+    """
+
+    def setUp(self):
+        import test_continuaciones as u1
+        self.u1 = u1
+        self.fila, self.exp = u1.apartado()
+        self.base = self.exp.tren.fase.candidato.B
+        self.resto = u1.con_gasto(self.fila, self.fila.tope_s * (1 - 1e-12))
+        self.exacto = u1.con_gasto(self.fila, self.fila.tope_s)
+        self.assertGreater(self.resto.tope_s - self.resto.gastado_s, 0)
+
+    def decisiones(self, fila, **kw):
+        """(decidir_continuacion, continuaciones.decidir) con la previa de kw."""
+        from dominio import decidir_continuacion
+        u1, previa = self.u1, self.u1.previa(self.base, **kw)
+        return (u1.resultado(decidir_continuacion(fila, self.exp, previa, u1.PRESUPUESTO)),
+                u1.resultado(continuaciones.decidir(fila, self.exp, previa, u1.PRESUPUESTO, None)))
+
+    def test_sin_apto_retiene_por_tope_agotado(self):
+        agotado = ("Retener", "presupuesto-de-conjunto-agotado")
+        self.assertEqual(self.decisiones(self.exacto, autorizado=False), (agotado, agotado))
+        # El dominio puro llega a la autorización con el resto; decidir no.
+        self.assertEqual(self.decisiones(self.resto, autorizado=False),
+                         (("Cerrar", "autorizacion-retirada"), agotado))
+
+    def test_el_resto_sigue_el_orden_del_tope_exacto(self):
+        """Conjunto cambiado cierra; incierto espera antes de lo agotado (MA30); lo demás retiene."""
+        u1 = self.u1
+        casos = (dict(conjunto_vigente=False), dict(conjunto_vigente=False, autorizado=False),
+                 dict(conjunto_vigente=u1.INCIERTO, autorizado=False),
+                 dict(conjunto_vigente=u1.INCIERTO), dict(), dict(ventana=True))
+        for kw in casos:
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                self.assertEqual(self.decisiones(self.resto, **kw)[1], self.decisiones(self.exacto, **kw)[1])
+        self.assertEqual(self.decisiones(self.resto, conjunto_vigente=False)[1], ("Cerrar", "conjunto-cambiado"))
+        self.assertIsNone(self.decisiones(self.resto, conjunto_vigente=u1.INCIERTO, autorizado=False)[1])
+
+    def test_autorizacion_incierta_espera(self):
+        """FA-01 de la ronda 3 de U3 (MX07): con el resto de ulp y la autorización incierta, la fila espera.
+
+        Sólo un APTO de la base anterior se mira como al día; una lectura
+        incierta no, aunque con ella al día el tope estaría agotado.
+        """
+        u1 = self.u1
+        for fila in (self.resto, self.exacto):
+            with self.subTest(gastado=fila.gastado_s):
+                self.assertEqual(self.decisiones(fila, autorizado=INCIERTO), (None, None))
+                agotado = ("Retener", "presupuesto-de-conjunto-agotado")
+                self.assertEqual(self.decisiones(fila, autorizado=APTO_EN_OTRA_BASE)[1], agotado)
+
+        # Un presupuesto de política de un ulp, con saldo de sobra: igual.
+        def diminuto(**kw):
+            previa = u1.previa(self.base, **kw)
+            return u1.resultado(continuaciones.decidir(self.fila, self.exp, previa, 1e-12, None))
+        self.assertIsNone(diminuto(autorizado=INCIERTO))
+        self.assertEqual(diminuto(), ("Retener", "presupuesto-de-conjunto-agotado"))
+        self.assertEqual(diminuto(autorizado=APTO_EN_OTRA_BASE), ("Retener", "presupuesto-de-conjunto-agotado"))
+
+    def test_con_saldo_no_cambia(self):
+        """Un saldo de verdad, por chico que sea, no es un resto: decide el dominio tal cual."""
+        u1 = self.u1
+        chico = u1.con_gasto(self.fila, self.fila.tope_s - 1e-3)
+        for kw in (dict(autorizado=False), dict(), dict(conjunto_vigente=u1.INCIERTO)):
+            with self.subTest(**{k: str(v) for k, v in kw.items()}):
+                pura, decidida = self.decisiones(chico, **kw)
+                self.assertEqual(decidida, pura)
+
+    def test_con_el_apto_viejo_solo_se_toma_el_tope_agotado(self):
+        """De la segunda decisión, la del APTO al día, sólo vale la retención por tope agotado."""
+        from dominio import APTO_EN_OTRA_BASE, Cerrar
+        u1 = self.u1
+        previa = u1.previa(self.base, autorizado=APTO_EN_OTRA_BASE)
+        agotado = Retener("presupuesto-de-conjunto-agotado")
+        for segunda, esperada in ((agotado, agotado), (Retener("sin-informacion-nueva"), None),
+                                  (Cerrar("conjunto-cambiado"), None), (None, None)):
+            with self.subTest(segunda=segunda), \
+                    patch.object(continuaciones, "decidir_continuacion", side_effect=[None, segunda]) as decidir:
+                self.assertEqual(continuaciones.decidir(self.fila, self.exp, previa, u1.PRESUPUESTO, None), esperada)
+                self.assertIs(decidir.call_args_list[1].args[2].autorizado, True)
 
 
 class Previa(unittest.TestCase):
