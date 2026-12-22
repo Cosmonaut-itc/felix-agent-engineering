@@ -77,7 +77,8 @@ conteo. `verificar.py` clasifica el 77 como `infra`, nunca como verde; el motivo
 
 Con `-t`, Vitest cuenta como omitidas las que el filtro deja fuera. Se informan sin
 rechazar sólo si el registro trae un único resumen de Vitest y el guion lo lanza una sola
-vez, con `-t` o `--testNamePattern` en esa misma orden; ahí un `skip` real pasa. En
+vez, con `-t` o `--testNamePattern` en esa misma orden; ahí un `skip` real pasa. Un `-t`
+detrás de `--` no vale: `pnpm test -- -t caso` se lo entrega a Vitest sin filtrar. En
 cualquier otro caso cuentan todas y se declaran con `--omitidas-esperadas N`. Las que
 pytest y bun dejan fuera por filtro no son omitidas.
 
@@ -87,6 +88,11 @@ Lo que no detecta:
   esta comprobación.
 - Un guion que esconde sus fallos, o que anuncia casos sin correr con texto propio.
 - Un paso cuyo corredor no dejó ni su arranque ni su resumen, si otro sí dejó el suyo.
+
+Rechaza de más un unittest en el que todas las pruebas que corrieron omitieron algún
+`subTest`, porque su registro es igual al de una omitida entera, y uno con `-q` en el que
+los `SkipTest` de `setUpClass` igualan a las que corrieron. Tampoco distingue de un archivo
+vacío la prueba de `node --test` que se llama como uno.
 
 ## Lanzar una prueba rápida de Jale
 

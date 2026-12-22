@@ -35,8 +35,10 @@ case $BOAT_DOBLE in
   interrumpida) recibo b '{"run_id":null,"evidencia_completa":false,"error":"espera Boat interrumpida"}'; exit 75 ;;
   ilegible) recibo b '{'; exit 75 ;;
   viejo) echo 'invalid choice: boat' >&2; exit 2 ;;
-  espera) recibo b '{"run_id":null,"evidencia_completa":false,"error":"cortada"}'
-    trap 'exit 75' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
+  incompleto) recibo b '{"run_id":"x","evidencia_completa":false}'; REGISTRO= registro; exit 0 ;;
+  # La carpeta se anuncia con el trap ya puesto: la prueba espera esa línea antes de enviar la señal.
+  espera) trap 'exit 75' TERM INT; recibo b '{"run_id":null,"evidencia_completa":false,"error":"cortada"}'
+    for _ in $(seq 100); do sleep 0.1; done ;;
   verde_tardio) trap 'exit 0' TERM; recibo b '{"run_id":"x","evidencia_completa":true}'
     for _ in $(seq 100); do sleep 0.1; done ;;
 esac
@@ -56,7 +58,7 @@ case $BOAT_DOBLE in
   ambiguo) pendiente 'despacho sin confirmar' "$2" ;;
   sin_recibo) exit 75 ;;
   error) exit 2 ;;
-  espera) echo listo >&2; trap 'pendiente "capacidad-agotada: x" "$2"' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
+  espera) trap 'pendiente "capacidad-agotada: x" "$2"' TERM INT; echo listo >&2; for _ in $(seq 100); do sleep 0.1; done ;;
 esac
 '''
 
@@ -172,8 +174,7 @@ class Pruebas(Base):
                 proceso = subprocess.Popen([sys.executable, '-I', str(SCRIPT), *self.argumentos()],
                                            env={**self.env, 'BOAT_DOBLE': 'espera'}, stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True)
-                proceso.stderr.readline()
-                time.sleep(0.3)
+                self.assertTrue(any('ev/b' in linea for linea in iter(proceso.stderr.readline, '')))
                 proceso.send_signal(numero)
                 proceso.communicate(timeout=20)
                 self.assertEqual((proceso.returncode, self.hosts()), (75, ['boat']))
@@ -221,8 +222,20 @@ class PruebasFormatos(unittest.TestCase):
             'Ran 2 tests in 0.012s\n\nOK\n': ('unittest', 2, 0),
             'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n': ('unittest', 0, 0),
             'Ran 0 tests in 0.000s\n\nOK (skipped=1)\n': ('unittest', 0, 1),
+            # `SkipTest` en `setUpClass` suma en skipped y no en Ran; en `subTest`, una por caso.
+            's.\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n': ('unittest', 1, 1),
+            's.sssx\n---\nRan 4 tests in 0.012s\n\nOK (skipped=4, expected failures=1)\n': ('unittest', 2, 4),
+            "setUpClass (t.A) ... skipped 'x'\ntest_c (t.B.test_c) ... ok\n\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n":
+                ('unittest', 1, 1),
+            's\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n': ('unittest', 0, 1),
+            'sss\n---\nRan 1 test in 0.012s\n\nOK (skipped=3)\n': ('unittest', 0, 3),
             BUN: ('bun', 4, 0),
             ' 1 pass\n 1 skip\n 2 todo\n 30 filtered out\n 0 fail\nRan 4 tests across 1 file. [1.20s]\n': ('bun', 1, 3),
+            'bun test v1.3.0 (abc)\n....\n\n2 pass\n1 skip\n1 todo\n5 filtered out\n0 fail\n1 snapshots, 2 expect() calls\n'
+            'Ran 4 tests across 1 file. [9.00ms]\n': ('bun', 2, 2),
+            '0 pass\n0 fail\nRan 0 tests across 1 file. [9.00ms]\n': ('bun', 0, 0),
+            ' 4 pass\n 1 skip\n 0 fail\nsnapshots: 1 passed, 1 added\n 5 expect() calls\nRan 5 tests across 1 file. [9.00ms]\n':
+                ('bun', 4, 1),
             ' 0 pass\n 0 fail\nRan 0 tests across 1 file. [9.00ms]\n': ('bun', 0, 0),
             'bun test v1.3.0 (abc)\n\nerror: regex "x" matched 0 tests. Searched 1 file\n': ('bun', 0, 0),
             VITEST: ('vitest', 2, 0),
@@ -256,11 +269,44 @@ class PruebasFormatos(unittest.TestCase):
                 self.assertEqual(self.leido(texto), ([], []))
 
     def test_archivo_de_node_sin_pruebas_no_cuenta_como_ejecutada(self):
-        for nombre in ('vacio.test.mjs', 'con espacio/vacio uno.test.mjs', '/copia/otro-test.js'):
+        for nombre in ('vacio.test.mjs', 'con espacio/vacio uno.test.mjs', '/copia/otro-test.js', 'test.js', 'test-x.mjs', 'algo_test.cjs',
+                       'test/foo.js', 'test/sub/foo.ts', '/una copia/test/foo.js', '/una copia/a b/test.js', 'a/test-x.mjs'):
             with self.subTest(nombre):
                 self.assertEqual(self.leido(f'✔ {nombre} (12.5ms)\n' + nodo(1)), ([('node', 0, 0)], []))
                 tap = f'TAP version 13\n# Subtest: {nombre}\nok 1 - {nombre}\n1..1\n' + nodo(1, marca='#')
                 self.assertEqual(self.leido(tap), ([('node', 0, 0)], []))
+
+    def test_archivo_vacio_de_node_tras_un_texto_sin_salto(self):
+        self.assertEqual(self.leido('pegado✔ a.test.mjs (12.5ms)\n' + nodo(1)), ([('node', 0, 0)], []))
+
+    def test_prueba_de_node_con_titulo_parecido_a_una_ruta_cuenta(self):
+        for titulo in ('lee test/foo.js', 'corre el test', 'contest.js', 'a/latest.js', 'test/foo.js con datos'):
+            with self.subTest(titulo):
+                self.assertEqual(self.leido(f'✔ {titulo} (12.5ms)\n' + nodo(1)), ([('node', 1, 0)], []))
+        # Un archivo vacío sale siempre sin sangría.
+        self.assertEqual(self.leido('▶ rutas\n  ✔ test/foo.js (1ms)\n✔ rutas (2ms)\n' + nodo(1)), ([('node', 1, 0)], []))
+
+    def test_grupo_omitido_de_node_cuenta_aunque_su_resumen_diga_cero(self):
+        casos = (('✔ a (1ms)\n﹣ grupo (0.1ms) # SKIP\n', 1, 0, 0, 1),
+                 ('✔ a (1ms)\n﹣ grupo (0.1ms) # sin red\n', 1, 0, 0, 1),
+                 ('✔ a (1ms)\n▶ grupo\n  ✔ b (1ms) # TODO\n✔ grupo (2ms) # TODO\n', 2, 0, 1, 2),
+                 ('✔ a (1ms)\n﹣ grupo (0.1ms) # SKIP\n⚠ falla (1ms) # luego\n', 2, 0, 1, 2),
+                 # Sin marcas vale el resumen.
+                 ('✔ a # raro (1ms)\n', 3, 1, 1, 2))
+        for texto, total, omitidas, por_hacer, esperadas in casos:
+            with self.subTest(texto):
+                esperado = ([('node', total - omitidas - por_hacer, esperadas)], [])
+                self.assertEqual(self.leido(texto + nodo(total, omitidas, por_hacer)), esperado)
+        tap = ('TAP version 13\nok 1 - a \\# raro\n# Subtest: g\nok 2 - g # SKIP\n    ok 1 - b # TODO luego\n    1..1\n'
+               'ok 3 - h # TODO\n1..3\n')
+        self.assertEqual(self.leido(tap + nodo(2, 0, 1, marca='#')), ([('node', 1, 3)], []))
+
+    def test_una_linea_larga_no_frena_la_lectura_de_pytest(self):
+        for trozo in ('1 passed, ', '1 a, ', '1 passed '):
+            with self.subTest(trozo):
+                inicio = time.process_time()
+                self.assertEqual(self.leido(trozo * (100_000 // len(trozo)) + '\n' + PYTEST), ([('pytest', 3, 0)], []))
+                self.assertLess(time.process_time() - inicio, 2)
 
     def test_tap_sin_pie_vale_si_su_plan_cuadra(self):
         tap = ('TAP version 13\n1..2\nok 1 - a.test.ts # time=9ms {\n    1..2\n    ok 1 - x # time=1ms\n'
@@ -342,7 +388,7 @@ class PruebasVerdes(unittest.TestCase):
         texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
         verificar = 'echo "VERIFICAR_CHECK_INICIO n=1: "\'npx vitest run -t caso\'\nbash -c \'npx vitest run -t caso\'\n'
         for guion in ('npx vitest run -t "a|b"', "vitest run --testNamePattern='un caso'", 'x/.bin/vitest run a.vitest.ts -t=caso',
-                      'pnpm --filter web test -- -t caso', 'bun run test:unit -t caso', 'npx vitest run a \\\n  -t caso',
+                      'pnpm --filter web test -t caso', 'pnpm exec -- vitest run -t caso', 'bun run test:unit -t caso', 'npx vitest run a \\\n  -t caso',
                       'bun test -t otro\nvitest run -t caso', verificar):
             with self.subTest(guion):
                 r = boat_rapidas.juzgar(texto, guion)
@@ -353,7 +399,8 @@ class PruebasVerdes(unittest.TestCase):
         texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
         for guion in ('', 'npx vitest run', 'vitest run -t a\nvitest run b', 'vitest run -t a; pnpm test', 'bun test -t a\nvitest run b',
                       'bun test -t a; vitest run b', 'vitest run b; bun test -t a', 'vitest run b | sort -t x', 'bun test -t a',
-                      'vitest run a -test', '# vitest run -t a\nbash otro.sh', 'echo vitest run -t a; bash otro.sh', 'timeout -t 9 vitest run'):
+                      'vitest run a -test',
+                      'pnpm --filter web test -- -t caso', 'vitest run -- a -t caso', 'vitest run a # -t caso', '# vitest run -t a\nbash otro.sh', 'echo vitest run -t a; bash otro.sh', 'timeout -t 9 vitest run'):
             with self.subTest(guion):
                 self.assertIn('--omitidas-esperadas 8', self.motivo(texto, guion))
         # Dos resúmenes para un solo paso, como en un bucle.
@@ -392,6 +439,16 @@ class PruebasVerdeEnBoat(Base):
         (self.evidencia / 'b/remoto.log').unlink()
         for opciones in ([], ['--sin-pruebas']):
             self.assertEqual(self.correr(*self.argumentos(), *opciones, BOAT_DOBLE='sin_registro').returncode, 77)
+
+    def test_guarda_el_conteo_en_un_sistema_ascii(self):
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='verde', LC_ALL='en_US.US-ASCII')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('resúmenes', json.loads((self.evidencia / 'b/conteo.json').read_text(encoding='utf-8'))['leido'])
+
+    def test_recibo_incompleto_no_se_revisa(self):
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='incompleto')
+        self.assertEqual((r.returncode, self.hosts()), (0, ['boat']), r.stderr)
+        self.assertFalse((self.evidencia / 'b/conteo.json').exists())
 
     def test_lee_el_guion_que_corrio(self):
         r = self.correr(*self.argumentos(), BOAT_DOBLE='verde', REGISTRO=' Tests  1 passed | 8 skipped (9)', GUION='vitest run -t a')
@@ -529,8 +586,7 @@ class PruebasJale(Base):
         proceso = subprocess.Popen([sys.executable, '-I', str(SCRIPT), 'jale', '--worktree', str(self.wt),
                                     str(self.log), 'e2e', 'a' * 40, 'f'], env={**self.env, 'BOAT_DOBLE': 'espera'},
                                    stderr=subprocess.PIPE, text=True)
-        proceso.stderr.readline()
-        time.sleep(0.3)
+        self.assertTrue(any('listo' in linea for linea in iter(proceso.stderr.readline, '')))
         proceso.send_signal(signal.SIGTERM)
         proceso.communicate(timeout=20)
         self.assertEqual((proceso.returncode, self.hosts()), (75, ['boat']))

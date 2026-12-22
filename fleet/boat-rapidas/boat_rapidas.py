@@ -64,17 +64,24 @@ ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 # `pnpm -r` y turbo anteponen a cada línea el paquete y la tarea.
 PREFIJO = re.compile(r'^@?[\w./-]+(?:[:#]| )test[\w:.-]*: ?', re.M)
 _PARTES = r'\d+ [a-z][a-z ]*(?:, \d+ [a-z][a-z ]*)*'
-PYTEST = re.compile(rf'(?:^|(?<= ))(?P<p>no tests ran|{_PARTES}) in [\d.]+s(?: \([\d:]+\))?(?= =|\s*$)', re.M)
+# No empieza tras una coma: sería otra parte del mismo resumen, y probar cada una frena una línea larga.
+PYTEST = re.compile(rf'(?:^|(?<=[^,] ))(?P<p>no tests ran|{_PARTES}) in [\d.]+s(?: \([\d:]+\))?(?= =|\s*$)', re.M)
 PYTEST_ALGO = re.compile(r'\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?)\b')
 PYTEST_AVISOS = re.compile(r'(?:=+ )?\d+ warnings? in ')
 UNITTEST = re.compile(r'^Ran (\d+) tests? in [\d.]+s\n+(?:OK|FAILED|NO TESTS RAN)(?: \((.*)\))?$', re.M)
+# Lo que unittest muestra de cada prueba que corrió: `.` o `x` en la última línea antes del resumen, o su línea con `-v`.
+UNITTEST_CORRIO = re.compile(r'^[.sx]+(?=\n-+\n\Z)|^test\w* \(.*\) \.\.\. (?:ok|expected failure)$', re.M)
 VITEST = re.compile(r'^ *Tests  (?:no tests|(\d+ [a-z][\w |]*) \((\d+)\))$|^No test files found', re.M)
 NODE = re.compile(r'^[ℹ#] tests (\d+)\n(?:[ℹ#] suites \d+\n)?[ℹ#] pass \d+\n[ℹ#] fail \d+\n[ℹ#] cancelled \d+\n'
                   r'[ℹ#] skipped (\d+)\n[ℹ#] todo (\d+)$', re.M)
-# node --test da por pasada, con su ruta por nombre, la prueba de un archivo que no registra ninguna.
-NODE_VACIO = re.compile(r'^(?:✔|ok \d+ -) .*[._-](?:test|spec)\.[cm]?[jt]sx?(?: \([\d.]+ms\))?$', re.M)
-BUN = re.compile(r'((?:^ +\d+ (?:pass|fail|skip|todo|filtered out|expect\(\)|errors?|snapshots?)[^\n]*\n){1,12})^Ran \d+ tests? across|^error: regex .* matched 0 tests|'
-                 r'^The following filters did not match any test files', re.M)
+# node --test da por pasada, con su ruta por nombre y sin sangría, la prueba de un archivo que no registra ninguna. Son las
+# rutas que Node busca, y `.spec`. Delante de ✔ puede ir pegado lo que imprimió el archivo.
+NODE_VACIO = re.compile(r'(?:(?<! )✔|^ok \d+ -) (?:(?:.*/)?(?:test/.*|test(?:-[^/\n]*)?)|.*[._-](?:test|spec))\.[cm]?[jt]sx?'
+                        r'(?: \([\d.]+ms\))?$', re.M)
+# Node marca así toda prueba o grupo omitido o por hacer. Los grupos no suman en `skipped` ni en `todo`.
+NODE_OMITIDA = re.compile(r'[✔﹣⚠] .* \([\d.]+ms\) # |^ *(?:not )?ok \d+ - .*(?<!\\)# (?:SKIP|TODO)\b', re.M)
+BUN = re.compile(r'((?:^(?: *\d+ (?:pass|fail|skip|todo|filtered out|expect\(\)|errors?|snapshots?)|snapshots: )[^\n]*\n){1,12})'
+                 r'^Ran \d+ tests? across|^error: regex .* matched 0 tests|^The following filters did not match any test files', re.M)
 PLAYWRIGHT = re.compile(r'(?:^  \d+ (?:failed|interrupted|flaky|skipped|did not run|passed \([\d.]+m?[smh]\))$\n?(?:^    .*\n|^\n)*)+'
                         r'|^Error: No tests found', re.M)
 TAP = re.compile(r'^TAP version 1[34]$', re.M)
@@ -111,16 +118,21 @@ def leer_resumenes(texto):
         inicio = texto.rfind('\n', 0, m.start()) + 1
         if m['p'] == 'no tests ran' or PYTEST_ALGO.search(m['p']) or PYTEST_AVISOS.match(texto, inicio):
             anotar('pytest', cuantas(m['p'], 'passed|failed|xfailed|xpassed'), cuantas(m['p'], 'skipped|subtests skipped'))
+    desde = 0
     for m in UNITTEST.finditer(texto):
         omitidas = sum(map(int, re.findall(r'skipped=(\d+)', m[2] or '')))
-        anotar('unittest', int(m[1]) - omitidas, omitidas)
+        # Un `SkipTest` en `setUpClass` o en `subTest` suma en skipped y no en Ran: la resta puede quedarse corta.
+        corrieron = sum(1 if v[0] == 't' else len(v) - v.count('s') for v in UNITTEST_CORRIO.findall(texto, desde, m.start()))
+        anotar('unittest', max(int(m[1]) - omitidas, corrieron), omitidas)
+        desde = m.end()
     for m in VITEST.finditer(texto):
         ejecutadas = cuantas(m[1], 'passed|failed|expected fail')
         anotar('vitest', ejecutadas, int(m[2] or 0) - ejecutadas)
     desde = 0
     for m in NODE.finditer(texto):
         omitidas = int(m[2]) + int(m[3])
-        anotar('node', int(m[1]) - omitidas - len(NODE_VACIO.findall(texto, desde, m.start())), omitidas)
+        marcadas = len(NODE_OMITIDA.findall(texto, desde, m.start()))
+        anotar('node', int(m[1]) - omitidas - len(NODE_VACIO.findall(texto, desde, m.start())), max(omitidas, marcadas))
         desde = m.end()
     for m in BUN.finditer(texto):
         anotar('bun', cuantas(m[1], 'pass|fail'), cuantas(m[1], 'skip|todo'))
@@ -154,7 +166,8 @@ NOMBRA_CORREDOR = re.compile(r'\b(?:pytest|unittest|vitest|playwright)\b|\btest_
 # `vitest` como orden, no como parte de un archivo, o una tarea `test` del paquete. `bun test` es otro corredor.
 LANZA_VITEST = re.compile(r'(?<![\w.-])vitest(?![\w.-])|'
                           r'\b(?:npm|pnpm|yarn|turbo|bun[^;|&\n]* run)\b[^;|&\n]*\stest(?::[\w:-]+)?(?![^\s\'")])')
-FILTRO_VITEST = re.compile(r'[^;|&\n]*\s(?:-t|--testNamePattern)(?![\w-])')
+# Tras ` -- ` Vitest ya no lee opciones, y tras `#` no hay orden.
+FILTRO_VITEST = re.compile(r'(?:(?!\s--\s)[^;|&\n#])*\s(?:-t|--testNamePattern)(?![\w-])')
 
 
 def filtra_vitest(guion):
@@ -213,7 +226,7 @@ def contar(registro, destino, guion='', omitidas=None, sin_pruebas=False):
     else:
         print(f'boat-rapidas: verde: {detalle}', file=sys.stderr, flush=True)
     try:
-        destino.write_text(json.dumps(conteo, ensure_ascii=False, indent=2) + '\n')
+        destino.write_text(json.dumps(conteo, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     except OSError as error:
         print(f'boat-rapidas: no pude guardar {destino} ({error.strerror})', file=sys.stderr, flush=True)
     return codigo
