@@ -128,6 +128,57 @@ class GanchoTests(unittest.TestCase):
         self.assertEqual(self.versiones(self.copia), ("tercero",) * 3)
         self.assertEqual(self.versiones(), ("viejo",) * 3)
 
+    def test_un_pull_con_rebase_y_divergencia_se_rechaza_antes_de_tocar_nada(self):
+        self.instalar()
+        local = self.motor / "local.txt"
+        local.write_text("local\n")
+        self.git("add", "local.txt")
+        self.git("commit", "-qm", "viejo")
+        for opcion, texto, estado in ((), "local\n", ""), (("--autostash",), "edición\n", " M local.txt\n"):
+            with self.subTest(opcion):
+                local.write_text(texto)
+                resultado = self.git("pull", "--rebase", *opcion, comprobar=False)
+                self.assertNotEqual(resultado.returncode, 0)
+                self.assertIn("nadie tiene el candado", resultado.stderr)
+                self.assertEqual(self.versiones(), ("viejo",) * 3)
+                self.assertEqual(local.read_text(), texto)
+                self.assertEqual(self.git("status", "--porcelain").stdout, estado)
+                self.assertFalse((self.motor / ".git/rebase-merge").exists())
+        resultado = self.git("merge", "--autostash", self.nuevo, comprobar=False)
+        self.assertNotEqual(resultado.returncode, 0)
+        self.assertEqual(self.versiones(), ("viejo",) * 3)
+        self.assertEqual(local.read_text(), "edición\n")
+
+    def test_sigue_activo_al_volver_a_una_version_sin_gancho(self):
+        self.git("rm", "-q", GANCHO, en=self.origen)
+        self.git("commit", "-qm", "viejo", en=self.origen)
+        for nombre in ("a-version", "z-version"):
+            (self.origen / nombre).write_text("viejo\n")
+        self.git("commit", "-qam", "viejo", en=self.origen)
+        self.instalar()
+        self.git("fetch", "-q")
+        self.git("reset", "-q", "--keep", "origin/main")
+        self.assertFalse((self.motor / GANCHO).exists())
+        self.nuevo = self.confirmar("nuevo")
+        self.git("fetch", "-q")
+        self.rechazado(self.git("merge", "--ff-only", self.nuevo, comprobar=False), "nadie tiene el candado")
+
+    def test_un_clon_que_ya_no_es_el_instalado_queda_libre(self):
+        for destino in (self.origen / "fleet/tren/pao-tren", None):
+            with self.subTest(destino):
+                self.cli.unlink()
+                self.cli.symlink_to(self.motor / "fleet/tren/pao-tren")
+                self.instalar()
+                self.git("reset", "-q", "--hard", self.viejo)
+                self.rechazado(self.git("pull", "--ff-only", comprobar=False))
+                self.cli.unlink()
+                if destino:
+                    self.cli.symlink_to(destino)
+                self.git("pull", "-q", "--ff-only")
+                self.assertEqual(self.versiones(), ("nuevo",) * 3)
+                self.cli.unlink(missing_ok=True)
+                self.cli.symlink_to(self.motor / "fleet/tren/pao-tren")
+
     def test_volver_atras_con_reset_queda_exceptuado(self):
         self.instalar()
         self.assertEqual(self.avanzar().returncode, 0)
@@ -168,7 +219,10 @@ class GanchoTests(unittest.TestCase):
         ruta = self.motor / ".git/hooks/reference-transaction"
         for _ in range(2):
             self.assertEqual(self.instalar()[0], 0)
-            self.assertEqual(os.readlink(ruta), str(self.motor / GANCHO))
+            self.assertEqual(ruta.read_bytes(), (self.motor / GANCHO).read_bytes())
+            self.assertTrue(os.access(ruta, os.X_OK))
+            self.assertEqual(list(ruta.parent.glob("*.nuevo")), [])
+            ruta.write_bytes(instalador.MARCA_GANCHO + b"\n# de otra version\n")
         self.assertEqual(self.instalar("--retirar")[0], 0)
         self.assertFalse(os.path.lexists(ruta))
         self.assertEqual(self.instalar("--retirar")[0], 0)

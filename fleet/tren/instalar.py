@@ -272,8 +272,11 @@ def instalar_ventanas(retirar: bool = False, cargar: bool = False) -> None:
         instalar_unidad(unidad, ruta, dominio, cargar)
 
 
+MARCA_GANCHO = "# pao-tren: gancho del candado del programa".encode()
+
+
 def instalar_gancho(retirar: bool = False) -> None:
-    """Enlaza el gancho que exige el candado para actualizar el checkout instalado."""
+    """Copia el gancho que exige el candado: un enlace moriría al volver a una versión sin él."""
     checkout = (Path.home() / ".local/bin/pao-tren").resolve(strict=True).parents[2]
     origen = checkout / "fleet/tren/ganchos/reference-transaction"
     if not (checkout / ".git").is_dir():
@@ -283,7 +286,7 @@ def instalar_gancho(retirar: bool = False) -> None:
                                     "hooks/reference-transaction"]).stdout.strip()
     if efectiva != ruta:
         raise ValueError("core.hooksPath desvía los ganchos a " + str(efectiva.parent))
-    propio = ruta.is_symlink() and Path(os.readlink(ruta)) == origen
+    propio = ruta.is_file() and not ruta.is_symlink() and MARCA_GANCHO in ruta.read_bytes().splitlines()
     if os.path.lexists(ruta) and not propio:
         raise ValueError("ya hay otro gancho y no se toca: " + str(ruta))
     if retirar:
@@ -291,11 +294,13 @@ def instalar_gancho(retirar: bool = False) -> None:
             ruta.unlink()
         print("gancho retirado: " + str(ruta))
         return
-    if not os.access(origen, os.X_OK):
+    if not origen.is_file():
         raise ValueError("el checkout instalado no trae el gancho: " + str(origen))
-    if not propio:
-        ruta.parent.mkdir(exist_ok=True)
-        ruta.symlink_to(origen)
+    ruta.parent.mkdir(exist_ok=True)
+    nuevo = ruta.with_name(ruta.name + ".nuevo")
+    nuevo.write_bytes(origen.read_bytes())
+    nuevo.chmod(0o755)
+    nuevo.replace(ruta)
     print("gancho: " + str(ruta))
 
 

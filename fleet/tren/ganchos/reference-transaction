@@ -1,12 +1,12 @@
 #!/bin/sh
+# pao-tren: gancho del candado del programa
 # Rechaza un `git pull` o `git merge` en el checkout instalado del tren si nadie tiene
-# `programa.lock` en exclusiva. Git mueve ORIG_HEAD antes de tocar archivos, así que el
-# rechazo no cambia nada. `reset` pasa: llega aquí con los archivos ya cambiados.
+# `programa.lock` en exclusiva. Su primera transacción (el `fetch` de `pull`, el ORIG_HEAD de
+# `merge`) llega antes de tocar archivos. `reset` pasa: llega con los archivos ya cambiados.
 [ "$1" = prepared ] || exit 0
 case "$GIT_REFLOG_ACTION" in pull*|merge*) ;; *) exit 0 ;; esac
-grep -q ' ORIG_HEAD$' || exit 0
-# Las demás copias de trabajo comparten este gancho y no son el checkout instalado.
-[ "$(git rev-parse --absolute-git-dir)" = "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" ] || exit 0
+# Las demás copias de trabajo comparten este gancho, y otro clon puede pasar a ser el instalado.
+[ "$HOME/.local/bin/pao-tren" -ef "$(git rev-parse --show-toplevel)/fleet/tren/pao-tren" ] || exit 0
 
 candado="${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/programa.lock"
 motivo=$(python3 -I -c '

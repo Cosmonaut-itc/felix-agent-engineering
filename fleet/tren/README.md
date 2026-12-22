@@ -1198,15 +1198,17 @@ una vez, desde el checkout:
 python3 -I fleet/tren/instalar.py --gancho
 ```
 
-`--gancho --retirar` lo quita. El instalador crea un enlace en `.git/hooks`. Se
-detiene con 2 y no toca nada si ya hay otro gancho `reference-transaction` o si
-`core.hooksPath` manda los ganchos a otro directorio.
+`--gancho --retirar` lo quita. El instalador deja una copia en `.git/hooks`, así
+que el gancho sigue activo si vuelves a una versión que no lo trae. Si una
+versión nueva lo cambia, repite el comando. Se detiene con 2 y no toca nada si ya
+hay otro gancho `reference-transaction` o si `core.hooksPath` manda los ganchos a
+otro directorio.
 
 - El rechazo llega antes de que Git cambie archivos o ramas, y su mensaje trae
-  el comando correcto. Si no puede saber si el candado está tomado, también
-  rechaza y dice por qué.
-- Sólo actúa en el checkout instalado. `git fetch` y las demás copias de
-  trabajo del mismo repositorio siguen igual.
+  el comando correcto. `git pull` se rechaza aunque no haya nada que traer. Si
+  no puede saber si el candado está tomado, también rechaza y dice por qué.
+- Sólo actúa en el checkout al que enlaza `~/.local/bin/pao-tren`. `git fetch`,
+  las demás copias de trabajo y un clon que ya no es el instalado siguen igual.
 - El gancho comprueba que alguien tenga el candado, no que sea quien actualiza.
 - `git reset`, `git checkout` y `git rebase` pasan sin comprobación. Para volver
   a la versión anterior, toma el candado tú:
