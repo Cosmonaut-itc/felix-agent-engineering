@@ -804,26 +804,74 @@ class Operacion(Escenario):
         self.assertEqual(again[0].returncode, 0, err)
         self.assertEqual((json.loads(out)['arriendo'], len(self.book()['operations'])), (token, 1))
 
-    def cut_with_reservation(self):
-        """El primer corte que entra al encender la segunda VM trae una reserva de su único lugar."""
+    def single_place(self):
+        """La segunda VM, archivada, con un lugar y repositorio propio. Devuelve cómo pedirla y reservarla."""
         self.h.config['vms'][1]['lugares'] = 1
         self.h.save()
         self.inaugurate(raw=600000)
         self.at(80)
-        generate = self.generate
 
-        def generate_with_reservation():
+        def reserve():
             code, _, err = self.inside('reservar', '--repo', 'ejemplo/dos', '--lote', 'tren',
                                        '--clases', 'contract', '--ttl', '900')
             self.assertEqual(code, 0, err)
+        args = list(self.h.args())
+        args[2] = 'ejemplo/dos'
+        return args, reserve
+
+    def cut_with_reservation(self):
+        """El primer corte que entra al encender la segunda VM trae una reserva de su único lugar."""
+        args, reserve = self.single_place()
+        generate = self.generate
+
+        def generate_with_reservation():
+            reserve()
             return generate()
         cutting, made = self.cuts('expansion', 1)
         both = ExitStack()
         both.enter_context(cutting)
         both.enter_context(patch.object(self, 'generate', generate_with_reservation))
-        args = list(self.h.args())
-        args[2] = 'ejemplo/dos'
         return both, made, args
+
+    def after_expansion(self, change):
+        """`change` ocurre una vez, con la expansión ya reservada y antes de enviar el arranque."""
+        expansion, pending = authority.Authority.expansion, [change]
+
+        def expanding(*args):
+            ticket = expansion(*args)
+            if pending:
+                pending.pop()()
+            return ticket
+        return patch.object(authority.Authority, 'expansion', expanding)
+
+    def test_reserva_que_entra_durante_la_expansion_evita_el_arranque(self):
+        args, reserve = self.single_place()
+        with self.after_expansion(reserve):
+            code, _, err = self.inside(*args)
+        self.assertEqual((code, self.h.writes(), self.book()['expansions']), (75, [], {}), err)
+        self.assertFalse((self.h.state / 'vms' / 'vm-dos' / 'operacion.json').exists())
+
+    def test_reserva_al_reenviar_conserva_el_plazo_de_la_reanudacion_anterior(self):
+        args, reserve = self.single_place()
+        when = pool.stamp(NOW + 80 - pool.POWER_TIMEOUT)
+        marker = self.h.state / 'vms' / 'vm-dos' / 'operacion.json'
+        pool.atomic_json(marker, dict(id='previa', sandbox_id=DOS, accion='resume', desde=when, inicio=when))
+        sleep, freed = self.h.api.sleep, []
+
+        def passing(seconds):
+            if not freed:
+                # La reserva termina y Boat confirma el primer envío.
+                freed.append(self.h.writes())
+                code, _, err = self.inside('liberar-reserva', '--repo', 'ejemplo/dos', '--lote', 'tren')
+                self.assertEqual(code, 0, err)
+                self.h.api.sandbox(DOS, state='ready', holdsCreatorLogins=False, stoppedAt=None,
+                                   ttlSeconds=9000, archiveAfter=pool.stamp(self.h.api.now + 9000))
+            self.at(self.h.api.now - NOW + 1)
+            sleep(seconds)
+        with self.after_expansion(reserve), patch.object(self.h.api, 'sleep', passing):
+            code, out, err = self.inside(*args)
+        self.assertEqual((code, freed, self.h.writes()), (0, [[]], []), err)
+        self.assertEqual(out['id'], DOS)
 
     def test_reserva_que_entra_al_encender_evita_el_arranque(self):
         crossing, made, args = self.cut_with_reservation()

@@ -948,15 +948,19 @@ class Pool:
         if action == 'resume':
             ttl = vm.resume_ttl
 
-            def reserve():
-                # Se confirma en cada intento: mientras entraba otro corte pudo irse la demanda.
+            def confirm():
                 mark()
                 if before_resume is not None:
                     before_resume(resume_deadline(operation))
+
+            def reserve():
+                # Se confirma antes de reservar y otra vez justo antes de enviar: mientras entraba otro corte o
+                # contestaba Boat pudo irse la demanda, o una reserva pudo tomar la VM.
+                confirm()
                 ticket = self.authority.expansion(vm, 'resume', ttl)
                 try:
-                    mark()
-                except BoatError:
+                    confirm()
+                except Exception:
                     self.authority.forget(ticket.key)
                     raise
                 return ticket
@@ -1439,10 +1443,16 @@ class Pool:
                             else:
                                 ready_by.pop(vm.id, None)
                                 send = can_resume and (self.now() >= wait_before_resume or pending_until is not None)
-                                until = self.ask_resume(
-                                    vm, state, pending, waits, send=send, requested_at=requested_at, deadline=deadline,
-                                    before_resume=lambda expiry: self.confirm_resume(vm, turn, path, expiry, blocked),
-                                )
+                                try:
+                                    until = self.ask_resume(
+                                        vm, state, pending, waits, send=send, requested_at=requested_at,
+                                        deadline=deadline, before_resume=lambda expiry: self.confirm_resume(
+                                            vm, turn, path, expiry, blocked),
+                                    )
+                                except WakeSkipped:
+                                    # Cede sin descartar la VM. Un envío anterior conserva su plazo y se sigue.
+                                    can_resume = False
+                                    until = pending_until if (pending_until or 0) > self.now() else None
                                 if until is not None:
                                     if state in STARTING | STOPPED:
                                         if pending_until is not None or state in STOPPED:
@@ -1465,10 +1475,6 @@ class Pool:
                         except JournalError as rejected:
                             self.reject(str(rejected), nombre=vm.name, repo=args.repo, corrida=args.corrida)
                             error = rejected
-                        except WakeSkipped:
-                            eligible = True  # Cede sin descartar la VM: puede caber cuando salga quien va delante.
-                            if resuming == vm.name:
-                                resuming = None
                         except Moved:
                             raise  # El corte es de la organización: otra VM no lo evita, sólo gastaría un arranque.
                         except (Unavailable, BoatError, Denied) as rejected:
