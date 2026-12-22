@@ -1301,6 +1301,40 @@ class Harness(PoolFixture):
         self.assert_reservation_blocked(*self.args('ajena-primera', 'contract', '--prioridad', 'suite',
                                                   '--candidatas', NAME))
 
+    def reservation_that_never_fits(self):
+        """`contract` y `e2e` sólo van en la segunda VM, y ahí no caben juntas."""
+        other = self.reservation_vms()
+        self.config['vms'][0]['limite_clase'] = {'contract': 0, 'e2e': 0}
+        self.config['vms'][1].update(lugares=2, limite_clase={}, peso_clase={'contract': 2})
+        self.reserve()
+        return other
+
+    def test_reserva_imposible_deja_pasar_donde_no_puede_usar_nada(self):
+        self.reservation_that_never_fits()
+        self.assertEqual(self.get_grant('ajena', 'lint', '--prioridad', 'otra')['vm'], NAME)
+
+    def test_reserva_imposible_protege_la_vm_que_el_tren_puede_usar(self):
+        other = self.reservation_that_never_fits()
+        foreign = self.args('ajena', 'lint', '--prioridad', 'suite', '--candidatas', other)
+        self.assert_reservation_blocked(*foreign)
+        for first in ('e2e', 'contract'):
+            with self.subTest(first=first):
+                token = self.get_lease(f'tren-{first}', first, '--prioridad', 'tren')
+                self.assertNotEqual(self.run_cli(*foreign)[0], 0)
+                self.assertEqual(self.run_cli('soltar', token)[0], 0)
+
+    def test_reserva_imposible_corre_las_clases_del_tren_una_tras_otra(self):
+        other = self.reservation_that_never_fits()
+        for first, second in (('contract', 'e2e'), ('e2e', 'contract')):
+            with self.subTest(first=first):
+                grant = self.get_grant(f'primera-{first}', first, '--prioridad', 'tren')
+                self.assertEqual(grant['vm'], other)
+                self.assert_unavailable('sin_lugar', *self.args(f'segunda-{second}', second, '--prioridad', 'tren'))
+                self.assertEqual(self.run_cli('soltar', grant['arriendo'])[0], 0)
+                grant = self.get_grant(f'segunda-{second}', second, '--prioridad', 'tren')
+                self.assertEqual(grant['vm'], other)
+                self.assertEqual(self.run_cli('soltar', grant['arriendo'])[0], 0)
+
     def test_reserva_deja_preparar_la_vm_entera_y_se_conserva(self):
         self.reservation_vms()
         self.reserve()
