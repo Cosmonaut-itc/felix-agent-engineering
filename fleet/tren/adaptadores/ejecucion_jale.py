@@ -152,6 +152,14 @@ def pie(lineas):
     return int(lineas[-7].split('=')[1])
 
 
+def cancelacion_acreditada(lineas):
+    """Pueue confirmó que la carga cancelada terminó: no queda corrida viva ni veredicto."""
+    return (lineas[-10:-3] == ['PUEUE_CORTE=', 'PUEUE_LIMITE_S=', 'PUEUE_GRUPO=', 'PUEUE_STATE=Done',
+                               'PUEUE_EXIT=130', 'PUEUE_CANCELLED=1', 'PUEUE_RECEIPT=1'] and
+            [l.partition('=')[0] for l in lineas[-3:]] == [
+                'PUEUE_CANCEL_ORIGIN', 'PUEUE_CANCEL_ACCEPTED_AT', 'PUEUE_CANCEL_METADATA_ERROR'])
+
+
 def consulta_desk(argv, intencion):
     if not intencion['desktop'] or not intencion['runner']:
         return None
@@ -188,7 +196,8 @@ def consultar(registro, argv, intencion, entorno, salida):
     if respuesta.returncode:
         return respuesta.returncode if respuesta.returncode in SALIDAS_TRANSPORTE | {64} else 75
     lineas = respuesta.stdout.decode(errors='replace').splitlines()
-    codigo = pie(lineas)
+    # El 75 deja el lote en espera; el log con la cancelación autoriza la clave nueva.
+    codigo = 75 if cancelacion_acreditada(lineas) else pie(lineas)
     if codigo is None or codigo > 255 or not respuesta.stdout.endswith(b'\n'):
         return 75
     # Conserva el encabezado que liga el resultado al intento, nunca el log incompleto.

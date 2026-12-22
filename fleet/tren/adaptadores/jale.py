@@ -14,7 +14,8 @@ import sys
 import time
 
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, ESPERA_79,
-                                       ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA, clave_iniciada,
+                                       ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA,
+                                       cancelacion_acreditada, clave_iniciada,
                                        clave_registro, guardar,
                                        identidad_boat as identidad_publicada, pie, publicacion,
                                        recuperacion, tramo_final)
@@ -112,7 +113,20 @@ def es_fallback_desk(lineas):
     return any(linea.startswith('HOST=desktop fallback=') for linea in lineas)
 
 
+def cancelacion_anunciada(lineas):
+    return ('PUEUE_EXIT=130', 'PUEUE_CANCELLED=1') in zip(lineas, lineas[1:])
+
+
+def fin_cancelado_pueue(lineas):
+    lineas = tramo_final(lineas) or []
+    tarea = publicacion(lineas)
+    return bool(tarea and cancelacion_acreditada(lineas) and
+                lineas[-11] == 'Pueue: tarea ' + tarea[0] + ' cancelada')
+
+
 def fin_75_pueue(lineas):
+    if fin_cancelado_pueue(lineas):
+        return True
     lineas = tramo_final(lineas) or []
     tarea = publicacion(lineas)
     if not tarea or pie(lineas) != 75:
@@ -252,7 +266,9 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
         try:
             lineas, _ = leer_log_corrida(log, errores=errores)
         except UnicodeError:
-            return RechazoLanzador(str(log), 'recibo-malformado')
+            lineas, _ = leer_log_corrida(log, errores='replace')
+            if not cancelacion_anunciada(lineas):
+                return RechazoLanzador(str(log), 'recibo-malformado')
     if codigo == SALIDA_ESPERA:
         # Jale suelta la espera con 79 y la tarea viva.
         if ESPERA_SOLTADA in lineas or not any(l.startswith('RECIBO') for l in lineas):
@@ -263,6 +279,13 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
                 lineas, _ = leer_log_corrida(log, errores='strict')
             except UnicodeError:
                 return RechazoLanzador(str(log), 'recibo-malformado')
+    # Una suite cancelada no tiene veredicto, aunque alcanzara a imprimir su recibo. Una consulta
+    # fallida conserva ese log con otro código, así que decide el log: o acredita el final o se
+    # vuelve a consultar la misma tarea.
+    if cancelacion_anunciada(lineas):
+        if codigo != 75:
+            return RechazoLanzador(str(Path(log).with_name('coordinador.log')), 'salida-sin-recibo')
+        return FIN_PUEUE_75 if fin_cancelado_pueue(lineas) else None
     if codigo == 75 and any(l.startswith('REMOTE_RUN_RELEVO:') for l in lineas):
         tramo = tramo_final(lineas, commit, modo, filtros)
         if tramo is None:
