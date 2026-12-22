@@ -130,6 +130,14 @@ class Pruebas(Base):
         for linea in (boat, desk):
             self.assertIn('--owner yo --script s.sh', linea)
 
+    def test_con_el_host_en_desk_prueba_boat_y_lo_rechazado_sigue_en_el_desk(self):
+        self.correr('encender', 'hasito')
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='sin_lugar', REMOTE_RUN_HOST='desk')
+        self.assertEqual((r.returncode, self.hosts()), (0, ['boat', 'desk']))
+        boat, desk = self.llamadas.read_text().splitlines()
+        self.assertIn('host= ', boat)
+        self.assertIn('host=desk ', desk)
+
     def test_rama_sin_boat_baja(self):
         self.correr('encender', 'hasito')
         self.assertEqual(self.correr(*self.argumentos(), BOAT_DOBLE='viejo').returncode, 0)
