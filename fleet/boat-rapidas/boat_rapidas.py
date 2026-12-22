@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -148,20 +149,20 @@ def lanzar(argumentos):
 
 def jale_solo_desk(run, pedido, entorno):
     """Por qué esta corrida no va a Boat; vacío si cabe. No usa la red de Boat ni reserva nada."""
-    _log, modo, _sha, *filtros = pedido
+    _log, modo, sha, *filtros = pedido
     if not encendido('jale'):
         return 'interruptor apagado'
     if modo not in JALE_MODOS or not filtros:
         return 'sólo van a Boat api-unit, web-unit, contract y e2e con filtro'
+    if not re.fullmatch('[0-9a-f]{40}', sha):
+        return 'Boat pide el SHA completo'
     if entorno.get('SEN_RUN_OWNER') == 'pao-tren':
         return 'el tren usa su propio camino'
     fijados = sorted(k for k, v in entorno.items() if v and k.startswith(JALE_SOLO_DESK))
     if fijados:
         return 'Boat no lleva ' + ', '.join(fijados)
-    # El orden importa: sólo un lanzador al día garantiza que validar no lance.
-    for prueba, extra in ((['--comprobar-lanzador'], {}), (['boat', *pedido], {'REMOTE_RUN_SOLO_VALIDAR': '1'})):
-        if subprocess.run([*run, *prueba], env={**entorno, **extra}, stdout=sys.stderr).returncode:
-            return 'el lanzador de Jale no la acepta en Boat'
+    if subprocess.run([*run, '--comprobar-lanzador'], env=entorno, stdout=sys.stderr).returncode:
+        return 'el lanzador de Jale está atrasado'
     return ''
 
 
@@ -173,20 +174,26 @@ def lanzar_jale(argumentos):
     pedido = propias.pedido
     if len(pedido) < 3:
         parser.error('faltan LOG, MODO o SHA')
+    log = Path(pedido[0])
+    pendiente = Path(pedido[0] + '.boat-pendiente')
+    rechazo = Path(pedido[0] + '.boat-rechazo')
+    # Va antes de elegir host: el desk vacía el log, y una corrida pendiente puede seguir en Boat.
+    if any(ruta.exists() for ruta in (log, pendiente, rechazo)):
+        print(f'boat-rapidas: {log} ya tiene una corrida; usa otro log', file=sys.stderr)
+        return 2
+    # Con un ID repetido, Boat admitiría otra vez la corrida que ya bajó al desk.
+    if os.environ.get('SEN_RUN_ID'):
+        print('boat-rapidas: quita SEN_RUN_ID; cada lanzamiento es una corrida nueva', file=sys.stderr)
+        return 2
     run = ['bash', str(Path(propias.worktree) / 'scripts/test-hosts/run-remote.sh')]
     entorno = dict(os.environ)
     en_boat = {**entorno, 'SEN_BOAT_PRIORIDAD': 'otra'}
     en_boat.setdefault('SEN_RUN_OWNER', 'boat-rapidas')
     en_boat.setdefault('SEN_BOAT_ESPERAR', ESPERA_S)
     # Sin un ID propio, Jale devolvería el resultado anterior de la misma solicitud.
-    en_boat.setdefault('SEN_RUN_ID', f'rapidas-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{os.getpid()}')
+    en_boat['SEN_RUN_ID'] = f'rapidas-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{os.getpid()}'
     motivo = jale_solo_desk(run, pedido, en_boat)
     if not motivo:
-        log = Path(pedido[0])
-        pendiente = Path(pedido[0] + '.boat-pendiente')
-        if log.exists() or pendiente.exists():
-            print(f'boat-rapidas: {log} ya tiene una corrida; usa otro log', file=sys.stderr)
-            return 2
         codigo, _, cortada = intentar([*run, 'boat', *pedido], en_boat, capturar=False)
         try:
             recibo = json.loads(pendiente.read_text())
@@ -198,8 +205,8 @@ def lanzar_jale(argumentos):
                 print('boat-rapidas: puede seguir en Boat; no la relances. Recupérala con: python3 -I -B '
                       f'{run[1].replace("run-remote.sh", "boat-pilot.py")} recover {corrida} {log}', file=sys.stderr)
             return codigo if codigo >= 0 else 128 - codigo
-        pendiente.rename(pedido[0] + '.boat-rechazo')
-        motivo = causa
+        pendiente.rename(rechazo)
+        motivo = causa + '; no la reintentes, ya sigue ahí'
     # Con `auto`, Jale puede volver a elegir Boat; `desktop` respeta el interruptor.
     print(f'boat-rapidas: va al desk ({motivo})', file=sys.stderr, flush=True)
     orden = [*run, 'desktop', *pedido]

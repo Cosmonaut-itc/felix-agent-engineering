@@ -60,12 +60,13 @@ completo.
 - **Encendido.** Pide lugar con prioridad `otra`, detrás de `tren` y `suite`, y espera
   hasta 240 s (`SEN_BOAT_ESPERAR` lo cambia). Si vence la espera sin lugar, la lanza una
   sola vez en el desk y guarda el rechazo en `<log>.boat-rechazo`.
-- **Apagado**, sin filtro, con otro modo, con un lanzador atrasado o con ajustes que
-  Boat no lleva (`REMOTE_RUN_*`, `E2E_WORKERS`…): va directo a `desktop`. No usa `auto`,
-  que decide el host por su cuenta sin leer este interruptor.
+- **Apagado**, sin filtro, sin el SHA completo, con otro modo, con un lanzador atrasado o
+  con ajustes que Boat no lleva (`REMOTE_RUN_*`, `E2E_WORKERS`…): va directo a
+  `desktop`. No usa `auto`, que decide el host por su cuenta sin leer este interruptor.
 - **Nunca corre dos veces.** Sólo baja al desk si el recibo dice `capacidad-agotada`. Si
   la corrida quedó pendiente por otra causa, sale con 75 e imprime el comando `recover`
-  que la recoge. Usa un log nuevo en cada prueba.
+  que la recoge. Cada lanzamiento es una corrida nueva: rechaza `SEN_RUN_ID` y un log ya
+  usado, también con el interruptor apagado.
 - **Otros rechazos.** Si Boat falla antes de arrancar la prueba, el lanzador de Jale la
   manda él mismo al desk, en el carril normal.
 

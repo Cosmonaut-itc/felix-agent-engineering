@@ -35,10 +35,10 @@ case $BOAT_DOBLE in
     trap 'exit 75' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
 esac
 '''
-# Doble de scripts/test-hosts/run-remote.sh, con el contrato de salida de Jale.
+# Doble de scripts/test-hosts/run-remote.sh, con el contrato de salida de Jale. Como los lanzadores
+# viejos, no conoce REMOTE_RUN_SOLO_VALIDAR: pedirle que valide lanza.
 JALE = r'''#!/usr/bin/env bash
 if [[ $1 == --comprobar-lanzador ]]; then exit "${ATRASADO:-0}"; fi
-if [[ ${REMOTE_RUN_SOLO_VALIDAR:-0} == 1 ]]; then exit "${INVALIDA:-0}"; fi
 echo "$1 dueno=${SEN_RUN_OWNER:-} id=${SEN_RUN_ID:-} prioridad=${SEN_BOAT_PRIORIDAD:-} espera=${SEN_BOAT_ESPERAR:-} ${*:3}" >> "$LLAMADAS"
 if [[ $1 != boat ]]; then echo desk > "$2"; exit "${DESK_RC:-0}"; fi
 pendiente() { echo "{\"run_id\":\"jale-1\",\"cause\":\"$1\"}" > "$2.boat-pendiente"; exit 75; }
@@ -65,7 +65,7 @@ class Base(unittest.TestCase):
         run = self.raiz / 'wt/scripts/mini/run.sh'
         run.parent.mkdir(parents=True)
         run.write_text(RUN)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('REMOTE_RUN_', 'SEN_BOAT_', 'XDG_'))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('REMOTE_RUN_', 'SEN_', 'XDG_'))}
         self.env.update(HOME=str(self.raiz), LLAMADAS=str(self.llamadas))
 
     def correr(self, *args, **env):
@@ -219,9 +219,9 @@ class PruebasJale(Base):
 
     def test_lo_que_no_cabe_va_directo_al_desk(self):
         sha = 'a' * 40
-        for pedido, env in ((('contract', sha), {}), (('gates', sha, 'f'), {}), ((), {'SEN_RUN_OWNER': 'pao-tren'}),
+        for pedido, env in ((('contract', sha), {}), (('contract', 'rama', 'f'), {}), (('gates', sha, 'f'), {}), ((), {'SEN_RUN_OWNER': 'pao-tren'}),
                             ((), {'REMOTE_RUN_CARRIL': 'rapido'}), ((), {'E2E_WORKERS': '2'}),
-                            ((), {'ATRASADO': '64'}), ((), {'INVALIDA': '2'})):
+                            ((), {'ATRASADO': '64'})):
             with self.subTest(pedido=pedido, env=env):
                 self.assertEqual(self.jale(*pedido, BOAT_DOBLE='verde', **env).returncode, 0)
                 self.assertEqual(self.hosts(), ['desktop'])
@@ -230,12 +230,20 @@ class PruebasJale(Base):
         self.assertEqual(self.hosts(), ['desktop'])
 
     def test_log_usado_no_lanza_nada(self):
-        for nombre in ('x.log', 'x.log.boat-pendiente'):
-            with self.subTest(nombre):
-                (self.raiz / nombre).write_text('{}')
-                r = self.correr('jale', '--worktree', str(self.wt), str(self.log), 'contract', 'a' * 40, 'f')
-                self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
-                (self.raiz / nombre).unlink()
+        for accion in ('encender', 'apagar'):
+            self.correr(accion, 'jale')
+            for nombre in ('x.log', 'x.log.boat-pendiente', 'x.log.boat-rechazo'):
+                with self.subTest(accion=accion, nombre=nombre):
+                    (self.raiz / nombre).write_text('{}')
+                    r = self.correr('jale', '--worktree', str(self.wt), str(self.log), 'contract', 'a' * 40, 'f')
+                    self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
+                    self.assertEqual((self.raiz / nombre).read_text(), '{}')
+                    (self.raiz / nombre).unlink()
+
+    def test_id_repetido_no_lanza_nada(self):
+        r = self.jale(BOAT_DOBLE='verde', SEN_RUN_ID='intento1')
+        self.assertEqual((r.returncode, self.hosts()), (2, []))
+        self.assertIn('SEN_RUN_ID', r.stderr)
 
     def test_cortar_la_espera_de_jale_no_relanza(self):
         proceso = subprocess.Popen([sys.executable, '-I', str(SCRIPT), 'jale', '--worktree', str(self.wt),
