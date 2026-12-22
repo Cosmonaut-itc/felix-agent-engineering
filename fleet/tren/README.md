@@ -2863,21 +2863,23 @@ compartido. No espera a los ticks. Cada tick lee la config una sola vez al
 empezar y termina con la que leyó; el siguiente ve la nueva. Un gancho puede
 releerla antes del push, como el de Jale, y entonces decide con los permisos
 vigentes. Los dos casos son seguros porque el reemplazo es atómico y `ventanas`
-sólo agrega o renueva entradas: nunca quita una ni acorta su fin. Sólo la
-frenan `pao-tren candado`, que cubre una instalación, y otra pasada. Reintenta
-los candados cada 2 s, hasta 25 min desde que empezó, y si no los consigue sale
-con 75 sin escribir la config, sin registrar eventos y sin guardar el estado.
-Los avisos al dueño sí pudieron publicarse antes de intentar `config.lock`; el
-marcador del comentario evita repetirlos en la pasada siguiente. Abre la
-transacción de los eventos antes de tocar la config, así que con el ledger
-ocupado no publica nada. Bajo el candado relee la config, salta un head cuyo OK
-previo se retiró después de planear, agrega o renueva las demás, guarda un
-respaldo `config.json.antes-ventanas-<UTC>-<owner>__<repo>` (con `-N` si el
-nombre ya existe, para que dos repos en el mismo segundo no se pisen),
-reemplaza de forma atómica y deja modo 0600. Una pasada repetida no escribe ni
-respalda. Con `--seco` sólo imprime, por repo, `main`, `plan` (head → PR),
-`sin_ventana` y `apto_doble`; no escribe config, estado, eventos ni
-comentarios.
+sólo agrega entradas o renueva las que están por vencer: nunca quita una ni
+acorta su fin. Una ventana nueva vale desde el segundo en que se escribe, así
+que un gancho que ya la ve decide lo mismo que decidiría el tick siguiente.
+Sólo la frenan `pao-tren candado`, que cubre una instalación, y otra pasada.
+Reintenta los candados cada 2 s, hasta 25 min desde que empezó, y si no los
+consigue sale con 75 sin escribir la config, sin registrar eventos y sin
+guardar el estado. Los avisos al dueño sí pudieron publicarse antes de intentar
+`config.lock`; el marcador del comentario evita repetirlos en la pasada
+siguiente. Abre la transacción de los eventos antes de tocar la config, así que
+con el ledger ocupado no publica nada. Bajo el candado relee la config, salta
+un head cuyo OK previo se retiró después de planear o que ya recibió otra
+ventana, agrega o renueva las demás, guarda un respaldo
+`config.json.antes-ventanas-<UTC>-<owner>__<repo>` (con `-N` si el nombre ya
+existe, para que dos repos en el mismo segundo no se pisen), reemplaza de forma
+atómica y deja modo 0600. Una pasada repetida no escribe ni respalda. Con
+`--seco` sólo imprime, por repo, `main`, `plan` (head → PR), `sin_ventana` y
+`apto_doble`; no escribe config, estado, eventos ni comentarios.
 
 **Estado y eventos.** El estado propio vive en
 `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ventanas/<owner>__<repo>.json`: los

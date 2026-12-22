@@ -495,11 +495,15 @@ def escribir_config(ruta, repo, plan, ahora, duracion_s):
     config = json.loads(ruta.read_text())
     lista = config["repos"][repo].setdefault("heads_autorizados", [])
     inicio, fin = utc(ahora), utc(ahora + duracion_s)
+    cubierto = cubiertos(config["repos"][repo], ahora)
     hechos = []
     for head in sorted(plan.plan):
         pos = [i for i, e in enumerate(lista) if cabeza(e) == head]
         if not pos and head in plan.previos:
             # Le quitaron el OK después de planear: la próxima pasada decide sin él.
+            continue
+        if head in cubierto:
+            # Otro le dio ventana después de planear; puede durar más que la de aquí.
             continue
         if head in plan.sin_ventana:
             # APTO doble sin migración: autorización simple.

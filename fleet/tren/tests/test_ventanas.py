@@ -504,6 +504,15 @@ class VentanasTests(Base):
         codigo, resultado = self.al_soltar_la_config([(101, head, None)], lambda: self.config.write_text(sin_ok))
         self.assertEqual((codigo, resultado["hechos"], self.heads_autorizados()), (0, [], []))
 
+    def test_una_ventana_mas_larga_dada_despues_de_planear_se_conserva(self):
+        head = self.pr_con_alta("a")
+        larga = {"head": head, "ventana": {"inicio": ventanas.utc(AHORA), "fin": ventanas.utc(AHORA + 7 * 86400)}}
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = [larga]
+        codigo, resultado = self.al_soltar_la_config(
+            [(101, head, None)], lambda: self.config.write_text(json.dumps(config)))
+        self.assertEqual((codigo, resultado["hechos"], self.heads_autorizados()), (0, [], [larga]))
+
     def test_escribir_nunca_quita_un_permiso_ni_acorta_su_ventana(self):
         # Un gancho que relee la config a mitad de un tick depende de esto.
         por_vencer = self.pr_con_alta("a")
