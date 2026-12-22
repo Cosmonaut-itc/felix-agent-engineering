@@ -69,6 +69,8 @@ INCIERTO = 1.0
 # preparada_en sale del reloj del lanzador y createdAt del de Boat. El 2026-11-29
 # una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
 RELOJ_BOAT = 60.0
+# Tope que fijó Felix el 2026-12-22 para lo que un agente abre sin preguntarle.
+TOPE_ABIERTAS = 4
 UNREADABLE_POWER_EVENT = object()
 PROBE_MODES = ('sombra', 'activa')
 PROBE_KEYS = {'modo', 'sondar', 'preparar', 'plazo_s'}
@@ -636,6 +638,14 @@ class VM:
             pass
         return None
 
+    @property
+    def paused(self):
+        # Fuera de pool.json: editarlo invalida el corte de cobertura vigente.
+        return (self.path / 'pausa.json').exists()
+
+    def open(self):
+        return self.apt and not self.paused and self.sick() is None
+
     def accepts(self, turn):
         if turn['repo'] != self.repo or self.name in turn.get('descartadas', ()):
             return False
@@ -643,10 +653,10 @@ class VM:
             return turn['vm'] == self.name
         if 'candidatas' in turn and self.name not in turn['candidatas']:
             return False
-        return self.apt and self.fits([], turn['clase']) and self.sick() is None
+        return self.open() and self.fits([], turn['clase'])
 
     def covered_by_batch(self, reservations):
-        return self.apt and self.sick() is None and any(
+        return self.open() and any(
             item['repo'] == self.repo and 'vence_solicitado' not in item
             and any(self.classes.get(kind, self.places) > 0 for kind in item['clases'])
             for item in reservations)
@@ -1162,7 +1172,7 @@ class Pool:
             current = {l['arriendo']: l for l in vm.lease_snapshot(now)}
             current.update(self.authority.occupancy(vm))
             leases = list(current.values())
-            if vm.apt and vm.sick() is None:
+            if vm.open():
                 capacity.append((vm, leases))
             for lease in leases:
                 if lease.get('prioridad') == 'tren' and lease.get('repo') == repo:
@@ -1763,6 +1773,10 @@ class Pool:
 
     def power_command(self, args):
         selected = self.candidates(name=args.nombre)
+        if args.command == 'encender':
+            if args.nombre and any(vm.paused for vm in selected):
+                raise Unavailable('sin_vm', f'{args.nombre} está en pausa; ábrela con reanudar {args.nombre}')
+            selected = [vm for vm in selected if not vm.paused]
         if not selected:
             raise Unavailable('sin_vm', 'sin VM con registro válido')
         failed = False
@@ -1770,6 +1784,75 @@ class Pool:
             with lock(vm.path / 'lock'):
                 failed |= not self.power_vm(vm, args.command)
         return 75 if failed else 0
+
+    def fleet(self, target):
+        """VMs registradas de un proyecto (`hasito` o `dueño/Hasito`), o la VM con ese nombre."""
+        key = target.lower()
+        selected = [vm for vm in self.candidates()
+                    if key in (vm.name.lower(), vm.repo.lower(), vm.repo.lower().rsplit('/', 1)[-1])]
+        if not selected:
+            raise Unavailable('sin_vm', f'ningún proyecto ni VM registrada se llama {target}')
+        if len({vm.repo for vm in selected}) > 1:
+            raise InvalidUse(f'{target} nombra varios proyectos; usa dueño/proyecto')
+        return selected
+
+    def pause_command(self, args):
+        """`menos` cierra una VM y `pausar` todas. Lo que ya corre termina."""
+        fleet = self.fleet(args.objetivo)
+        # place concede con este mismo candado: tras la marca no entra ninguna prueba.
+        with lock(self.state / 'espera.lock'):
+            now = self.now()
+            running = {vm.name: vm.lease_snapshot(now) for vm in fleet}
+            if args.command == 'menos':
+                usable = [vm for vm in fleet if vm.open()]
+                if not usable:
+                    raise Unavailable('sin_vm', f'{args.objetivo} no tiene VM abiertas')
+                fleet = [min(reversed(usable), key=lambda vm: vm.used_places(running[vm.name]))]
+            for vm in fleet:
+                if not vm.paused:
+                    atomic_json(vm.path / 'pausa.json', {'desde': stamp(now)})
+        for vm in fleet:
+            if running[vm.name]:
+                print(f'{vm.name}\ten pausa\tse apaga al terminar lo que corre')
+                continue
+            with lock(vm.path / 'lock'):
+                stopped = self.power_vm(vm, 'apagar')
+            print(f"{vm.name}\ten pausa\t{'apagada' if stopped else 'el vigía reintentará apagarla'}")
+
+    def resume_command(self, args):
+        """`mas` abre una VM en pausa y `reanudar` todas, hasta el tope de VMs abiertas del proyecto."""
+        fleet = self.fleet(args.objetivo)
+        with lock(self.state / 'espera.lock'):
+            if args.command == 'reanudar':
+                # Una VM no apta no admite pruebas ni ocupa el tope: su marca sólo estorbaría al prepararla.
+                for vm in fleet:
+                    if not vm.apt:
+                        remove(vm.path / 'pausa.json')
+            paused = [vm for vm in fleet if vm.apt and vm.paused]
+            if not paused:
+                raise Unavailable('sin_vm', f'{args.objetivo} no tiene VM aptas en pausa')
+            used = sum(vm.apt and not vm.paused for vm in self.candidates(repo=fleet[0].repo))
+            room = max(0, args.tope - used)
+            opened = paused[:min(room, 1) if args.command == 'mas' else room]
+            for vm in opened:
+                remove(vm.path / 'pausa.json')
+        for vm in opened:
+            print(f'{vm.name}\tabierta\tse enciende con la primera prueba')
+        self.print_balance()
+        if not opened or (args.command == 'reanudar' and len(opened) < len(paused)):
+            raise Unavailable('puerta', f'tope de {args.tope} VM abiertas por proyecto; '
+                                        'para pasarlo pide permiso a Felix y usa --tope')
+
+    def print_balance(self):
+        try:
+            limits = self.boat.limits()
+            left = number(limits['subscriptionRemainingSeconds'], 0)
+            daily = number(limits['last24hUsageSeconds'], 0)
+        except (BoatError, KeyError, TypeError, ValueError):
+            print('saldo\tdesconocido')
+            return
+        days = f'{left / daily:.1f} días al ritmo de las últimas 24 h' if daily else 'sin gasto en las últimas 24 h'
+        print(f'saldo\t{left / 7200:.0f} h de VM large\t{days}')
 
     def can_wake(self, vm):
         with lock(self.state / 'espera.lock'):
@@ -1831,7 +1914,9 @@ class Pool:
                     except (Unavailable, BoatError):
                         pass
                     mark = vm.sick()
-                    if mark is not None:
+                    if vm.paused:
+                        row['pausada'] = True
+                    elif mark is not None:
                         row['enferma'] = {key: mark[key] for key in ('causa', 'desde', 'fase')}
                     elif vm.apt and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
                         row['lugares_libres'] = max(0, vm.places - vm.used_places(row['arriendos']))
@@ -1929,7 +2014,7 @@ class Pool:
                     notices['disco:' + vm.name] = 'Retención de disco cerca del límite para ' + vm.name
             with lock(self.state / 'espera.lock'):
                 covered = floor_open and vm.covered_by_batch(self.reservations(self.now()))
-            protect = vm.idle is None or waiting or covered
+            protect = (vm.idle is None and not vm.paused) or waiting or covered
             if protect and not busy:
                 try:
                     if self.authority.reserve(vm, info, 'vigilar') is False:
@@ -1947,7 +2032,7 @@ class Pool:
                 return covered and not busy and state in STOPPED | STOPPING and not vm.blocks_wake(pending)
             if info['state'] not in READY:
                 return
-            if vm.idle is None:
+            if vm.idle is None or vm.paused:
                 if state in READY:
                     self.stop(vm, state, wait=False)
                 return
@@ -2378,6 +2463,15 @@ def parser():
         target = cmd.add_mutually_exclusive_group(required=True)
         target.add_argument('nombre', nargs='?')
         target.add_argument('--todas', action='store_true')
+    for name, text in (('mas', 'abrir una VM en pausa del proyecto'),
+                       ('menos', 'poner en pausa la VM menos ocupada del proyecto'),
+                       ('pausar', 'poner en pausa todas las VMs del proyecto'),
+                       ('reanudar', 'abrir todas las VMs en pausa del proyecto')):
+        cmd = commands.add_parser(name, help=text)
+        cmd.add_argument('objetivo', metavar='PROYECTO|VM', type=label)
+        if name in ('mas', 'reanudar'):
+            cmd.add_argument('--tope', type=int, default=TOPE_ABIERTAS,
+                             help=f'VMs abiertas por proyecto (por omisión {TOPE_ABIERTAS}); subirlo pide permiso de Felix')
     commands.add_parser('despertar').add_argument('--repo', required=True)
     commands.add_parser('vigilar')
     commands.add_parser('conciliar').add_argument('--inicio', action='store_true')
@@ -2463,6 +2557,10 @@ def main(argv=None, **pool_options):
             pool.reservation_command(args.repo, args.lote)
         elif args.command in ('encender', 'apagar'):
             return pool.power_command(args)
+        elif args.command in ('menos', 'pausar'):
+            pool.pause_command(args)
+        elif args.command in ('mas', 'reanudar'):
+            pool.resume_command(args)
         elif args.command == 'despertar':
             return pool.wake(args.repo)
         elif args.command == 'estado':
@@ -2472,6 +2570,8 @@ def main(argv=None, **pool_options):
             else:
                 for vm in status['vms']:
                     print(f"{vm['vm']}\t{vm['estado']}\t{vm['lugares_libres']}")
+                    if 'pausada' in vm:
+                        print('\ten pausa')
                     if 'enferma' in vm:
                         sick = vm['enferma']
                         print(f"\tenferma\t{sick['causa']}\t{sick['fase']}\t{sick['desde']}")

@@ -1703,6 +1703,85 @@ class Harness(PoolFixture):
         self.assertEqual(self.run_cli('apagar', NAME)[0], 75)
         self.assertFalse(self.api.calls)
 
+    def test_pausar_apaga_la_vm_y_pedir_no_la_vuelve_a_encender(self):
+        self.assertEqual(self.run_cli('pausar', 'proyecto')[0], 0)
+        self.assertEqual([call[1] for call in self.writes()], [f'/sandboxes/{FAKE_ID}/stop'])
+        self.api.calls.clear()
+        self.assert_unavailable('sin_vm', *self.args())
+        self.assert_unavailable('sin_vm', 'encender', NAME)
+        self.assertEqual(self.run_cli('reservar', '--repo', REPO, '--lote', 'l1', '--clases', 'contract',
+                                      '--ttl', '600')[0], 0)
+        self.assertEqual(self.run_cli('despertar', '--repo', REPO)[0], 0)
+        self.assertFalse(self.writes())
+        row = json.loads(self.run_cli('estado', '--json')[1])['vms'][0]
+        self.assertEqual((row['pausada'], row['lugares_libres']), (True, 0))
+        self.assertEqual(self.run_cli('liberar-reserva', '--repo', REPO, '--lote', 'l1')[0], 0)
+        self.assertEqual(self.run_cli('reanudar', 'proyecto')[0], 0)
+        self.assertFalse(self.writes())
+        self.get_lease()
+
+    def test_pausar_con_una_prueba_viva_la_deja_terminar_y_vigilar_apaga(self):
+        lease = self.get_lease()
+        self.api.calls.clear()
+        code, output, stderr = self.run_cli('pausar', REPO)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn('se apaga al terminar', output)
+        self.assertEqual(self.run_cli('latido', lease)[0], 0)
+        self.assertEqual(self.run_cli('vigilar')[0], 0)
+        self.assertNotIn('/stop', str(self.writes()))
+        self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+        self.assertEqual(self.run_cli('vigilar')[0], 0)
+        self.assertIn('/stop', str(self.writes()))
+
+    def test_vigilar_apaga_en_pausa_una_vm_siempre_encendida(self):
+        self.config['vms'][0]['inactividad_min'] = None
+        lease = self.get_lease()
+        self.assertEqual(self.run_cli('pausar', NAME)[0], 0)
+        self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+        self.api.calls.clear()
+        self.assertEqual(self.run_cli('vigilar')[0], 0)
+        self.assertIn('/stop', str(self.writes()))
+
+    def test_un_turno_en_espera_sale_al_pausar(self):
+        self.get_lease()
+        process = self.start_worker(*self.args('espera', 'contract', '--esperar', '8'))
+        self.queue('espera')
+        self.assertEqual(self.run_cli('pausar', NAME)[0], 0)
+        _, stderr = process.communicate(timeout=6)
+        self.assertEqual(process.returncode, 75, stderr)
+        self.assertTrue(stderr.startswith('boat-pool: sin_vm: '), stderr)
+
+    def test_menos_pausa_la_menos_ocupada_y_mas_abre_una(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.add_vm('vm-tres', fake_id('tres3333'), overrides={'repo': 'ejemplo/otro'})
+        self.get_lease('uno', 'contract', '--candidatas', 'vm-dos')
+        paused = lambda: [name for name in (NAME, 'vm-dos', 'vm-tres')
+                          if (self.state / 'vms' / name / 'pausa.json').exists()]
+        self.assertEqual(self.run_cli('menos', 'proyecto')[0], 0)
+        self.assertEqual(paused(), [NAME])
+        self.assertEqual(self.run_cli('menos', 'proyecto')[0], 0)
+        self.assertEqual(paused(), [NAME, 'vm-dos'])
+        self.assert_unavailable('sin_vm', 'menos', 'proyecto')
+        code, output, _ = self.run_cli('mas', 'proyecto')
+        self.assertEqual((code, paused()), (0, ['vm-dos']))
+        self.assertIn('saldo\t', output)
+
+    def test_mas_y_reanudar_respetan_el_tope_y_no_cuentan_las_no_aptas(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.add_vm('vm-rota', fake_id('rota2222'), apt=False)
+        self.assertEqual(self.run_cli('pausar', 'proyecto')[0], 0)
+        code, _, stderr = self.run_cli('reanudar', 'proyecto', '--tope', '1')
+        self.assertEqual(code, 75)
+        self.assertIn('permiso a Felix', stderr)
+        marks = lambda: [name for name in (NAME, 'vm-dos', 'vm-rota')
+                         if (self.state / 'vms' / name / 'pausa.json').exists()]
+        self.assertEqual(marks(), ['vm-dos'])
+        self.assertEqual(self.run_cli('mas', 'proyecto', '--tope', '1')[0], 75)
+        self.assertEqual(marks(), ['vm-dos'])
+        self.assertEqual(self.run_cli('mas', 'proyecto')[0], 0)
+        self.assertEqual(marks(), [])
+        self.assert_unavailable('sin_vm', 'mas', 'inexistente')
+
     def test_enciende_y_espera_ready_con_puertas_iguales_al_piso(self):
         self.api.sandbox(FAKE_ID, state='archived')
         self.get_lease()
