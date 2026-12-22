@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Pasada conservadora para tareas de Pueue sin lanzador. Python 3.9+."""
+"""Pasada conservadora para tareas de Pueue sin lanzador o con el lanzador muerto. Python 3.9+."""
 from __future__ import annotations
 
 import argparse
@@ -27,6 +27,10 @@ TOPE_DECLARADO_MAX_DEFECTO_MIN = 150
 GRACIA_S = 20
 HUECO_S = 180
 BITACORA_MAX_BYTES = 1024 * 1024
+CIERRE_MAX_S = 3 * 86400
+CIERRE_PRESUPUESTO_S = 60
+CIERRE_PASO_S = 35
+PROC = Path('/proc')
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class Tarea:
     etiqueta: Optional[str]
     comando: str
     ruta: str
+    fin: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -169,7 +174,8 @@ def leer_cola(raw: bytes) -> tuple[list[Tarea], list[Ilegible]]:
                 raise ValueError('estado inválido')
             inicio = detalle.get('start')
             tareas.append(Tarea(ident, f"{ident}|{t['created_at']}|{inicio}", t['group'],
-                                estado, epoch(inicio), etiqueta, t['command'], t['path']))
+                                estado, epoch(inicio), etiqueta, t['command'], t['path'],
+                                epoch(detalle.get('end'))))
         except (KeyError, TypeError, ValueError):
             ilegibles.append(Ilegible(str(clave), 'forma de tarea inválida'))
     return tareas, ilegibles
@@ -334,6 +340,82 @@ def cortar(p: Pueue, h: Host, c: Cortar, home: Path, gracia_s: float) -> Desenla
     return desenlace
 
 
+def lanzador_muerto(corrida: Path) -> bool:
+    """pid y arranque que reserva.py guardó al reclamar el espejo. Sin esa identidad, no afirma nada."""
+    try:
+        pid, inicio = (corrida / 'pid').read_text().split()
+    except (OSError, ValueError):
+        return False
+    if not (pid.isdecimal() and inicio.isdecimal()):
+        return False
+    try:
+        actual = (PROC / pid / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
+    return actual != inicio
+
+
+def huerfanas(h: Host, tareas: list[Tarea], ahora: float) -> list[Tarea]:
+    """Corridas de remote-run terminadas en Pueue, sin exit y con el runner muerto. Recientes primero."""
+    vivas = {t.ruta for t in tareas if t.estado != 'Done'}
+    ultimas = {}
+    for t in tareas:
+        if (t.estado == 'Done' and t.fin is not None and 0 <= ahora - t.fin <= CIERRE_MAX_S
+                and t.ruta not in vivas and clasificar(t, h.home).regla == 'remote-run'
+                and (t.ruta not in ultimas or t.fin > ultimas[t.ruta].fin)):
+            ultimas[t.ruta] = t
+    return [t for t in sorted(ultimas.values(), key=lambda t: t.fin, reverse=True)
+            if lanzador_muerto(Path(t.ruta)) and not (Path(t.ruta) / 'exit').exists()]
+
+
+def cerrar(h: Host, t: Tarea) -> None:
+    """Corre las dos últimas órdenes del runner muerto, con los programas de la propia corrida.
+
+    publish decide el código y no escribe nada si aún no puede acreditarlo.
+    release sólo retira la reserva si sigue siendo de esta corrida.
+    """
+    corrida = Path(t.ruta)
+    entorno = dict(os.environ, HOME=str(h.home), REMOTE_RUN_HOST=h.nombre,
+                   PATH=str(h.pueue.parent) + os.pathsep + os.environ.get('PATH', os.defpath))
+
+    def paso(*argv: str) -> bool:
+        return subprocess.run(['/usr/bin/python3', *argv], cwd=corrida, env=entorno,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=CIERRE_PASO_S).returncode == 0
+
+    try:
+        if not paso('pueue.py', 'publish'):
+            bitacora(h, 'cierre_pendiente', tarea=t.id, corrida=corrida.name)
+            return
+        codigo = int((corrida / 'exit').read_text())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        bitacora(h, 'cierre_pendiente', tarea=t.id, corrida=corrida.name)
+        return
+    try:
+        espejo, = [linea[len('mirror='):] for linea in (corrida / 'meta').read_text().splitlines()
+                   if linea.startswith('mirror=')]
+        libre = paso('reserva.py', 'release', str(h.home / espejo), corrida.name)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        libre = False
+    bitacora(h, 'cierre', tarea=t.id, corrida=corrida.name, codigo=codigo, espejo_libre=libre)
+
+
+def cerrar_huerfanas(h: Host, modo: Modo, tareas: list[Tarea], ahora: float) -> None:
+    # Sólo el desk: en la Mini el runner reserva y suelta el espejo sin reserva.py.
+    if h.nombre != 'desk':
+        return
+    limite = time.monotonic() + CIERRE_PRESUPUESTO_S
+    for t in huerfanas(h, tareas, ahora):
+        if time.monotonic() >= limite:
+            break
+        if modo is Modo.INFORME:
+            bitacora(h, 'cerraria', tarea=t.id, corrida=Path(t.ruta).name)
+        else:
+            cerrar(h, t)
+
+
 def pulso(h: Host, ahora: float) -> float:
     ruta = h.estado / 'pulso.json'
     try:
@@ -393,6 +475,7 @@ def pasada(h: Host, modo: Modo, *, ahora: Callable[[], float] = time.time,
                         bitacora(h, 'cortaria', modo=modo.value, **fila(decision))
                     else:
                         cortar(p, h, decision, home, gracia_s)
+            cerrar_huerfanas(h, modo, tareas, instante)
             if conteos['manual'] or conteos['dudosa'] or ilegibles:
                 bitacora(h, 'pasada', modo=modo.value, clases=dict(conteos), ilegibles=len(ilegibles))
             return 0
