@@ -54,6 +54,15 @@ queda, porque `git worktree remove` no la borra. Si el HEAD está suelto y tiene
 commits que ninguna rama contiene, créale antes una con `git branch`. Con eso
 guardado, `git worktree remove --force` vale también sobre un árbol sucio.
 
+## Preguntas a Felix
+
+De 8:00 a 22:00, hora de Ciudad de México, haz con `AskUserQuestion` toda
+pregunta que necesite una respuesta, decisión o autorización de Felix, aunque
+también la cuentes en un reporte. Fuera de ese horario, deja la decisión
+anotada con sus opciones, avanza en lo que no dependa de ella y pregunta a las
+8:00. Un trabajador devuelve la decisión con sus opciones a quien le delegó, y
+ése le pregunta a Felix.
+
 ## Roles
 
 - **Orquestador:** recibe la tarea del usuario, decide el reparto, conserva
