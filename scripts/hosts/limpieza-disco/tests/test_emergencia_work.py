@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 from shlex import quote
+import stat
 import subprocess
 import time
 import unittest
@@ -132,7 +133,18 @@ exec /usr/bin/grep "$@"
         self.executable('mktemp', '#!/bin/bash\nchmod 700 "$HOME/remote-run/work"\n'
                                   'exec /usr/bin/mktemp "$@"\n')
         self.assertEqual(self.ejecutar(stderr_esperado=True), [])
-        self.assertIn('falló lectura de las copias de la fila (estado 2)', self.log)
+        self.assertIn('la lista de copias de la fila quedó incompleta', self.log)
+
+    def test_lista_de_la_fila_que_no_se_puede_reescribir_no_borra(self):
+        self.copia(horas=8 * 24)
+        self.tarea({'Queued': {}})
+        anterior = self.home / 'Library/Application Support/limpieza-disco/excluir-pueue.txt'
+        anterior.parent.mkdir(parents=True, exist_ok=True)
+        anterior.touch()
+        os.chflags(anterior, stat.UF_IMMUTABLE)
+        self.addCleanup(os.chflags, anterior, 0)
+        self.assertEqual(self.ejecutar(stderr_esperado=True), [])
+        self.assertIn('la lista de copias de la fila quedó incompleta', self.log)
 
     def test_fila_protege_la_copia_con_otra_escritura_del_nombre(self):
         for real, citada in (('Copia', 'copia'), ('a\u0301rbol', '\u00e1rbol')):

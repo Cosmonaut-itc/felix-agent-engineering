@@ -683,8 +683,7 @@ if [ "$antes" -lt 40 ]; then
   pueue status --json 2>/dev/null \
     | /usr/bin/python3 -I -B -c "$PY_EXCLUIR_PUEUE" "$INVENTARIO" "$RR/work" > "$EXCLUIR_PUEUE"
   estados_fila=("${PIPESTATUS[@]}")
-  # Sin una lista completa de lo identificado, la regla 1 no borra: no podrá leerla.
-  case "${estados_fila[1]}" in 0|2|3) ;; *) rm -f -- "$EXCLUIR_PUEUE" ;; esac
+  case "${estados_fila[1]}" in 0|2|3) ;; *) FILA_CONSULTADA=incompleta ;; esac
   if [ "${estados_fila[*]}" != "0 0" ]; then
     log "EMERGENCIA work sin ventana de 1 h: no pude comprobar toda la fila de Pueue (estados ${estados_fila[*]}); sigo con la regla de 7 días"
     WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
@@ -693,7 +692,7 @@ if [ "$antes" -lt 40 ]; then
     COPIA_FIND=(-mmin -"$COPIA_MIN")
     INV_ARGS=(--copia-minutos "$COPIA_MIN")
   fi
-  [ ! -r "$EXCLUIR_PUEUE" ] || log "EMERGENCIA work: $(wc -l < "$EXCLUIR_PUEUE" | tr -d ' ') copias de tareas no terminales excluidas"
+  [ "$FILA_CONSULTADA" = incompleta ] || log "EMERGENCIA work: $(wc -l < "$EXCLUIR_PUEUE" | tr -d ' ') copias de tareas no terminales excluidas"
 fi
 
 # Umbrales en minutos: normales y en emergencia (<15 GB libres).
@@ -1113,6 +1112,8 @@ if [ "$INV_OK" = 1 ]; then
     log "regla 1 sin borrar: preparación con procesos vivos en runs/$preparacion_viva (copia desconocida)"
   elif [ -n "$preparacion_git" ]; then
     log "regla 1 sin borrar: preparación con artefactos de git en runs/$preparacion_git (copia desconocida)"
+  elif [ "$FILA_CONSULTADA" = incompleta ]; then
+    log "regla 1 sin borrar: la lista de copias de la fila quedó incompleta"
   else
     while IFS=$'\t' read -r tipo n ultimo; do
       case "$tipo" in work|work-abandonada) ;; *) continue ;; esac
