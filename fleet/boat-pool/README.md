@@ -649,6 +649,8 @@ de log. El stderr del agente queda en `launchd.err.log`.
 - `encender NOMBRE|--todas` y `apagar NOMBRE|--todas` actúan sobre VMs
   declaradas y registradas. `encender` espera hasta 420 s a que Boat confirme
   la reanudación. Una VM con arriendos vivos se protege del apagado.
+  Si Boat declara fallido el apagado mientras `apagar` lo espera, sale con 75
+  y el motivo de Boat. Véase [Apagado que Boat declara fallido](#apagado-que-boat-declara-fallido).
 - Los lanzadores piden arriendos desde la MacBook. En otros hosts, si el
   comando no está instalado, si falta `pool.json` o ante otra salida 75,
   usan su host habitual. La primera línea de stderr de una salida 75 es
@@ -710,6 +712,13 @@ Con inactividad configurada, la creación y la reanudación fijan el plazo
 de auto-stop de una VM ociosa. `vigilar` conserva ese plazo y apaga la VM
 si no puede acotarlo. En el peor caso son unas 2.5 horas por VM con
 30 minutos de inactividad.
+El apagado por inactividad espera a la pasada siguiente si Boat informa una
+copia en curso (`lastSnapshotStatus: in_progress`) y la última terminada
+(`snapshotCompletedAt`) tiene más de 30 minutos o no existe: apagar cortaría
+esa copia y Boat lo rechazaría. La espera no renueva el plazo, así que
+`archiveAfter` sigue siendo el límite de gasto. Si Boat no trae esos campos,
+se apaga sin esperar. La regla no se aplica a `apagar`, a una VM en pausa, a
+un plazo sin acotar ni a una VM sin credenciales acreditadas.
 Si Boat no acreditó que la reanudación dejó la VM sin las
 credenciales de su creador, `vigilar` reintenta el apagado pendiente y
 omite la renovación del TTL hasta que Boat confirme el apagado. Si una VM
@@ -718,7 +727,36 @@ acerca al límite de retención de 14 días.
 
 Si la llave tiene un alcance que impide listar llaves, `vigilar` registra
 que no pudo comprobar su vencimiento. Los avisos se escriben en `avisos.log`
-y se notifican mediante macOS.
+y se notifican mediante macOS. Cuando `vigilar` no puede atender una VM,
+anota un `rechazo` en `eventos.jsonl` con el motivo concreto.
+
+### Apagado que Boat declara fallido
+
+Un apagado enviado queda `incierto` en el libro y en `operacion.json`, y la VM
+no concede, no se renueva ni recibe otro apagado mientras siga así. Se cierra
+con la parada, en el corte que la concilia, o cuando Boat informa `stop.status: failed` con la VM
+todavía encendida. En ese caso, el primer comando que observa la VM (`pedir`,
+`estado`, `vigilar` o `apagar`) cierra el efecto en el libro, anota
+`apagado_fallido` con el motivo de Boat en el diario y quita
+`operacion.json`. La VM vuelve a conceder y puede recibir otro apagado. Su
+sesión y su gasto proyectado no cambian, porque sigue encendida.
+
+El intento sólo se cierra si es sin duda el del pool:
+
+- La VM y la generación de su sesión son las del envío, según el corte
+  asentado, y su plazo no cambió.
+- `stop.id` y `endedAt` son legibles, y `endedAt` no está en el futuro.
+- Si `stop.id` es distinto del que Boat mostraba antes del envío, `endedAt`
+  no es anterior al envío, con 60 s de holgura entre relojes. Si es el mismo
+  o no se registró, `endedAt` tiene que ser al menos 60 s posterior.
+
+Ante cualquier duda, y con `pending`, `failing`, `superseded` o un estado
+desconocido, el apagado sigue pendiente. Si se corta entre el libro y
+`operacion.json`, la observación siguiente termina el cierre.
+
+Si el apagado se pidió porque no se acreditó la ausencia de credenciales, la
+VM no vuelve al servicio: se cierra el efecto, pero `operacion.json` conserva
+`credenciales` y sólo pierde `enviado`, lo que permite pedir otro apagado.
 
 ## Sonda de salud
 

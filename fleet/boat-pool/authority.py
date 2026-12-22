@@ -630,23 +630,29 @@ class Authority:
                     if (op['vm'] == vm.name or op['id'] == vm.id) and not self.released(op)
                     and epoch(op['lease']['vence']) > self.pool.now()}
 
+    def live_session(self, book, vm, info):
+        """La sesión viva de la VM, acreditada por el corte asentado y por lo que Boat muestra ahora."""
+        self.installation()
+        data = read(self.proof)
+        require(digest(data) == book['proof'] and data['config'] == self.config,
+                'identidad de apagado sin acreditar')
+        row = data['sesiones'][vm.id]
+        covered = self.covered(book)
+        live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}, externos={}), [info],
+                                  covered, between=True, ours={vm.id})
+        require(row['repo'] == vm.repo and row['tipo'] == vm.tipo
+                and self.pool.now() < max(row['servicio_hasta'], covered.get(vm.id, 0)),
+                'registro de apagado incompatible')
+        return live
+
     def before_stop(self, vm, operation):
+        """Deja el efecto `incierto` antes del envío. Devuelve lo que Boat mostraba; None sin autoridad."""
         if not self.marker.exists() and not self.file.exists():
             require(not self.root.exists(), 'conciliar ocupación antes del apagado')
             return
         info = self.pool.sandbox_info(vm)
         with self.transaction() as book:
-            self.installation()
-            data = read(self.proof)
-            require(digest(data) == book['proof'] and data['config'] == self.config,
-                    'identidad de apagado sin acreditar')
-            row = data['sesiones'][vm.id]
-            covered = self.covered(book)
-            live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}, externos={}), [info],
-                                      covered, between=True, ours={vm.id})
-            require(row['repo'] == vm.repo and row['tipo'] == vm.tipo
-                    and self.pool.now() < max(row['servicio_hasta'], covered.get(vm.id, 0)),
-                    'registro de apagado incompatible')
+            live = self.live_session(book, vm, info)
             for op in book['operations'].values():
                 if op['vm'] == vm.name or op['id'] == vm.id:
                     require(self.released(op) or epoch(op['lease']['vence']) <= self.pool.now(),
@@ -658,8 +664,24 @@ class Authority:
                     effect = Effect(key, 'stop', session['end'], 'incierto', operation['id'])
                     book['effects'][operation['id']] = asdict(effect)
                     self.commit(book)
-                    return
+                    return info
             raise Denied('conciliar sesión antes del apagado')
+
+    def stop_failed(self, vm, operation, info):
+        """Cierra el efecto de un apagado que Boat declaró fallido, sólo en la misma sesión en que se envió.
+
+        La sesión y su proyección no cambian: la VM sigue encendida. Repetirlo no escribe nada.
+        """
+        with self.transaction() as book:
+            effect = book['effects'][operation['id']]
+            key = effect['session']
+            require(effect['action'] == 'stop' and not book['settled'].get(key, {}).get('closed'),
+                    'apagado de otra sesión')
+            live = self.live_session(book, vm, info)
+            require(key in live and asdict(live[key]) == book['sessions'][key], 'apagado de otra sesión')
+            if effect['state'] == 'incierto':
+                effect.update(state='cerrado', proof=budget.identifier(info['stop']['id']))
+                self.commit(book)
 
     @staticmethod
     def require_no_stop(book, identifier):

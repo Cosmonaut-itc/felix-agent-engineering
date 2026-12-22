@@ -69,6 +69,9 @@ INCIERTO = 1.0
 # preparada_en sale del reloj del lanzador y createdAt del de Boat. El 2026-11-29
 # una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
 RELOJ_BOAT = 60.0
+# Boat sólo apaga con una copia terminada en este plazo, y un apagado corta la que esté en curso.
+COPIA_RECIENTE = 1800
+MOTIVO_MAX = 500
 # Tope que fijó Felix el 2026-12-22 para lo que un agente abre sin preguntarle.
 TOPE_ABIERTAS = 4
 UNREADABLE_POWER_EVENT = object()
@@ -897,6 +900,9 @@ class Pool:
         if pending and pending['accion'] == 'stop' and state in STOPPED:
             self.record_power_event(vm, pending, 'apagada', self.now())
             remove(vm.path / 'operacion.json')
+        reason = self.stop_failure(pending, info)
+        if reason and self.close_failed_stop(vm, pending, info, reason):
+            pending = self.power_operation(vm)
         if state in READY and self.stop_pending(pending):
             return 'archiving'
         stop = info.get('stop')
@@ -905,6 +911,54 @@ class Pool:
         if state in READY and vm.last_power_event() == 'apagada':
             append_event(vm.journal, vm.event('encendida', self.now()))
         return state
+
+    def stop_failure(self, operation, info):
+        """El motivo de Boat si declara fallido el apagado que envió el pool y la VM sigue encendida; si no, None.
+
+        Un id que Boat no mostraba antes del envío basta, con la holgura de reloj a favor. Si ya lo mostraba,
+        o la marca no lo dice, el fin tiene que ser posterior al envío incluso con esa holgura en contra.
+        """
+        stop = info.get('stop')
+        if not (operation and operation['accion'] == 'stop' and operation.get('enviado')
+                and info.get('state') in READY and isinstance(stop, dict) and stop.get('status') == 'failed'):
+            return None
+        try:
+            identifier = label(stop.get('id'))
+            ended = epoch(label(stop.get('endedAt')))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        fresh = 'parada_previa' in operation and operation['parada_previa'] != identifier
+        earliest = epoch(operation['desde']) + (-RELOJ_BOAT if fresh else RELOJ_BOAT)
+        if not earliest <= ended <= self.now() + RELOJ_BOAT:
+            return None
+        reason = stop.get('error')
+        reason = ' '.join(reason.split())[:MOTIVO_MAX] if isinstance(reason, str) else ''
+        return reason or 'Boat no dio el motivo'
+
+    def close_failed_stop(self, vm, operation, info, reason):
+        """Primero el libro, luego el diario y al final la marca: un corte entre ellos se repite sin duplicar."""
+        try:
+            self.authority.stop_failed(vm, operation, info)
+        except Denied:
+            return False
+        self.record_power_event(vm, operation, 'apagado_fallido', self.now(), motivo=reason)
+        path = vm.path / 'operacion.json'
+        if operation.get('credenciales'):
+            # Sin `enviado` el apagado se puede volver a pedir. La marca sigue y la VM no concede.
+            atomic_json(path, {key: value for key, value in operation.items() if key != 'enviado'})
+        else:
+            remove(path)
+        return True
+
+    def snapshot_pending(self, info):
+        """Apagar ahora cortaría la copia en curso, y Boat lo rechazaría por no tener otra reciente."""
+        if info.get('lastSnapshotStatus') != 'in_progress' or 'snapshotCompletedAt' not in info:
+            return False
+        completed = info['snapshotCompletedAt']
+        try:
+            return completed is None or self.now() - epoch(completed) > COPIA_RECIENTE
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     def stop_pending(self, operation):
         return bool(operation and operation['accion'] == 'stop' and (
@@ -927,10 +981,10 @@ class Pool:
         remove(path)
         return None
 
-    def record_power_event(self, vm, operation, kind, when):
+    def record_power_event(self, vm, operation, kind, when, **fields):
         if not any(item['evento'] == kind and item.get('operacion') == operation['id']
                    for item in vm.read_events()):
-            append_event(vm.journal, vm.event(kind, when, operacion=operation['id']))
+            append_event(vm.journal, vm.event(kind, when, operacion=operation['id'], **fields))
 
     def send_power(self, vm, action, *, restart=False, before_resume=None):
         self.validate(vm)
@@ -957,7 +1011,15 @@ class Pool:
                 raise Denied('apagado pendiente de cierre')
             if self.authority.root.exists():
                 operation['enviado'] = True
-            self.authority.before_stop(vm, operation)
+            info = self.authority.before_stop(vm, operation)
+            if info is not None:
+                previous_stop = info.get('stop')
+                if previous_stop is None:
+                    operation['parada_previa'] = None
+                elif isinstance(previous_stop, dict) and previous_stop.get('id'):
+                    operation['parada_previa'] = previous_stop['id']
+                # El plazo para atribuir un fallo cuenta desde el envío, no desde la espera del libro.
+                operation['desde'] = stamp(self.now())
         ticket = ttl = None
         if action == 'resume':
             ttl = vm.resume_ttl
@@ -994,13 +1056,16 @@ class Pool:
             self.record_power_event(vm, operation, 'arranque', epoch(operation['desde']))
         return operation
 
-    def wait_power(self, vm, target, pending, *, timeout=POWER_TIMEOUT):
+    def wait_power(self, vm, target, pending, *, timeout=POWER_TIMEOUT, stopping=None):
         deadline = time.monotonic() + timeout
         while True:
             info = self.sandbox_info(vm)
             state = self.observe(vm, info)
             if state in target:
                 return info
+            reason = self.stop_failure(stopping, info)
+            if reason:
+                raise BoatError('Boat no apagó la VM: ' + reason)
             if state not in pending or time.monotonic() >= deadline:
                 raise BoatError(POWER_UNCONFIRMED)
             self.sleep(1)
@@ -1088,7 +1153,7 @@ class Pool:
         elif state not in STOPPING:
             raise BoatError('VM aún no se puede detener')
         if wait:
-            self.wait_power(vm, STOPPED, READY | STOPPING)
+            self.wait_power(vm, STOPPED, READY | STOPPING, stopping=self.power_operation(vm))
         else:
             self.observe(vm)
 
@@ -2083,7 +2148,7 @@ class Pool:
             activity = (epoch(item['en']) for item in events(vm.journal)
                         if item['evento'] in ('soltado', 'vencido', 'arranque'))
             last = max(chain((vm.prepared,), activity))
-            if self.now() - last >= vm.idle:
+            if self.now() - last >= vm.idle and not self.snapshot_pending(info):
                 self.stop(vm, state, wait=False)
 
     def watch(self):
@@ -2110,7 +2175,8 @@ class Pool:
                     if self.watch_vm(vm, notices, floor_open=floor_open):
                         wake_repos.add(vm.repo)
                 except (Unavailable, BoatError, Denied, ValueError, TypeError, OverflowError) as error:
-                    detail = str(error) if isinstance(error, (Unavailable, BoatError)) else 'datos de Boat inválidos'
+                    known = isinstance(error, (Unavailable, BoatError, Denied))
+                    detail = str(error) if known else 'datos de Boat inválidos'
                     with lock(self.state / 'eventos.lock'):
                         append_event(self.state / 'eventos.jsonl',
                                      vm.event('rechazo', self.now(), motivo=detail))
