@@ -63,7 +63,7 @@ class EmergenciaWorkTest(ArnesLimpieza):
                         'sin-meta': None, 'sin-mirror': 'cmd=true\n',
                         'dos-mirror': 'mirror=remote-run/work/a\nmirror=remote-run/work/b\ncmd=true\n',
                         'ruta': 'mirror=remote-run/work/a/b\ncmd=true\n'}[caso])
-                seleccion = self.ejecutar(stderr_esperado=True)
+                seleccion = self.ejecutar(stderr_esperado=caso not in ('codigo', 'vacia'))
                 self.assertNotIn('horas', seleccion)
                 # Sin una corrida dudosa de por medio, la regla de 7 días sí borra.
                 if caso in ('codigo', 'vacia'):

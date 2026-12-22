@@ -625,10 +625,13 @@ def clave_copia(copia):
 
 
 espejo = runpy.run_path(sys.argv[1])['espejo']
-tareas = json.load(sys.stdin.buffer)['tasks']
+try:
+    tareas = json.load(sys.stdin.buffer)['tasks'].items()
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(2)
 protegidas = set()
 completa = True
-for numero, tarea in tareas.items():
+for numero, tarea in tareas:
     try:
         estado = tarea['status']
         if (next(iter(estado)) if isinstance(estado, dict) else estado) == 'Done':
