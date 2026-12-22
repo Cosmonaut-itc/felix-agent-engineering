@@ -1442,7 +1442,11 @@ class Pool:
                                                          if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
                                                          else ([], []))
                                     if fits_reservations(vm, args.clase, pending, capacity):
-                                        grant = self.grant(vm, args, now)
+                                        try:
+                                            grant = self.grant(vm, args, now)
+                                        except Refresh:
+                                            # Entró otro corte tras financiar: el turno sigue y vuelve a financiar.
+                                            continue
                                         remove(path)
                                         return grant
                                     blocked.add(vm.name)

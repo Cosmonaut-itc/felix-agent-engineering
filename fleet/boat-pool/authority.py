@@ -395,14 +395,18 @@ class Authority:
         data, limits, observed = sample
         now = self.pool.now()
         generation = self.installation()
-        require(digest(self.stored()) == digest(data), 'cambió el corte')
+        # Una publicación en curso cambia el comprobante antes que el libro. Para
+        # quien lee es otro corte, no una inconsistencia: se niega sin bloquear.
+        if digest(self.stored()) != digest(data):
+            raise Refresh('cambió el corte')
         require(data['instalacion'] == generation and data['config'] == self.config)
         if publish:
             require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
             require(amount(data['corte']) > book['cutoff'], 'corte regresivo')
         else:
-            require(book['generation'] == generation
-                    and book['proof'] == digest(data), 'conciliación pendiente')
+            require(book['generation'] == generation, 'conciliación pendiente')
+            if book['proof'] != digest(data):
+                raise Refresh('corte sin asentar')
         self.settle_expansions(book, observed)
         reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
@@ -804,8 +808,9 @@ class Authority:
             require(req.key not in book['operations'], 'recuperar corrida existente')
             require(book['generation'] == self.installation() and not book['blocked'])
             data = read(self.proof)
-            require(proof == book['proof'] == digest(data) and
-                    data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
+            if not proof == book['proof'] == digest(data):
+                raise Refresh('cambió el corte')
+            require(data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
             require(self.pool.now() < epoch(lease['vence']) <= limit, 'plazo sin cubrir')
             book['operations'][req.key] = dict(body=req.body, session=key, lease=lease,
                                                 vm=vm.name, id=vm.id, state='granted', limit=limit)

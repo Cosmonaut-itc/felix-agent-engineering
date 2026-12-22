@@ -369,8 +369,10 @@ corte siguiente y `pedir` hace una pasada síncrona y reintenta. El generador y 
 candado `cobertura.lock`. Otra pasada o una conciliación manual en curso
 salen con 75 sin escribir. Un corte en cualquier punto se recupera en la pasada
 siguiente: antes de publicar no cambia nada, entre publicar y conciliar el
-corte nuevo bloquea las plazas hasta el siguiente cruce, y tras conciliar
-sólo falta el estado. El LaunchAgent nunca usa `--inicio`.
+corte nuevo no concede plazas hasta asentarse, y tras conciliar sólo falta el
+estado. Un `pedir` que lee un corte recién sustituido o aún sin asentar no
+bloquea el libro: hace su propia pasada y vuelve a financiar. El LaunchAgent
+nunca usa `--inicio`.
 
 ### Modo en seco
 

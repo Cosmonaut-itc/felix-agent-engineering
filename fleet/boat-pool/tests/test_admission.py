@@ -134,6 +134,7 @@ def request(self, method, path, body=None):
     if path == '/limits' and barrier:
         (home / ('ready-' + barrier)).touch()
         test_pool.wait_for_marker(home / 'go')
+        double.limits = json.loads((home / 'limits').read_text())
     with (home / ('calls-' + barrier)).open('a') as f:
         print(method, path, file=f)
     double.now = int((home / 'clock').read_text())
@@ -712,6 +713,47 @@ class Ledger(unittest.TestCase):
         self.cli('conciliar')
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
         self.assertEqual(self.cli(*self.args)['arriendo'], token)
+
+    def test_pedir_durante_publicacion(self):
+        self.activate()
+        # El pedido lee el comprobante, y otro proceso publica un corte antes de que reserve.
+        proc = self.start(*self.args, barrier='old')
+        fixture.wait_for_marker(self.home / 'ready-old')
+        self.advance()
+        self.cli('conciliar')
+        (self.home / 'go').touch()
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertFalse(self.book()['blocked'])
+        self.assertIn(json.loads(out)['arriendo'],
+                      [op['lease']['arriendo'] for op in self.book()['operations'].values()])
+
+    def test_pedir_con_corte_sin_asentar(self):
+        self.activate()
+        self.advance()
+        before = self.book()
+        # El comprobante nuevo ya está escrito y el libro aún no: no concede ni bloquea la publicación.
+        self.cli(*self.args, expected=75)
+        self.assertEqual(self.book(), before)
+        self.cli('conciliar')
+        self.cli(*self.args)
+
+    def test_corte_entre_financiar_y_conceder(self):
+        self.activate()
+        original = authority.Authority.grant
+        def publish_first(auth, *args):
+            with patch.object(authority.Authority, 'grant', original):
+                self.advance()
+                self.cli('conciliar')
+                return original(auth, *args)
+        calls = []
+        def grant(auth, *args):
+            calls.append(args)
+            return publish_first(auth, *args) if len(calls) == 1 else original(auth, *args)
+        with patch.object(authority.Authority, 'grant', grant):
+            code, _, err = self.h.run_cli(*self.args, '--esperar', '300')
+        self.assertEqual((code, len(calls)), (0, 2), err)
+        self.assertEqual(len(self.book()['operations']), 1)
 
     def test_traspaso_externo(self):
         self.pair(211400)

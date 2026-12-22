@@ -340,7 +340,12 @@ class Generator(unittest.TestCase):
             self.h.run_cli('cobertura')
         self.assertEqual(self.published()['corte'], NOW + 200)
         self.assertEqual(self.book()['revision'], 1)
-        self.grant(expected=75)
+        # Sin asentar no concede: el pedido hace su propia pasada y sólo entonces ocupa plaza.
+        self.clock(NOW + 230, consumed=460)
+        self.assertTrue(self.grant()['arriendo'])
+        self.assertEqual(self.published()['corte'], NOW + 230)
+        self.assertEqual(self.book()['proof'], rules.digest(self.published()))
+        self.assertFalse(self.book()['blocked'])
         self.clock(NOW + 260, consumed=520)
         self.run_inside()
         self.assertEqual(self.published()['corte'], NOW + 260)
