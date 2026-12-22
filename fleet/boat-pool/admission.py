@@ -75,6 +75,10 @@ class Refresh(Denied):
     """El corte sigue íntegro, pero vencido o anterior a un efecto acotado. Pide otro corte, no bloquea."""
 
 
+class Moved(Refresh):
+    """Otro corte entró o se está asentando a mitad de la operación. Repetirla con él basta."""
+
+
 def canonical(data):
     return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
 

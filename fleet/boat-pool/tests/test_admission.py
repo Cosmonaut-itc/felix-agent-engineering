@@ -134,6 +134,7 @@ def request(self, method, path, body=None):
     if path == '/limits' and barrier:
         (home / ('ready-' + barrier)).touch()
         test_pool.wait_for_marker(home / 'go')
+        double.limits = json.loads((home / 'limits').read_text())
     with (home / ('calls-' + barrier)).open('a') as f:
         print(method, path, file=f)
     double.now = int((home / 'clock').read_text())
@@ -471,15 +472,16 @@ class Ledger(unittest.TestCase):
         self.assertEqual(self.cli(*self.args)['vm'], 'vm-dos')
         self.assertEqual(len(self.book()['operations']), 1)
 
-    def test_sonda_sin_veredicto_no_cambia_reserva(self):
+    def test_sonda_sin_veredicto_no_ata_la_corrida_a_la_vm(self):
         self.two_candidates()
         with patch.object(pool.Pool, 'check_health', side_effect=OSError):
             self.assertEqual(self.h.run_cli(*self.args)[0], 75)
-        # Otra solicitud descarta la primera. La que se cortó antes del
-        # veredicto sigue ligada a ella aunque la segunda esté disponible.
+        # Otra solicitud descarta la primera. La que se cortó antes del veredicto no
+        # obtuvo nada en ella: conserva su cuerpo y puede concederse en la segunda.
         self.h.sicken()
-        self.cli(*self.args, expected=75)
-        self.assertFalse(self.book()['operations'])
+        self.cli(*self.h.args(kind='e2e'), expected=75)
+        self.assertEqual(self.cli(*self.args)['vm'], 'vm-dos')
+        self.assertEqual(len(self.book()['operations']), 1)
 
     def race(self, *commands):
         procs = [self.start(*args, barrier='start-' + str(i)) for i, args in enumerate(commands)]
@@ -690,7 +692,7 @@ class Ledger(unittest.TestCase):
     def advance(self, elapsed=200, raw=193200):
         rows = []
         for key, s in self.book()['sessions'].items():
-            rows.append(dict(id='usage-' + key, session=key, through=NOW + elapsed,
+            rows.append(dict(id=f'usage-{elapsed}-{key}', session=key, through=NOW + elapsed,
                              seconds=elapsed * 2, closed=False, proof='usage'))
         self.data.update(corte=NOW + elapsed, vigente_hasta=NOW + elapsed + 900,
                          revision=self.book()['revision'], liquidaciones=rows)
@@ -712,6 +714,50 @@ class Ledger(unittest.TestCase):
         self.cli('conciliar')
         self.assertEqual(list(self.book()['projection']['cycles'].values()), [1200])
         self.assertEqual(self.cli(*self.args)['arriendo'], token)
+
+    def test_pedir_durante_publicacion(self):
+        self.activate()
+        # El pedido lee el comprobante, y otro proceso publica un corte antes de que reserve.
+        proc = self.start(*self.args, barrier='old')
+        fixture.wait_for_marker(self.home / 'ready-old')
+        self.advance()
+        self.cli('conciliar')
+        (self.home / 'go').touch()
+        out, err = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertFalse(self.book()['blocked'])
+        self.assertIn(json.loads(out)['arriendo'],
+                      [op['lease']['arriendo'] for op in self.book()['operations'].values()])
+
+    def test_pedir_con_corte_sin_asentar(self):
+        self.activate()
+        self.advance()
+        before = self.book()
+        # El comprobante nuevo ya está escrito y el libro aún no: no concede ni bloquea la publicación.
+        self.cli(*self.args, expected=75)
+        self.assertEqual(self.book(), before)
+        self.cli('conciliar')
+        self.cli(*self.args)
+
+    def test_corte_entre_financiar_y_conceder(self):
+        self.activate()
+        original = authority.Authority.grant
+        calls = []
+        def grant(auth, *args):
+            calls.append(args)
+            if len(calls) <= cuts:
+                self.advance(self.data['corte'] - NOW + 1)
+                self.cli('conciliar')
+            return original(auth, *args)
+        retries = pool.REFUND_MAX
+        for cuts, expected in ((retries + 1, (75, retries + 1)), (1, (0, 2))):
+            with self.subTest(cortes=cuts), patch.object(authority.Authority, 'grant', grant):
+                calls.clear()
+                # Sin --esperar: el reintento no depende de la espera del pedido.
+                code, _, err = self.h.run_cli(*self.args)
+                self.assertEqual((code, len(calls)), expected, err)
+                self.assertFalse(self.book()['blocked'])
+        self.assertEqual(len(self.book()['operations']), 1)
 
     def test_traspaso_externo(self):
         self.pair(211400)

@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
 from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
 from admission import separate_external, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
@@ -395,14 +395,18 @@ class Authority:
         data, limits, observed = sample
         now = self.pool.now()
         generation = self.installation()
-        require(digest(self.stored()) == digest(data), 'cambió el corte')
+        # Una publicación en curso cambia el comprobante antes que el libro. Para
+        # quien lee es otro corte, no una inconsistencia: se niega sin bloquear.
+        if digest(self.stored()) != digest(data):
+            raise Moved('cambió el corte')
         require(data['instalacion'] == generation and data['config'] == self.config)
         if publish:
             require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
             require(amount(data['corte']) > book['cutoff'], 'corte regresivo')
         else:
-            require(book['generation'] == generation
-                    and book['proof'] == digest(data), 'conciliación pendiente')
+            require(book['generation'] == generation, 'conciliación pendiente')
+            if book['proof'] != digest(data):
+                raise Moved('corte sin asentar')
         self.settle_expansions(book, observed)
         reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
@@ -744,31 +748,23 @@ class Authority:
 
     @staticmethod
     def bind(book, req, session):
-        binding = dict(body=req.body, session=session)
-        current = book['requests'].setdefault(req.key, binding)
-        if current.get('discarded') and current['body'] == req.body and req.key not in book['operations']:
-            require(current['session'] == session or
-                    book['sessions'][current['session']]['vm'] != book['sessions'][session]['vm'],
-                    'generación distinta')
-            book['requests'][req.key] = binding
-            return
-        require(current == binding,
-                'corrida con cuerpo o generación distintos')
+        """Financiar fija el cuerpo de la corrida. La sesión sólo la fija una concesión.
 
-    def discard_probe(self, args):
-        req = self.request(args)
-        with self.transaction() as book:
-            require(self.installation() == book['generation'] and req.key not in book['operations'])
-            binding = book['requests'][req.key]
-            require(binding == dict(body=req.body, session=args.funding[0]))
-            binding['discarded'] = True
-            self.commit(book)
+        Hasta entonces `session` es la última financiada, y otra VM puede sustituirla: el pedido
+        que cede su plaza no queda atado a ella ni descubre el rechazo tras encender la siguiente.
+        """
+        require(req.key not in book['operations'], 'recuperar corrida existente')
+        current = book['requests'].get(req.key)
+        require(current is None or current['body'] == req.body, 'corrida con cuerpo distinto')
+        book['requests'][req.key] = dict(body=req.body, session=session)
 
     def check_generation(self, book, op):
         require(self.installation() == book['generation'])
         data = read(self.proof)
+        if digest(data) != book['proof']:
+            raise Moved('corte sin asentar')
         row = data['sesiones'][op['id']]
-        require(digest(data) == book['proof'] and op['session'] == digest([op['id'], row['generacion']])
+        require(op['session'] == digest([op['id'], row['generacion']])
                 and not book['settled'].get(op['session'], {}).get('closed'), 'generación sin acreditar')
         self.require_no_stop(book, op['id'])
 
@@ -800,12 +796,12 @@ class Authority:
         with self.transaction() as book:
             self.bind(book, req, key)
             self.require_no_stop(book, vm.id)
-            require(utc(int(self.pool.now())).date() == utc(book['cutoff']).date())
-            require(req.key not in book['operations'], 'recuperar corrida existente')
             require(book['generation'] == self.installation() and not book['blocked'])
             data = read(self.proof)
-            require(proof == book['proof'] == digest(data) and
-                    data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
+            if not proof == book['proof'] == digest(data):
+                raise Moved('cambió el corte')
+            require(utc(int(self.pool.now())).date() == utc(book['cutoff']).date())
+            require(data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
             require(self.pool.now() < epoch(lease['vence']) <= limit, 'plazo sin cubrir')
             book['operations'][req.key] = dict(body=req.body, session=key, lease=lease,
                                                 vm=vm.name, id=vm.id, state='granted', limit=limit)
