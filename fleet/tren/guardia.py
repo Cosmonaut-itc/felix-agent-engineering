@@ -2,7 +2,8 @@
 
 Una pasada por repo inscrito activo, sin candado: lee el ledger en sólo lectura, mide cuánto
 lleva detenido el tren y, pasado el umbral, lanza al agente con el playbook. El agente propone;
-la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`.
+la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`. Con `solo_aviso` no lanza
+ni juzga: sólo avisa.
 """
 from contextlib import closing
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import sys
 import time
 from typing import Optional
 
+import aviso_t3
 from archivo_foto import cambios_archivo, eventos_completos, leer_estado
 from dominio import (Admitido, LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo, Rechazado, Retenido,
                      Terminal, clave, datos, desde_datos)
@@ -66,7 +68,8 @@ RESULTADOS_EN_EXPEDIENTE = 3
 DECISIONES_EN_EXPEDIENTE = 20
 
 AJUSTES = {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-5",
-           "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60}
+           "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60, "solo_aviso": False,
+           "hilos_t3": []}
 LIMITES = {"minutos": (1, 1440), "plazo_agente_s": (30, 3600), "max_diario": (1, 100),
            "tick_atorado_min": (60, 1440)}
 PRESUPUESTO_USD = (0.1, 20)
@@ -136,6 +139,16 @@ def ajustes(config):
         if not isinstance(crudo["modelo"], str) or not crudo["modelo"].strip():
             raise ValueError("guardia.modelo debe ser texto")
         resultado["modelo"] = crudo["modelo"]
+    if "solo_aviso" in crudo:
+        if not isinstance(crudo["solo_aviso"], bool):
+            raise ValueError("guardia.solo_aviso debe ser true o false")
+        resultado["solo_aviso"] = crudo["solo_aviso"]
+    if "hilos_t3" in crudo:
+        hilos = crudo["hilos_t3"]
+        if not isinstance(hilos, list) or not all(
+                isinstance(h, str) and h and h == h.strip() and not h.startswith("-") for h in hilos):
+            raise ValueError("guardia.hilos_t3 debe ser una lista de ids de hilo")
+        resultado["hilos_t3"] = hilos
     if "agente" in crudo:
         agente = crudo["agente"]
         if not isinstance(agente, list) or not agente or not all(
@@ -970,12 +983,12 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
     # Con un juicio lanzado el agente ya no vuelve: se verifica que el tick lo aplique o se reintenta.
     if resultado in VERIFICANDO:
         return "verificando"
-    if resultado == "juicio-pendiente":
+    if resultado == "juicio-pendiente" and not cfg["solo_aviso"]:
         return "reintentar"
     umbral = cfg["minutos"] * (REGLA_SIN_EFECTO if caso["con_regla"] else 1)
     if minutos_de(caso, ahora) < umbral:
         return "esperar"
-    if caso["con_regla"] or not caso["permitidas"] or not caso["utiles"] or repetido:
+    if cfg["solo_aviso"] or caso["con_regla"] or not caso["permitidas"] or not caso["utiles"] or repetido:
         return "avisar"
     intentos = episodio.get("intentos", 0)
     # El segundo intento es sólo para el error del agente: si ya respondió y el aviso falló,
@@ -1012,6 +1025,8 @@ def motivo_de_aviso(caso, episodio, repetido):
         return "Ninguna decisión permitida está admitida ahora."
     if repetido:
         return "Este candidato ya se absolvió en las últimas 24 h; un segundo absolver lo decide Felix."
+    if not episodio.get("intentos") or episodio.get("resultado") == "juicio-pendiente":
+        return "La guardia sólo avisa."
     return "Intentos del agente agotados: " + str(episodio.get("resultado", "sin resultado")) + "."
 
 
@@ -1196,6 +1211,9 @@ def enviar(repo, destino, texto, registro, estado_g, ruta_g, efectos):
     if destino.get("aviso") in AVISO_TERMINAL or llave in efectos.intentos_aviso:
         return
     efectos.intentos_aviso.add(llave)
+    destino.setdefault("t3", {"estado": "pendiente", "clave": registro["clave"], "detalle": registro.get("detalle", texto),
+                              "directo": registro["resultado"].startswith("juicio-"),
+                              "marca": clave("aviso-t3", *llave)[:12]})
     destino.update(aviso="reservado", reservado_en=ahora, registro_aviso=registro)
     guardar(ruta_g, estado_g, ahora)
     estado = efectos.avisar(texto)
@@ -1232,6 +1250,46 @@ def avisar_episodio(repo, episodio, caso, minutos, detalle, registro, efectos, e
     texto = (f"{repo}: {detalle}" if registro["resultado"].startswith("juicio-")
              else mensaje(repo, caso, minutos, detalle))
     enviar(repo, episodio, texto, registro, estado_g, ruta_g, efectos)
+
+
+def lote_vigente(repo):
+    """El último tren sin terminar del repo; un tick detenido no trae el suyo en el caso."""
+    with lectura_medicion() as db:
+        ledger = Ledger.__new__(Ledger)
+        ledger.db = db
+        trenes = ledger.estado(repo, operativo=True).trenes
+    return next((t.id for t in reversed(trenes) if not isinstance(t.fase, Terminal)), None)
+
+
+def texto_t3(repo, caso, detalle, marca, ahora):
+    lote = caso.get("tren") or (lote_vigente(repo) if caso["tipo"] == "tick" else None)
+    lineas = [aviso_t3.ENCABEZADO, "", f"Repositorio: {repo}", f"Causa: {caso['causa']}",
+              f"Detenido: {minutos_de(caso, ahora)} min", "Lote: " + (lote[:8] if lote else "ninguno en curso")]
+    if caso.get("pr"):
+        lineas.append(f"PR: #{caso['pr']}")
+    return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
+
+
+def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, ahora):
+    """Lleva a T3 los avisos ya decididos. No toca el aviso de macOS ni el curso del episodio."""
+    vigentes = {caso["clave"]: caso for caso in casos}
+    for destino in [*estado_g["dias"].values(), *estado_g["episodios"].values()]:
+        entrega = destino.get("t3")
+        if not entrega or entrega["estado"] in ("entregado", "caducado"):
+            continue
+        anterior = entrega["estado"]
+        # El rechazo de un juicio se avisa aunque su caso ya no exista; lo demás, sólo si sigue detenido.
+        caso = destino if entrega["directo"] else vigentes.get(entrega["clave"])
+        if caso:
+            texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
+            aviso_t3.entregar(entrega, hilos, texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
+        elif estado_g["episodios"].get(entrega["clave"], {}).get("carril") != "bloqueado":
+            entrega["estado"] = "caducado"
+        if entrega["estado"] != anterior:
+            registrar(repo, "guardia-t3", {"clave": entrega["clave"], "estado": entrega["estado"],
+                                           "hilo": entrega.get("hilo"), "marca": entrega["marca"],
+                                           "contesto": entrega.get("contesto", False)}, ahora)
+        guardar(ruta_g, estado_g, ahora)
 
 
 def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
@@ -1297,7 +1355,10 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         return reporte
     duracion = episodio.get("duracion_s", 0.0)
     if accion == "avisar":
-        resultado = episodio.get("resultado") or "aviso-directo"
+        resultado = episodio.get("resultado")
+        if resultado in (None, "juicio-pendiente"):
+            # Con `solo_aviso`, un juicio que esperaba el candado ya no se ejecuta: se avisa.
+            resultado = "aviso-directo"
         detalle = motivo_de_aviso(caso, episodio, repetido)
     elif accion == "reintentar":
         resultado, detalle = aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos)
@@ -1310,6 +1371,10 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
                 "modelo": cfg["modelo"] if accion == "lanzar" else episodio.get("modelo"),
                 "duracion_s": round(duracion, 1), "resultado": resultado, "detalle": detalle[:500]}
     registro.update(episodio.get("agente", {}))
+    if cfg["solo_aviso"]:
+        # Sirve para medir qué habría intentado el agente antes de decidir si se enciende.
+        registro.update(utiles=list(caso["utiles"]), habria_lanzado="lanzar" == decidir(
+            caso, episodio, dia, dict(cfg, solo_aviso=False), ahora, repetido))
     if resultado == "juicio-ejecutado":
         registrar(repo, "guardia-actuo", registro, ahora)
     elif resultado == "juicio-pendiente":
@@ -1725,6 +1790,8 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                 elif episodio.get("carril") == "libre":
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
+        if cfg["hilos_t3"]:
+            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())

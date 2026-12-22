@@ -1,0 +1,243 @@
+"""Avisos de la guardia a hilos de T3: CLI falso con el comportamiento observado del real."""
+import json
+import sys
+import unittest
+from unittest.mock import patch
+
+from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, REPO, T0, GuardiaBase, entrega
+import aviso_t3
+from dominio import Entrada, Motivo, Retenido
+import guardia
+
+PRIMERO, SEGUNDO = "hilo-1", "hilo-2"
+CLI = '''#!%s
+import json, os, sys, time
+ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hilos.json")
+def leer():
+    with open(ruta) as f: return json.load(f)
+def escribir(d):
+    with open(ruta + ".n", "w") as f: json.dump(d, f)
+    os.replace(ruta + ".n", ruta)
+d = leer(); orden, hilo = sys.argv[2], sys.argv[3]; h = d[hilo]
+d["llamadas"].append([orden, hilo]); escribir(d)
+if h.get("falla") == orden: sys.exit(1)
+if orden == "show":
+    if "crudo" in h: print(h["crudo"]); sys.exit()
+    n = int(sys.argv[5])
+    print(json.dumps({"thread": dict(h["thread"], threadId=hilo), "error": None,
+                      "messages": [{"role": "user", "runId": None, "text": t} for t in h["mensajes"][-n:]]}))
+else:
+    texto = sys.stdin.read()
+    if h.get("tarda_antes"): time.sleep(h["tarda_antes"])
+    d = leer()
+    # Como el CLI real: con una pregunta pendiente el texto se entrega como su respuesta.
+    contesta = d[hilo]["thread"]["pendingRequestCount"] > 0 or h.get("pregunta_al_enviar")
+    d[hilo]["respuestas" if contesta else "mensajes"].append(texto); escribir(d)
+    if h.get("tarda_despues"): time.sleep(h["tarda_despues"])
+    print(json.dumps({"threadId": hilo, "delivery": "answered" if contesta else "started"}))
+'''
+
+
+class AvisoT3Tests(GuardiaBase):
+    def setUp(self):
+        super().setUp()
+        self.cli = self.raiz / ".t3/bin/t3"
+        self.cli.parent.mkdir(parents=True)
+        self.cli.write_text(CLI % sys.executable)
+        self.cli.chmod(0o755)
+        libre = {"activeRunId": None, "pendingRequestCount": 0, "archived": False}
+        self.escribir({"llamadas": [], **{h: {"thread": dict(libre), "mensajes": [], "respuestas": []}
+                                          for h in (PRIMERO, SEGUNDO)}})
+        self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
+
+    def hilos(self):
+        return json.loads((self.cli.parent / "hilos.json").read_text())
+
+    def escribir(self, datos):
+        (self.cli.parent / "hilos.json").write_text(json.dumps(datos))
+
+    def cambiar(self, hilo, thread=(), **cambios):
+        datos = self.hilos()
+        datos[hilo]["thread"].update(thread)
+        datos[hilo].update(cambios)
+        self.escribir(datos)
+
+    def recibidos(self, hilo=PRIMERO):
+        return self.hilos()[hilo]["mensajes"]
+
+    def envios(self):
+        return [hilo for orden, hilo in self.hilos()["llamadas"] if orden == "send"]
+
+    def entrega(self):
+        episodio, = self.estado_guardia()["episodios"].values()
+        return episodio["t3"]
+
+    def test_hilo_libre_recibe_un_solo_aviso_con_los_datos_del_episodio(self):
+        self.seguir(0, 60)
+        texto, = self.recibidos()
+        self.assertTrue(texto.startswith(
+            "Aviso automático de la guardia del tren. No es respuesta ni autorización de Felix.\n"))
+        for dato in ("Repositorio: " + REPO, "Causa: necesita-juicio:confirmacion-candidato:",
+                     "Detenido: 20 min", "Lote: lote-1", "Detalle: La guardia sólo avisa."):
+            self.assertIn(dato, texto)
+        self.assertEqual((self.recibidos(SEGUNDO), self.envios(), len(self.avisos)), ([], [PRIMERO], 1))
+        linea = [r for r in self.registro_local() if r["tipo"] == "guardia-t3"]
+        self.assertEqual([(r["estado"], r["hilo"], r["contesto"]) for r in linea],
+                         [("entregado", PRIMERO, False)])
+
+    def test_no_envia_a_un_hilo_ocupado_y_lo_intenta_cuando_se_libera(self):
+        for nombre, ocupado, despejado in (
+                ("turno en curso", {"activeRunId": "run-1"}, {"activeRunId": None}),
+                ("pregunta pendiente", {"pendingRequestCount": 1}, {"pendingRequestCount": 0}),
+                ("archivado", {"archived": True}, {"archived": False})):
+            with self.subTest(nombre):
+                self.setUp()
+                self.cambiar(PRIMERO, ocupado)
+                self.seguir(0, 40)
+                self.assertEqual((self.envios(), len(self.avisos)), ([], 1))
+                self.cambiar(PRIMERO, despejado)
+                self.seguir(45, 60)
+                self.assertEqual((self.envios(), len(self.avisos)), ([PRIMERO], 1))
+                self.assertIn("Detenido: 45 min", self.recibidos()[0])
+                self.assertEqual(self.hilos()[PRIMERO]["respuestas"], [])
+
+    def test_sin_una_lectura_completa_no_envia_y_queda_el_aviso_de_macos(self):
+        completo = {"threadId": PRIMERO, "activeRunId": None, "pendingRequestCount": 0, "archived": False}
+        crudos = {"no es JSON": "hola", "otra forma": "[]", "sin mensajes": json.dumps({"thread": completo}),
+                  "otro hilo": json.dumps({"thread": dict(completo, threadId="x"), "messages": []}),
+                  "preguntas no numéricas": json.dumps(
+                      {"thread": dict(completo, pendingRequestCount=False), "messages": []})}
+        for campo in ("activeRunId", "pendingRequestCount", "archived"):
+            crudos["sin " + campo] = json.dumps(
+                {"thread": {k: v for k, v in completo.items() if k != campo}, "messages": []})
+        casos = [(nombre, {"crudo": crudo}) for nombre, crudo in crudos.items()] + [("falla", {"falla": "show"})]
+        for nombre, cambio in casos:
+            with self.subTest(nombre):
+                self.setUp()
+                self.cambiar(PRIMERO, **cambio)
+                self.pasar(self.pausar(25))
+                self.assertEqual((self.envios(), len(self.avisos)), ([], 1))
+                self.assertEqual(self.entrega()["estado"], "ocupado")
+
+    def test_sin_el_cli_queda_el_aviso_de_macos(self):
+        self.cli.unlink()
+        self.pasar(self.pausar(25))
+        self.assertEqual((len(self.avisos), self.entrega()["estado"]), (1, "ocupado"))
+
+    def test_plazo_vencido_con_el_mensaje_ya_entregado_no_lo_repite(self):
+        self.cambiar(PRIMERO, tarda_despues=30)
+        with patch.object(aviso_t3, "PLAZO_ENVIO_S", 1):
+            ahora = self.pausar(25)
+            self.pasar(ahora)
+            self.assertEqual(self.entrega()["estado"], "incierto")
+            self.seguir(30, 90)
+        self.assertEqual((len(self.recibidos()), self.recibidos(SEGUNDO), self.envios()), (1, [], [PRIMERO]))
+        self.assertEqual(self.entrega()["estado"], "entregado")
+
+    def test_plazo_vencido_sin_entregar_se_reintenta(self):
+        self.cambiar(PRIMERO, tarda_antes=30)
+        with patch.object(aviso_t3, "PLAZO_ENVIO_S", 1):
+            self.pasar(self.pausar(25))
+        self.assertEqual((self.recibidos(), self.entrega()["estado"]), ([], "incierto"))
+        self.cambiar(PRIMERO, tarda_antes=0)
+        self.seguir(30, 40)
+        self.assertEqual((len(self.recibidos()), self.envios()), (1, [PRIMERO, PRIMERO]))
+
+    def test_un_envio_incierto_no_pasa_al_respaldo_mientras_no_se_pueda_comprobar(self):
+        self.cambiar(PRIMERO, falla="send")
+        self.pasar(self.pausar(25))
+        self.cambiar(PRIMERO, falla="show")
+        self.seguir(30, 90)
+        self.assertEqual((self.envios(), self.recibidos(SEGUNDO)), ([PRIMERO], []))
+
+    def test_respaldo_tras_30_min_con_las_mismas_comprobaciones(self):
+        self.cambiar(PRIMERO, {"pendingRequestCount": 1})
+        self.cambiar(SEGUNDO, {"activeRunId": "run-2"})
+        self.seguir(0, 45)
+        self.assertNotIn(["show", SEGUNDO], self.hilos()["llamadas"])
+        self.seguir(50, 55)
+        self.assertIn(["show", SEGUNDO], self.hilos()["llamadas"])
+        self.assertEqual(self.envios(), [])
+        self.cambiar(SEGUNDO, {"activeRunId": None})
+        self.seguir(60, 60)
+        self.cambiar(PRIMERO, {"pendingRequestCount": 0})
+        self.seguir(65, 80)
+        self.assertEqual((len(self.recibidos(SEGUNDO)), self.recibidos(), self.envios()), (1, [], [SEGUNDO]))
+        self.assertEqual(self.hilos()[PRIMERO]["respuestas"], [])
+
+    def test_si_la_pregunta_se_abre_durante_el_envio_queda_registrado(self):
+        self.cambiar(PRIMERO, pregunta_al_enviar=True)
+        self.pasar(self.pausar(25))
+        self.assertTrue(self.hilos()[PRIMERO]["respuestas"][0].startswith(aviso_t3.ENCABEZADO))
+        self.assertTrue(self.registro_local()[-1]["contesto"])
+
+    def test_un_aviso_retenido_no_sale_si_el_tren_ya_camina(self):
+        self.cambiar(PRIMERO, {"activeRunId": "run-1"})
+        self.seguir(0, 30)
+        self.cambiar(PRIMERO, {"activeRunId": None})
+        self.seguir(35, 45, pausa=None)
+        self.assertEqual((self.envios(), self.entrega()["estado"]), ([], "caducado"))
+
+    def test_otra_pausa_es_otro_aviso(self):
+        self.seguir(0, 25)
+        self.seguir(30, 60, pausa=OTRA)
+        self.assertEqual(len(self.recibidos()), 2)
+
+    def test_el_tick_parado_nombra_el_lote_en_curso(self):
+        self.seguir(0, 5, pausa=None)
+        for minuto in (10, 15, 20, 25):
+            self.pasar(T0 + minuto * MIN)
+        texto, = self.recibidos()
+        self.assertIn("Causa: tick-parado", texto)
+        self.assertIn("Lote: lote-1", texto)
+
+    def test_sin_hilos_configurados_no_llama_al_cli(self):
+        self.configurar(solo_aviso=True)
+        self.pasar(self.pausar(25))
+        self.assertEqual((self.hilos()["llamadas"], len(self.avisos)), ([], 1))
+
+    def test_ajustes_invalidos(self):
+        for ajuste in ({"hilos_t3": "hilo"}, {"hilos_t3": [""]}, {"hilos_t3": ["--help"]}, {"hilos_t3": [3]},
+                       {"solo_aviso": 1}):
+            with self.subTest(ajuste), self.assertRaises(ValueError):
+                guardia.ajustes({"guardia": ajuste})
+
+
+class SoloAvisoTests(GuardiaBase):
+    """Ninguna causa delegable llega al agente ni a `pao-tren juicio`."""
+
+    def comprobar(self, ahora, causa):
+        self.configurar(solo_aviso=True)
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual((caso["causa"], caso["accion"]), (causa, "avisar"))
+        self.assertEqual((self.lanzamientos, self.juicios, len(self.avisos)), ([], [], 1))
+        return self.registro_local()[-1]
+
+    def test_cada_pausa_delegable_solo_avisa_y_deja_el_dato(self):
+        self.respuesta = self.propuesta()
+        registro = self.comprobar(self.pausar(25), CAUSA)
+        self.assertEqual((registro["habria_lanzado"], registro["utiles"]), (True, ["absolver"]))
+
+    def test_infraestructura_reincidente_solo_avisa(self):
+        opciones = dict(con_tren=False, relegaciones=((7, 2),),
+                        entradas=(Entrada(entrega(7, "e" * 40), 1.0, Retenido(Motivo.INFRAESTRUCTURA)),))
+        ahora = self.pausar(25, None, **opciones)
+        self.configurar()
+        plan, = self.casos(self.pasar(ahora, seco=True))
+        self.assertEqual(plan["accion"], "lanzar")
+        registro = self.comprobar(ahora, "retencion:infraestructura-reincidente")
+        self.assertTrue(registro["habria_lanzado"])
+
+    def test_un_juicio_que_esperaba_el_candado_no_se_reintenta(self):
+        self.codigos_juicio = [75]
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+        self.pasar(ahora)
+        self.assertEqual((len(self.lanzamientos), len(self.juicios)), (1, 1))
+        self.lanzamientos, self.juicios = [], []
+        self.sembrar(ahora + MIN, CONFIRMACION)
+        self.comprobar(ahora + 2 * MIN, CAUSA)
+
+
+if __name__ == "__main__":
+    unittest.main()
