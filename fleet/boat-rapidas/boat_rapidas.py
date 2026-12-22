@@ -304,9 +304,12 @@ def completa(carpeta):
 def lanzar(argumentos):
     propias, resto = opciones(argumentos)
     run = ['bash', str(Path(propias.worktree) / 'scripts/mini/run.sh')]
-    respaldo = 'auto' if propias.entorno == 'boat' else propias.entorno
+    # El `auto` de run.sh puede elegir la Mini, que sólo corre lo que se le pide por su nombre.
+    respaldo = 'mini' if propias.entorno == 'mini' else 'desk'
     entorno = dict(os.environ)
-    if entorno.get('REMOTE_RUN_HOST') == 'boat':
+    # Con un destino fijo, `auto` se queda: run.sh rechaza esa contradicción.
+    host = entorno.get('REMOTE_RUN_HOST')
+    if host == 'boat' or host == 'auto' and propias.entorno in ('auto', 'boat'):
         del entorno['REMOTE_RUN_HOST']
     if propias.entorno in ('auto', 'boat') and encendido('hasito') and propias.etiqueta.startswith(RAPIDAS):
         en_boat = {k: v for k, v in entorno.items() if k != 'REMOTE_RUN_HOST'}

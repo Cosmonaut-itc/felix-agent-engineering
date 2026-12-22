@@ -101,8 +101,11 @@ class Pruebas(Base):
     def test_apagado_no_intenta_boat(self):
         self.assertEqual(self.correr(*self.argumentos()).returncode, 0)
         self.correr(*self.argumentos(entorno='boat'), REMOTE_RUN_HOST='boat')
-        self.assertEqual(self.hosts(), ['auto', 'auto'])
-        self.assertIn('host= ', self.llamadas.read_text().splitlines()[1])
+        self.correr(*self.argumentos(), REMOTE_RUN_HOST='auto')
+        self.assertEqual(self.hosts(), ['desk'] * 3)
+        # run.sh rechaza --entorno desk con otro host en REMOTE_RUN_HOST.
+        for linea in self.llamadas.read_text().splitlines():
+            self.assertIn('host= ', linea)
 
     def test_lo_que_corrio_en_boat_no_se_repite(self):
         self.correr('encender', 'hasito')
@@ -116,21 +119,29 @@ class Pruebas(Base):
     def test_rechazo_limpio_baja_una_vez_y_deja_un_solo_recibo(self):
         self.correr('encender', 'hasito')
         r = self.correr(*self.argumentos(), BOAT_DOBLE='sin_lugar', DESK_RC='1', REMOTE_RUN_HOST='auto')
-        self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'auto']))
+        self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'desk']))
         self.assertEqual(r.stdout, f'{self.evidencia}/desk\n')
         self.assertIn('sin_lugar', r.stderr)
         self.assertEqual([p.parent.name for p in self.evidencia.glob('*/recibo.json')], ['desk'])
         self.assertTrue((self.evidencia / 'boat-rechazos/b/recibo.json').exists())
         boat, desk = self.llamadas.read_text().splitlines()
         self.assertIn('host= espera=240 ', boat)
-        self.assertIn('host=auto espera= ', desk)
+        self.assertIn('host= espera= ', desk)
         for linea in (boat, desk):
             self.assertIn('--owner yo --script s.sh', linea)
+
+    def test_con_el_host_en_desk_prueba_boat_y_lo_rechazado_sigue_en_el_desk(self):
+        self.correr('encender', 'hasito')
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='sin_lugar', REMOTE_RUN_HOST='desk')
+        self.assertEqual((r.returncode, self.hosts()), (0, ['boat', 'desk']))
+        boat, desk = self.llamadas.read_text().splitlines()
+        self.assertIn('host= ', boat)
+        self.assertIn('host=desk ', desk)
 
     def test_rama_sin_boat_baja(self):
         self.correr('encender', 'hasito')
         self.assertEqual(self.correr(*self.argumentos(), BOAT_DOBLE='viejo').returncode, 0)
-        self.assertEqual(self.hosts(), ['boat', 'auto'])
+        self.assertEqual(self.hosts(), ['boat', 'desk'])
 
     def test_suite_y_host_fijo_no_van_a_boat(self):
         self.correr('encender', 'hasito')
@@ -138,7 +149,15 @@ class Pruebas(Base):
         # verificar.py sólo lee el host del recibo cuando le piden auto.
         self.correr(*self.argumentos(entorno='mini'))
         self.correr(*self.argumentos(entorno='desk'), REMOTE_RUN_HOST='desk')
-        self.assertEqual(self.hosts(), ['auto', 'mini', 'desk'])
+        self.assertEqual(self.hosts(), ['desk', 'mini', 'desk'])
+
+    def test_destino_fijo_conserva_el_host_auto_para_que_run_lo_rechace(self):
+        for destino in ('mini', 'desk'):
+            with self.subTest(destino):
+                self.llamadas.unlink(missing_ok=True)
+                self.correr(*self.argumentos(entorno=destino), REMOTE_RUN_HOST='auto')
+                self.assertEqual(self.hosts(), [destino])
+                self.assertIn('host=auto ', self.llamadas.read_text())
 
     def test_entorno_mal_escrito_no_lanza_nada(self):
         self.correr('encender', 'hasito')
@@ -421,7 +440,7 @@ class PruebasVerdeEnBoat(Base):
     def test_fuera_de_boat_las_opciones_se_ignoran_con_aviso(self):
         opciones = ('--omitidas-esperadas', '2', '--sin-pruebas')
         r = self.correr(*self.argumentos(), *opciones, BOAT_DOBLE='sin_lugar')
-        self.assertEqual((r.returncode, self.hosts()), (0, ['boat', 'auto']))
+        self.assertEqual((r.returncode, self.hosts()), (0, ['boat', 'desk']))
         self.assertIn('ignora', r.stderr)
         r = self.correr(*self.argumentos(entorno='desk'), *opciones)
         self.assertEqual(r.returncode, 0)
