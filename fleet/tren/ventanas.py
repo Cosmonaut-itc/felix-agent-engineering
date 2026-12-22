@@ -369,6 +369,7 @@ class Plan:
     sin_ventana: set
     por_apto: dict
     negadas: list
+    previos: frozenset = frozenset()
 
     def resumen(self, repo):
         return {"repo": repo, "main": self.main, "plan": dict(sorted(self.plan.items())),
@@ -379,7 +380,7 @@ def planear(repo, config_repo, co, directorios, vivas, ahora, etiquetas):
     main = co.traer_main()
     cubierto = cubiertos(config_repo, ahora)
     previos = {cabeza(e) for e in config_repo.get("heads_autorizados", [])}
-    resultado = Plan(main, {}, set(), {}, [])
+    resultado = Plan(main, {}, set(), {}, [], previos)
     for pr, head, apto in vivas:
         doble = head not in previos and apto_doble(apto, head)
         # Un head de journal mal formado (when no numérico, entries nulo, tag que no es texto)
@@ -447,10 +448,13 @@ def guardar_estado(ruta, estado):
     atomico(ruta, json.dumps(estado, sort_keys=True).encode())
 
 
-def registrar(repo, eventos, ahora):
+@contextmanager
+def registrando(repo, eventos, ahora):
+    """Guarda `eventos` al salir. La transacción se abre antes del cuerpo: si el ledger está ocupado, no corre."""
     ledger = Ledger()
     try:
         with ledger.transaccion():
+            yield
             for tipo, payload in eventos:
                 ledger.evento(repo, tipo, ahora, payload)
     finally:
@@ -494,6 +498,9 @@ def escribir_config(ruta, repo, plan, ahora, duracion_s):
     hechos = []
     for head in sorted(plan.plan):
         pos = [i for i, e in enumerate(lista) if cabeza(e) == head]
+        if not pos and head in plan.previos:
+            # Le quitaron el OK después de planear: la próxima pasada decide sin él.
+            continue
         if head in plan.sin_ventana:
             # APTO doble sin migración: autorización simple.
             if not pos:
@@ -519,29 +526,42 @@ def escribir_config(ruta, repo, plan, ahora, duracion_s):
 
 
 @contextmanager
+def candado_exclusivo(ruta):
+    """Nunca espera: rinde falso si otro proceso lo tiene."""
+    ruta.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with ruta.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+@contextmanager
 def candado_config():
     """Un solo escritor de la config, sin una instalación en curso. Nunca espera: rinde falso si está ocupado.
 
-    No excluye a los ticks: cada uno lee la config una vez al empezar y el reemplazo es atómico.
+    No excluye a los ticks: cada uno lee la config una vez al empezar, un gancho puede releerla antes del
+    push, y el reemplazo es atómico. Agregar o renovar permisos no invalida lo que ninguno de los dos leyó.
     """
     with candado_programa(exclusivo=False) as libre:
         if not libre:
             yield False
             return
-        with (directorio_estado() / "config.lock").open("a") as escritor:
-            try:
-                fcntl.flock(escritor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                yield False
-                return
-            yield True
+        with candado_exclusivo(directorio_estado() / "config.lock") as escritor:
+            yield escritor
 
 
-def con_candado(accion, reloj, dormir, plazo_s):
-    """Corre `accion` con el candado de la config; sin él tras `plazo_s`, devuelve (False, None)."""
-    limite = reloj() + plazo_s
+def candado_pasada(repo):
+    """Una pasada por repo: su estado se lee al empezar y se guarda entero al terminar."""
+    return candado_exclusivo(estado_ruta(repo).with_suffix(".lock"))
+
+
+def con_candado(candado, accion, reloj, dormir, limite):
+    """Corre `accion` con `candado()`; si sigue ocupado al llegar a `limite`, devuelve (False, None)."""
     while True:
-        with candado_config() as libre:
+        with candado() as libre:
             if libre:
                 return True, accion()
         if reloj() >= limite:
@@ -551,41 +571,57 @@ def con_candado(accion, reloj, dormir, plazo_s):
 
 def pasada(repo, ruta_config, *, seco, reloj=time.time, escritor=None, etiquetas=None,
            vivas=None, dormir=time.sleep, plazo_candado_s=CANDADO_PLAZO_S):
-    config_repo = json.loads(Path(ruta_config).read_text())["repos"][repo]
-    ventanas = bloque(config_repo)
-    ahora = reloj()
-    leer_vivas = vivas_ledger if vivas is None else vivas
-    plan = planear(repo, config_repo, Checkout(config_repo["git"]), ventanas.migraciones,
-                   leer_vivas(repo), ahora, etiquetas_gh if etiquetas is None else etiquetas)
-    resultado = plan.resumen(repo)
+    ruta_config = Path(ruta_config)
+    limite = reloj() + plazo_candado_s
+
+    def planear_ahora():
+        config_repo = json.loads(ruta_config.read_text())["repos"][repo]
+        ventanas = bloque(config_repo)
+        ahora = reloj()
+        return ventanas, ahora, planear(
+            repo, config_repo, Checkout(config_repo["git"]), ventanas.migraciones,
+            (vivas_ledger if vivas is None else vivas)(repo), ahora, etiquetas_gh if etiquetas is None else etiquetas)
+
     if seco:
-        return 0, resultado
+        return 0, planear_ahora()[2].resumen(repo)
+
+    def aplicar():
+        ventanas, ahora, plan = planear_ahora()
+        return escribir_pasada(repo, ruta_config, plan, ventanas.duracion_s, ahora,
+                               escritor or EscritorGitHub(), reloj, dormir, limite)
+    corrio, salida = con_candado(lambda: candado_pasada(repo), aplicar, reloj, dormir, limite)
+    return salida if corrio else (75, {"repo": repo, "candado": "ocupado"})
+
+
+def escribir_pasada(repo, ruta_config, plan, duracion_s, ahora, escritor, reloj, dormir, limite):
+    """Con el candado de la pasada tomado: avisa, escribe la config y registra. Devuelve (código, resultado)."""
+    resultado = plan.resumen(repo)
     ruta_estado = estado_ruta(repo)
     estado = leer_estado(ruta_estado)
     errores = []
-    avisar(repo, plan, estado, escritor or EscritorGitHub(), errores)
+    avisar(repo, plan, estado, escritor, errores)
     eventos = negar(repo, plan, estado, ahora)
     codigo = 0
     if plan.plan:
         def escribir():
             escrito = reloj()
-            hechos, inicio, fin = escribir_config(Path(ruta_config), repo, plan, escrito, ventanas.duracion_s)
-            registro = estado.setdefault("apto_doble", {})
-            for head in hechos:
-                apto = plan.por_apto.get(head)
-                if apto is not None:
-                    registro[head] = {"pr": plan.plan[head], "apto": apto, "desde": inicio,
-                                      "autorizado_por": "apto-doble"}
-                    eventos.append(("autorizado-apto-doble", {"pr": plan.plan[head], "head": head,
-                                                              "con_ventana": head not in plan.sin_ventana,
-                                                              "apto": apto[:500]}))
-                if head not in plan.sin_ventana:
-                    eventos.append(("ventana-dada", {"pr": plan.plan[head], "head": head, "inicio": inicio,
-                                                     "fin": fin, "main": plan.main,
-                                                     "apto_doble": apto is not None}))
-            registrar(repo, eventos, escrito)
+            with registrando(repo, eventos, escrito):
+                hechos, inicio, fin = escribir_config(ruta_config, repo, plan, escrito, duracion_s)
+                registro = estado.setdefault("apto_doble", {})
+                for head in hechos:
+                    apto = plan.por_apto.get(head)
+                    if apto is not None:
+                        registro[head] = {"pr": plan.plan[head], "apto": apto, "desde": inicio,
+                                          "autorizado_por": "apto-doble"}
+                        eventos.append(("autorizado-apto-doble", {"pr": plan.plan[head], "head": head,
+                                                                  "con_ventana": head not in plan.sin_ventana,
+                                                                  "apto": apto[:500]}))
+                    if head not in plan.sin_ventana:
+                        eventos.append(("ventana-dada", {"pr": plan.plan[head], "head": head, "inicio": inicio,
+                                                         "fin": fin, "main": plan.main,
+                                                         "apto_doble": apto is not None}))
             return hechos
-        escrito, hechos = con_candado(escribir, reloj, dormir, plazo_candado_s)
+        escrito, hechos = con_candado(candado_config, escribir, reloj, dormir, limite)
         if not escrito:
             # La config no se escribió ni se registraron eventos ni se guardó el estado. Los avisos
             # sí pudieron publicarse antes del candado: la próxima pasada los reintenta y el marcador
@@ -593,7 +629,8 @@ def pasada(repo, ruta_config, *, seco, reloj=time.time, escritor=None, etiquetas
             return 75, {**resultado, "candado": "ocupado", "errores": errores}
         resultado["hechos"] = hechos
     elif eventos:
-        registrar(repo, eventos, ahora)
+        with registrando(repo, eventos, ahora):
+            pass
     vivos = {head for _, head, _ in plan.negadas}
     for llave in ("avisos", "negadas"):
         estado[llave] = {k: v for k, v in estado[llave].items() if k.split(":", 1)[0] in vivos}

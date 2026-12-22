@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -460,6 +461,63 @@ class VentanasTests(Base):
                                                         plazo_candado_s=100)
                 self.assertEqual((codigo, pausas, resultado["hechos"]), (0, [ventanas.REINTENTO_S], [head]))
                 self.assertEqual(len(self.heads_autorizados()), 1)
+
+    def al_soltar_la_config(self, vivas, accion):
+        """Corre una pasada que planea con la config ocupada; `accion` corre antes de que pueda escribir."""
+        with ExitStack() as pila:
+            pila.enter_context(candado_programa(exclusivo=True))
+
+            def dormir(segundos):
+                pila.close()
+                accion()
+            return ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA, escritor=self.escritor,
+                                   etiquetas=self.etiquetas, vivas=lambda repo: vivas, dormir=dormir,
+                                   plazo_candado_s=100)
+
+    def test_dos_pasadas_a_la_vez_conservan_la_procedencia(self):
+        self.mundo.rama("a")
+        self.mundo.archivo("AGENTS.md")
+        head = self.mundo.commit("a")
+        vivas = [(101, head, self.apto(head, [OPUS_A, OPUS_B]))]
+        self.al_soltar_la_config(vivas, lambda: self.correr(vivas, plazo_candado_s=0))
+        self.assertEqual([e["head"] for e in self.heads_autorizados()], [head])
+        self.assertEqual(ventanas.leer_estado(ventanas.estado_ruta(REPO))["apto_doble"][head]["pr"], 101)
+        self.assertEqual([t for t, _ in self.eventos()], ["autorizado-apto-doble"])
+
+    def test_con_el_ledger_ocupado_no_publica_permisos_sin_evento(self):
+        head = self.pr_con_alta("a")
+        antes = self.config.read_bytes()
+        with patch.object(Ledger, "transaccion", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.correr([(101, head, None)])
+        self.assertEqual((self.config.read_bytes(), self.respaldos()), (antes, []))
+        self.correr([(101, head, None)])
+        self.assertEqual([t for t, _ in self.eventos()], ["ventana-dada"])
+
+    def test_un_ok_retirado_despues_de_planear_no_vuelve(self):
+        head = self.pr_con_alta("a", extra=["AGENTS.md"])
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = []
+        sin_ok = json.dumps(config)
+        config["repos"][REPO]["heads_autorizados"] = [head]
+        self.config.write_text(json.dumps(config))
+        codigo, resultado = self.al_soltar_la_config([(101, head, None)], lambda: self.config.write_text(sin_ok))
+        self.assertEqual((codigo, resultado["hechos"], self.heads_autorizados()), (0, [], []))
+
+    def test_escribir_nunca_quita_un_permiso_ni_acorta_su_ventana(self):
+        # Un gancho que relee la config a mitad de un tick depende de esto.
+        por_vencer = self.pr_con_alta("a")
+        vigente = {"head": "c" * 40, "ventana": {"inicio": ventanas.utc(AHORA), "fin": ventanas.utc(AHORA + 72 * 3600)}}
+        fin = AHORA + 3600
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = [
+            PREVIO, vigente, {"head": por_vencer, "ventana": {"inicio": ventanas.utc(AHORA - 60), "fin": ventanas.utc(fin)}}]
+        self.config.write_text(json.dumps(config))
+        self.correr([(101, por_vencer, None)])
+        previo, igual, renovada = self.heads_autorizados()
+        self.assertEqual((previo, igual, renovada["head"]), (PREVIO, vigente, por_vencer))
+        self.assertGreater(ventanas.epoch(renovada["ventana"]["fin"]), fin)
+        self.assertEqual(renovada["ventana"]["inicio"], ventanas.utc(AHORA))
 
     def test_fallo_al_comentar_se_reintenta_sin_repetir_el_evento(self):
         propio = self.pr_con_alta("b")
