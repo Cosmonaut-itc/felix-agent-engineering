@@ -6,6 +6,7 @@ suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la p
 """
 from datetime import datetime, timezone
 import json
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -331,9 +332,6 @@ class Operacion(Escenario):
         original, crossed = getattr(authority.Authority, hook), []
 
         def crossing(auth, *args):
-            if crossed and not after:
-                with pool.lock(self.h.state / 'vms' / 'vm-pruebas' / 'lock', wait=False) as free:
-                    self.assertFalse(free, 'el reintento soltó la VM')
             if crossed:
                 # Cada lectura posterior cuesta un segundo: dos cortes no comparten hora.
                 self.at(self.h.api.now - NOW + 1)
@@ -353,6 +351,31 @@ class Operacion(Escenario):
         self.at(80)
         crossing, crossed = self.cross('grant', False)
         with crossing:
+            code, out, err = self.inside(*self.h.args(), '--esperar', '300')
+        self.assertEqual((code, crossed), (0, [True]), err)
+        self.assertEqual((out['id'], self.h.writes()), (VM, []))
+
+    def test_corte_al_conceder_conserva_el_candado_de_la_vm(self):
+        self.h.config['vms'].pop()
+        self.h.add_vm('vm-dos', DOS, remote_state='archived')
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross('grant', False)
+        generate = self.generate
+
+        def busy():
+            # Como `estado`, espera el candado de la VM y lo retiene mientras consulta Boat.
+            with pool.lock(self.h.state / 'vms' / NAME / 'lock'):
+                time.sleep(1)
+        rival = threading.Thread(target=busy)
+        self.addCleanup(rival.join)
+
+        def generate_with_rival():
+            rival.start()
+            time.sleep(0.2)
+            return generate()
+        with crossing, patch.object(self, 'generate', generate_with_rival):
             code, out, err = self.inside(*self.h.args(), '--esperar', '300')
         self.assertEqual((code, crossed), (0, [True]), err)
         self.assertEqual((out['id'], self.h.writes()), (VM, []))
