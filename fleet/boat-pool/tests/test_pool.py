@@ -2910,6 +2910,45 @@ class Harness(PoolFixture):
         self.assertEqual(self.notices, ['Retención de disco cerca del límite para ' + NAME])
         self.assertFalse(self.writes())
 
+    def measure_disk(self, occupied, *, age=0):
+        pool.atomic_json(self.state / 'vms' / NAME / 'disco.json',
+                         {'ocupado_pct': occupied, 'medido': self.api.now - age})
+        self.assertEqual(self.run_cli('vigilar')[0], 0)
+
+    def test_aviso_de_disco_al_pasar_de_80_y_resuelto_al_bajar_de_75(self):
+        notice = 'Disco de ' + NAME + ' por encima de 80 % en espacio o en inodos'
+        self.api.now += 60
+        for occupied, delivered in ((80, 0), (81, 1), (93, 1), (76, 1), (75, 1), (81, 1), (74, 1), (80, 1), (81, 2)):
+            with self.subTest(occupied=occupied, delivered=delivered):
+                self.measure_disk(occupied)
+                self.assertEqual(self.notices, [notice] * delivered)
+
+    def test_aviso_de_disco_se_mantiene_con_la_vm_ocupada(self):
+        self.api.now += 60
+        self.measure_disk(90)
+        with pool.lock(self.state / 'vms' / NAME / 'lock'):
+            self.measure_disk(90)
+        self.measure_disk(90)
+        self.assertEqual(len(self.notices), 1)
+
+    def test_aviso_de_disco_ignora_una_medida_vieja_o_anterior_a_preparar(self):
+        self.measure_disk(90, age=1)
+        self.api.now += 86400
+        self.measure_disk(90, age=pool.DISK_FRESH + 1)
+        self.assertFalse(self.notices)
+        self.measure_disk(90, age=pool.DISK_FRESH)
+        self.assertEqual(len(self.notices), 1)
+
+    def test_medida_de_disco_danada_no_detiene_la_vigilancia(self):
+        self.api.limits['wallet']['balanceDollars'] = 9
+        path = self.state / 'vms' / NAME / 'disco.json'
+        for damaged in ('', '[]', '{}', '{"ocupado_pct": "90", "medido": 1}', '{"ocupado_pct": 90, "medido": NaN}'):
+            with self.subTest(damaged=damaged):
+                path.write_text(damaged)
+                self.assertEqual(self.run_cli('vigilar')[0], 0)
+                self.assertEqual(len(self.notices), 1)
+                self.assertIn('monedero_usd', self.notices[0])
+
     def test_ronda10_auto_stop_acotado_al_conceder_y_reanudar(self):
         self.api.sandbox(FAKE_ID, archiveAfter=pool.stamp(NOW + 3600))
         lease = self.get_lease()

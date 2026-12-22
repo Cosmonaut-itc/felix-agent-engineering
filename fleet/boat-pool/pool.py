@@ -62,6 +62,9 @@ AUTO_STOP_CLOCK_TOLERANCE = 60
 TTL_MAX = 3 * 3600
 RENEW_BEFORE = 2 * 3600
 STOPPED_NOTICE = 12 * 86400
+# Ocupación de disco, en por ciento: avisa por encima de la primera y calla por debajo de la segunda.
+DISK_NOTICE, DISK_CLEAR = 80, 75
+DISK_FRESH = 6 * 3600
 LOCK_WAIT = 10
 # Cortes que un pedido absorbe entre financiar y conceder antes de salir con 75.
 REFUND_MAX = 3
@@ -2086,6 +2089,19 @@ class Pool:
             if self.now() - last >= vm.idle:
                 self.stop(vm, state, wait=False)
 
+    def watch_disk(self, vm, notices, previous):
+        # Sin el candado de la VM: si está ocupada, el aviso vigente no debe perderse y repetirse.
+        try:
+            measure = read_json(vm.path / 'disco.json')
+            occupied, measured = number(measure['ocupado_pct'], 0), number(measure['medido'], 0)
+        except (OSError, KeyError, TypeError, ValueError):
+            return
+        if measured < max(vm.prepared, self.now() - DISK_FRESH):
+            return
+        key = 'disco-lleno:' + vm.name
+        if occupied > DISK_NOTICE or key in previous and occupied >= DISK_CLEAR:
+            notices[key] = f'Disco de {vm.name} por encima de {DISK_NOTICE} % en espacio o en inodos'
+
     def watch(self):
         candidates = self.candidates()
         with lock(self.state / 'vigilar.lock', wait=False) as acquired:
@@ -2105,7 +2121,9 @@ class Pool:
             except BoatError:
                 notices['limites'] = 'No se pudo comprobar el piso del pool'
             wake_repos = set()
+            previous = self.previous_notices()
             for vm in candidates:
+                self.watch_disk(vm, notices, previous)
                 try:
                     if self.watch_vm(vm, notices, floor_open=floor_open):
                         wake_repos.add(vm.repo)
@@ -2135,17 +2153,19 @@ class Pool:
             append_line(self.state / 'avisos.log', stamp(self.now()) + ' ' + message)
         self.notify(message)
 
-    def warn(self, notices):
-        path = self.state / 'avisos.json'
+    def previous_notices(self):
         try:
-            previous = read_json(path)
+            return read_json(self.state / 'avisos.json')
         except FileNotFoundError:
-            previous = {}
+            return {}
+
+    def warn(self, notices):
+        previous = self.previous_notices()
         for key, message in notices.items():
             if previous.get(key) != message:
                 self.deliver_notice(message)
         if notices != previous:
-            atomic_json(path, notices)
+            atomic_json(self.state / 'avisos.json', notices)
 
     def monthly_org_cost(self, month, inventory, deleted):
         start = datetime.combine(month, datetime.min.time(), tzinfo=timezone.utc).timestamp()
