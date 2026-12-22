@@ -151,6 +151,14 @@ class Pruebas(Base):
         self.correr(*self.argumentos(entorno='desk'), REMOTE_RUN_HOST='desk')
         self.assertEqual(self.hosts(), ['desk', 'mini', 'desk'])
 
+    def test_destino_fijo_conserva_el_host_auto_para_que_run_lo_rechace(self):
+        for destino in ('mini', 'desk'):
+            with self.subTest(destino):
+                self.llamadas.unlink(missing_ok=True)
+                self.correr(*self.argumentos(entorno=destino), REMOTE_RUN_HOST='auto')
+                self.assertEqual(self.hosts(), [destino])
+                self.assertIn('host=auto ', self.llamadas.read_text())
+
     def test_entorno_mal_escrito_no_lanza_nada(self):
         self.correr('encender', 'hasito')
         sin_entorno = self.argumentos()[2:]
