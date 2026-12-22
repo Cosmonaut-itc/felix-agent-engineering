@@ -23,14 +23,16 @@ boat-rapidas --entorno auto --worktree "$PWD" --owner sesion-1 \
   --etiqueta dirigida-focal --script /tmp/prueba.sh --evidencia /tmp/evidencia
 ```
 
-`verificar.py` y `rojo.py` lo aceptan con `--lanzador ~/.local/bin/boat-rapidas`.
+`verificar.py` y `rojo.py` lo aceptan con
+`--entorno auto --lanzador ~/.local/bin/boat-rapidas`. Sin `--entorno auto` usan la Mini.
 
-- **Encendido.** Las etiquetas `dirigida-`, `repro-` y `diag-` esperan hasta 240 s
-  un lugar en Boat (`SEN_BOAT_ESPERAR` lo cambia). Si Boat no arranca la prueba,
-  sigue una sola vez en el `--entorno` pedido, `auto` por omisión. Pasa lo mismo si
-  la rama no conoce Boat o si hay cambios sin commit.
-- **Apagado**, o con otra etiqueta: va directo al `--entorno` pedido. `boat` cuenta
-  como `auto`. Para fijar Boat aunque esté apagado, llama a `run.sh --entorno boat`.
+- **Encendido.** Con `--entorno auto`, que es el valor por omisión, las etiquetas
+  `dirigida-`, `repro-` y `diag-` esperan hasta 240 s un lugar en Boat
+  (`SEN_BOAT_ESPERAR` lo cambia). Si Boat no arranca la prueba, sigue una sola vez con
+  `auto` en el desk o la Mini. Pasa lo mismo si la rama no conoce Boat o si hay cambios
+  sin commit en archivos rastreados. Los archivos sin seguimiento no viajan a Boat.
+- **Apagado**, o con otra etiqueta: va directo a `auto`. `--entorno boat` cuenta como
+  `auto`, y `desk` y `mini` fijan ese host siempre. Para fijar Boat aunque esté apagado, llama a `run.sh --entorno boat`.
 - **Nunca corre dos veces.** Si Boat la arrancó, si queda una reserva por conciliar o
   si cortaste la espera, devuelve el código de `run.sh` y su carpeta, que dice cómo
   reanudar.

@@ -1,4 +1,4 @@
-import json
+import importlib.util
 import os
 from pathlib import Path
 import signal
@@ -7,14 +7,18 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'boat_rapidas.py'
 INSTALAR = SCRIPT.with_name('instalar.sh')
+spec = importlib.util.spec_from_file_location('boat_rapidas', SCRIPT)
+boat_rapidas = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(boat_rapidas)
 # Doble de scripts/mini/run.sh: anota cada llamada y responde según BOAT_DOBLE.
 RUN = r'''#!/usr/bin/env bash
 args=" $* "
 entorno=$(sed -E 's/.* --entorno ([a-z]+) .*/\1/' <<<"$args")
-evidencia=$(sed -E 's/.* --evidencia ([^ ]+) .*/\1/' <<<"$args")
+evidencia=$(sed -E 's/.* --evidencia[ =]([^ ]+) .*/\1/' <<<"$args")
 echo "$entorno host=${REMOTE_RUN_HOST:-} espera=${SEN_BOAT_ESPERAR:-} $*" >> "$LLAMADAS"
 recibo() { mkdir -p "$evidencia/$1"; echo "$2" > "$evidencia/$1/recibo.json"; echo "$evidencia/$1"; }
 if [[ $entorno != boat ]]; then recibo desk '{"entorno":"desk"}'; exit "${DESK_RC:-0}"; fi
@@ -24,6 +28,7 @@ case $BOAT_DOBLE in
   sin_lugar) recibo b '{"run_id":null,"evidencia_completa":false,"error":"sin_lugar"}'; exit 75 ;;
   ambiguo) recibo b '{"run_id":"x","evidencia_completa":false,"resume_command":"r"}'; exit 75 ;;
   reserva) recibo b '{"run_id":null,"evidencia_completa":false,"resume_command":"r"}'; exit 75 ;;
+  interrumpida) recibo b '{"run_id":null,"evidencia_completa":false,"error":"espera Boat interrumpida"}'; exit 75 ;;
   ilegible) recibo b '{'; exit 75 ;;
   viejo) echo 'invalid choice: boat' >&2; exit 2 ;;
   espera) recibo b '{"run_id":null,"evidencia_completa":false,"error":"cortada"}'
@@ -73,7 +78,7 @@ class Pruebas(unittest.TestCase):
 
     def test_lo_que_corrio_en_boat_no_se_repite(self):
         self.correr('encender', 'hasito')
-        for doble, codigo in dict(verde=0, rojo75=75, ambiguo=75, reserva=75, ilegible=75).items():
+        for doble, codigo in dict(verde=0, rojo75=75, ambiguo=75, reserva=75, interrumpida=75, ilegible=75).items():
             with self.subTest(doble):
                 self.llamadas.unlink(missing_ok=True)
                 r = self.correr(*self.argumentos(), BOAT_DOBLE=doble)
@@ -82,15 +87,15 @@ class Pruebas(unittest.TestCase):
 
     def test_rechazo_limpio_baja_una_vez_y_deja_un_solo_recibo(self):
         self.correr('encender', 'hasito')
-        r = self.correr(*self.argumentos(entorno='desk'), BOAT_DOBLE='sin_lugar', DESK_RC='1', REMOTE_RUN_HOST='desk')
-        self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'desk']))
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='sin_lugar', DESK_RC='1', REMOTE_RUN_HOST='auto')
+        self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'auto']))
         self.assertEqual(r.stdout, f'{self.evidencia}/desk\n')
         self.assertIn('sin_lugar', r.stderr)
         self.assertEqual([p.parent.name for p in self.evidencia.glob('*/recibo.json')], ['desk'])
         self.assertTrue((self.evidencia / 'boat-rechazos/b/recibo.json').exists())
         boat, desk = self.llamadas.read_text().splitlines()
         self.assertIn('host= espera=240 ', boat)
-        self.assertIn('host=desk espera= ', desk)
+        self.assertIn('host=auto espera= ', desk)
         for linea in (boat, desk):
             self.assertIn('--owner yo --script s.sh', linea)
 
@@ -99,10 +104,39 @@ class Pruebas(unittest.TestCase):
         self.assertEqual(self.correr(*self.argumentos(), BOAT_DOBLE='viejo').returncode, 0)
         self.assertEqual(self.hosts(), ['boat', 'auto'])
 
-    def test_suite_no_va_a_boat(self):
+    def test_suite_y_host_fijo_no_van_a_boat(self):
         self.correr('encender', 'hasito')
         self.correr(*self.argumentos('suite-x'))
-        self.assertEqual(self.hosts(), ['auto'])
+        # verificar.py sólo lee el host del recibo cuando le piden auto.
+        self.correr(*self.argumentos(entorno='mini'))
+        self.correr(*self.argumentos(entorno='desk'), REMOTE_RUN_HOST='desk')
+        self.assertEqual(self.hosts(), ['auto', 'mini', 'desk'])
+
+    def test_entorno_mal_escrito_no_lanza_nada(self):
+        self.correr('encender', 'hasito')
+        sin_entorno = self.argumentos()[2:]
+        for mal in (['--ent', 'boat'], ['--ento=desk'], ['--entorno', 'deskk'], ['--work', '/x']):
+            r = self.correr(*sin_entorno, *mal)
+            self.assertEqual((r.returncode, self.llamadas.exists()), (2, False), mal)
+
+    def test_valor_que_empieza_con_guion_llega_entero(self):
+        self.correr(*self.argumentos()[:-2], '--evidencia=-logs')
+        self.assertIn('--evidencia=-logs', self.llamadas.read_text())
+
+    def test_senal_al_terminar_el_intento_cuenta(self):
+        real, enviada = signal.pthread_sigmask, []
+
+        def tarde(modo, senales):
+            if not enviada:
+                enviada.append(1)
+                os.kill(os.getpid(), signal.SIGTERM)
+            return real(modo, senales)
+
+        previo = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(boat_rapidas.signal, 'pthread_sigmask', tarde):
+            _, _, cortada = boat_rapidas.intentar(['true'], dict(os.environ))
+        self.assertTrue(cortada)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previo)
 
     def test_cortar_la_espera_no_relanza(self):
         self.correr('encender', 'hasito')

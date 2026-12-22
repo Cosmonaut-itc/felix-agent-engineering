@@ -8,8 +8,11 @@ import subprocess
 import sys
 
 REPOS = ('hasito', 'mitote')
+SENALES = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 RAPIDAS = ('dirigida-', 'repro-', 'diag-')
 ESPERA_S = '240'
+# Error del recibo cuando alguien cortó sólo a run.py con SIGINT.
+INTERRUMPIDA = 'espera Boat interrumpida'
 USO = '''Uso:
   boat-rapidas encender|apagar|estado [hasito|mitote]
   boat-rapidas --worktree RUTA --etiqueta dirigida-… [opciones de scripts/mini/run.sh]'''
@@ -46,16 +49,21 @@ def interruptor(accion, repos):
 def opciones(argumentos):
     """Separa lo que decide el lanzador; el resto pasa intacto a run.sh."""
     parser = argparse.ArgumentParser(prog='boat-rapidas', usage=USO, allow_abbrev=False)
-    for opcion in ('--worktree', '--etiqueta', '--evidencia'):
-        parser.add_argument(opcion, required=True)
-    parser.add_argument('--entorno', default='auto')
+    fijas = ('worktree', 'etiqueta', 'evidencia')
+    for opcion in fijas:
+        parser.add_argument('--' + opcion, required=True)
+    parser.add_argument('--entorno', choices=('auto', 'boat', 'desk', 'mini'), default='auto')
     propias, resto = parser.parse_known_args(argumentos)
-    resto += ['--worktree', propias.worktree, '--etiqueta', propias.etiqueta, '--evidencia', propias.evidencia]
-    return propias, resto
+    for palabra in resto:
+        # run.sh sí admite abreviaturas: una llegaría después y cambiaría el host elegido aquí.
+        nombre = palabra.split('=')[0]
+        if len(nombre) > 2 and any(('--' + opcion).startswith(nombre) for opcion in (*fijas, 'entorno')):
+            parser.error(f'escribe completa la opción {nombre}')
+    return propias, resto + [f'--{opcion}={getattr(propias, opcion)}' for opcion in fijas]
 
 
 def intentar(orden, entorno):
-    """Corre el intento en Boat. Devuelve (código, carpeta de evidencia, señal recibida)."""
+    """Corre el intento en Boat. Devuelve (código, líneas de stdout, si llegó una señal)."""
     recibida = []
     proceso = None
 
@@ -64,20 +72,26 @@ def intentar(orden, entorno):
         if proceso is not None and proceso.poll() is None:
             proceso.send_signal(numero)
 
-    anteriores = {n: signal.signal(n, reenviar) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    anteriores = {n: signal.signal(n, reenviar) for n in SENALES}
     try:
         proceso = subprocess.Popen(orden, env=entorno, stdout=subprocess.PIPE, text=True)
         if recibida:
             proceso.send_signal(recibida[0])
         lineas = []
-        for linea in proceso.stdout:
-            # La carpeta se anuncia ya, por si alguien corta la espera y debe reanudar.
-            print(linea, end='', file=sys.stderr, flush=True)
-            lineas.append(linea)
-        return proceso.wait(), lineas, bool(recibida)
+        with proceso.stdout:
+            for linea in proceso.stdout:
+                # La carpeta se anuncia ya, por si alguien corta la espera y debe reanudar.
+                print(linea, end='', file=sys.stderr, flush=True)
+                lineas.append(linea)
+        codigo = proceso.wait()
     finally:
+        # Con las señales retenidas no hay hueco: o quedó anotada, o la recibe el manejador anterior.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SENALES)
         for numero, anterior in anteriores.items():
             signal.signal(numero, anterior)
+        cortada = bool(recibida)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SENALES)
+    return codigo, lineas, cortada
 
 
 def rechazada(codigo, lineas):
@@ -92,7 +106,7 @@ def rechazada(codigo, lineas):
     try:
         recibo = json.loads((carpeta / 'recibo.json').read_text())
         limpio = (codigo == 75 and recibo['run_id'] is None and recibo['evidencia_completa'] is False
-                  and 'resume_command' not in recibo)
+                  and 'resume_command' not in recibo and recibo.get('error') != INTERRUMPIDA)
         return limpio, carpeta, recibo.get('error') or 'sin motivo'
     except (OSError, ValueError, KeyError, TypeError):
         return False, carpeta, 'recibo ilegible'
@@ -105,7 +119,7 @@ def lanzar(argumentos):
     entorno = dict(os.environ)
     if entorno.get('REMOTE_RUN_HOST') == 'boat':
         del entorno['REMOTE_RUN_HOST']
-    if encendido('hasito') and propias.etiqueta.startswith(RAPIDAS):
+    if propias.entorno in ('auto', 'boat') and encendido('hasito') and propias.etiqueta.startswith(RAPIDAS):
         en_boat = {k: v for k, v in entorno.items() if k != 'REMOTE_RUN_HOST'}
         en_boat.setdefault('SEN_BOAT_ESPERAR', ESPERA_S)
         codigo, lineas, cortada = intentar([*run, '--entorno', 'boat', *resto], en_boat)
