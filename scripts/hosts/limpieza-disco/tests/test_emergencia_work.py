@@ -14,7 +14,7 @@ from arnes_limpieza import ArnesLimpieza, inv
 
 
 class EmergenciaWorkTest(ArnesLimpieza):
-    def tarea(self, estado, corrida='en-fila', meta='mirror=remote-run/work/copia\n'):
+    def tarea(self, estado, corrida='en-fila', meta='mirror=remote-run/work/copia\ncmd=true\n'):
         run = self.rr / 'runs' / corrida
         run.mkdir()
         if meta is not None:
@@ -61,9 +61,13 @@ class EmergenciaWorkTest(ArnesLimpieza):
                 else:
                     self.tarea({'Queued': {}}, meta={
                         'sin-meta': None, 'sin-mirror': 'cmd=true\n',
-                        'dos-mirror': 'mirror=remote-run/work/a\nmirror=remote-run/work/b\n',
-                        'ruta': 'mirror=remote-run/work/a/b\n'}[caso])
-                self.assertNotIn('horas', self.ejecutar(stderr_esperado=True))
+                        'dos-mirror': 'mirror=remote-run/work/a\nmirror=remote-run/work/b\ncmd=true\n',
+                        'ruta': 'mirror=remote-run/work/a/b\ncmd=true\n'}[caso])
+                seleccion = self.ejecutar(stderr_esperado=True)
+                self.assertNotIn('horas', seleccion)
+                # Sin una corrida dudosa de por medio, la regla de 7 días sí borra.
+                if caso in ('codigo', 'vacia'):
+                    self.assertEqual(seleccion, ['dias'])
                 self.assertIn('sigo con la regla de 7 días', self.log)
 
     def test_proceso_de_otro_usuario_no_deja_incompleta_la_captura(self):
