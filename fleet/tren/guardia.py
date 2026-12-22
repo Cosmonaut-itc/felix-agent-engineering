@@ -1024,6 +1024,10 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
     return "lanzar"
 
 
+def detalle_tick(causa):
+    return "El tick conserva el candado sin terminar." if causa == "tick-atorado" else "El tick no corre."
+
+
 def motivo_de_aviso(caso, episodio, repetido):
     if episodio.get("resultado") == "escalo":
         return ESCALADA
@@ -1038,9 +1042,7 @@ def motivo_de_aviso(caso, episodio, repetido):
     if episodio.get("detalle") and episodio.get("resultado"):
         return "revisa el resultado de la actuación en el registro local"
     if caso["tipo"] == "tick":
-        if caso["causa"] == "tick-atorado":
-            return "El tick conserva el candado sin terminar."
-        return "El tick no corre."
+        return detalle_tick(caso["causa"])
     if caso["con_regla"]:
         return "La regla automática no resolvió la pausa."
     if not caso["permitidas"]:
@@ -1286,13 +1288,15 @@ def lote_vigente(repo):
     return next((t.id for t in reversed(trenes) if not isinstance(t.fase, Terminal)), None)
 
 
-def texto_t3(repo, caso, detalle, marca, ahora):
+def texto_t3(repo, caso, entrega, ahora):
     lote = caso.get("tren") or (lote_vigente(repo) if caso["tipo"] == "tick" else None)
     lineas = [aviso_t3.ENCABEZADO, "", f"Repositorio: {repo}", f"Causa: {caso['causa']}",
               f"Detenido: {minutos_de(caso, ahora)} min", "Lote: " + (lote[:8] if lote else "ninguno en curso")]
     if caso.get("pr"):
         lineas.append(f"PR: #{caso['pr']}")
-    return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
+    # `tick-atorado` y `tick-parado` son el mismo episodio: la causa pudo cambiar desde que se guardó.
+    detalle = detalle_tick(caso["causa"]) if caso["tipo"] == "tick" else entrega["detalle"]
+    return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {entrega['marca']}"])
 
 
 def sigue_detenido(repo, caso, estado_g, ahora, atorado_s):
@@ -1312,7 +1316,7 @@ def avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj):
         if not sigue_detenido(repo, caso, estado_g, ahora, cfg["tick_atorado_min"] * 60):
             continue
         anterior = entrega["estado"]
-        texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
+        texto = texto_t3(repo, caso, entrega, ahora)
         aviso_t3.entregar(entrega, cfg["hilos_t3"], texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
         if entrega["estado"] != anterior:
             registrar(repo, "guardia-t3", {"clave": caso["clave"], "estado": entrega["estado"],

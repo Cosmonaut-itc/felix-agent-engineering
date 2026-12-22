@@ -306,6 +306,17 @@ class AvisoT3Tests(GuardiaBase):
             self.pasar(ahora + 60 * MIN)
         self.assertEqual((len(self.avisos), self.envios()), (1, []))
 
+    def test_el_detalle_del_tick_es_el_de_su_causa_al_entregar(self):
+        self.sembrar(T0, None)
+        with ExitStack() as pila:
+            pila.enter_context(self.candado_del_tick())
+            self.notificar = lambda texto: pila.close()
+            causas = [self.casos(self.pasar(T0 + m * MIN))[0]["causa"] for m in (185, 190, 195)]
+        texto, = self.recibidos()
+        self.assertEqual(causas, ["tick-atorado", "tick-parado", "tick-parado"])
+        self.assertIn("Causa: tick-parado\n", texto)
+        self.assertIn("Detalle: El tick no corre.", texto)
+
     def test_un_tick_que_escribe_durante_la_relectura_no_sale_a_t3(self):
         ahora, origen = self.pausar(25), guardia.origen_pausa
         notificar = self.notificar
