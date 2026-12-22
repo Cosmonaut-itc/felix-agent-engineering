@@ -5,14 +5,14 @@ Mini no dan abasto. Está apagado por omisión. Python 3.9 y stdlib.
 
 ```sh
 boat-rapidas estado
-boat-rapidas encender            # hasito y mitote; o nombra uno
+boat-rapidas encender            # hasito, jale y mitote; o nombra uno
 boat-rapidas apagar hasito
 ```
 
 Escribe `1` o `0` en `~/.config/<repo>-pruebas/boat`. Vale para el usuario y el
 equipo donde se lanza la prueba. Al cambiarlo, cuenta desde la siguiente prueba:
 las que ya corren siguen donde están. mitote lee ese archivo en su propio
-lanzador. Hasito lo lee por el comando de abajo. Jale todavía no lo lee.
+lanzador. Hasito y Jale lo leen por los comandos de abajo.
 
 ## Lanzar una dirigida de Hasito
 
@@ -45,6 +45,31 @@ el guion. Tiene `bun`, `pytest-dirigida.sh` y Docker con PostgreSQL. No la uses 
 prueba necesita `.env`, `excels/`, la historia de Git, macOS o un servicio del desk,
 ni si se omite sola cuando le falta algo: saldría verde sin haber corrido. En esos
 casos llama a `run.sh`.
+
+## Lanzar una prueba rápida de Jale
+
+Desde un worktree de Jale, o con `--worktree RUTA`:
+
+```sh
+SEN_RUN_OWNER=sesion-1 boat-rapidas jale /tmp/focal.log contract <sha40> <filtro>
+```
+
+Admite `api-unit`, `web-unit`, `contract` y `e2e` con al menos un filtro. El SHA va
+completo.
+
+- **Encendido.** Pide lugar con prioridad `otra`, detrás de `tren` y `suite`, y espera
+  hasta 240 s (`SEN_BOAT_ESPERAR` lo cambia). Si vence la espera sin lugar, la lanza una
+  sola vez en el desk y guarda el rechazo en `<log>.boat-rechazo`.
+- **Apagado**, sin filtro, sin el SHA completo, con otro modo, con un lanzador atrasado o
+  con ajustes que Boat no lleva (`REMOTE_RUN_*`, `E2E_WORKERS`…): va directo a
+  `desktop`. No usa `auto`, que decide el host por su cuenta sin leer este interruptor.
+- **Nunca corre dos veces.** Sólo baja al desk si el recibo dice `capacidad-agotada`. Si
+  la corrida quedó pendiente por otra causa, sale con 75 e imprime el comando `recover`
+  que la recoge. Cada lanzamiento es una corrida nueva: rechaza `SEN_RUN_ID` y un log ya
+  usado, también con el interruptor apagado. Antes de lanzar reserva el log con
+  `<log>.boat-rapidas`, que se queda; si no puede crearlo, sale con 2 sin lanzar nada.
+- **Otros rechazos.** Si Boat falla antes de arrancar la prueba, el lanzador de Jale la
+  manda él mismo al desk, en el carril normal.
 
 ## Instalar
 

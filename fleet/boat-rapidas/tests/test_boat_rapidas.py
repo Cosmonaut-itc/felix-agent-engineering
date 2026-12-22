@@ -35,9 +35,27 @@ case $BOAT_DOBLE in
     trap 'exit 75' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
 esac
 '''
+# Doble de scripts/test-hosts/run-remote.sh, con el contrato de salida de Jale. Como los lanzadores
+# viejos, no conoce REMOTE_RUN_SOLO_VALIDAR: pedirle que valide lanza.
+JALE = r'''#!/usr/bin/env bash
+if [[ $1 == --comprobar-lanzador ]]; then exit "${ATRASADO:-0}"; fi
+echo "$1 dueno=${SEN_RUN_OWNER:-} id=${SEN_RUN_ID:-} prioridad=${SEN_BOAT_PRIORIDAD:-} espera=${SEN_BOAT_ESPERAR:-} ${*:3}" >> "$LLAMADAS"
+if [[ $1 != boat ]]; then echo desk > "$2"; exit "${DESK_RC:-0}"; fi
+pendiente() { echo "{\"run_id\":\"jale-1\",\"cause\":\"$1\"}" > "$2.boat-pendiente"; exit 75; }
+case $BOAT_DOBLE in
+  verde) echo 'EXIT=0' | tee "$2"; exit 0 ;;
+  rojo) echo 'EXIT=1' > "$2"; exit 1 ;;
+  rojo75) echo 'EXIT=75' > "$2"; exit 75 ;;
+  sin_lugar) pendiente 'capacidad-agotada: sin-vm' "$2" ;;
+  ambiguo) pendiente 'despacho sin confirmar' "$2" ;;
+  sin_recibo) exit 75 ;;
+  error) exit 2 ;;
+  espera) echo listo >&2; trap 'pendiente "capacidad-agotada: x" "$2"' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
+esac
+'''
 
 
-class Pruebas(unittest.TestCase):
+class Base(unittest.TestCase):
     def setUp(self):
         temporal = tempfile.TemporaryDirectory()
         self.addCleanup(temporal.cleanup)
@@ -47,7 +65,7 @@ class Pruebas(unittest.TestCase):
         run = self.raiz / 'wt/scripts/mini/run.sh'
         run.parent.mkdir(parents=True)
         run.write_text(RUN)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('REMOTE_RUN_', 'SEN_BOAT_', 'XDG_'))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('REMOTE_RUN_', 'SEN_', 'XDG_'))}
         self.env.update(HOME=str(self.raiz), LLAMADAS=str(self.llamadas))
 
     def correr(self, *args, **env):
@@ -61,12 +79,14 @@ class Pruebas(unittest.TestCase):
     def hosts(self):
         return [linea.split()[0] for linea in self.llamadas.read_text().splitlines()]
 
+
+class Pruebas(Base):
     def test_interruptor(self):
-        self.assertEqual(self.correr('estado').stdout, 'hasito\tapagado\nmitote\tapagado\n')
+        self.assertEqual(self.correr('estado').stdout, 'hasito\tapagado\njale\tapagado\nmitote\tapagado\n')
         self.assertEqual(self.correr('encender', 'hasito').stdout, 'hasito\tencendido\n')
         self.assertEqual((self.raiz / '.config/hasito-pruebas/boat').read_text(), '1\n')
-        self.assertEqual(self.correr('estado').stdout, 'hasito\tencendido\nmitote\tapagado\n')
-        self.assertEqual(self.correr('apagar').stdout, 'hasito\tapagado\nmitote\tapagado\n')
+        self.assertEqual(self.correr('estado').stdout, 'hasito\tencendido\njale\tapagado\nmitote\tapagado\n')
+        self.assertEqual(self.correr('apagar').stdout, 'hasito\tapagado\njale\tapagado\nmitote\tapagado\n')
         for mal in ([], ['encender', 'otro'], ['prender']):
             self.assertEqual(self.correr(*mal).returncode, 2, mal)
 
@@ -161,6 +181,92 @@ class Pruebas(unittest.TestCase):
         r = subprocess.run(['bash', comando, *self.argumentos()], env={**self.env, 'BOAT_DOBLE': 'verde'},
                            capture_output=True, text=True)
         self.assertEqual((r.returncode, self.hosts()), (0, ['boat']))
+
+
+class PruebasJale(Base):
+    def setUp(self):
+        super().setUp()
+        self.wt = self.raiz / 'wt'
+        run = self.wt / 'scripts/test-hosts/run-remote.sh'
+        run.parent.mkdir(parents=True)
+        run.write_text(JALE)
+        self.log = self.raiz / 'x.log'
+        self.correr('encender', 'jale')
+
+    def jale(self, *pedido, **env):
+        self.llamadas.write_text('')
+        for viejo in self.raiz.glob('x.log*'):
+            viejo.unlink()
+        return self.correr('jale', '--worktree', str(self.wt), str(self.log),
+                           *(pedido or ('contract', 'a' * 40, 'filtro')), **env)
+
+    def test_corre_en_boat_detras_del_tren_y_no_se_repite(self):
+        for doble, codigo in dict(verde=0, rojo=1, rojo75=75, ambiguo=75, sin_recibo=75, error=2).items():
+            with self.subTest(doble):
+                r = self.jale(BOAT_DOBLE=doble, SEN_BOAT_PRIORIDAD='tren')
+                self.assertEqual((r.returncode, self.hosts()), (codigo, ['boat']))
+                self.assertEqual('recover jale-1' in r.stderr, doble == 'ambiguo')
+        self.assertRegex(self.llamadas.read_text(), r'dueno=boat-rapidas id=rapidas-\S+ prioridad=otra espera=240 contract a{40} filtro')
+
+    def test_el_resultado_sale_por_stdout(self):
+        self.assertEqual(self.jale(BOAT_DOBLE='verde').stdout, 'EXIT=0\n')
+
+    def test_boat_lleno_baja_una_vez_al_desk(self):
+        r = self.jale(BOAT_DOBLE='sin_lugar', DESK_RC='1', SEN_RUN_OWNER='yo')
+        self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'desktop']))
+        self.assertIn('desktop dueno=yo id= prioridad= espera= contract', self.llamadas.read_text())
+        self.assertEqual(sorted(p.name for p in self.raiz.glob('x.log*')),
+                         ['x.log', 'x.log.boat-rapidas', 'x.log.boat-rechazo'])
+
+    def test_lo_que_no_cabe_va_directo_al_desk(self):
+        sha = 'a' * 40
+        for pedido, env in ((('contract', sha), {}), (('contract', 'rama', 'f'), {}), (('gates', sha, 'f'), {}), ((), {'SEN_RUN_OWNER': 'pao-tren'}),
+                            ((), {'REMOTE_RUN_CARRIL': 'rapido'}), ((), {'E2E_WORKERS': '2'}),
+                            ((), {'ATRASADO': '64'})):
+            with self.subTest(pedido=pedido, env=env):
+                self.assertEqual(self.jale(*pedido, BOAT_DOBLE='verde', **env).returncode, 0)
+                self.assertEqual(self.hosts(), ['desktop'])
+        self.correr('apagar', 'jale')
+        self.jale(BOAT_DOBLE='verde')
+        self.assertEqual(self.hosts(), ['desktop'])
+
+    def test_log_usado_no_lanza_nada(self):
+        for accion in ('encender', 'apagar'):
+            self.correr(accion, 'jale')
+            for nombre in ('x.log', 'x.log.boat-pendiente', 'x.log.boat-rechazo'):
+                with self.subTest(accion=accion, nombre=nombre):
+                    (self.raiz / nombre).write_text('{}')
+                    r = self.correr('jale', '--worktree', str(self.wt), str(self.log), 'contract', 'a' * 40, 'f')
+                    self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
+                    self.assertEqual((self.raiz / nombre).read_text(), '{}')
+                    (self.raiz / nombre).unlink()
+
+    def test_pendiente_sin_recibo_no_baja_al_desk(self):
+        pedido = ('jale', '--worktree', str(self.wt), str(self.log), 'contract', 'a' * 40, 'f')
+        self.assertEqual(self.correr(*pedido, BOAT_DOBLE='sin_recibo').returncode, 75)
+        self.assertEqual([p.name for p in self.raiz.glob('x.log*')], ['x.log.boat-rapidas'])
+        self.correr('apagar', 'jale')
+        self.assertEqual((self.correr(*pedido).returncode, self.hosts()), (2, ['boat']))
+
+    def test_log_sin_reservar_no_lanza_nada(self):
+        r = self.correr('jale', '--worktree', str(self.wt), str(self.raiz / 'falta/x.log'), 'contract', 'a' * 40, 'f')
+        self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
+        self.assertIn('no pude reservar', r.stderr)
+
+    def test_id_repetido_no_lanza_nada(self):
+        r = self.jale(BOAT_DOBLE='verde', SEN_RUN_ID='intento1')
+        self.assertEqual((r.returncode, self.hosts()), (2, []))
+        self.assertIn('SEN_RUN_ID', r.stderr)
+
+    def test_cortar_la_espera_de_jale_no_relanza(self):
+        proceso = subprocess.Popen([sys.executable, '-I', str(SCRIPT), 'jale', '--worktree', str(self.wt),
+                                    str(self.log), 'e2e', 'a' * 40, 'f'], env={**self.env, 'BOAT_DOBLE': 'espera'},
+                                   stderr=subprocess.PIPE, text=True)
+        proceso.stderr.readline()
+        time.sleep(0.3)
+        proceso.send_signal(signal.SIGTERM)
+        proceso.communicate(timeout=20)
+        self.assertEqual((proceso.returncode, self.hosts()), (75, ['boat']))
 
 
 if __name__ == '__main__':
