@@ -142,7 +142,8 @@ if host == 'boat':
                                                               run_id=run_id, digest=digest)))
 elif not consulta:
     log.write_text(publicacion)
-if trabajo['conexiones'] <= f.get('transportes', 0):
+if trabajo['conexiones'] <= f.get('transportes', 0) or (
+        consulta and trabajo['conexiones'] <= 1 + f.get('transportes_consulta', 0)):
     codigo = f.get('codigo_transporte', 255)
     if codigo == 127:
         if not conocido:
@@ -2108,10 +2109,10 @@ class JaleTests(Aislado):
             'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n',
         }, 2)
 
-    def comprobar_suite_cancelada(self, host, cancelada, trabajos, **plan):
+    def comprobar_suite_cancelada(self, host, cancelada, trabajos, transportes=0, **plan):
         self.adaptador = self.Jale(self.lanzador, host=host)
         self.plan({'e2e': [{'codigo': 130, 'sin_linea': True, 'fallback': True,
-                            'cancelada': cancelada, **plan}, {}]})
+                            'cancelada': cancelada, 'transportes_consulta': transportes, **plan}, {}]})
         actual, obs, efecto = self.preparar_suite_de_prueba()
         llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
         self.assertEqual(llegada.observacion.resultado_suite.detalle, 'salida-sin-recibo')
@@ -2119,8 +2120,15 @@ class JaleTests(Aislado):
         efecto = efectos[-1]
         self.assertEqual(efecto.tipo, 'reanudar-suite')
         llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
+        if transportes:
+            self.assertEqual(llegada.observacion.resultado_suite.detalle, 'salida-sin-recibo')
+            self.comprobar_corridas_suite('e2e', (1, 1, 1 + transportes))
+            actual, efectos = paso(actual, llegada.observacion)
+            efecto = efectos[-1]
+            self.assertEqual(efecto.tipo, 'reanudar-suite')
+            llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
         self.assertIsInstance(llegada.observacion.resultado_suite, Incompleto)
-        self.comprobar_corridas_suite('e2e', (1, 1, 2))
+        self.comprobar_corridas_suite('e2e', (1, 1, 2 + transportes))
         actual, efectos = paso(actual, llegada.observacion)
         self.assertEqual(efectos, ())
         obs = replace(obs, ahora=actual.trenes[0].fase.esperar_hasta)
@@ -2128,7 +2136,7 @@ class JaleTests(Aislado):
         llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
         final, _ = paso(actual, llegada.observacion)
         self.comprobar_corridas_suite('contract', (1, 1, 1))
-        self.comprobar_corridas_suite('e2e', (trabajos, trabajos, 3))
+        self.comprobar_corridas_suite('e2e', (trabajos, trabajos, 3 + transportes))
         self.assertIsInstance(final.trenes[0].fase, Certificado if trabajos == 2 else Corriendo)
 
     def test_suite_cancelada_en_el_desk_abre_clave(self):
@@ -2141,8 +2149,8 @@ class JaleTests(Aislado):
         self.comprobar_suite_cancelada('desktop', 'acreditada', 2, recibo_en_consulta=True)
 
     def comprobar_cancelada_tras_recibo(self, host, cancelada, trabajos, **plan):
-        self.comprobar_suite_cancelada(host, cancelada, trabajos, sin_linea=False, canonico=True,
-                                       cambiar={'codigo': 0}, **plan)
+        self.comprobar_suite_cancelada(host, cancelada, trabajos, **{
+            'sin_linea': False, 'canonico': True, 'cambiar': {'codigo': 0}, **plan})
 
     def test_suite_cancelada_tras_imprimir_recibo_abre_clave(self):
         self.comprobar_cancelada_tras_recibo('desktop', 'acreditada', 2)
@@ -2153,6 +2161,15 @@ class JaleTests(Aislado):
     def test_suite_cancelada_tras_imprimir_recibo_en_fallback_abre_clave(self):
         self.comprobar_cancelada_tras_recibo('boat', 'acreditada', 2, origen='rack-panel',
                                              cobertura='PARTIAL: boat omitted=1\n')
+
+    def test_suite_cancelada_tras_imprimir_recibo_sobrevive_transporte_agotado(self):
+        self.comprobar_cancelada_tras_recibo('desktop', 'acreditada', 2, transportes=3,
+                                             codigo_transporte=255, log_no_utf8=True)
+
+    def test_suite_cancelada_con_recibo_rojo_no_toma_el_codigo_del_transporte(self):
+        self.comprobar_cancelada_tras_recibo('desktop', 'acreditada', 2, transportes=3,
+                                             codigo_transporte=127, origen='rack-panel',
+                                             cambiar={'codigo': 127}, estados=['falla'])
 
     def test_suite_cancelada_tras_imprimir_recibo_sin_acreditar_conserva_clave(self):
         self.comprobar_cancelada_tras_recibo('desktop', 'sin-recibo', 1, origen='rack-panel')
