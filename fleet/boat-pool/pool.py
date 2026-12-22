@@ -944,7 +944,7 @@ class Pool:
             if self.authority.root.exists():
                 operation['enviado'] = True
             self.authority.before_stop(vm, operation)
-        ticket = None
+        ticket = ttl = None
         if action == 'resume':
             ttl = vm.resume_ttl
 
@@ -952,6 +952,7 @@ class Pool:
                 mark()
                 if before_resume is not None:
                     before_resume(resume_deadline(operation))
+                    mark()  # Confirmar espera un candado: el plazo pudo vencer ahí.
 
             def reserve():
                 # Se confirma antes de reservar y otra vez justo antes de enviar: mientras entraba otro corte o
@@ -965,12 +966,16 @@ class Pool:
                     raise
                 return ticket
             ticket = self.recut(reserve, Moved)
-        atomic_json(vm.path / 'operacion.json', operation)
-        remove(vm.path / 'auto-stop.json')
+
+        def submit():
+            # La marca va pegada al envío: un boleto vencido no deja constancia de un arranque que nadie pidió.
+            atomic_json(vm.path / 'operacion.json', operation)
+            remove(vm.path / 'auto-stop.json')
+            return self.boat.power(vm, action, ttl=ttl)
         if ticket is None:
-            self.boat.power(vm, action)
+            submit()
         else:
-            ticket.send(lambda: self.boat.power(vm, action, ttl=ttl))
+            ticket.send(submit)
         if action == 'resume':
             self.record_power_event(vm, operation, 'arranque', epoch(operation['desde']))
         return operation

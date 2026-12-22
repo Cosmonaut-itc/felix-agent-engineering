@@ -487,7 +487,7 @@ class Operacion(Escenario):
             control.send_power(vm, 'resume', before_resume=confirm)
         self.assertEqual((len(asked), self.h.writes(), self.book()['expansions']), (2, [], {}))
 
-    def resume_dos(self, started=None):
+    def resume_dos(self, started=None, before_resume=None):
         control = pool.Pool(pool.read_json(self.h.config_file), self.h.state, boat_factory=self.h.api.factory,
                             now=lambda: self.h.api.now)
         vm, = (item for item in control.candidates() if item.id == DOS)
@@ -496,8 +496,36 @@ class Operacion(Escenario):
             when = pool.stamp(started)
             pool.atomic_json(marker, dict(id='previa', sandbox_id=DOS, accion='resume', desde=when, inicio=when))
         with pool.lock(vm.path / 'lock'):
-            control.send_power(vm, 'resume')
+            control.send_power(vm, 'resume', before_resume=before_resume)
         return pool.read_json(marker)
+
+    def slow_confirm(self, seconds):
+        """La segunda confirmación, ya con la expansión reservada, tarda `seconds` en obtener su candado."""
+        asked = []
+
+        def confirm(_):
+            asked.append(True)
+            if len(asked) == 2:
+                self.at(self.h.api.now - NOW + seconds)
+        return confirm
+
+    def test_reanudacion_que_vence_al_confirmar_no_se_reenvia(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        started = self.h.api.now - pool.RESUME_TIMEOUT + 1
+        with self.assertRaisesRegex(pool.BoatError, pool.POWER_UNCONFIRMED):
+            self.resume_dos(started, self.slow_confirm(2))
+        self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
+        marker = pool.read_json(self.h.state / 'vms' / 'vm-dos' / 'operacion.json')
+        self.assertEqual((marker['id'], marker['desde']), ('previa', pool.stamp(started)))
+
+    def test_boleto_que_vence_al_confirmar_no_deja_marca_de_arranque(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        with self.assertRaisesRegex(rules.Denied, 'no se envió'):
+            self.resume_dos(before_resume=self.slow_confirm(61))
+        self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
+        self.assertFalse((self.h.state / 'vms' / 'vm-dos' / 'operacion.json').exists())
 
     def test_corte_al_encender_cuenta_el_plazo_desde_el_envio(self):
         self.inaugurate(raw=600000)
