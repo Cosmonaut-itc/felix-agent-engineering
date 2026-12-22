@@ -2939,6 +2939,21 @@ class Harness(PoolFixture):
         self.measure_disk(90, age=pool.DISK_FRESH)
         self.assertEqual(len(self.notices), 1)
 
+    def test_aviso_de_disco_no_se_repite_tras_una_medida_que_no_cuenta(self):
+        path = self.state / 'vms' / NAME / 'disco.json'
+        def expire():
+            self.api.now += pool.DISK_FRESH + 1
+        for name, lose in (('vencida', expire), ('ilegible', lambda: path.write_text('[]')), ('ausente', path.unlink)):
+            with self.subTest(name):
+                self.api.now += 60
+                self.measure_disk(74)
+                self.notices.clear()
+                self.measure_disk(90)
+                lose()
+                self.assertEqual(self.run_cli('vigilar')[0], 0)
+                self.measure_disk(90)
+                self.assertEqual(len([notice for notice in self.notices if 'Disco' in notice]), 1)
+
     def test_medida_de_disco_danada_no_detiene_la_vigilancia(self):
         self.api.limits['wallet']['balanceDollars'] = 9
         path = self.state / 'vms' / NAME / 'disco.json'
