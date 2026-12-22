@@ -74,6 +74,11 @@ class Base(unittest.TestCase):
             ts=ts.isoformat(timespec='microseconds').replace('+00:00', 'Z'),
             volumes={'/System/Volumes/Data': dict(freeBytes=int(gib * GIB))})))
 
+    def sin_espacio(self):
+        datos = json.loads(self.muestra.read_text())
+        datos['volumes']['/System/Volumes/Data']['freeBytes'] = None
+        self.muestra.write_text(json.dumps(datos))
+
     def correr(self, *argumentos):
         return subprocess.run([sys.executable, '-IB', str(self.programa), *argumentos],
                               env=dict(HOME=str(self.home), PATH=os.environ['PATH']),
@@ -103,6 +108,25 @@ class Avisos(Base):
     def test_las_lecturas_bajas_deben_ser_seguidas(self):
         self.pasar(19, 21, 19)
         self.assertEqual(self.mensajes(), [])
+
+    def test_una_medicion_invalida_corta_la_racha(self):
+        for hace, libre in ((0, None), (600, 19)):
+            with self.subTest(hace=hace, libre=libre):
+                self.pasar(26, 19)
+                self.medir(19, hace=hace)
+                if libre is None:
+                    self.sin_espacio()
+                self.assertEqual(self.correr().returncode, 2)
+                self.pasar(19)
+                self.assertEqual(self.mensajes(), [])
+
+    def test_una_medicion_invalida_no_rearma_el_episodio(self):
+        self.pasar(19, 19)
+        self.medir(19)
+        self.sin_espacio()
+        self.assertEqual(self.correr().returncode, 2)
+        self.pasar(19, 19)
+        self.assertEqual(len(self.mensajes()), 1)
 
     def test_veinte_exactos_no_avisa(self):
         self.pasar(20, 20, 20)
@@ -150,9 +174,7 @@ class Errores(Base):
 
     def test_medicion_sin_espacio(self):
         self.medir(19)
-        datos = json.loads(self.muestra.read_text())
-        datos['volumes']['/System/Volumes/Data']['freeBytes'] = None
-        self.muestra.write_text(json.dumps(datos))
+        self.sin_espacio()
         self.fallar('no trae el espacio libre')
 
     def test_medicion_ausente(self):
@@ -172,6 +194,8 @@ class Errores(Base):
         corrida = self.correr('--seco')
         self.assertEqual(json.loads(corrida.stdout)['libre_gib'], 18.0)
         self.assertIn('entrega', json.loads(corrida.stdout)['estado'])
+        self.sin_espacio()
+        self.assertEqual(self.correr('--seco').returncode, 2)
         self.assertEqual((self.mensajes(), self.estado.read_text()), ([], antes))
 
 

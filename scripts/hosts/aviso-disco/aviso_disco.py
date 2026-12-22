@@ -53,8 +53,15 @@ def leer_muestra(ruta, ahora):
     return ts, libre
 
 
-def observar(estado, ts, libre):
-    """Cuenta lecturas bajas y abre o cierra el episodio; una medición repetida no cuenta dos veces."""
+def observar(estado, medicion):
+    """Cuenta lecturas bajas y abre o cierra el episodio.
+
+    Una medición repetida no cuenta dos veces. Una inválida (None) corta la racha y conserva el episodio.
+    """
+    if medicion is None:
+        estado['bajas'] = 0
+        return
+    ts, libre = medicion
     if libre >= REARME:
         estado.update(bajas=0, entrega=None)
     elif ts != estado.get('ts'):
@@ -95,13 +102,21 @@ def main(argv=None):
     ahora = time.time()
     try:
         hilos = leer_hilos(CONFIG)
-        ts, libre = leer_muestra(MUESTRA, ahora)
     except ValueError as error:
         print(f'aviso-disco: {error}', file=sys.stderr)
         return 2
+    try:
+        medicion = leer_muestra(MUESTRA, ahora)
+    except ValueError as error:
+        print(f'aviso-disco: {error}', file=sys.stderr)
+        medicion = None
+    codigo = 0 if medicion else 2
     if seco:
+        if not medicion:
+            return codigo
         estado = leer_estado(ESTADO)
-        observar(estado, ts, libre)
+        observar(estado, medicion)
+        libre = medicion[1]
         print(json.dumps(dict(libre_gib=round(libre / GIB, 1), estado=estado), ensure_ascii=False))
         return 0
     ESTADO.parent.mkdir(parents=True, exist_ok=True)
@@ -109,16 +124,18 @@ def main(argv=None):
         try:
             fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0
+            return codigo
         estado = leer_estado(ESTADO)
-        observar(estado, ts, libre)
+        observar(estado, medicion)
         guardar(ESTADO, estado)
         entrega = estado.get('entrega')
-        if entrega and entrega.get('estado') != 'entregado':
+        if medicion and entrega and entrega.get('estado') != 'entregado':
+            ts, libre = medicion
             aviso_t3.entregar(entrega, hilos, texto(entrega, libre), ahora, lambda: guardar(ESTADO, estado))
             guardar(ESTADO, estado)
-            print(f'{ts} {libre / GIB:.1f} GiB, aviso {entrega["estado"]}')
-    return 0
+            contesto = ', contestó una pregunta abierta' if entrega.get('contesto') else ''
+            print(f'{ts} {libre / GIB:.1f} GiB, aviso {entrega["estado"]}{contesto}')
+    return codigo
 
 
 if __name__ == '__main__':

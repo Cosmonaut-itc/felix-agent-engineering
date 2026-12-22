@@ -2,9 +2,9 @@
 
 Manda un mensaje a un hilo de T3 Code cuando a la Mini le quedan menos de 20 GiB libres. No mide el disco ni borra nada: lee cada minuto la medición que publica [mini-vigilante](../mini-vigilante/README.md).
 
-- **Cuándo avisa:** con dos mediciones seguidas por debajo de 20 GiB. Una medición repetida cuenta una vez.
+- **Cuándo avisa:** con dos mediciones seguidas por debajo de 20 GiB. Una medición repetida cuenta una vez. Una inválida o vencida corta la racha.
 - **Cuántas veces:** una por episodio. El episodio termina al llegar a 25 GiB; si después vuelve a bajar, avisa otra vez.
-- **A quién:** al primer hilo de la lista que no tenga turno en curso ni preguntas abiertas. Si está ocupado, reintenta cada minuto; a los 30 minutos prueba también el siguiente. El envío es el de [la guardia del tren](../../../fleet/tren/aviso_t3.py), que evita contestar una pregunta por error y repetir un aviso sin confirmar.
+- **A quién:** al primer hilo de la lista que no tenga turno en curso ni preguntas abiertas. Si está ocupado, reintenta cada minuto; a los 30 minutos prueba también el siguiente. El envío es el de [la guardia del tren](../../../fleet/tren/aviso_t3.py), que lee el hilo justo antes de enviar y no repite un aviso sin confirmar. Si el hilo abre una pregunta en los segundos entre esa lectura y el envío, el aviso la contesta; el registro lo dice.
 
 ## Configuración
 
