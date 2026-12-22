@@ -721,7 +721,7 @@ El lanzador de un repositorio puede dejar en la carpeta de la VM un
 entre espacio e inodos, y `medido`, los segundos Unix de la medida. `vigilar`
 avisa una vez al pasar de 80 % y vuelve a avisar sólo después de bajar de 75 %.
 Ignora una medida de más de 6 horas, anterior a la última preparación de la VM
-o ilegible.
+o ilegible, y conserva el aviso como estaba.
 
 Si la llave tiene un alcance que impide listar llaves, `vigilar` registra
 que no pudo comprobar su vencimiento. Los avisos se escriben en `avisos.log`

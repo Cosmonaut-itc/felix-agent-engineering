@@ -2091,15 +2091,17 @@ class Pool:
 
     def watch_disk(self, vm, notices, previous):
         # Sin el candado de la VM: si está ocupada, el aviso vigente no debe perderse y repetirse.
+        # Por lo mismo, una medida que no cuenta deja el aviso como estaba.
+        key = 'disco-lleno:' + vm.name
+        full = key in previous
         try:
             measure = read_json(vm.path / 'disco.json')
             occupied, measured = number(measure['ocupado_pct'], 0), number(measure['medido'], 0)
+            if measured >= max(vm.prepared, self.now() - DISK_FRESH):
+                full = occupied >= DISK_CLEAR if full else occupied > DISK_NOTICE
         except (OSError, KeyError, TypeError, ValueError):
-            return
-        if measured < max(vm.prepared, self.now() - DISK_FRESH):
-            return
-        key = 'disco-lleno:' + vm.name
-        if occupied > DISK_NOTICE or key in previous and occupied >= DISK_CLEAR:
+            pass
+        if full:
             notices[key] = f'Disco de {vm.name} por encima de {DISK_NOTICE} % en espacio o en inodos'
 
     def watch(self):
