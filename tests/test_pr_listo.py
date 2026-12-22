@@ -177,7 +177,7 @@ class Flujo(unittest.TestCase):
         self.ready(dict(D, nivel="alto", pendiente=False, verificado=True))
         self.blocked("crear", autorizado=True, listado=LIST)
         self.blocked("revision", apto=A)
-        pair = [V, dict(V, modelo="opus-5.5")]
+        pair = [V, dict(V, modelo="opus-5.6")]
         for bad in ([V, V], [V, dict(pair[1], head="f"*40)], [V, dict(pair[1], esfuerzo="low")]):
             self.blocked("revision", apto=dict(A, revisores=bad))
         apto = dict(A, revisores=pair)
@@ -527,9 +527,9 @@ class Flujo(unittest.TestCase):
         self.run_step("respuesta")
         self.run_step("confirmar", pr=PR)
         self.blocked("revision", apto=A)
-        pair = dict(A, revisores=[V, dict(V, modelo="opus-5.5")], verificado="Verificado")
+        pair = dict(A, revisores=[V, dict(V, modelo="opus-5.6")], verificado="Verificado")
         for bad in (dict(head="d"*40), dict(hallazgos_abiertos=1),
-                    dict(revisores=[V, dict(V, modelo="opus-5.5", veredicto="NO APTO")])):
+                    dict(revisores=[V, dict(V, modelo="opus-5.6", veredicto="NO APTO")])):
             self.blocked("revision", apto=dict(pair, **bad))
         self.run_step("revision", apto=pair)
         t = dict(T, decision=d, apto=pair, autorizado_head=None)
@@ -553,7 +553,7 @@ class Flujo(unittest.TestCase):
         self.run_step("conciliar", listado=dict(LIST, lecturas=[PR]))
         self.blocked("revision", apto=anterior["apto"])
         self.blocked("revision", apto=A)
-        par = dict(A, revisores=[V, dict(V, modelo="opus-5.5")], verificado="Verificado")
+        par = dict(A, revisores=[V, dict(V, modelo="opus-5.6")], verificado="Verificado")
         self.run_step("revision", apto=par)
         t = dict(T, decision=d, apto=par)
         self.blocked("entregar", **dict(t, autorizado_head="e"*40))
@@ -928,7 +928,7 @@ runpy.run_path(sys.argv[1], run_name="__main__")
                     self.ready(cambio)
                     if op == "crear":
                         self.blocked("crear", **datos, decision=cambio)
-                        self.run_step("revision", apto=dict(A, revisores=[V, dict(V, modelo="opus-5.5")],
+                        self.run_step("revision", apto=dict(A, revisores=[V, dict(V, modelo="opus-5.6")],
                                                            verificado="Verificado"))
                         self.assertIn("argumentos", self.create())
                     else:

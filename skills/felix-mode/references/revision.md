@@ -85,9 +85,9 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
     de aportarlas. Para renovar un cierre ya registrado, presenta ese
     mismo objeto como `constancia_cierre`. El puesto conserva su NO APTO.
   - El ejemplo pide una delta GPT desde A. Si sube a alto, la completa
-    lleva gpt-6.3-astra y opus-5.5 en `high`, independientes y con contexto
+    lleva gpt-6.3-astra y opus-5.6 en `high`, independientes y con contexto
     nuevo. Si ambos aprueban A y una delta GPT aprueba B, en **APTO doble**
-    falta sólo opus-5.5 en `high` desde A sobre B si el delta es acotado.
+    falta sólo opus-5.6 en `high` desde A sobre B si el delta es acotado.
     Deben quedar los dos APTO literales sobre B. Si B sólo sincronizó A
     con APTO vigente, sin doble se evitan ambos despachos y con doble
     ambos revisan B. El respaldo de **Normal** ocupa el puesto GPT.
@@ -108,7 +108,7 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   pstack pida `interrogate`, `thermos` o un veredicto independiente para
   un cambio normal, ese revisor cumple el paso.
 - **Alto riesgo.** Corre `interrogate` con dos revisores independientes:
-  el revisor GPT de **Normal** por Transporte, siempre como Reviewer A, y opus-5.5
+  el revisor GPT de **Normal** por Transporte, siempre como Reviewer A, y opus-5.6
   en `high`, el asiento Claude que trae la hoja. Ese asiento corre sólo en
   las rondas completas de alto riesgo y en el **APTO doble**. Vetas sus hallazgos con **Prueba**.
   Cuentan como señales: escrituras a producción o a un sistema de cliente
@@ -256,7 +256,7 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
 - **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
   [Entrega al tren](merge.md#entrega-al-tren) puede pedir, justo
   antes de entregar, el veredicto que falte del revisor GPT de **Normal** o de
-  opus-5.5 en `high` sobre el SHA que entregas. Un asiento que no revisó el
+  opus-5.6 en `high` sobre el SHA que entregas. Un asiento que no revisó el
   cambio hace una ronda completa sobre el diff completo, con el brief
   original. Uno que revisó un head anterior, con cualquiera de sus modelos, hace la ronda que fija **Ronda
   delta**: una delta desde ese head, o una completa cuando esa regla la
@@ -306,18 +306,18 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   propuesta, y la regla sigue **Unidades**. El hallazgo se corrige igual en
   el PR. Un hallazgo de juicio no lleva regla.
 - **Diseño.** `architect` y `arena` no son review de cambios. En diseño
-  normal, la fase B de `architect` corre `arena` con un solo runner opus-5.5
+  normal, la fase B de `architect` corre `arena` con un solo runner opus-5.6
   que entrega dos candidatos estructuralmente distintos. Tú eliges y no hay
   juez cruzado.
 - **Diseño disputado.** Lo es un cambio de alto riesgo, con las señales de
-  **Alto riesgo**, o un diseño cuyos dos candidatos de opus-5.5 empatan en la
+  **Alto riesgo**, o un diseño cuyos dos candidatos de opus-5.6 empatan en la
   rúbrica sin un ganador claro. En alto riesgo, `arena` corre desde el inicio
-  con opus-5.5 y gpt-6.3-astra. En un empate, conserva los dos candidatos de
-  opus-5.5 y suma uno de gpt-6.3-astra. En ambos casos, gpt-6.3-astra en `high`
+  con opus-5.6 y gpt-6.3-astra. En un empate, conserva los dos candidatos de
+  opus-5.6 y suma uno de gpt-6.3-astra. En ambos casos, gpt-6.3-astra en `high`
   es el juez único de todos los candidatos, con fable-5.2 en `high` como
   fallback, según el routing. En
   todo diseño disputado corre además el `arena` de implementación del paso 4
-  del playbook Feature, con opus-5.5 y gpt-6.3-astra, y produce dos
+  del playbook Feature, con opus-5.6 y gpt-6.3-astra, y produce dos
   implementaciones completas aunque no veas varias formas válidas. Fuera de ese caso, un solo delegado implementa
   contra el sketch elegido.
 - **Sin revisor.** Si no puede correr ningún revisor independiente, la

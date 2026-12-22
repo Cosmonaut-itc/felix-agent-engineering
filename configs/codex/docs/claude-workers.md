@@ -7,7 +7,7 @@ Ruta **Codex → Claude**.
 Primera opción. Sigue `~/.agents/docs/t3-delegation.md` con lo propio de
 esta ruta:
 
-- Instancia `claudeAgent`, con ids completos como `claude-opus-5-5` en vez
+- Instancia `claudeAgent`, con ids completos como `claude-opus-5-6` en vez
   de los alias del CLI. `options` lleva sólo `{ "effort": "<nivel>" }`.
 - A diferencia de `--safe-mode`, el hijo carga el `CLAUDE.md` global, skills,
   plugins, hooks y MCP. El brief abre diciendo que es un encargo delegado,
@@ -21,7 +21,7 @@ esta ruta:
 ### Preparar y lanzar
 
 Antes de la primera invocación, comprueba `claude --version` y `claude --help`.
-Los nombres de routing `opus-5.5`, `sonnet-5.5` y `haiku-5.5` se pasan con los
+Los nombres de routing `opus-5.6`, `sonnet-5.6` y `haiku-5.5` se pasan con los
 alias `opus`, `sonnet` y `haiku`.
 
 El modo `-p` **omite el diálogo de confianza del workspace**: ejecuta sólo

@@ -8,10 +8,10 @@ Elige siempre dentro de esta tabla; es la única copia, y los entrypoints
 globales apuntan aquí. Las puntuaciones son preferencias
 operativas (10 = mejor; en costo, más económico) y se ajustan con resultados
 observados. Inteligencia y gusto de gpt-6.3-astra, gpt-6.2-astra,
-gpt-6.2-sol, gpt-6.1-terra, sonnet-5.5 y haiku-5.5 son hipótesis iniciales,
-pendientes de calibrar con encargos propios. Gusto valora criterio de
-producto, claridad y coherencia visual; admitir imágenes no demuestra buen
-gusto.
+gpt-6.2-sol, gpt-6.1-terra, opus-5.6, sonnet-5.6 y haiku-5.5 son hipótesis
+iniciales, pendientes de calibrar con encargos propios. opus-5.6 y sonnet-5.6
+parten de las notas de sus versiones 5.5. Gusto valora criterio de producto,
+claridad y coherencia visual; admitir imágenes no demuestra buen gusto.
 
 | Modelo        | costo | inteligencia | gusto | Cuándo |
 |---------------|-------|--------------|-------|--------|
@@ -19,8 +19,8 @@ gusto.
 | gpt-6.2-astra | 5     | 10           | 7     | Fallback de fable-5.2; ver «Roles de pstack». |
 | gpt-6.2-sol   | 9     | 9            | 6     | Respaldo de gpt-6.3-astra en las reviews de cambios, en high. |
 | gpt-6.1-terra | 10    | 8            | 6     | Computer Use y QA con usuarios simulados (`launch-qa`); cuesta la mitad que gpt-6.2-sol. |
-| opus-5.5      | 8     | 9            | 9     | Gusto visual, decisiones de producto e implementación compleja. |
-| sonnet-5.5    | 6     | 7            | 7     | Implementación habitual y trabajo en el entorno Claude que no requiera el juicio de Opus. |
+| opus-5.6      | 8     | 9            | 9     | Gusto visual, decisiones de producto e implementación compleja. |
+| sonnet-5.6    | 6     | 7            | 7     | Implementación habitual y trabajo en el entorno Claude que no requiera el juicio de Opus. |
 | haiku-5.5     | 10    | 6            | 4     | Exploración, lectura y extracción de alto volumen, e implementación clara y fácil de verificar. |
 
 Ninguna ruta es gratis. Administra **dos presupuestos limitados: Codex y
@@ -32,8 +32,8 @@ Sólo los modelos Claude implementan. Elige por la complejidad del encargo:
 | Encargo | Implementa |
 |---------|------------|
 | Claro y fácil de verificar | haiku-5.5 en `medium` |
-| Habitual | sonnet-5.5 en `high` |
-| Complejo: alto riesgo según `felix-mode`, diseño que cruza módulos, bug de causa desconocida o problema de rendimiento | opus-5.5 en `medium` |
+| Habitual | sonnet-5.6 en `high` |
+| Complejo: alto riesgo según `felix-mode`, diseño que cruza módulos, bug de causa desconocida o problema de rendimiento | opus-5.6 en `medium` |
 
 Los modelos GPT no implementan, salvo el candidato gpt-6.3-astra de `arena` en
 diseño disputado (ver «Roles de pstack»). Revisan cambios, compiten y juzgan en
@@ -113,8 +113,8 @@ Tienes **permiso permanente** de escalar a un modelo o esfuerzo mejor cuando
 el output no da la talla, sin preguntar. Escala ante contradicciones,
 hipótesis pendientes o criterios de aceptación incumplidos por razonamiento;
 entrega al nuevo intento la evidencia útil del anterior. En implementación,
-la escalera es haiku-5.5, sonnet-5.5 en `high`, opus-5.5 en `medium` y
-opus-5.5 en `high`.
+la escalera es haiku-5.5, sonnet-5.6 en `high`, opus-5.6 en `medium` y
+opus-5.6 en `high`.
 
 La falta de contexto, acceso o herramientas se resuelve aparte, no escalando.
 Si ninguna opción de la tabla basta, devuelve el estado parcial y la decisión
@@ -125,15 +125,15 @@ pendiente.
 Las reviews de cambios las hace un revisor independiente con gpt-6.3-astra en
 esfuerzo `high`. Si gpt-6.3-astra no está disponible o su corrida termina sin
 veredicto, la misma ronda pasa a gpt-6.2-sol en `high`, como fija `felix-mode`. En un cambio de alto riesgo, según lo juzgue el orquestador,
-se suma opus-5.5 en `high` como segundo revisor independiente de las rondas
+se suma opus-5.6 en `high` como segundo revisor independiente de las rondas
 completas. En las rutas sensibles de un repositorio inscrito en el tren, el
 APTO doble de `felix-mode` añade un segundo revisor sobre el SHA que se entrega. Cuando el usuario pide consejo, revisan juntos gpt-6.2-sol en
-`high`, opus-5.5 en `high` y fable-5.2 en `high`, con el fallback de «Roles de
+`high`, opus-5.6 en `high` y fable-5.2 en `high`, con el fallback de «Roles de
 pstack», como define `felix-mode`.
 Fuera de esos casos, ningún otro modelo revisa cambios. El orquestador veta el cambio y los hallazgos.
 
 UI/UX: primero un prototipo de fidelidad baja o media aprobado por el dueño.
-Si faltan prototipo y guía, diseña opus-5.5. Implementa con los criterios
+Si faltan prototipo y guía, diseña opus-5.6. Implementa con los criterios
 generales y verifica contra el diseño y sus estados de interacción.
 
 ## Roles de pstack
@@ -144,17 +144,17 @@ defaults de pstack. A partir de ahí rigen Esfuerzo y Escalado.
 
 | Rol de pstack | Punto de partida |
 |---------------|------------------|
-| `feature, refactoring`, `bug-fix`, `hillclimb` | sonnet-5.5 en `high`; opus-5.5 en `medium` si el encargo es complejo y haiku-5.5 en `medium` si es claro y fácil de verificar, según Modelos. |
-| `perf-issue` | opus-5.5 en `medium`: un problema de rendimiento es complejo según Modelos. |
-| `strongest judgment` | opus-5.5 en `medium`. |
+| `feature, refactoring`, `bug-fix`, `hillclimb` | sonnet-5.6 en `high`; opus-5.6 en `medium` si el encargo es complejo y haiku-5.5 en `medium` si es claro y fácil de verificar, según Modelos. |
+| `perf-issue` | opus-5.6 en `medium`: un problema de rendimiento es complejo según Modelos. |
+| `strongest judgment` | opus-5.6 en `medium`. |
 | `judgment and prose` | El orquestador (`inherit-parent`). |
 | `how explorer`, `why investigators`, `swarm workers`, `reflect tooling` | haiku-5.5 en `low`. |
-| `how explainer`, `why synthesizer`, `reflect judgment, divergent, synthesizer` | sonnet-5.5 en `medium`. |
-| `architect runners`, `arena runners` | opus-5.5; en diseño disputado (alto riesgo o empate entre los candidatos de opus-5.5, según `felix-mode`), también gpt-6.3-astra en `high` por Transporte. |
+| `how explainer`, `why synthesizer`, `reflect judgment, divergent, synthesizer` | sonnet-5.6 en `medium`. |
+| `architect runners`, `arena runners` | opus-5.6; en diseño disputado (alto riesgo o empate entre los candidatos de opus-5.6, según `felix-mode`), también gpt-6.3-astra en `high` por Transporte. |
 | `arena cross-judge pool` | gpt-6.3-astra en `high` por Transporte, juez único cuando `arena` lleva juez (diseño disputado, según `felix-mode`), sea cual sea la familia de los runners. Fallback: fable-5.2 en `high`. |
-| `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.3-astra en `high`, con gpt-6.2-sol en `high` de respaldo; en alto riesgo, también opus-5.5 en `high`. |
-| `thermos reviewers` | opus-5.5 en `high`. `felix-mode` no usa `thermos` para revisar cambios; la fila sólo fija el asiento si alguien lo invoca. |
-| `no-comments reviewer` | sonnet-5.5 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
+| `interrogate reviewers` | Según Revisión (`felix-mode/references/revision.md`): gpt-6.3-astra en `high`, con gpt-6.2-sol en `high` de respaldo; en alto riesgo, también opus-5.6 en `high`. |
+| `thermos reviewers` | opus-5.6 en `high`. `felix-mode` no usa `thermos` para revisar cambios; la fila sólo fija el asiento si alguien lo invoca. |
+| `no-comments reviewer` | sonnet-5.6 en `medium`. Limpia comentarios antes de la review y no cuenta como revisor de cambios. |
 | Revisor del rastro de `show-me-your-work` | fable-5.2 en `high`. |
 
 **Fallback del juez de `arena`.** Si el catálogo de la ruta GPT no lista

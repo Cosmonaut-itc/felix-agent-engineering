@@ -518,6 +518,7 @@ class AsientoSolTests(Base):
         self.comprobar([
             ("sol-opus", self.apto(h, ["gpt-6.2-sol", "opus-5.5"]), True),
             ("astra-opus", self.apto(h, ["gpt-6.3-astra", "opus-5.5"]), True),
+            ("astra-opus-5.6", self.apto(h, ["gpt-6.3-astra", "opus-5.6"]), True),
             ("opus-sol", self.apto(h, ["opus-5.5", "gpt-6.2-sol"]), True),
             ("opus-a-secas", self.apto(h, ["gpt-6.2-sol", "opus"]), True),
             # Un par mixto no mira `reporte`: un informe consolidado vale para los dos.
@@ -530,6 +531,8 @@ class AsientoSolTests(Base):
             ("opus-sonnet", self.apto(h, ["opus-5.5", "sonnet-5.5"]), True),
             ("sonnet-opus", self.apto(h, ["sonnet-5.5", "opus-5.5"]), True),
             ("sonnet-sustituto", self.apto(h, ["opus-5.5", "sonnet-5.5 (sustituye gpt-6.2-sol)"]), True),
+            ("opus-sonnet-5.6", self.apto(h, ["opus-5.6", "sonnet-5.6"]), True),
+            ("opus-5.6-sonnet-5.5", self.apto(h, ["opus-5.6", "sonnet-5.5"]), True),
         ])
 
     def test_dos_opus_independientes_autorizan_y_no_vencen(self):
@@ -606,6 +609,9 @@ class AsientoSolTests(Base):
             ("espacio-final", self.apto(h, ["opus-5.5", "gpt-6.2-sol "]), False),
             ("nota-de-sol", self.apto(h, ["opus-5.5", "gpt-6.2-sol (ronda 2)"]), True),
             ("opus-5.5-con-nota", self.apto(h, [OPUS_A, ("opus-5.5 (segundo)", "/r/b.md")]), True),
+            ("dos-opus-5.6", self.apto(h, [("opus-5.6", "/r/a.md"), ("opus-5.6", "/r/b.md")]), True),
+            ("opus-5.60", self.apto(h, [("opus-5.60", "/r/a.md"), ("opus-5.60", "/r/b.md")]), False),
+            ("claude-sonnet-5-6", self.apto(h, ["opus-5.6", "claude-sonnet-5-6"]), False),
         ])
 
     def test_hallazgos_abiertos_es_el_entero_cero(self):

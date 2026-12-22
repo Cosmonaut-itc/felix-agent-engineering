@@ -83,7 +83,7 @@ def modelos(d):
         exigir(d["doble"])
     exigir(not (alto or d["perfil"] == "evidencia" and d["doble"]) or d["verificado"])
     doble = d["doble"] or alto
-    return [d["gpt"], "opus-5.5"] if doble else [d["gpt"]]
+    return [d["gpt"], "opus-5.6"] if doble else [d["gpt"]]
 
 
 def validar_revision(a, d, head):
