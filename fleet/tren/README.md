@@ -1252,11 +1252,13 @@ Los coordinadores de Jale y Hasito pueden sobrevivir al tick y corren sin
 candado. El tick lee su código al cargar, lo copia en la carpeta de cada
 corrida y lanza esa copia, así que no dependen del checkout.
 
-`candado` toma los dos en exclusiva, sin esperar, y corre el comando. Con
-`--version` y una versión que convive toma sólo `programa.lock`. Después
+`candado` toma los dos en exclusiva, sin esperar, y corre el comando. Empieza
+por `programa.lock`, y con `--version` compara entonces la versión instalada, que
+ya no puede cambiar: si convive, no toma `ticks.lock`. Después
 los conserva 5 s más, los suelta y sale con el código del comando. Su
 última línea es `{"candado": "tomado", "codigo": N}`. Si alguno está tomado,
-sale con 75 y `{"candado": "ocupado"}` sin correr el comando. No crea el
+sale con 75 y `{"candado": "ocupado"}` sin correr el comando; `exclusiva` falta
+si el ocupado era `programa.lock`. No crea el
 ledger: sin él sale con 2. Las órdenes que reescriben el ledger, como
 `ledger compactar`, toman siempre los dos.
 

@@ -254,10 +254,14 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         if not (directorio_estado() / "ledger.sqlite3").exists():
             return 2, {"error": "ledger no disponible"}
         from compatibilidad import exclusiva
-        extra = {} if args.version is None else {
-            "exclusiva": exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)}
-        convive = {"archivos": ("programa.lock",)} if extra == {"exclusiva": None} else {}
-        with candado_programa(exclusivo=True, **convive) as libre:
+        extra = {}
+        with ExitStack() as pila:
+            libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("programa.lock",)))
+            if libre and args.version is not None:
+                # Con programa.lock tomado, otra instalación no mueve HEAD: la clase vale hasta el final.
+                extra["exclusiva"] = exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)
+            if libre and extra != {"exclusiva": None}:
+                libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("ticks.lock",)))
             if not libre:
                 return 75, {"candado": "ocupado", **extra}
             codigo = subprocess.run(args.orden).returncode

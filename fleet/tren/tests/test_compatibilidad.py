@@ -248,8 +248,9 @@ for ruta in rutas:
         estado = self.raiz / "estado/pao-tren"
         Ledger().close()
 
-        def instalar(version):
-            r = subprocess.run([sys.executable, "-B", str(self.checkout / TREN / "pao-tren"), "candado", "--version", version,
+        def instalar(version, declara=True):
+            opciones = ["--version", version] if declara else []
+            r = subprocess.run([sys.executable, "-B", str(self.checkout / TREN / "pao-tren"), "candado", *opciones,
                                 "--", "git", "-C", str(self.checkout), "merge", "-q", "--ff-only", version],
                                capture_output=True, text=True)
             return r.returncode, json.loads(r.stdout), self.git("rev-parse", "HEAD")
@@ -257,10 +258,11 @@ for ruta in rutas:
         motivo = exclusivo[:12] + " no declara que convive"
         with (estado / "programa.lock").open("a") as cargando:
             fcntl.flock(cargando, fcntl.LOCK_SH)
-            self.assertEqual(instalar(convive), (75, {"candado": "ocupado", "exclusiva": None}, base))
+            self.assertEqual(instalar(convive), (75, {"candado": "ocupado"}, base))
         with self.tick_vivo():
             self.assertEqual(instalar(exclusivo), (75, {"candado": "ocupado", "exclusiva": motivo}, base))
             self.assertEqual(self.compactar(), (75, {"candado": "ocupado"}))
+            self.assertEqual(instalar(convive, declara=False), (75, {"candado": "ocupado"}, base))
             self.assertEqual(instalar(convive), (0, {"candado": "tomado", "codigo": 0, "exclusiva": None}, convive))
             # La versión nueva tampoco compacta mientras viva el tick de la anterior.
             self.assertEqual(self.compactar(), (75, {"candado": "ocupado"}))
@@ -270,6 +272,36 @@ for ruta in rutas:
         codigo, salida, head = instalar("f" * 40)
         self.assertEqual((codigo, head), (2, exclusivo))
         self.assertIn("error", salida)
+
+    def test_la_clase_se_decide_sobre_la_version_que_sigue_instalada(self):
+        """Otra instalación termina entre que la orden arranca y toma el candado."""
+        base = self.repositorio()
+        intermedia = self.confirmar(**{"feedback.py": (RAIZ / "feedback.py").read_text() + "\n"})
+        self.git("switch", "-qc", "paquete", base)
+        # Desde base conviviría; desde la intermedia, que no está en su línea, no.
+        self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "x", intermedia)
+        objetivo = self.git("rev-parse", "HEAD")
+        self.assertIsNone(exclusiva(self.checkout, base, objetivo))
+        self.git("checkout", "-q", "--detach", base)
+        Ledger().close()
+        guion = """import argparse, contextlib, json, runpy, subprocess, sys
+from pathlib import Path
+checkout, intermedia, objetivo = sys.argv[1:]
+cli = runpy.run_path(str(Path(checkout) / "fleet/tren/pao-tren"), run_name="cli")
+real = cli["candado_programa"]
+@contextlib.contextmanager
+def tras_otra_instalacion(*args, **kwargs):
+    subprocess.run(["git", "-C", checkout, "merge", "-q", "--ff-only", intermedia], check=True)
+    with real(*args, **kwargs) as libre:
+        yield libre
+cli["ejecutar"].__globals__["candado_programa"] = tras_otra_instalacion
+print(json.dumps(cli["ejecutar"](argparse.Namespace(comando="candado", version=objetivo, orden=["true"]))))
+"""
+        with self.tick_vivo():
+            r = subprocess.run([sys.executable, "-I", "-B", "-c", guion, str(self.checkout), intermedia, objetivo],
+                               check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(r.stdout),
+                             [75, {"candado": "ocupado", "exclusiva": "no es un avance directo"}])
 
 
 if __name__ == "__main__":
