@@ -32,13 +32,20 @@ desk:
   la Mini. La suite completa va con `scripts/mini/run.sh --suite <SHA>`, que
   reparte sola entre hosts.
 
-  Para desahogar los hosts, `boat-rapidas estado` dice si la dirigida puede ir
-  a Boat; `encender hasito` y `apagar hasito` lo cambian para todas las
-  sesiones de ese equipo. Encendido, lanza la dirigida con `boat-rapidas` en
-  lugar de `run.sh`, o añade `--lanzador ~/.local/bin/boat-rapidas` a
-  `verificar.py` y `rojo.py`. Si Boat no la arranca, sigue sola en `auto`. Usa
-  `run.sh` si la prueba necesita `.env`, `excels/`, la historia de Git, macOS o
-  un servicio del desk. Detalles en `fleet/boat-rapidas/README.md` de PAO.
+  Para desahogar los hosts, `boat-rapidas encender hasito` deja que las
+  dirigidas vayan a Boat y `boat-rapidas apagar hasito` lo quita, para todas
+  las sesiones de ese equipo; `boat-rapidas estado` dice cómo está. Lanza con
+  `boat-rapidas` en lugar de `run.sh`, o añade
+  `--lanzador ~/.local/bin/boat-rapidas` a `verificar.py` y `rojo.py`, siempre
+  con `--entorno auto` y una etiqueta `dirigida-`, `repro-` o `diag-`. Si Boat
+  rechaza la corrida sin arrancarla, sigue sola en el desk o la Mini. Si
+  devuelve 75 con una orden para reanudar, usa esa orden: relanzar puede correr
+  la prueba dos veces.
+
+  Boat sólo recibe los archivos del commit. Usa `run.sh` si la prueba necesita
+  `.env`, `excels/`, la historia de Git, macOS o un servicio del desk, y también
+  si se omite sola cuando le falta algo: en Boat saldría verde sin haber
+  corrido. Detalles en `fleet/boat-rapidas/README.md` de PAO.
 
   En Jale, el host y el comando de cada modo los fija «Run a suite» de su
   `docs/agents/test-hosts.md`. Su `run-remote.sh auto` tiene selector propio.
