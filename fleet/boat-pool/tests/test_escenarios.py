@@ -6,6 +6,8 @@ suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la p
 """
 from datetime import datetime, timezone
 import json
+import os
+import socket
 import threading
 import time
 import unittest
@@ -458,6 +460,78 @@ class Operacion(Escenario):
         with cutting, pool.lock(vm.path / 'lock'), self.assertRaises(pool.WakeSkipped):
             control.send_power(vm, 'resume', before_resume=confirm)
         self.assertEqual((len(asked), self.h.writes(), self.book()['expansions']), (2, [], {}))
+
+    def resume_dos(self, started=None):
+        control = pool.Pool(pool.read_json(self.h.config_file), self.h.state, boat_factory=self.h.api.factory,
+                            now=lambda: self.h.api.now)
+        vm, = (item for item in control.candidates() if item.id == DOS)
+        marker = vm.path / 'operacion.json'
+        if started is not None:
+            when = pool.stamp(started)
+            pool.atomic_json(marker, dict(id='previa', sandbox_id=DOS, accion='resume', desde=when, inicio=when))
+        with pool.lock(vm.path / 'lock'):
+            control.send_power(vm, 'resume')
+        return pool.read_json(marker)
+
+    def test_corte_al_encender_cuenta_el_plazo_desde_el_envio(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('expansion', 2)
+        with cutting:
+            marker = self.resume_dos()
+        self.assertEqual(len(made), 2)
+        self.assertEqual(marker['desde'], pool.stamp(self.h.api.now))
+        self.assertEqual(marker['inicio'], marker['desde'])
+
+    def test_corte_al_reenviar_conserva_el_inicio(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('expansion', 1)
+        with cutting:
+            marker = self.resume_dos(NOW - 20)
+        self.assertEqual(len(made), 1)
+        self.assertEqual((marker['desde'], marker['inicio']), (pool.stamp(self.h.api.now), pool.stamp(NOW - 20)))
+
+    def test_reanudacion_que_vence_durante_el_corte_no_se_reenvia(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('expansion', 1)
+        with cutting, self.assertRaisesRegex(pool.BoatError, pool.POWER_UNCONFIRMED):
+            self.resume_dos(NOW + 83 - pool.RESUME_TIMEOUT)
+        self.assertEqual((len(made), self.h.writes(), self.book()['expansions']), (1, [], {}))
+
+    def test_reanudacion_que_vence_al_reservar_libera_la_expansion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        expansion = authority.Authority.expansion
+
+        def slow(auth, *args):
+            ticket = expansion(auth, *args)
+            self.at(85)
+            return ticket
+        with patch.object(authority.Authority, 'expansion', slow), \
+                self.assertRaisesRegex(pool.BoatError, pool.POWER_UNCONFIRMED):
+            self.resume_dos(NOW + 83 - pool.RESUME_TIMEOUT)
+        self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
+
+    def test_corte_al_conceder_cede_a_una_preparacion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross('grant', False)
+        generate = self.generate
+
+        def generate_with_prepare():
+            now = self.h.api.now
+            pool.atomic_json(pool.private_dir(self.h.state / 'espera') / 'prep.json', dict(
+                turno='prep', repo=fixture.REPO, corrida='prep', clase='preparar', vm=NAME, prioridad='preparar',
+                orden=time.time_ns(), host=socket.gethostname(), pid=os.getpid(), descartadas=[],
+                desde=pool.stamp(now), vence=pool.stamp(now + 600)))
+            return generate()
+        with crossing, patch.object(self, 'generate', generate_with_prepare):
+            code, _, err = self.inside(*self.h.args())
+        self.assertEqual((code, crossed), (75, [True]), err)
+        self.assertEqual(list((self.h.state / 'vms' / NAME / 'arriendos').glob('*.json')), [])
+        self.assertTrue((self.h.state / 'espera' / 'prep.json').exists())
 
     def test_latido_mientras_se_asienta_un_corte(self):
         self.inaugurate(raw=600000)

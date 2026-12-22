@@ -921,18 +921,21 @@ class Pool:
     def send_power(self, vm, action, *, restart=False, before_resume=None):
         self.validate(vm)
         previous = self.power_operation(vm)
-        now = self.now()
-        operation = {'id': uuid4().hex, 'sandbox_id': vm.id, 'accion': action, 'desde': stamp(now)}
-        if action == 'resume':
-            until = resume_deadline(previous)
-            operation['inicio'] = operation['desde']
-            if until is not None:
-                if not restart and now >= until:
+        operation = {'id': uuid4().hex, 'sandbox_id': vm.id, 'accion': action, 'desde': stamp(self.now())}
+        until = resume_deadline(previous) if action == 'resume' else None
+
+        def mark():
+            # La espera de un corte no cuenta como envío, y el plazo de una reanudación adoptada puede vencer en ella.
+            now = self.now()
+            operation['desde'] = operation['inicio'] = stamp(now)
+            if until is not None and not restart:
+                if now >= until:
                     raise BoatError(POWER_UNCONFIRMED)
-                if now - epoch(previous['desde']) < POWER_TIMEOUT:
-                    raise BoatError('reanudación anterior sin confirmar')
-                if not restart:
-                    operation['inicio'] = previous.get('inicio', previous['desde'])
+                operation['inicio'] = previous.get('inicio', previous['desde'])
+        if action == 'resume':
+            mark()
+            if until is not None and self.now() - epoch(previous['desde']) < POWER_TIMEOUT:
+                raise BoatError('reanudación anterior sin confirmar')
         if action == 'stop' and previous and (previous['accion'] == 'resume' or previous.get('credenciales')):
             operation['credenciales'] = True
         if action == 'stop':
@@ -947,9 +950,16 @@ class Pool:
 
             def reserve():
                 # Se confirma en cada intento: mientras entraba otro corte pudo irse la demanda.
+                mark()
                 if before_resume is not None:
                     before_resume(resume_deadline(operation))
-                return self.authority.expansion(vm, 'resume', ttl)
+                ticket = self.authority.expansion(vm, 'resume', ttl)
+                try:
+                    mark()
+                except BoatError:
+                    self.authority.forget(ticket.key)
+                    raise
+                return ticket
             ticket = self.recut(reserve, Moved)
         atomic_json(vm.path / 'operacion.json', operation)
         remove(vm.path / 'auto-stop.json')
@@ -1196,11 +1206,28 @@ class Pool:
             pass  # La validación con el candado registra y avisa de las marcas ilegibles.
         return None
 
+    def accepting(self, vm, turn, leases, queue, blocked):
+        """Turnos de la fila que caben en la VM y no ceden ante `turn`. Anota en `blocked` si lo frena una reserva."""
+        priority = PRIORITY[turn['prioridad']]
+        accepting = [item for item in queue
+                     if PRIORITY[item['prioridad']] <= priority and vm.accepts(item)
+                     and (item['clase'] == 'preparar' or vm.fits(leases, item['clase']))]
+        other_classes = {item['clase'] for item in accepting
+                         if item['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES}
+        if not other_classes:
+            return accepting
+        pending, capacity = self.reservation_loads(turn['repo'], self.now())
+        refused = {kind for kind in other_classes if not fits_reservations(vm, kind, pending, capacity)}
+        if (turn['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES
+                and turn['clase'] in refused and vm.fits(leases, turn['clase'])):
+            blocked.add(vm.name)
+        return [item for item in accepting if item['prioridad'] in RESERVATION_EXEMPT_PRIORITIES
+                or item['clase'] not in refused]
+
     def claim(self, candidates, turn, path, followed, reclaim_by, locks, blocked):
         contended = False
         eligible = False
         locked_until = -math.inf
-        priority = PRIORITY[turn['prioridad']]
         with lock(self.state / 'espera.lock'):
             queue = self.turns()
             for vm in candidates:
@@ -1245,20 +1272,8 @@ class Pool:
                     eligible = True
                     locks.close()
                     continue
-                accepting = [item for item in queue
-                             if PRIORITY[item['prioridad']] <= priority and vm.accepts(item)
-                             and (item['clase'] == 'preparar' or vm.fits(leases, item['clase']))]
+                accepting = self.accepting(vm, turn, leases, queue, blocked)
                 fits = vm.fits(leases, turn['clase'])
-                other_classes = {item['clase'] for item in accepting
-                                 if item['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES}
-                if other_classes:
-                    pending, capacity = self.reservation_loads(turn['repo'], self.now())
-                    refused = {kind for kind in other_classes if not fits_reservations(vm, kind, pending, capacity)}
-                    if (turn['prioridad'] not in RESERVATION_EXEMPT_PRIORITIES
-                            and fits and turn['clase'] in refused):
-                        blocked.add(vm.name)
-                    accepting = [item for item in accepting if item['prioridad'] in RESERVATION_EXEMPT_PRIORITIES
-                                 or item['clase'] not in refused]
                 first = accepting[0] if accepting else None
                 # Un turno que sigue otra VM conserva su lugar para conceder cuando esté lista.
                 starter = next((item for item in accepting if item.get('reanudando') in (None, vm.name)), None)
@@ -1447,6 +1462,11 @@ class Pool:
                                     # Otra VM pudo conceder durante la consulta a Boat.
                                     # Quien toma espera.lock primero nunca espera el candado de una VM.
                                     with lock(self.state / 'espera.lock'):
+                                        if refunds < REFUND_MAX:
+                                            # Mientras financiaba pudo entrar un turno con más prioridad.
+                                            line = self.accepting(vm, turn, leases, self.turns(), blocked)
+                                            if not line or line[0]['turno'] != turn['turno']:
+                                                break
                                         now = self.now()
                                         pending, capacity = (self.reservation_loads(args.repo, now)
                                                              if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
@@ -1465,6 +1485,8 @@ class Pool:
                                     # Entró otro corte tras financiar. Financia de nuevo sin soltar esta VM: pasar a
                                     # otra podría encenderla sin necesidad.
                                     args.funding, info = self.fund(vm, self.sandbox_info(vm), *funded)
+                                    # El turno no vence por lo que tardó el corte.
+                                    self.extend_turn(turn, path, self.now() + LOCK_WAIT, resuming)
                     if error is not None:
                         last_error = error
                         discard_causes.add(getattr(error, 'cause', 'api'))
