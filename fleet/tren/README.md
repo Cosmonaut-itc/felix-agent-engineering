@@ -1191,9 +1191,8 @@ pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
 **Convive o exclusiva.** Cada PR que cambia el motor (`pao-tren` o un `.py` de
-este directorio, sin contar `tests/`) o el pool de Boat (`boat-pool` y los `.py`
-de `fleet/boat-pool`) dice si su versión puede convivir con un tick de la
-anterior.
+este directorio, sin contar `tests/`) dice si su versión puede convivir con un
+tick de la anterior.
 
 - **Convive:** el PR añade un archivo `convive/<tema>.md` con una frase que
   dice por qué.
@@ -1201,12 +1200,19 @@ anterior.
 
 Es exclusivo un cambio de formato del ledger, de los tipos o campos guardados,
 del significado de un campo o de lo que el tick acuerda con sus coordinadores.
-`formato_guardado.json` resume tipos, campos, motivos, versiones y las
-sentencias del código que crean o alteran tablas. Si cambia, la instalación es
-exclusiva aunque el PR declare otra cosa. Una prueba falla si el resumen no
-corresponde al código; lo reescribe `python3 -I fleet/tren/compatibilidad.py`.
+`formato_guardado.json` resume tipos, campos, motivos, versiones, las sentencias
+del código que crean o alteran tablas y los disparadores que el tick deja en el
+ledger. Si cambia, la instalación es exclusiva aunque el PR declare otra cosa.
+Una prueba falla si el resumen no corresponde al código; lo reescribe
+`python3 -I fleet/tren/compatibilidad.py`.
 El resumen no ve un campo que conserva su nombre y cambia de tipo o de
 significado: eso lo juzgan quien escribe el PR y quien lo revisa.
+
+También es siempre exclusivo un cambio en `fleet/boat-pool`, salvo sus `tests/` y
+su documentación. Su instalador sustituye el paquete activo, y con eso niega la
+renovación de un arriendo del anterior aunque el código sea el mismo. Por eso una
+instalación que corre `install.sh` va sin `--version`. Si el tramo no cambia el
+pool, basta con avanzar el checkout.
 
 `pao-tren candado --version <sha> -- <comando>` revisa cada commit de la línea
 principal entre la versión instalada y `<sha>`, y pone en `exclusiva` el motivo,

@@ -14,6 +14,7 @@ from unittest.mock import patch
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
 from compatibilidad import exclusiva, formato_guardado  # noqa: E402
+import ledger as ledger_modulo  # noqa: E402
 from ledger import Ledger  # noqa: E402
 
 TREN = "fleet/tren/"
@@ -44,7 +45,7 @@ class CompatibilidadTests(unittest.TestCase):
     def confirmar(self, **archivos):
         for ruta, texto in archivos.items():
             archivo = self.checkout / TREN / ruta
-            archivo.parent.mkdir(exist_ok=True)
+            archivo.parent.mkdir(parents=True, exist_ok=True)
             archivo.write_text(texto)
         self.git("add", "-A")
         self.git("commit", "-qm", "x", "--allow-empty")
@@ -54,11 +55,15 @@ class CompatibilidadTests(unittest.TestCase):
         self.assertEqual(json.loads((RAIZ / "formato_guardado.json").read_text()), formato_guardado(),
                          "corre python3 -I fleet/tren/compatibilidad.py; el PR es exclusivo")
 
-    def test_el_resumen_lee_todas_las_tablas_del_codigo(self):
+    def test_el_resumen_lee_todas_las_tablas_y_reglas_del_codigo(self):
         sentencias = formato_guardado()["tablas"]
         # Un tick sólo crea archivo_fotos al retirar filas, y continuaciones al abrir una.
         for tabla in ("archivo_fotos", "continuaciones", "recuperacion_main", "respuestas"):
             self.assertTrue(any(s.startswith("CREATE TABLE IF NOT EXISTS " + tabla) for s in sentencias), tabla)
+        reglas = formato_guardado()["disparadores"]
+        for regla in ("continuaciones_cambio", "v4_compatible_recuperacion_main_INSERT", "events_insertar"):
+            self.assertIn(regla, reglas)
+        self.assertIn(ledger_modulo.disparadores_continuaciones()["continuaciones_cambio"], reglas.values())
         ledger = Ledger()
         self.addCleanup(ledger.close)
         for tabla, in ledger.db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
@@ -72,7 +77,7 @@ class CompatibilidadTests(unittest.TestCase):
         self.assertIsNone(exclusiva(self.checkout, base, ajeno))
         declarado = self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
         self.assertIsNone(exclusiva(self.checkout, base, declarado))
-        for ruta in ("pao-tren", "adaptadores/jale.py", "nuevo.py", "../boat-pool/pool.py"):
+        for ruta in ("pao-tren", "adaptadores/jale.py", "nuevo.py"):
             with self.subTest(ruta):
                 self.git("reset", "-q", "--hard", declarado)
                 # Tocar una declaración anterior no declara este cambio.
@@ -91,6 +96,16 @@ class CompatibilidadTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", base)
         declarado = self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
         self.assertEqual(exclusiva(self.checkout, declarado, base), "no es un avance directo")
+
+    def test_declararlo_no_vale_si_cambia_el_pool_de_boat(self):
+        base = self.repositorio()
+        ajeno = self.confirmar(**{"../boat-pool/README.md": "x", "../boat-pool/tests/x.py": "x"})
+        self.assertIsNone(exclusiva(self.checkout, base, ajeno))
+        for ruta in ("pool.py", "install.sh"):
+            with self.subTest(ruta):
+                self.git("reset", "-q", "--hard", ajeno)
+                nuevo = self.confirmar(**{"../boat-pool/" + ruta: "x", "convive/x.md": "Falso."})
+                self.assertEqual(exclusiva(self.checkout, base, nuevo), "cambia el pool de Boat")
 
     def test_desde_el_head_de_un_pr_no_se_salta_lo_que_el_pr_cambio_despues(self):
         base = self.repositorio()
