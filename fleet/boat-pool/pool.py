@@ -643,8 +643,11 @@ class VM:
         # Fuera de pool.json: editarlo invalida el corte de cobertura vigente.
         return (self.path / 'pausa.json').exists()
 
+    def usable(self):
+        return self.apt and self.sick() is None
+
     def open(self):
-        return self.apt and not self.paused and self.sick() is None
+        return self.usable() and not self.paused
 
     def accepts(self, turn):
         if turn['repo'] != self.repo or self.name in turn.get('descartadas', ()):
@@ -1256,6 +1259,11 @@ class Pool:
         with lock(self.state / 'espera.lock'):
             queue = self.turns()
             for vm in candidates:
+                if vm.paused and turn.get('reanudando') == vm.name and not vm.accepts(turn):
+                    # La VM que seguía se cerró: el turno recupera su derecho a encender otra.
+                    del turn['reanudando']
+                    atomic_json(path, turn)
+                    continue
                 if not locks.enter_context(lock(vm.path / 'lock', wait=False)):
                     locks.close()
                     contended = True
@@ -1385,6 +1393,7 @@ class Pool:
         candidates = [vm for vm in registered if vm.accepts(turn)]
         if not candidates:
             raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
+        closed = [vm for vm in registered if vm.paused and vm not in candidates]
         path = private_dir(self.state / 'espera') / (turn['turno'] + '.json')
         with lock(self.state / 'espera.lock'):
             started = time.monotonic()
@@ -1404,6 +1413,10 @@ class Pool:
         discard_causes = set()
         try:
             while candidates:
+                # `mas` y `reanudar` también sirven a los turnos que ya esperan.
+                reopened = [vm for vm in closed if vm.accepts(turn)]
+                closed = [vm for vm in closed if vm not in reopened]
+                candidates += reopened
                 blocked.clear()
                 ordered = iter(self.ask_order(candidates, turn['clase']))
                 contended = eligible = False
@@ -1411,13 +1424,16 @@ class Pool:
                 wait_before_resume = -math.inf
                 waiting_to_restart = False
                 adopted = None
+                released = False
                 while True:
                     error = None
+                    followed_vm = turn.get('reanudando')
                     with ExitStack() as locks:
                         vm, leases, can_grant, can_resume, busy, accepted, locked_until = self.claim(
                             ordered, turn, path, followed, reclaim_by, locks, blocked)
                         contended |= busy
                         eligible |= accepted
+                        released |= followed_vm is not None and 'reanudando' not in turn
                         resume_until = max(resume_until, locked_until)
                         turn_until = max(turn_until, locked_until)
                         if vm is None:
@@ -1527,6 +1543,9 @@ class Pool:
                             atomic_json(path, turn)
                     else:
                         self.extend_turn(turn, path, turn_until, resuming)
+                if released:
+                    # Las candidatas anteriores en esta vuelta aún lo veían siguiendo la VM cerrada.
+                    continue
                 # Una candidata ocupada aún podría dar a este turno su propio arranque.
                 resuming = turn.get('reanudando') or (adopted if not contended else None)
                 self.extend_turn(turn, path, turn_until, resuming)
@@ -1538,6 +1557,7 @@ class Pool:
                     candidates = [vm for vm in registered if vm.accepts(turn)]
                     if not candidates:
                         raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
+                    closed = [vm for vm in registered if vm.paused and vm not in candidates]
                     rechecked = True
                     continue
                 attempt_until = started + LOCK_WAIT if contended and args.esperar == 0 else deadline
@@ -1779,10 +1799,22 @@ class Pool:
             selected = [vm for vm in selected if not vm.paused]
         if not selected:
             raise Unavailable('sin_vm', 'sin VM con registro válido')
+
+        def confirm(_):
+            # Encender las anteriores tarda minutos: pudo pausarse mientras tanto.
+            if vm.paused:
+                raise WakeSkipped
+
         failed = False
         for vm in selected:
             with lock(vm.path / 'lock'):
-                failed |= not self.power_vm(vm, args.command)
+                try:
+                    if args.command == 'encender':
+                        confirm(None)
+                    failed |= not self.power_vm(vm, args.command, before_resume=confirm)
+                except WakeSkipped:
+                    print(f'{vm.name}\ten pausa\tno se enciende')
+                    failed |= args.nombre is not None
         return 75 if failed else 0
 
     def fleet(self, target):
@@ -1823,14 +1855,10 @@ class Pool:
         """`mas` abre una VM en pausa y `reanudar` todas, hasta el tope de VMs abiertas del proyecto."""
         fleet = self.fleet(args.objetivo)
         with lock(self.state / 'espera.lock'):
-            if args.command == 'reanudar':
-                # Una VM no apta no admite pruebas ni ocupa el tope: su marca sólo estorbaría al prepararla.
-                for vm in fleet:
-                    if not vm.apt:
-                        remove(vm.path / 'pausa.json')
-            paused = [vm for vm in fleet if vm.apt and vm.paused]
+            paused = [vm for vm in fleet if vm.usable() and vm.paused]
             if not paused:
-                raise Unavailable('sin_vm', f'{args.objetivo} no tiene VM aptas en pausa')
+                raise Unavailable('sin_vm', f'{args.objetivo} no tiene VM aptas y sanas en pausa')
+            # Una enferma sin pausa vuelve sola al sanar, así que ocupa el tope.
             used = sum(vm.apt and not vm.paused for vm in self.candidates(repo=fleet[0].repo))
             room = max(0, args.tope - used)
             opened = paused[:min(room, 1) if args.command == 'mas' else room]

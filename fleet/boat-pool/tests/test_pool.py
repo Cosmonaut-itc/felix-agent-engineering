@@ -1766,6 +1766,56 @@ class Harness(PoolFixture):
         self.assertEqual((code, paused()), (0, ['vm-dos']))
         self.assertIn('saldo\t', output)
 
+    def test_mas_abre_una_sana_antes_que_una_enferma(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.enable_probe()
+        self.sicken()
+        self.assertEqual(self.run_cli('pausar', REPO)[0], 0)
+        self.assertIn('vm-dos\tabierta', self.run_cli('mas', REPO)[1])
+        self.assert_unavailable('sin_vm', 'mas', REPO)
+        self.assertEqual(self.get_grant()['vm'], 'vm-dos')
+
+    def test_encender_todas_respeta_una_pausa_que_llega_a_mitad(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.api.sandbox(FAKE_ID, state='archived')
+        sleep = self.api.sleep
+
+        def pause_second(seconds):
+            if not self.api.sleeps:
+                self.assertEqual(self.run_cli('pausar', 'vm-dos')[0], 0)
+            sleep(seconds)
+        self.api.sleep = pause_second
+        code, output, _ = self.run_cli('encender', '--todas')
+        self.assertEqual(code, 0)
+        self.assertIn('vm-dos\ten pausa', output)
+        self.assertNotIn(f"/sandboxes/{fake_id('dos22222')}/resume", str(self.writes()))
+
+    def test_pausar_la_vm_que_seguia_un_turno_le_deja_encender_otra(self):
+        self.add_vm('vm-dos', fake_id('dos22222'), remote_state='archived')
+        self.api.sandbox(FAKE_ID, state='archived')
+        sleep = self.api.sleep
+
+        def pause_first(seconds):
+            sleep(seconds)
+            if self.api.sleeps == 1:
+                self.assertEqual(self.run_cli('pausar', NAME)[0], 0)
+        self.api.sleep = pause_first
+        self.assertEqual(self.get_grant()['vm'], 'vm-dos')
+
+    def test_mas_sirve_a_un_turno_que_ya_esperaba(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.get_lease('uno', 'contract', '--candidatas', NAME)
+        # Con una prueba viva la pausa no la apaga: el proceso aparte no simula el arranque.
+        lease = self.get_lease('dos', 'contract', '--candidatas', 'vm-dos')
+        self.assertEqual(self.run_cli('pausar', 'vm-dos')[0], 0)
+        process = self.start_worker(*self.args('cola', 'contract', '--esperar', '8'))
+        self.queue('cola')
+        self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+        self.assertEqual(self.run_cli('mas', REPO)[0], 0)
+        output, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(json.loads(output)['vm'], 'vm-dos')
+
     def test_mas_y_reanudar_respetan_el_tope_y_no_cuentan_las_no_aptas(self):
         self.add_vm('vm-dos', fake_id('dos22222'))
         self.add_vm('vm-rota', fake_id('rota2222'), apt=False)
@@ -1775,11 +1825,13 @@ class Harness(PoolFixture):
         self.assertIn('permiso a Felix', stderr)
         marks = lambda: [name for name in (NAME, 'vm-dos', 'vm-rota')
                          if (self.state / 'vms' / name / 'pausa.json').exists()]
-        self.assertEqual(marks(), ['vm-dos'])
+        self.assertEqual(marks(), ['vm-dos', 'vm-rota'])
         self.assertEqual(self.run_cli('mas', 'proyecto', '--tope', '1')[0], 75)
-        self.assertEqual(marks(), ['vm-dos'])
+        self.assertEqual(marks(), ['vm-dos', 'vm-rota'])
         self.assertEqual(self.run_cli('mas', 'proyecto')[0], 0)
-        self.assertEqual(marks(), [])
+        self.assertEqual(marks(), ['vm-rota'])
+        self.assert_unavailable('sin_vm', 'reanudar', 'vm-rota')
+        self.assert_unavailable('sin_vm', 'encender', 'vm-rota')
         self.assert_unavailable('sin_vm', 'mas', 'inexistente')
 
     def test_enciende_y_espera_ready_con_puertas_iguales_al_piso(self):
