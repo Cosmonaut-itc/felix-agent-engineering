@@ -14,7 +14,8 @@ import sys
 import time
 
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, ESPERA_79,
-                                       ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA, clave_iniciada,
+                                       ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA,
+                                       cancelacion_acreditada, clave_iniciada,
                                        clave_registro, guardar,
                                        identidad_boat as identidad_publicada, pie, publicacion,
                                        recuperacion, tramo_final)
@@ -112,7 +113,16 @@ def es_fallback_desk(lineas):
     return any(linea.startswith('HOST=desktop fallback=') for linea in lineas)
 
 
+def fin_cancelado_pueue(lineas):
+    lineas = tramo_final(lineas) or []
+    tarea = publicacion(lineas)
+    return bool(tarea and cancelacion_acreditada(lineas) and
+                lineas[-11] == 'Pueue: tarea ' + tarea[0] + ' cancelada')
+
+
 def fin_75_pueue(lineas):
+    if fin_cancelado_pueue(lineas):
+        return True
     lineas = tramo_final(lineas) or []
     tarea = publicacion(lineas)
     if not tarea or pie(lineas) != 75:
@@ -270,6 +280,9 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
             return None
         exigir(host in ('desktop', 'auto'), 'salida-no-corresponde')
         lineas = tramo
+    # Una suite cancelada no tiene veredicto, aunque alcanzara a imprimir algo.
+    if codigo == 75 and fin_cancelado_pueue(lineas):
+        return FIN_PUEUE_75
     if any(re.fullmatch(r'PARTIAL: boat omitted=0*[1-9][0-9]*', linea) for linea in lineas):
         return RechazoLanzador(str(log), 'cobertura-parcial-boat')
     recibos = [linea for linea in lineas if linea.startswith('RECIBO')]

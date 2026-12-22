@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from test_tren import Aislado, cli, estado, observacion, REPO
 from test_hasito import B, C, CANDIDATO
 from adaptadores.hasito import Hasito, ResultadoInvalido
-from dominio import (Admitido, Certificado, Completo, Decision, Diagnosticando, Efecto, EsperandoCI, Evidencia,
+from dominio import (Admitido, Certificado, Completo, Corriendo, Decision, Diagnosticando, Efecto, EsperandoCI, Evidencia,
                      Fallo, Incompleto, Intento, Pausa, RechazoLanzador, Repeticion,
                      Reproduccion, Terminal, Tren, clave, datos, desde_datos, intento_suite, paso)
 from efectos import EfectoFallido, ejecutar
@@ -211,7 +211,7 @@ if f.get('malformado'):
     linea = 'RECIBO jale-recibo@1 xxx\n'
 if f.get('duplicar_recibo'):
     linea *= 2
-if f.get('sin_linea'):
+if f.get('sin_linea') and not (consulta and f.get('recibo_en_consulta')):
     linea = ''
 if f.get('interrumpida'):
     linea += (f'Pueue: tarea {numero} estado=Interrupted\n'
@@ -245,9 +245,16 @@ if consulta or salida_pueue == 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n' or (
         linea = linea.split(publicacion, 1)[-1]
     else:
         linea = linea.replace(publicacion, publicacion + f'Pueue: tarea {numero} estado=Done\n')
-    if codigo:
+    if f.get('cancelada'):
+        recibo = 'PUEUE_RECEIPT=1\n' if f['cancelada'] == 'acreditada' else ''
+        linea += (f'Pueue: tarea {numero} cancelada\nPUEUE_CORTE=\nPUEUE_LIMITE_S=\nPUEUE_GRUPO=\n'
+                  f'PUEUE_STATE=Done\nPUEUE_EXIT=130\nPUEUE_CANCELLED=1\n{recibo}'
+                  f'PUEUE_CANCEL_ORIGIN={f.get("origen", "")}\nPUEUE_CANCEL_ACCEPTED_AT=\n'
+                  'PUEUE_CANCEL_METADATA_ERROR=\n')
+    elif codigo:
         linea += f'Pueue: tarea {numero} fallida\n'
-    linea += f'PUEUE_RECEIPT=1\nPUEUE_STATE=Done\nPUEUE_EXIT={codigo}\n' + pie
+    if not f.get('cancelada'):
+        linea += f'PUEUE_RECEIPT=1\nPUEUE_STATE=Done\nPUEUE_EXIT={codigo}\n' + pie
 else:
     linea += salida_pueue
 salida = linea.encode()
@@ -2098,6 +2105,41 @@ class JaleTests(Aislado):
             'codigo': 75, 'sin_linea': True, 'fallback': True,
             'salida_pueue': 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n',
         }, 2)
+
+    def comprobar_suite_cancelada(self, host, cancelada, trabajos, **plan):
+        self.adaptador = self.Jale(self.lanzador, host=host)
+        self.plan({'e2e': [{'codigo': 130, 'sin_linea': True, 'fallback': True,
+                            'cancelada': cancelada, **plan}, {}]})
+        actual, obs, efecto = self.preparar_suite_de_prueba()
+        llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
+        self.assertEqual(llegada.observacion.resultado_suite.detalle, 'salida-sin-recibo')
+        actual, efectos = paso(actual, llegada.observacion)
+        efecto = efectos[-1]
+        self.assertEqual(efecto.tipo, 'reanudar-suite')
+        llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
+        self.assertIsInstance(llegada.observacion.resultado_suite, Incompleto)
+        self.comprobar_corridas_suite('e2e', (1, 1, 2))
+        actual, efectos = paso(actual, llegada.observacion)
+        self.assertEqual(efectos, ())
+        obs = replace(obs, ahora=actual.trenes[0].fase.esperar_hasta)
+        actual, (efecto,) = paso(actual, obs)
+        llegada = esperar_resultado(ejecutar, efecto, actual, obs, object(), self.adaptador)
+        final, _ = paso(actual, llegada.observacion)
+        self.comprobar_corridas_suite('contract', (1, 1, 1))
+        self.comprobar_corridas_suite('e2e', (trabajos, trabajos, 3))
+        self.assertIsInstance(final.trenes[0].fase, Certificado if trabajos == 2 else Corriendo)
+
+    def test_suite_cancelada_en_el_desk_abre_clave(self):
+        self.comprobar_suite_cancelada('desktop', 'acreditada', 2)
+
+    def test_suite_cancelada_en_fallback_de_boat_abre_clave(self):
+        self.comprobar_suite_cancelada('boat', 'acreditada', 2, origen='rack-panel')
+
+    def test_suite_cancelada_con_recibo_impreso_no_acredita_veredicto(self):
+        self.comprobar_suite_cancelada('desktop', 'acreditada', 2, recibo_en_consulta=True)
+
+    def test_suite_cancelada_sin_acreditar_conserva_clave(self):
+        self.comprobar_suite_cancelada('desktop', 'sin-recibo', 1)
 
     def test_r8_suite_75_confirmado_supera_pendiente_anterior(self):
         self.comprobar_reanudacion_suite_75('boat', {
