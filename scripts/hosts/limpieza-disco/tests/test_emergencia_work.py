@@ -14,6 +14,64 @@ from arnes_limpieza import ArnesLimpieza, inv
 
 
 class EmergenciaWorkTest(ArnesLimpieza):
+    def tarea(self, estado, corrida='en-fila', meta='mirror=remote-run/work/copia\n'):
+        run = self.rr / 'runs' / corrida
+        run.mkdir()
+        if meta is not None:
+            (run / 'meta').write_text(meta)
+        # Terminal para el inventario: sólo la fila puede proteger la copia.
+        (run / 'exit').write_text('0')
+        self.config['pueue'] = json.dumps({'tasks': {'7': {'status': estado, 'path': str(run)}}})
+
+    def test_ventana_de_una_hora(self):
+        self.copia('reciente', horas=0.8)
+        self.copia('vieja', horas=1.2)
+        self.assertEqual(self.ejecutar(), ['vieja'])
+        self.assertIn('sin cambios 1 h', self.log)
+
+    def test_tarea_no_terminal_protege_solo_su_copia(self):
+        for estado in ({'Queued': {}}, {'Stashed': {'enqueue_at': None}}, {'Running': {}}, 'Locked'):
+            with self.subTest(estado=estado):
+                self.setUp()
+                self.copia()
+                self.copia('otra')
+                self.tarea(estado)
+                self.assertEqual(self.ejecutar(), ['otra'])
+                self.assertIn('work/copia: copia de una tarea no terminal', self.log)
+                self.assertIn('1 copias de tareas no terminales excluidas', self.log)
+
+    def test_tarea_terminada_o_ajena_no_protege(self):
+        self.copia()
+        self.tarea({'Done': {'result': 'Success'}})
+        self.assertEqual(self.ejecutar(), ['copia'])
+        self.config['pueue'] = json.dumps({'tasks': {'7': {'status': {'Queued': {}}, 'path': '/tmp'}}})
+        self.assertEqual(self.ejecutar(), ['copia'])
+
+    def test_fila_ilegible_vuelve_a_siete_dias(self):
+        for caso in ('codigo', 'vacia', 'sin-meta', 'sin-mirror', 'dos-mirror', 'ruta'):
+            with self.subTest(caso=caso):
+                self.setUp()
+                self.copia('horas', horas=7)
+                self.copia('dias', horas=8 * 24)
+                if caso == 'codigo':
+                    self.config['pueue_rc'] = 1
+                    self.config['pueue'] = ''
+                elif caso == 'vacia':
+                    self.config['pueue'] = ''
+                else:
+                    self.tarea({'Queued': {}}, meta={
+                        'sin-meta': None, 'sin-mirror': 'cmd=true\n',
+                        'dos-mirror': 'mirror=remote-run/work/a\nmirror=remote-run/work/b\n',
+                        'ruta': 'mirror=remote-run/work/a/b\n'}[caso])
+                self.assertNotIn('horas', self.ejecutar(stderr_esperado=True))
+                self.assertIn('sigo con la regla de 7 días', self.log)
+
+    def test_proceso_de_otro_usuario_no_deja_incompleta_la_captura(self):
+        self.copia()
+        self.config['ps_otro_uid'] = 456
+        self.assertEqual(self.ejecutar(), ['copia'])
+        self.assertNotIn('cobertura', self.log)
+
     def test_captura_parcial_completa_seguida_de_incompleta_veta_todo(self):
         p = self.copia()
         process = subprocess.Popen(['/bin/sleep', '120'], cwd=p)
@@ -264,9 +322,9 @@ class EmergenciaWorkTest(ArnesLimpieza):
                 calls = (self.root / 'lsof.calls').read_text()
                 self.assertNotIn('["-a", "-d", "cwd", "-Fn"]', calls)
 
-    def test_emergencia_7h_si_5h_no_y_registro(self):
+    def test_emergencia_7h_si_media_hora_no_y_registro(self):
         vieja = self.copia('siete', 7)
-        self.copia('cinco', 5)
+        self.copia('media', 0.5)
         self.assertEqual(self.ejecutar(), ['siete'])
         self.assertIn('EMERGENCIA work', self.log)
         self.assertIn('último uso', self.log)
@@ -724,7 +782,7 @@ exec /usr/bin/grep "$@"
 
     def test_find_hijo_reciente_veta(self):
         p = self.copia()
-        self.edad(p / 'dato', 5)
+        self.edad(p / 'dato', 0.5)
         self.assertEqual(self.ejecutar(), [])
         self.assertIn('algo cambió', self.log)
 
@@ -749,6 +807,8 @@ exec /usr/bin/grep "$@"
         clases = {Path(x['ruta']).name: x['clase'] for x in emergencia['copias']}
         self.assertEqual(clases, {'siete': 'inactiva', 'cinco': 'reciente'})
         self.assertEqual(emergencia['reglas']['copiaDias'], .25)
+        una_hora = inv.inventariar(self.rr, copia_minutos=60)
+        self.assertEqual({x['clase'] for x in una_hora['copias']}, {'inactiva'})
         self.assertEqual(inv.inventariar(self.rr)['reglas']['copiaDias'], 7)
         with self.assertRaises(ValueError):
             inv.inventariar(self.rr, copia_minutos=1)

@@ -115,9 +115,10 @@ demás.
   no está viva; ver «Espejos hermanos»). Una reserva viva o no verificable
   conserva la copia.
 - **EMERGENCIA work.** Sólo si al iniciar quedan menos de 40 GB libres,
-  la regla 1 usa seis horas sin uso. El shell pasa explícitamente
-  `--copia-minutos 360` al inventario y recorre el árbol completo con
-  `find -mmin -360`. Excluye de esa comprobación `.git/index`,
+  la regla 1 usa una hora sin uso. Es temporal hasta SEN-7602; antes eran
+  seis. El shell pasa explícitamente
+  `--copia-minutos 60` al inventario y recorre el árbol completo con
+  `find -mmin -60`. Excluye de esa comprobación `.git/index`,
   `.git/FETCH_HEAD`, `.git/ORIG_HEAD`, los archivos `.git/*.lock` del primer
   nivel y el mtime
   del directorio `.git` (el reemplazo de `index` también lo modifica).
@@ -143,8 +144,11 @@ demás.
   revalidación de corridas nuevas y rename exclusivo.
   La protección de cwd cubre **los procesos del usuario que ejecuta la
   limpieza**, que crea y usa `~/remote-run`. Toma sus PID vivos con
-  `ps -U <uid> -o pid=,stat=` antes de consultar una sola vez
-  `lsof -a -d cwd -Fn`. Valida la captura entera antes de la primera candidata:
+  `ps -ax -o pid=,uid=,stat=`, filtrando por uid efectivo, antes de consultar
+  una sola vez `lsof -a -d cwd -Fn`. `ps -U` también lista procesos de root con
+  uid real propio, como el `login` de una pestaña de Terminal, y `lsof` no puede
+  leer su cwd: la cobertura quedaba incompleta mientras hubiera una abierta.
+  Valida la captura entera antes de la primera candidata:
   cada registro debe ser `p<pid>`, `fcwd`, `n<ruta absoluta>`, sin PID repetidos,
   campos sueltos ni rutas vacías. Si un PID propio falta, vuelve a consultar
   `ps`: si sigue vivo y falta, no borra ninguna copia. Los estados transitorios
@@ -169,6 +173,13 @@ demás.
   compartir bloques o retenerlos en snapshots. El log distingue
   los bytes de las copias y el cambio de libre observado por `df`.
   Las demás reglas y la emergencia de menos de 15 GB conservan sus umbrales.
+- **Copias con tarea en la fila (temporal hasta SEN-7602).** Con una ventana de
+  una hora, una corrida que espera turno podría perder su copia. En
+  EMERGENCIA work, la regla 1 lee `pueue status --json` al empezar la pasada
+  y conserva la copia que nombra el `meta` de cada tarea de `remote-run` que no
+  esté en `Done`. Si no puede leer la fila, o si el `meta` de una de esas tareas
+  no nombra una sola copia, la pasada vuelve a la regla de siete días y lo
+  registra.
 - **Regla 3.** Borra corridas de `runs/` que el inventario marca `borrable`
   con clase `terminal`, más de 30 días, y que tengan archivo `exit`.
 - **Orden de comprobación de una copia.** Desde el padre fijado con `cd -P`
@@ -290,7 +301,7 @@ el de la Mini no lo escribe. El limpiador lo comprueba si existe, por prudencia.
   `lock-huerfano`. Cualquier duda (marcador ilegible o con id desconocido,
   lectura fallida) cuenta como reserva viva.
 - **Política.** Un `lock-huerfano` borrable (mismas antigüedades que una copia
-  inactiva: siete días, seis horas en emergencia) se retira igual que una
+  inactiva: siete días, una hora en emergencia) se retira igual que una
   copia `inactiva`. Antes sólo se retiraba la clase `inactiva` y todo marcador
   vetaba el borrado; este cambio es deliberado y se puede revertir quitando
   `lock-huerfano` de la lista de clases de `validar_inventario`.
