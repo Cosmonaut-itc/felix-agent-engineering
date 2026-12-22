@@ -1,21 +1,29 @@
-"""Interruptor de las pruebas rápidas en Boat y lanzador de las dirigidas de Hasito."""
+"""Interruptor de las pruebas rápidas en Boat y lanzador de las dirigidas de Hasito y Jale."""
 import argparse
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
-REPOS = ('hasito', 'mitote')
+REPOS = ('hasito', 'jale', 'mitote')
 SENALES = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 RAPIDAS = ('dirigida-', 'repro-', 'diag-')
 ESPERA_S = '240'
 # Error del recibo cuando alguien cortó sólo a run.py con SIGINT.
 INTERRUMPIDA = 'espera Boat interrumpida'
+JALE_MODOS = ('api-unit', 'web-unit', 'contract', 'e2e')
+# Ajustes que sólo entiende el desk de Jale: Boat no los lleva a la VM.
+JALE_SOLO_DESK = ('REMOTE_RUN_', 'SIMULACION_AZAR_', 'E2E_WORKERS', 'CONTRACT_FAILURE_POLICY', 'CONTRACT_SHARDS')
+# Causa que el lanzador de Jale escribe sólo cuando venció la espera sin despachar nada.
+JALE_SIN_LUGAR = 'capacidad-agotada: '
 USO = '''Uso:
-  boat-rapidas encender|apagar|estado [hasito|mitote]
-  boat-rapidas --worktree RUTA --etiqueta dirigida-… [opciones de scripts/mini/run.sh]'''
+  boat-rapidas encender|apagar|estado [hasito|jale|mitote]
+  boat-rapidas --worktree RUTA --etiqueta dirigida-… [opciones de scripts/mini/run.sh]
+  boat-rapidas jale [--worktree RUTA] LOG api-unit|web-unit|contract|e2e SHA FILTRO…'''
 
 
 def archivo(repo):
@@ -62,8 +70,8 @@ def opciones(argumentos):
     return propias, resto + [f'--{opcion}={getattr(propias, opcion)}' for opcion in fijas]
 
 
-def intentar(orden, entorno):
-    """Corre el intento en Boat. Devuelve (código, líneas de stdout, si llegó una señal)."""
+def intentar(orden, entorno, capturar=True):
+    """Corre el intento en Boat. Devuelve (código, líneas de stdout si se captura, si llegó una señal)."""
     recibida = []
     proceso = None
 
@@ -74,12 +82,12 @@ def intentar(orden, entorno):
 
     anteriores = {n: signal.signal(n, reenviar) for n in SENALES}
     try:
-        proceso = subprocess.Popen(orden, env=entorno, stdout=subprocess.PIPE, text=True)
+        proceso = subprocess.Popen(orden, env=entorno, stdout=subprocess.PIPE if capturar else None, text=True)
         if recibida:
             proceso.send_signal(recibida[0])
         lineas = []
-        with proceso.stdout:
-            for linea in proceso.stdout:
+        with proceso.stdout or nullcontext(()) as salida:
+            for linea in salida:
                 # La carpeta se anuncia ya, por si alguien corta la espera y debe reanudar.
                 print(linea, end='', file=sys.stderr, flush=True)
                 lineas.append(linea)
@@ -138,11 +146,73 @@ def lanzar(argumentos):
     os.execvpe(orden[0], orden, entorno)
 
 
+def jale_solo_desk(run, pedido, entorno):
+    """Por qué esta corrida no va a Boat; vacío si cabe. No usa la red de Boat ni reserva nada."""
+    _log, modo, _sha, *filtros = pedido
+    if not encendido('jale'):
+        return 'interruptor apagado'
+    if modo not in JALE_MODOS or not filtros:
+        return 'sólo van a Boat api-unit, web-unit, contract y e2e con filtro'
+    if entorno.get('SEN_RUN_OWNER') == 'pao-tren':
+        return 'el tren usa su propio camino'
+    fijados = sorted(k for k, v in entorno.items() if v and k.startswith(JALE_SOLO_DESK))
+    if fijados:
+        return 'Boat no lleva ' + ', '.join(fijados)
+    # El orden importa: sólo un lanzador al día garantiza que validar no lance.
+    for prueba, extra in ((['--comprobar-lanzador'], {}), (['boat', *pedido], {'REMOTE_RUN_SOLO_VALIDAR': '1'})):
+        if subprocess.run([*run, *prueba], env={**entorno, **extra}, stdout=sys.stderr).returncode:
+            return 'el lanzador de Jale no la acepta en Boat'
+    return ''
+
+
+def lanzar_jale(argumentos):
+    parser = argparse.ArgumentParser(prog='boat-rapidas jale', usage=USO, allow_abbrev=False)
+    parser.add_argument('--worktree', default='.')
+    parser.add_argument('pedido', nargs=argparse.REMAINDER)
+    propias = parser.parse_args(argumentos)
+    pedido = propias.pedido
+    if len(pedido) < 3:
+        parser.error('faltan LOG, MODO o SHA')
+    run = ['bash', str(Path(propias.worktree) / 'scripts/test-hosts/run-remote.sh')]
+    entorno = dict(os.environ)
+    en_boat = {**entorno, 'SEN_BOAT_PRIORIDAD': 'otra'}
+    en_boat.setdefault('SEN_RUN_OWNER', 'boat-rapidas')
+    en_boat.setdefault('SEN_BOAT_ESPERAR', ESPERA_S)
+    # Sin un ID propio, Jale devolvería el resultado anterior de la misma solicitud.
+    en_boat.setdefault('SEN_RUN_ID', f'rapidas-{time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())}-{os.getpid()}')
+    motivo = jale_solo_desk(run, pedido, en_boat)
+    if not motivo:
+        log = Path(pedido[0])
+        pendiente = Path(pedido[0] + '.boat-pendiente')
+        if log.exists() or pendiente.exists():
+            print(f'boat-rapidas: {log} ya tiene una corrida; usa otro log', file=sys.stderr)
+            return 2
+        codigo, _, cortada = intentar([*run, 'boat', *pedido], en_boat, capturar=False)
+        try:
+            recibo = json.loads(pendiente.read_text())
+            causa, corrida = str(recibo['cause']), recibo['run_id']
+        except (OSError, ValueError, KeyError, TypeError):
+            causa = corrida = ''
+        if cortada or codigo != 75 or log.exists() or not causa.startswith(JALE_SIN_LUGAR):
+            if codigo == 75 and corrida and not log.exists():
+                print('boat-rapidas: puede seguir en Boat; no la relances. Recupérala con: python3 -I -B '
+                      f'{run[1].replace("run-remote.sh", "boat-pilot.py")} recover {corrida} {log}', file=sys.stderr)
+            return codigo if codigo >= 0 else 128 - codigo
+        pendiente.rename(pedido[0] + '.boat-rechazo')
+        motivo = causa
+    # Con `auto`, Jale puede volver a elegir Boat; `desktop` respeta el interruptor.
+    print(f'boat-rapidas: va al desk ({motivo})', file=sys.stderr, flush=True)
+    orden = [*run, 'desktop', *pedido]
+    os.execvpe(orden[0], orden, entorno)
+
+
 def main(argumentos):
     if argumentos[:1] and argumentos[0] in ('encender', 'apagar', 'estado'):
         repos = argumentos[1:] or REPOS
         if len(repos) <= len(REPOS) and set(repos) <= set(REPOS):
             return interruptor(argumentos[0], repos)
+    elif argumentos[:1] == ['jale']:
+        return lanzar_jale(argumentos[1:])
     elif argumentos[:1] and argumentos[0].startswith('--') and argumentos[0] != '--help':
         return lanzar(argumentos)
     print(USO, file=sys.stderr)
