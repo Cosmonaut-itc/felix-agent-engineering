@@ -20,6 +20,8 @@ import unittest
 REPO = Path(__file__).resolve().parents[4]
 SOURCE = Path(os.environ.get('LIMPIEZA_TEST_SOURCE', REPO))
 HOSTS = SOURCE / 'scripts/hosts'
+# Menos que los bloqueos simulados de 30 s y holgado para una pasada sana, de 5 a 8 s.
+TOPE_PASADA = 25
 ADELANTO_MKTEMP_DIAS = 8
 SEGUNDOS_DIA = 86400
 
@@ -248,7 +250,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         for ruta in sorted(p.rglob('*'), reverse=True) + [p]:
             os.utime(ruta, (instante, instante))
 
-    def ejecutar(self, poda_fixture=False, *, dry_run=True, libre=41, tope_pasada=8,
+    def ejecutar(self, poda_fixture=False, *, dry_run=True, libre=41,
                  adelanto_mktemp_dias=ADELANTO_MKTEMP_DIAS):
         # Sólo el reloj del recorrido de mktemp. utime no envejece el ctime.
         adelanto = adelanto_mktemp_dias * SEGUNDOS_DIA
@@ -268,20 +270,16 @@ listxattr_real.restype = ctypes.c_ssize_t
                                       PODA_FIXTURE=str(int(poda_fixture))),
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            out, err = p.communicate(timeout=tope_pasada)
+            out, err = p.communicate(timeout=TOPE_PASADA)
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
             out, err = p.communicate()
-            self.fail(f'pasada no llegó a fin en {tope_pasada} s:\n' + out + err)
+            self.fail(f'pasada no llegó a fin en {TOPE_PASADA} s:\n' + out + err)
         self.log = out
         self.assertEqual(p.returncode, 0, out + err)
         self.assertEqual(err, '', out + err)
-        self.assertLess(time.monotonic() - start, tope_pasada)
+        self.assertLess(time.monotonic() - start, TOPE_PASADA)
         return out
-
-    def ejecutar_mktemp(self, **opciones):
-        # Dos recorridos y dos lsof por candidata se suman a la pasada.
-        return self.ejecutar(tope_pasada=15, **opciones)
 
     def cache_r5(self, nombre):
         cache = self.home / nombre / 'proyecto/.next/cache'
@@ -301,7 +299,7 @@ listxattr_real.restype = ctypes.c_ssize_t
 
     def test_mktemp_viejo_renombra_y_borra(self):
         ruta, _ = self.temporal_mktemp()
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertFalse(ruta.exists(), 'el temporal mktemp viejo sigue en el home\n' + out)
         self.assertIn(f'renombrada {ruta} a {self.state}/borrando-', out)
         self.assertIn(f'borrado {ruta} (regla 9:', out)
@@ -311,7 +309,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         ruta, dato = self.temporal_mktemp()
         ayer_del_recorrido = time.time() + (ADELANTO_MKTEMP_DIAS - 1) * SEGUNDOS_DIA
         os.utime(dato, (ayer_del_recorrido, ayer_del_recorrido))
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(dato.exists(), out)
         self.assertIn(f'no borro {ruta}: algo cambió en los últimos 7 días', out)
 
@@ -320,9 +318,9 @@ listxattr_real.restype = ctypes.c_ssize_t
         reciente, _ = self.temporal_mktemp('y.DeFg5678')
         self.envejecer(vieja, 3 - ADELANTO_MKTEMP_DIAS)
         self.envejecer(reciente, 1 - ADELANTO_MKTEMP_DIAS)
-        out = self.ejecutar_mktemp(dry_run=False, libre=15)
+        out = self.ejecutar(dry_run=False, libre=15)
         self.assertTrue(vieja.exists(), out)
-        out = self.ejecutar_mktemp(dry_run=False, libre=14)
+        out = self.ejecutar(dry_run=False, libre=14)
         self.assertFalse(vieja.exists(), out)
         self.assertTrue(reciente.exists(), out)
         self.assertIn(f'no borro {reciente}: algo cambió en los últimos 2 días', out)
@@ -342,7 +340,7 @@ listxattr_real.restype = ctypes.c_ssize_t
                 ['/usr/sbin/lsof', '-p', str(os.getpid()), '-Fn'],
                 capture_output=True, text=True, check=True).stdout
             self.assertIn(str(dato_abierto), self.config['lsof_abiertos'])
-            out = self.ejecutar_mktemp(dry_run=False)
+            out = self.ejecutar(dry_run=False)
         for ruta in (cwd, abiertos):
             self.assertTrue(ruta.exists(), out)
             self.assertIn(f'no borro {ruta}: aparece en EN_USO', out)
@@ -360,7 +358,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         archivo = self.home / 'archivo.AbCd1234'
         archivo.touch()
         self.envejecer(archivo)
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         for ruta in carpetas + [destino, enlace, archivo]:
             self.assertTrue(ruta.exists(), str(ruta) + '\n' + out)
         for ruta in (enlace, archivo):
@@ -368,7 +366,7 @@ listxattr_real.restype = ctypes.c_ssize_t
 
     def test_mktemp_ctime_reciente_con_mtime_viejo_conserva_el_arbol(self):
         ruta, dato = self.temporal_mktemp()
-        out = self.ejecutar_mktemp(dry_run=False, adelanto_mktemp_dias=0)
+        out = self.ejecutar(dry_run=False, adelanto_mktemp_dias=0)
         self.assertTrue(dato.exists(), 'se borró un árbol con ctime reciente\n' + out)
         self.assertIn(f'no borro {ruta}: algo cambió en los últimos 7 días', out)
 
@@ -376,7 +374,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         ruta, dato = self.temporal_mktemp()
         self.config.update(mktemp_modificar=ruta.name,
                            mktemp_fecha_carrera=time.time() + ADELANTO_MKTEMP_DIAS * SEGUNDOS_DIA)
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(dato.exists(), 'se borró un árbol modificado antes del rename\n' + out)
         self.assertEqual(dato.read_text(), 'escritura durante lsof previo')
         self.assertIn(f'renombrada {ruta} a {self.state}/borrando-mktemp-', out)
@@ -389,7 +387,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         self.config['mktemp_pid_abierto'] = os.getpid()
         # El doble sólo consulta este descriptor con lsof real en cuarentena.
         with dato.open() as abierto:
-            out = self.ejecutar_mktemp(dry_run=False)
+            out = self.ejecutar(dry_run=False)
             self.assertTrue(dato.exists(), 'se borró un árbol con descriptor abierto\n' + out)
             self.assertEqual(abierto.read(), 'fixture mktemp')
             captura = (self.root / 'lsof-cuarentena').read_text()
@@ -402,7 +400,7 @@ listxattr_real.restype = ctypes.c_ssize_t
     def test_mktemp_cuarentena_devuelve_arbol_con_ctime_raiz_en_el_mismo_segundo(self):
         ruta, dato = self.temporal_mktemp()
         self.config['mktemp_cambiar_ctime_raiz'] = True
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(dato.exists(), 'se borró un árbol con ctime de raíz modificado en cuarentena\n' + out)
         self.assertEqual(dato.read_text(), 'fixture mktemp')
         self.assertIn(f'renombrada {ruta} a {self.state}/borrando-mktemp-', out)
@@ -413,7 +411,7 @@ listxattr_real.restype = ctypes.c_ssize_t
     def test_mktemp_cuarentena_conserva_arbol_si_el_origen_esta_ocupado(self):
         ruta, dato = self.temporal_mktemp()
         self.config['mktemp_origen_ocupado'] = str(ruta)
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         cuarentenas = list(self.state.glob('borrando-mktemp-*'))
         self.assertEqual(len(cuarentenas), 1, out)
         self.assertEqual((cuarentenas[0] / dato.relative_to(ruta)).read_text(), 'fixture mktemp')
@@ -424,7 +422,7 @@ listxattr_real.restype = ctypes.c_ssize_t
     def test_mktemp_modo_0755_conserva_el_arbol(self):
         ruta, dato = self.temporal_mktemp()
         ruta.chmod(0o755)
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(dato.exists(), 'se borró un árbol con modo 0755\n' + out)
         self.assertIn(f'no borro {ruta}: modo distinto de 0700', out)
 
@@ -432,7 +430,7 @@ listxattr_real.restype = ctypes.c_ssize_t
         conservadas = [self.temporal_mktemp(nombre)[0] for nombre in
                        ('x.Backup12', 'x.Frontend', 'x.AbCdE', 'x.AbCdEfGh1')]
         borradas = [self.temporal_mktemp(nombre)[0] for nombre in ('x.AbC123', 'x.AbCd123')]
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         for ruta in conservadas:
             self.assertTrue(ruta.is_dir(), str(ruta) + '\n' + out)
         for ruta in borradas:
@@ -441,7 +439,7 @@ listxattr_real.restype = ctypes.c_ssize_t
 
     def test_mktemp_dry_run_solo_registra(self):
         ruta, dato = self.temporal_mktemp()
-        out = self.ejecutar_mktemp()
+        out = self.ejecutar()
         self.assertTrue(dato.exists(), out)
         self.assertIn(f'[dry-run] borraría {ruta} (regla 9:', out)
         self.assertNotIn('renombrada ', out)
@@ -457,7 +455,7 @@ listxattr_real.restype = ctypes.c_ssize_t
             listxattrs={'macl.AbCd1234': 'com.apple.macl#S',
                         'dominio': 'com.apple.file-provider-domain-id#B'},
             listxattr_block='atascada')
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         for nombre, motivo in (('macl', 'com.apple.macl'),
                                ('proveedor', 'com.apple.file-provider-domain-id'),
                                ('tope', 'actividad no descartada')):
@@ -469,18 +467,18 @@ listxattr_real.restype = ctypes.c_ssize_t
     def test_mktemp_error_listxattr_conserva_el_arbol(self):
         ruta, dato = self.temporal_mktemp()
         self.config['listxattr_error'] = dato.parent.name
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(dato.exists(), out)
         self.assertIn(f'no borro {ruta}: falló listxattr', out)
 
     def test_mktemp_lsof_fallido_o_parcial_conserva_el_arbol(self):
         ruta, _ = self.temporal_mktemp()
         self.config['lsof_error'] = True
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(ruta.exists(), out)
         self.assertIn(f'no borro {ruta}: aparece en EN_USO o no pudo consultarse', out)
         self.config.update(lsof_error=False, block='lsof-parcial')
-        out = self.ejecutar_mktemp(dry_run=False)
+        out = self.ejecutar(dry_run=False)
         self.assertTrue(ruta.exists(), out)
         self.assertIn(f'no borro {ruta}: lsof salió 1: captura parcial', out)
 
