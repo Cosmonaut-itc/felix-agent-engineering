@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import itertools
 import json
+import shutil
 from unittest.mock import patch
 
 from test_vigilante import Fixture, fecha, v
@@ -173,6 +175,30 @@ class CierreTests(Fixture):
         self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
         self.assertEqual(self.filas('cierre_pendiente')[0]['tarea'], 8)
 
+    def test_dos_pendientes_no_dejan_sin_turno_a_una_mas_vieja(self):
+        vieja = self.terminada(hace=900)
+        tareas = [vieja]
+        for ident, hace in ((8, 300), (9, 200)):
+            otra = self.corrida.with_name(f'20261222-12345{ident}-abcdef')
+            shutil.copytree(self.corrida, otra)
+            (otra / 'sin-resolver').touch()
+            tareas.append(dict(vieja, id=ident, path=str(otra), status={'Done': dict(
+                start=fecha(self.ahora - hace - 60), end=fecha(self.ahora - hace), result={'Failed': 3})}))
+        self.escribir(tareas)
+        for cerrada in (False, True):
+            # Cada consulta al reloj suma 25 s: caben dos intentos por pasada.
+            with patch.object(v.time, 'monotonic', side_effect=itertools.count(0, 25).__next__):
+                self.pasar()
+            self.assertEqual((self.corrida / 'exit').exists(), cerrada)
+        self.pasar()
+        self.assertEqual(sorted(f['tarea'] for f in self.filas('cierre_pendiente')), [8, 9])
+
+    def test_turno_ilegible_empieza_de_nuevo(self):
+        self.h.estado.mkdir(parents=True, exist_ok=True)
+        (self.h.estado / 'cierres.json').write_text('{"ultima": [1')
+        self.pasar()
+        self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
+
     def test_corrida_de_mas_de_tres_dias_no_se_toca(self):
         self.terminada(hace=3 * 86400 + 60)
         self.pasar()
@@ -180,8 +206,9 @@ class CierreTests(Fixture):
 
     def test_informe_solo_lo_anota(self):
         self.pasar(v.Modo.INFORME)
+        self.pasar(v.Modo.INFORME)
         self.assertIntacta()
-        self.assertEqual(self.filas('cerraria')[0]['corrida'], CORRIDA)
+        self.assertEqual([f['corrida'] for f in self.filas('cerraria')], [CORRIDA])
 
     def test_la_mini_no_cierra(self):
         self.h = v.Host('mini', self.h.pueue, self.h.task_logs, self.h.estado, self.home)

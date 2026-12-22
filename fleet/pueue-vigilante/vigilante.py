@@ -366,14 +366,14 @@ def huerfanas(h: Host, tareas: list[Tarea], ahora: float) -> list[Tarea]:
                 and t.ruta not in vivas and clasificar(t, h.home).regla == 'remote-run'
                 and (t.ruta not in ultimas or t.fin > ultimas[t.ruta].fin)):
             ultimas[t.ruta] = t
-    return [t for t in sorted(ultimas.values(), key=lambda t: t.fin, reverse=True)
+    return [t for t in sorted(ultimas.values(), key=lambda t: (t.fin, t.id), reverse=True)
             if lanzador_muerto(Path(t.ruta)) and not (Path(t.ruta) / 'exit').exists()]
 
 
-def cerrar(h: Host, t: Tarea) -> None:
+def cerrar(h: Host, t: Tarea) -> bool:
     """Corre las dos últimas órdenes del runner muerto, con los programas de la propia corrida.
 
-    publish decide el código y no escribe nada si aún no puede acreditarlo.
+    False si el código sigue pendiente. publish decide el código y no escribe nada si aún no puede acreditarlo.
     release sólo retira la reserva si sigue siendo de esta corrida.
     """
     corrida = Path(t.ruta)
@@ -387,12 +387,10 @@ def cerrar(h: Host, t: Tarea) -> None:
 
     try:
         if not paso('pueue.py', 'publish'):
-            bitacora(h, 'cierre_pendiente', tarea=t.id, corrida=corrida.name)
-            return
+            return False
         codigo = int((corrida / 'exit').read_text())
     except (OSError, ValueError, subprocess.SubprocessError):
-        bitacora(h, 'cierre_pendiente', tarea=t.id, corrida=corrida.name)
-        return
+        return False
     try:
         espejo, = [linea[len('mirror='):] for linea in (corrida / 'meta').read_text().splitlines()
                    if linea.startswith('mirror=')]
@@ -400,6 +398,7 @@ def cerrar(h: Host, t: Tarea) -> None:
     except (OSError, ValueError, subprocess.SubprocessError):
         libre = False
     bitacora(h, 'cierre', tarea=t.id, corrida=corrida.name, codigo=codigo, espejo_libre=libre)
+    return True
 
 
 def cerrar_huerfanas(h: Host, modo: Modo, tareas: list[Tarea], ahora: float) -> None:
@@ -407,13 +406,43 @@ def cerrar_huerfanas(h: Host, modo: Modo, tareas: list[Tarea], ahora: float) -> 
     if h.nombre != 'desk':
         return
     limite = time.monotonic() + CIERRE_PRESUPUESTO_S
-    for t in huerfanas(h, tareas, ahora):
-        if time.monotonic() >= limite:
-            break
-        if modo is Modo.INFORME:
-            bitacora(h, 'cerraria', tarea=t.id, corrida=Path(t.ruta).name)
-        else:
-            cerrar(h, t)
+    ruta = h.estado / 'cierres.json'
+    try:
+        dato = json.loads(ruta.read_text())
+        ultima = float(dato['ultima'][0]), int(dato['ultima'][1])
+        anotadas = set(dato['anotadas'])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        ultima, anotadas = (math.inf, 0), set()
+
+    def turno(t: Tarea) -> tuple[float, int]:
+        return t.fin, t.id
+
+    def guardar() -> None:
+        temporal = ruta.with_suffix('.tmp')
+        temporal.write_text(json.dumps(dict(ultima=ultima, anotadas=sorted(anotadas))))
+        os.replace(temporal, ruta)
+
+    def anotar(evento: str, t: Tarea) -> None:
+        corrida = Path(t.ruta).name
+        if f'{evento} {corrida}' not in anotadas:
+            anotadas.add(f'{evento} {corrida}')
+            bitacora(h, evento, tarea=t.id, corrida=corrida)
+
+    cola = huerfanas(h, tareas, ahora)
+    anotadas &= {f'{e} {Path(t.ruta).name}' for e in ('cerraria', 'cierre_pendiente') for t in cola}
+    if modo is Modo.INFORME:
+        for t in cola:
+            anotar('cerraria', t)
+    else:
+        # Sigue tras la última intentada: las que agotan su tiempo no dejan sin turno a las demás.
+        for t in [t for t in cola if turno(t) < ultima] + [t for t in cola if turno(t) >= ultima]:
+            if time.monotonic() >= limite:
+                break
+            ultima = turno(t)
+            guardar()
+            if not cerrar(h, t):
+                anotar('cierre_pendiente', t)
+    guardar()
 
 
 def pulso(h: Host, ahora: float) -> float:

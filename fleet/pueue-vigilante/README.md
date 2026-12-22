@@ -97,10 +97,12 @@ Actúa sólo si se cumple todo esto:
 - El proceso con el pid y la hora de arranque guardados en `pid` ya no
   existe. Si ese archivo falta o no se puede leer, no toca la corrida.
 
-Registra `cierre` con el código y si soltó el espejo, o `cierre_pendiente`,
-que reintenta en la siguiente pasada. En `informe` sólo registra `cerraria`.
-Una pasada deja de abrir cierres a los 60 s y sigue en la próxima, empezando
-por los más recientes.
+Registra `cierre` con el código y si soltó el espejo. Si `publish` aún no
+puede dar un código, registra `cierre_pendiente` una vez y reintenta después.
+En `informe` sólo registra `cerraria`, también una vez por corrida.
+Una pasada empieza por las más recientes y deja de abrir cierres a los 60 s.
+La siguiente continúa después de la última intentada, que guarda en
+`cierres.json`, para que las que agotan su tiempo no frenen a las demás.
 
 La Mini queda fuera: allí el runner reserva y suelta el espejo sin
 `reserva.py`, y su `pid` no lleva hora de arranque.
