@@ -423,30 +423,43 @@ class VentanasTests(Base):
         self.mundo.aterrizar("a")
         self.assertEqual(self.correr([(1, propio, None)], seco=True)[1]["plan"], {propio: 1})
 
-    def test_candado_ocupado_no_escribe_y_el_reintento_si(self):
+    def test_un_tick_en_curso_no_retrasa_la_ventana(self):
         head = self.pr_con_alta("a")
-        antes = self.config.read_bytes()
         with candado_programa(exclusivo=False) as libre:
             self.assertTrue(libre)
             codigo, resultado = self.correr([(101, head, None)], plazo_candado_s=0)
-            self.assertEqual(self.escritor.llamadas, [])
-        self.assertEqual((codigo, resultado["candado"]), (75, "ocupado"))
-        self.assertEqual((self.config.read_bytes(), self.respaldos(), self.eventos()), (antes, [], []))
-        self.assertFalse(ventanas.estado_ruta(REPO).exists())
-        # Un tick que termina entre dos intentos: el segundo intento escribe.
-        pausas = []
-        with ExitStack() as pila:
-            pila.enter_context(candado_programa(exclusivo=False))
+        self.assertEqual((codigo, resultado["hechos"]), (0, [head]))
+        self.assertEqual([e["head"] for e in self.heads_autorizados()], [head])
 
-            def dormir(segundos):
-                pausas.append(segundos)
-                pila.close()
-            codigo, resultado = ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA,
-                                                escritor=self.escritor, etiquetas=self.etiquetas,
-                                                vivas=lambda repo: [(101, head, None)], dormir=dormir,
-                                                plazo_candado_s=100)
-        self.assertEqual((codigo, pausas, resultado["hechos"]), (0, [ventanas.REINTENTO_S], [head]))
-        self.assertEqual(len(self.heads_autorizados()), 1)
+    def test_candado_ocupado_no_escribe_y_el_reintento_si(self):
+        for nombre, ocupar in (("instalacion", lambda: candado_programa(exclusivo=True)),
+                               ("otro-escritor", ventanas.candado_config)):
+            with self.subTest(ocupado_por=nombre):
+                self.preparar()
+                head = self.pr_con_alta("a")
+                antes, previos = self.config.read_bytes(), (self.respaldos(), self.eventos())
+                estado = ventanas.leer_estado(ventanas.estado_ruta(REPO))
+                with ocupar() as libre:
+                    self.assertTrue(libre)
+                    codigo, resultado = self.correr([(101, head, None)], plazo_candado_s=0)
+                    self.assertEqual(self.escritor.llamadas, [])
+                self.assertEqual((codigo, resultado["candado"]), (75, "ocupado"))
+                self.assertEqual((self.config.read_bytes(), (self.respaldos(), self.eventos())), (antes, previos))
+                self.assertEqual(ventanas.leer_estado(ventanas.estado_ruta(REPO)), estado)
+                # Termina entre dos intentos: el segundo escribe.
+                pausas = []
+                with ExitStack() as pila:
+                    pila.enter_context(ocupar())
+
+                    def dormir(segundos):
+                        pausas.append(segundos)
+                        pila.close()
+                    codigo, resultado = ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA,
+                                                        escritor=self.escritor, etiquetas=self.etiquetas,
+                                                        vivas=lambda repo: [(101, head, None)], dormir=dormir,
+                                                        plazo_candado_s=100)
+                self.assertEqual((codigo, pausas, resultado["hechos"]), (0, [ventanas.REINTENTO_S], [head]))
+                self.assertEqual(len(self.heads_autorizados()), 1)
 
     def test_fallo_al_comentar_se_reintenta_sin_repetir_el_evento(self):
         propio = self.pr_con_alta("b")
@@ -798,7 +811,7 @@ class CorreccionTests(Base):
         self.mundo.migracion(self.carpetas[0], 4, "bueno2")
         bueno = self.mundo.commit("bueno2")
         vivas = [(1, bueno, None), (2, propio, None)]
-        with candado_programa(exclusivo=False):
+        with candado_programa(exclusivo=True):
             codigo, resultado = self.correr(vivas, escritor=escritor, plazo_candado_s=0)
         self.assertEqual((codigo, resultado["candado"], len(publicados)), (75, "ocupado", 1))
         self.assertEqual((self.heads_autorizados(), self.eventos()), ([], []))

@@ -16,10 +16,12 @@ eso sólo se da si el head ya tenía OK, o si no es sensible ni de alto riesgo,
 o si su APTO trae el APTO doble (ver apto_doble).
 
 Un head que no cumple no recibe ventana. Si el motivo es del PR, el dueño lo
-sabe por un comentario único. La config se escribe bajo el candado del
-programa, con respaldo, reemplazo atómico y modo 0600.
+sabe por un comentario único. La config se escribe bajo su propio candado, sin
+esperar a los ticks, con respaldo, reemplazo atómico y modo 0600.
 """
 import calendar
+from contextlib import contextmanager
+import fcntl
 import json
 import math
 import os
@@ -516,11 +518,30 @@ def escribir_config(ruta, repo, plan, ahora, duracion_s):
     return hechos, inicio, fin
 
 
+@contextmanager
+def candado_config():
+    """Un solo escritor de la config, sin una instalación en curso. Nunca espera: rinde falso si está ocupado.
+
+    No excluye a los ticks: cada uno lee la config una vez al empezar y el reemplazo es atómico.
+    """
+    with candado_programa(exclusivo=False) as libre:
+        if not libre:
+            yield False
+            return
+        with (directorio_estado() / "config.lock").open("a") as escritor:
+            try:
+                fcntl.flock(escritor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+
 def con_candado(accion, reloj, dormir, plazo_s):
-    """Corre `accion` con el candado exclusivo del programa; sin él tras `plazo_s`, devuelve (False, None)."""
+    """Corre `accion` con el candado de la config; sin él tras `plazo_s`, devuelve (False, None)."""
     limite = reloj() + plazo_s
     while True:
-        with candado_programa(exclusivo=True) as libre:
+        with candado_config() as libre:
             if libre:
                 return True, accion()
         if reloj() >= limite:

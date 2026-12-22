@@ -2855,18 +2855,22 @@ veredicto. La regla no vence. Con migración recibe ventana; sin migración entr
 como `{"head": SHA}`. La vieja preautorización por número de PR venció el
 2026-11-29 y ya no existe.
 
-**Escritura.** Planea sin candado y escribe bajo el candado exclusivo del
-programa: lo reintenta cada 2 s hasta 25 min, y si no lo consigue sale con 75
-sin escribir la config, sin registrar eventos y sin guardar el estado. Los
-avisos al dueño sí pudieron publicarse antes de intentar el candado; el
-marcador del comentario evita repetirlos en la pasada siguiente. Bajo el
-candado relee la config, agrega o renueva las entradas, guarda un respaldo
-`config.json.antes-ventanas-<UTC>-<owner>__<repo>` (con `-N` si el nombre ya
-existe, para que dos repos en el mismo segundo no se pisen), reemplaza de
-forma atómica y deja modo 0600. Una pasada repetida no escribe ni respalda.
-Con `--seco` sólo imprime, por repo, `main`, `plan` (head → PR), `sin_ventana` y
-`apto_doble`; no escribe config, estado, eventos ni comentarios. Un tick en
-curso retiene el candado compartido y retrasa la escritura.
+**Escritura.** Planea sin candado y escribe bajo `config.lock`, el candado de
+quien edita la config, más el del programa en modo compartido. No espera a los
+ticks: cada uno lee la config una sola vez al empezar y el reemplazo es
+atómico, así que el tick en curso termina con la que leyó y el siguiente ve la
+nueva. Sólo la frenan `pao-tren candado`, que cubre una instalación, y otra
+pasada que esté escribiendo. Lo reintenta cada 2 s hasta 25 min, y si no lo
+consigue sale con 75 sin escribir la config, sin registrar eventos y sin
+guardar el estado. Los avisos al dueño sí pudieron publicarse antes de intentar
+el candado; el marcador del comentario evita repetirlos en la pasada siguiente.
+Bajo el candado relee la config, agrega o renueva las entradas, guarda un
+respaldo `config.json.antes-ventanas-<UTC>-<owner>__<repo>` (con `-N` si el
+nombre ya existe, para que dos repos en el mismo segundo no se pisen),
+reemplaza de forma atómica y deja modo 0600. Una pasada repetida no escribe ni
+respalda. Con `--seco` sólo imprime, por repo, `main`, `plan` (head → PR),
+`sin_ventana` y `apto_doble`; no escribe config, estado, eventos ni
+comentarios.
 
 **Estado y eventos.** El estado propio vive en
 `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ventanas/<owner>__<repo>.json`: los
