@@ -1414,9 +1414,12 @@ class Pool:
         try:
             while candidates:
                 # `mas` y `reanudar` también sirven a los turnos que ya esperan.
-                reopened = [vm for vm in closed if vm.accepts(turn)]
-                closed = [vm for vm in closed if vm not in reopened]
-                candidates += reopened
+                reopened = {vm.name for vm in closed if not vm.paused}
+                if reopened:
+                    # Su registro pudo cambiar en pausa: una preparación la deja apta o le da otro id.
+                    closed = [vm for vm in closed if vm.name not in reopened]
+                    candidates += [vm for vm in self.candidates(repo=args.repo)
+                                   if vm.name in reopened and vm.accepts(turn)]
                 blocked.clear()
                 ordered = iter(self.ask_order(candidates, turn['clase']))
                 contended = eligible = False

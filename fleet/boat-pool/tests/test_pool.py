@@ -1816,6 +1816,21 @@ class Harness(PoolFixture):
         self.assertEqual(process.returncode, 0, stderr)
         self.assertEqual(json.loads(output)['vm'], 'vm-dos')
 
+    def test_mas_sirve_a_un_turno_que_esperaba_mientras_la_vm_se_preparaba(self):
+        self.add_vm('vm-dos', fake_id('dos22222'), apt=False)
+        self.get_lease('ocupada', 'contract', '--candidatas', NAME)
+        lease = self.get_lease('prep', 'preparar', '--vm', 'vm-dos')
+        self.assertEqual(self.run_cli('pausar', 'vm-dos')[0], 0)
+        process = self.start_worker(*self.args('cola', 'contract', '--esperar', '8'))
+        self.queue('cola')
+        path = self.state / 'vms/vm-dos/registro.json'
+        pool.atomic_json(path, dict(pool.read_json(path), apta=True, preparada_en=pool.stamp(NOW + 1)))
+        self.assertEqual(self.run_cli('soltar', lease)[0], 0)
+        self.assertEqual(self.run_cli('mas', 'vm-dos')[0], 0)
+        output, stderr = process.communicate(timeout=10)
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(json.loads(output)['vm'], 'vm-dos')
+
     def test_mas_y_reanudar_respetan_el_tope_y_no_cuentan_las_no_aptas(self):
         self.add_vm('vm-dos', fake_id('dos22222'))
         self.add_vm('vm-rota', fake_id('rota2222'), apt=False)
