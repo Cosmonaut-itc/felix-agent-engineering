@@ -2,6 +2,7 @@
 import json
 import sys
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, cli, entrega
@@ -291,6 +292,47 @@ class AvisoT3Tests(GuardiaBase):
             return notificar(*args)
         self.notificar = vuelve
         self.pasar(ahora + 60 * MIN)
+        self.assertEqual((len(self.avisos), self.envios()), (1, []))
+
+    def test_un_tick_que_empieza_durante_la_pasada_no_sale_a_t3(self):
+        ahora = self.pausar(0)
+        with ExitStack() as pila:
+            notificar = self.notificar
+
+            def empieza(*args):
+                pila.enter_context(self.candado_del_tick())
+                return notificar(*args)
+            self.notificar = empieza
+            self.pasar(ahora + 60 * MIN)
+        self.assertEqual((len(self.avisos), self.envios()), (1, []))
+
+    def test_un_tick_que_escribe_durante_la_relectura_no_sale_a_t3(self):
+        ahora, origen = self.pausar(25), guardia.origen_pausa
+        notificar = self.notificar
+
+        def escribe(*args):
+            resultado = origen(*args)
+            self.sembrar(ahora, None)
+            return resultado
+
+        def aviso(*args):
+            pila.enter_context(patch.object(guardia, "origen_pausa", escribe))
+            return notificar(*args)
+        self.notificar = aviso
+        with ExitStack() as pila:
+            self.pasar(ahora)
+        self.assertEqual((len(self.avisos), self.envios()), (1, []))
+
+    def test_una_decision_registrada_durante_la_pasada_no_sale_a_t3(self):
+        ahora, notificar = self.pausar(25), self.notificar
+
+        def decide(*args):
+            argv = ["juicio", "--repo", REPO, "--tren", "lote-1", "--decision", "absolver", "--motivo", "Repetir"]
+            codigo, _ = cli.ejecutar(cli.parser().parse_args(argv), ahora=ahora)
+            self.assertEqual(codigo, 0)
+            return notificar(*args)
+        self.notificar = decide
+        self.pasar(ahora)
         self.assertEqual((len(self.avisos), self.envios()), (1, []))
 
     def test_otra_pausa_es_otro_aviso(self):

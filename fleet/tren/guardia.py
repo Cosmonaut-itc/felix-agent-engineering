@@ -360,6 +360,26 @@ def estado_tick(repo, ultimo, ahora, reposo=False, atorado_s=TICK_ATORADO_S):
     return "parado"
 
 
+def clasificar(repo, lectura, ahora, atorado_s, reposo=False):
+    """(tick, omitido, casos): lo que la guardia puede atender con esta lectura."""
+    ultimo = lectura["ultimo_tick"]
+    if ultimo is None:
+        return None, "sin-ticks", []
+    tick = estado_tick(repo, ultimo, ahora, reposo, atorado_s)
+    if tick in ("reposo", "en-curso"):
+        # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
+        return tick, "tras-reposo" if tick == "reposo" else "tick-en-curso", []
+    if tick in ("parado", "atorado"):
+        return tick, None, [{"clave": "tick-parado:%d" % ultimo, "tipo": "tick", "causa": "tick-" + tick,
+                             "desde": ultimo, "con_regla": False, "regla": None, "permitidas": (),
+                             "utiles": (), "tren": None, "pr": None, "candidato": None}]
+    if lectura.get("vigentes") != {c["clave"] for c in lectura["casos"]}:
+        return tick, "lectura-incompleta", []
+    if lectura["decision_pendiente"]:
+        return tick, "decision-pendiente", []
+    return tick, None, lectura["casos"]
+
+
 def leer(repo, ahora, rachas, vigencia_tick=True):
     """Último tick y casos del repo, en sólo lectura y sin candado.
 
@@ -1275,26 +1295,25 @@ def texto_t3(repo, caso, detalle, marca, ahora):
     return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
 
 
-def sigue_detenido(repo, caso, estado_g, ahora):
-    """Relee el ledger: el agente o el juicio de esta pasada pudieron tardar más que la detención."""
-    lectura = leer(repo, ahora, estado_g["rachas"], vigencia_tick=False)
-    if caso["tipo"] == "tick":
-        return lectura["ultimo_tick"] == caso["desde"]
-    return caso["clave"] in {c["clave"] for c in lectura["casos"]}
+def sigue_detenido(repo, caso, estado_g, ahora, atorado_s):
+    """Una lectura nueva daría el mismo caso: el agente, el juicio o macOS pudieron tardar más que él."""
+    lectura = leer(repo, ahora, estado_g["rachas"])
+    _, _, casos = clasificar(repo, lectura, ahora, atorado_s)
+    return (caso["clave"], caso["causa"]) in {(c["clave"], c["causa"]) for c in casos}
 
 
-def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, reloj):
+def avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj):
     """Lleva a T3 los avisos ya decididos cuyo caso sigue detenido. No toca el aviso de macOS."""
     for caso in casos:
         entrega = estado_g["t3"].get(caso["clave"])
         if not entrega or entrega["estado"] == "entregado":
             continue
         ahora = reloj()
-        if not sigue_detenido(repo, caso, estado_g, ahora):
+        if not sigue_detenido(repo, caso, estado_g, ahora, cfg["tick_atorado_min"] * 60):
             continue
         anterior = entrega["estado"]
         texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
-        aviso_t3.entregar(entrega, hilos, texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
+        aviso_t3.entregar(entrega, cfg["hilos_t3"], texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
         if entrega["estado"] != anterior:
             registrar(repo, "guardia-t3", {"clave": caso["clave"], "estado": entrega["estado"],
                                            "hilo": entrega.get("hilo"), "marca": entrega["marca"],
@@ -1750,34 +1769,20 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
             recuperar_v1(repo, estado_g, ahora)
         verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo)
     lectura = leer(repo, ahora, estado_g["rachas"])
-    ultimo = lectura["ultimo_tick"]
     resultado = {"repo": repo, "casos": []}
-    casos = lectura["casos"]
-    if ultimo is None:
-        resultado["omitido"], casos = "sin-ticks", []
-    else:
-        tick = estado_tick(repo, ultimo, ahora, reposo, cfg["tick_atorado_min"] * 60)
-        # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
-        # están suspendidos, y al levantarla vuelven con la misma clave.
-        if tick == "vivo" and lectura.get("vigentes") != {c["clave"] for c in casos}:
-            resultado["omitido"], casos = "lectura-incompleta", []
-        elif tick == "vivo" and not seco and not lectura["de_felix"]:
-            if not reposo and not lectura["decision_pendiente"]:
-                reconciliar(repo, estado_g, lectura, ahora)
-            for caso in casos:
-                caso["ultimo_tick"] = ultimo
-                observar(estado_g, caso, lectura, ahora)
-        if tick in ("reposo", "en-curso"):
-            # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
-            resultado["omitido"], casos = "tras-reposo" if tick == "reposo" else "tick-en-curso", []
-        elif tick in ("parado", "atorado"):
-            casos = [{"clave": "tick-parado:%d" % ultimo, "tipo": "tick", "causa": "tick-" + tick,
-                      "desde": ultimo, "con_regla": False, "regla": None, "permitidas": (),
-                      "utiles": (), "tren": None, "pr": None, "candidato": None}]
-            if not seco:
-                observar(estado_g, casos[0], lectura, ahora)
-        elif lectura["decision_pendiente"] and "vigentes" in lectura:
-            resultado["omitido"], casos = "decision-pendiente", []
+    tick, omitido, casos = clasificar(repo, lectura, ahora, cfg["tick_atorado_min"] * 60, reposo)
+    if omitido:
+        resultado["omitido"] = omitido
+    # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
+    # están suspendidos, y al levantarla vuelven con la misma clave.
+    if tick == "vivo" and omitido != "lectura-incompleta" and not seco and not lectura["de_felix"]:
+        if not reposo and not lectura["decision_pendiente"]:
+            reconciliar(repo, estado_g, lectura, ahora)
+        for caso in lectura["casos"]:
+            caso["ultimo_tick"] = lectura["ultimo_tick"]
+            observar(estado_g, caso, lectura, ahora)
+    elif tick in ("parado", "atorado") and not seco:
+        observar(estado_g, casos[0], lectura, ahora)
     esperando = False
     for caso in casos:
         if esperando:
@@ -1801,7 +1806,7 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
         if cfg["hilos_t3"]:
-            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj)
+            avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj)
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())
