@@ -1191,8 +1191,8 @@ pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
 **Convive o exclusiva.** Cada PR que cambia el motor (cualquier archivo de este
-directorio, salvo `tests/` y la documentación) dice si su versión puede convivir
-con un tick de la anterior.
+directorio, salvo `tests/`, `convive/` y este README) dice si su versión puede
+convivir con un tick de la anterior.
 
 - **Convive:** el PR añade un archivo `convive/<tema>.md` con una frase que
   dice por qué.
@@ -1201,14 +1201,16 @@ con un tick de la anterior.
 Es exclusivo un cambio de formato del ledger, de los tipos o campos guardados,
 del significado de un campo o de lo que el tick acuerda con sus coordinadores.
 Parte de eso no depende de la declaración. La instalación es exclusiva, diga lo
-que diga el PR, si entre la versión instalada y la nueva cambia cualquier línea de:
+que diga el PR, si algún commit entre la versión instalada y la nueva cambia
+cualquier línea de lo siguiente, aunque otro lo deshaga después:
 
 - `dominio.py`, que define los tipos guardados, u `operativo.py`, que elige qué
   campos de un resultado se guardan;
 - un módulo que, en cualquiera de las dos versiones, contiene una orden SQL de
   escritura o ejecuta algo que no es una lectura escrita a la vista. Si la orden se
   arma por partes o llega de otro archivo, cuenta como escritura. También cuenta
-  un archivo que no se puede analizar.
+  un archivo que no se puede analizar, como `guardia-playbook.md`, que lee el agente
+  de la guardia.
 
 El resto no se ve en el código. El PR que se declara «convive» copia estas tres
 preguntas, y quien lo revisa contesta cada una:
@@ -1216,7 +1218,8 @@ preguntas, y quien lo revisa contesta cada una:
 1. ¿Cambia el contenido de un evento u otro dato que este código entrega a otro
    módulo para guardarlo?
 2. ¿Cambia el significado de un campo guardado, aunque sólo cambie quien lo lee?
-3. ¿Cambia un archivo que comparten el tick y sus coordinadores?
+3. ¿Cambia algo de lo que el tick y sus coordinadores se pasan: archivos,
+   argumentos, descriptores, variables de entorno, señales o códigos de salida?
 
 Con un «sí», o sin respuesta, el PR es exclusivo.
 

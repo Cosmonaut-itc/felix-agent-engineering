@@ -123,6 +123,23 @@ class CompatibilidadTests(unittest.TestCase):
         self.assertIsNone(exclusiva(self.checkout, ultima + "~2", ultima))
         self.assertEqual(exclusiva(self.checkout, instalada, ultima), TREN + "archivo_foto.py puede cambiar lo guardado")
 
+    def test_deshacer_un_cambio_no_borra_que_paso_por_el(self):
+        base = self.repositorio()
+        for ruta, motivo in (("dominio.py", TREN + "dominio.py puede cambiar lo guardado"),
+                             ("../boat-pool/pool.py", "cambia el pool de Boat")):
+            with self.subTest(ruta):
+                self.git("reset", "-q", "--hard", base)
+                self.confirmar(**{ruta: "x", "convive/x.md": "Falso."})
+                self.git("read-tree", "-u", "--reset", base)
+                self.confirmar(**{"convive/y.md": "Falso."})
+                self.assertEqual(self.git("diff", "--name-only", base, "HEAD", "--", TREN + ruta), "")
+                self.assertEqual(exclusiva(self.checkout, base, "HEAD"), motivo)
+
+    def test_las_instrucciones_del_agente_de_la_guardia_cuentan(self):
+        base = self.repositorio()
+        nuevo = self.confirmar(**{"guardia-playbook.md": "Otro criterio."})
+        self.assertEqual(exclusiva(self.checkout, base, nuevo), TREN + "guardia-playbook.md puede cambiar lo guardado")
+
     def test_los_tipos_guardados_y_las_tablas_salen_de_modulos_exclusivos(self):
         for tipo in dominio._TIPOS.values():
             ruta = TREN + str(Path(inspect.getsourcefile(tipo)).resolve().relative_to(RAIZ))

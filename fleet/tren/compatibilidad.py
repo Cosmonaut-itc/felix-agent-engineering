@@ -4,8 +4,9 @@ import re
 import subprocess
 
 DECLARACIONES = "fleet/tren/convive/"
-# Lo que un tick puede cargar.
-MOTOR = ("fleet/tren", ":(exclude,glob)fleet/tren/tests/**", ":(exclude,glob)fleet/tren/**/*.md")
+# Lo que un tick puede cargar. guardia-playbook.md también: lo lee el agente de la guardia.
+MOTOR = ("fleet/tren", ":(exclude,glob)fleet/tren/tests/**", ":(exclude,glob)fleet/tren/convive/*.md",
+         ":(exclude)fleet/tren/README.md")
 # Definen los tipos guardados y eligen qué campos de un resultado quedan en el ledger.
 FORMATO = ("fleet/tren/dominio.py", "fleet/tren/operativo.py")
 # Su instalador sustituye el paquete activo, y las reservas de un tick vivo dependen de él.
@@ -41,16 +42,18 @@ def exclusiva(checkout, desde, hasta):
     # Desde el head de un PR, --first-parent se saltaría lo que ese PR cambió después.
     if git("rev-parse", desde).strip() not in git("rev-list", "--first-parent", hasta).split():
         return "no es un avance directo"
-    cambios = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", desde, hasta, "--", *MOTOR).split("\0")
-    for cambio, ruta in zip(cambios[::2], cambios[1::2]):
-        *modos, antes, despues, _ = cambio.lstrip(":").split()
-        # Un enlace o un submódulo no dice aquí qué código carga.
-        if (ruta in FORMATO or not {"000000", "100644", "100755"}.issuperset(modos)
-                or any(escribe(salida("cat-file", "blob", b)) for b in (antes, despues) if b.strip("0"))):
-            return "%s puede cambiar lo guardado" % ruta
-    if git("diff", "--name-only", desde, hasta, "--", *POOL):
-        return "cambia el pool de Boat"
-    for commit in git("rev-list", "--first-parent", "%s..%s" % (desde, hasta), "--", *MOTOR).split():
-        if not git("diff", "--diff-filter=A", "--name-only", commit + "^1", commit, "--", DECLARACIONES):
+    # Cada versión intermedia cuenta: lo que una cambia y otra deshace no se ve entre los extremos.
+    for commit in git("rev-list", "--reverse", "--first-parent", "%s..%s" % (desde, hasta), "--", *MOTOR, *POOL).split():
+        tramo = (commit + "^1", commit, "--")
+        if git("diff", "--name-only", *tramo, *POOL):
+            return "cambia el pool de Boat"
+        cambios = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", *tramo, *MOTOR).split("\0")
+        for cambio, ruta in zip(cambios[::2], cambios[1::2]):
+            *modos, antes, despues, _ = cambio.lstrip(":").split()
+            # Un enlace o un submódulo no dice aquí qué código carga.
+            if (ruta in FORMATO or not {"000000", "100644", "100755"}.issuperset(modos)
+                    or any(escribe(salida("cat-file", "blob", b)) for b in (antes, despues) if b.strip("0"))):
+                return "%s puede cambiar lo guardado" % ruta
+        if not git("diff", "--diff-filter=A", "--name-only", *tramo, DECLARACIONES):
             return "%s no declara que convive" % commit[:12]
     return None
