@@ -150,13 +150,14 @@ pausa antes de:
 
 ## Preguntas al dueño
 
-Con `felix-mode`, toda pregunta que requiera una respuesta o decisión de
-Felix usa la herramienta de preguntas con opciones del entorno, como
-establece la sección **Respuesta** de `felix-mode`. Presenta dos o tres
-opciones claras, con la recomendada primero. Si la herramienta no está
-disponible o no admite esa pregunta en el modo actual, explica la
-limitación y muestra las opciones numeradas en texto. Se conservan las
-autorizaciones vigentes.
+De 8:00 a 22:00, en la hora local de Felix, toda pregunta que requiera una
+respuesta o decisión suya usa la herramienta de preguntas del entorno. Fuera
+de ese horario espera a las 8:00 y el agente avanza en lo demás. Lo fija la
+sección «Preguntas a Felix» de las instrucciones globales, para cualquier
+sesión. Con `felix-mode`, la pregunta presenta dos o tres opciones claras,
+con la recomendada primero. Si la herramienta no está disponible o no admite
+esa pregunta en el modo actual, explica la limitación y muestra las opciones
+numeradas en texto. Se conservan las autorizaciones vigentes.
 
 ## Lo que hace el dueño
 
