@@ -177,9 +177,12 @@ demás.
   una hora, una corrida que espera turno podría perder su copia. En
   EMERGENCIA work, la regla 1 lee `pueue status --json` al empezar la pasada
   y conserva la copia que nombra el `meta` de cada tarea de `remote-run` que no
-  esté en `Done`. Si no puede leer la fila, o si el `meta` de una de esas tareas
-  no nombra una sola copia, la pasada vuelve a la regla de siete días y lo
-  registra.
+  esté en `Done`. Compara los nombres sin distinguir mayúsculas ni forma
+  Unicode, como el disco. Si `pueue` falla, o si alguna de esas tareas no trae
+  ruta absoluta o un `meta` válido, la pasada vuelve a la regla de siete días y
+  lo registra. En ese caso conserva también las copias que sí identificó y
+  busca cambios en el árbol completo. Si no puede consultar la lista, no borra
+  copias.
 - **Regla 3.** Borra corridas de `runs/` que el inventario marca `borrable`
   con clase `terminal`, más de 30 días, y que tengan archivo `exit`.
 - **Orden de comprobación de una copia.** Desde el padre fijado con `cd -P`

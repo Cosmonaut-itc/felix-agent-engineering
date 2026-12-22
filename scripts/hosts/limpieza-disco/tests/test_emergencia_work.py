@@ -70,6 +70,77 @@ class EmergenciaWorkTest(ArnesLimpieza):
                     self.assertEqual(seleccion, ['dias'])
                 self.assertIn('sigo con la regla de 7 días', self.log)
 
+    def test_fila_con_error_o_tarea_sin_ruta_vuelve_a_siete_dias(self):
+        for caso in ('codigo-con-json', 'sin-path', 'path-relativo'):
+            with self.subTest(caso=caso):
+                self.setUp()
+                self.copia('horas')
+                self.copia('dias', horas=8 * 24)
+                if caso == 'codigo-con-json':
+                    self.config['pueue_rc'] = 1
+                else:
+                    tarea = {'status': {'Queued': {}}}
+                    if caso == 'path-relativo':
+                        tarea['path'] = 'remote-run/runs/x'
+                    self.config['pueue'] = json.dumps({'tasks': {'7': tarea}})
+                self.assertEqual(self.ejecutar(stderr_esperado=True), ['dias'])
+                self.assertIn('sigo con la regla de 7 días', self.log)
+
+    def test_tarea_no_verificable_conserva_la_proteccion_de_las_demas(self):
+        self.copia(horas=8 * 24)
+        self.copia('dias', horas=8 * 24)
+        self.tarea({'Queued': {}})
+        fila = json.loads(self.config['pueue'])
+        # La ilegible va antes: no debe cortar la lectura de las siguientes.
+        fila['tasks'] = {'1': {'status': {'Queued': {}},
+                               'path': str(self.rr / 'runs' / 'ausente')}, **fila['tasks']}
+        self.config['pueue'] = json.dumps(fila)
+        self.assertEqual(self.ejecutar(stderr_esperado=True), ['dias'])
+        self.assertIn('sigo con la regla de 7 días', self.log)
+        self.assertIn('work/copia: copia de una tarea no terminal', self.log)
+
+    def test_fila_ilegible_conserva_copia_con_cambio_profundo(self):
+        p = self.copia(horas=8 * 24)
+        hondo = p / 'a' / 'b' / 'c'
+        hondo.mkdir(parents=True)
+        (hondo / 'dato').write_text('reciente')
+        self.edad(hondo / 'dato', 24)
+        for carpeta in (hondo, hondo.parent, hondo.parent.parent, p):
+            self.edad(carpeta, 8 * 24)
+        self.config['pueue_rc'] = 1
+        self.assertEqual(self.ejecutar(stderr_esperado=True), [])
+        self.assertIn('algo cambió en los últimos 7 días', self.log)
+
+    def test_lista_de_la_fila_ilegible_no_borra(self):
+        p = self.copia()
+        self.tarea({'Queued': {}})
+        self.executable('grep', '''#!/bin/bash
+if [[ "$*" == *excluir-pueue.txt ]]; then exit 2; fi
+exec /usr/bin/grep "$@"
+''')
+        self.ejecutar(dry=False)
+        self.assertTrue((p / 'dato').exists(), self.log)
+        self.assertIn('falló lectura de las copias de la fila (estado 2)', self.log)
+
+    def test_fila_protege_la_copia_con_otra_escritura_del_nombre(self):
+        for real, citada in (('Copia', 'copia'), ('a\u0301rbol', '\u00e1rbol')):
+            with self.subTest(real=real):
+                self.setUp()
+                self.copia(real)
+                self.copia('otra')
+                self.tarea({'Queued': {}}, meta=f'mirror=remote-run/work/{citada}\ncmd=true\n')
+                self.assertEqual(self.ejecutar(), ['otra'])
+                self.assertIn('copia de una tarea no terminal', self.log)
+
+    def test_meta_con_cmd_no_utf8_protege_su_copia(self):
+        self.copia()
+        self.copia('otra')
+        self.tarea({'Queued': {}})
+        (self.rr / 'runs' / 'en-fila' / 'meta').write_bytes(
+            b'mirror=remote-run/work/copia\ncmd=echo \xff\n')
+        self.assertEqual(self.ejecutar(), ['otra'])
+        self.assertNotIn('sigo con la regla de 7 días', self.log)
+
     def test_proceso_de_otro_usuario_no_deja_incompleta_la_captura(self):
         self.copia()
         self.config['ps_otro_uid'] = 456
