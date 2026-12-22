@@ -461,6 +461,11 @@ def registrando(repo, eventos, ahora):
         ledger.close()
 
 
+def registrar(repo, eventos, ahora):
+    with registrando(repo, eventos, ahora):
+        pass
+
+
 def avisar(repo, plan, estado, escritor, errores):
     """Un comentario por (head, motivo, main del journal); el marcador reconcilia con GitHub."""
     avisos = estado.setdefault("avisos", {})
@@ -633,8 +638,7 @@ def escribir_pasada(repo, ruta_config, plan, duracion_s, ahora, escritor, reloj,
             return 75, {**resultado, "candado": "ocupado", "errores": errores}
         resultado["hechos"] = hechos
     elif eventos:
-        with registrando(repo, eventos, ahora):
-            pass
+        registrar(repo, eventos, ahora)
     vivos = {head for _, head, _ in plan.negadas}
     for llave in ("avisos", "negadas"):
         estado[llave] = {k: v for k, v in estado[llave].items() if k.split(":", 1)[0] in vivos}
