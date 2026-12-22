@@ -6,6 +6,7 @@ suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la p
 """
 from datetime import datetime, timezone
 import json
+import time
 import unittest
 from unittest.mock import patch
 
@@ -330,6 +331,9 @@ class Operacion(Escenario):
         original, crossed = getattr(authority.Authority, hook), []
 
         def crossing(auth, *args):
+            if crossed and not after:
+                with pool.lock(self.h.state / 'vms' / 'vm-pruebas' / 'lock', wait=False) as free:
+                    self.assertFalse(free, 'el reintento soltó la VM')
             if crossed:
                 # Cada lectura posterior cuesta un segundo: dos cortes no comparten hora.
                 self.at(self.h.api.now - NOW + 1)
@@ -352,6 +356,104 @@ class Operacion(Escenario):
             code, out, err = self.inside(*self.h.args(), '--esperar', '300')
         self.assertEqual((code, crossed), (0, [True]), err)
         self.assertEqual((out['id'], self.h.writes()), (VM, []))
+
+    def cuts(self, hook, count):
+        """Publica otro corte tras cada una de las primeras `count` lecturas hechas dentro de `hook`."""
+        sample, step = authority.Authority.sample, getattr(authority.Authority, hook)
+        inside, made = [], []
+
+        def stepping(auth, *args):
+            inside.append(True)
+            try:
+                return step(auth, *args)
+            finally:
+                inside.pop()
+
+        def sampling(auth):
+            if made and not inside:
+                # Cada lectura posterior cuesta un segundo: dos cortes no comparten hora.
+                self.at(self.h.api.now - NOW + 1)
+            result = sample(auth)
+            if inside and len(made) < count:
+                made.append(True)
+                inside.clear()
+                self.at(self.h.api.now - NOW + 5)
+                self.generate()
+                inside.append(True)
+            return result
+        return patch.multiple(authority.Authority, sample=sampling, **{hook: stepping}), made
+
+    def test_varios_cortes_al_financiar_no_descartan_la_vm(self):
+        self.h.config['vms'].pop()
+        self.h.add_vm('vm-dos', DOS, remote_state='archived')
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('reserve', 2)
+        with cutting:
+            code, out, err = self.inside(*self.h.args())
+        self.assertEqual((code, len(made)), (0, 2), err)
+        self.assertEqual((out['id'], self.h.writes()), (VM, []))
+
+    def test_cortes_sin_fin_al_financiar_no_encienden_otra_vm(self):
+        self.h.config['vms'].pop()
+        self.h.add_vm('vm-dos', DOS, remote_state='archived')
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('reserve', 99)
+        with cutting:
+            code, _, err = self.inside(*self.h.args(), '--esperar', '300')
+        self.assertEqual((code, len(made)), (75, pool.REFUND_MAX + 2), err)
+        self.assertEqual(self.h.writes(), [])
+        self.assertFalse(self.book()['blocked'])
+
+    def test_varios_cortes_al_encender_dejan_un_solo_arranque(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('expansion', 2)
+        args = list(self.h.args())
+        args[2] = 'ejemplo/dos'
+        with cutting:
+            code, out, err = self.inside(*args)
+        self.assertEqual((code, len(made)), (0, 2), err)
+        self.assertEqual([call[1] for call in self.h.writes()], ['/sandboxes/' + DOS + '/resume'])
+
+    def test_corte_al_encender_vuelve_a_confirmar(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        cutting, made = self.cuts('expansion', 1)
+        asked = []
+
+        def confirm(_):
+            asked.append(True)
+            if made:
+                raise pool.WakeSkipped
+        control = pool.Pool(pool.read_json(self.h.config_file), self.h.state, boat_factory=self.h.api.factory,
+                            now=lambda: self.h.api.now)
+        vm, = (item for item in control.candidates() if item.id == DOS)
+        with cutting, pool.lock(vm.path / 'lock'), self.assertRaises(pool.WakeSkipped):
+            control.send_power(vm, 'resume', before_resume=confirm)
+        self.assertEqual((len(asked), self.h.writes(), self.book()['expansions']), (2, [], {}))
+
+    def test_latido_mientras_se_asienta_un_corte(self):
+        self.inaugurate(raw=600000)
+        token = self.ledger.cli(*self.ledger.args)['arriendo']
+        self.at(200)
+        publish, codes = authority.Authority.publish, []
+
+        def publishing(auth, initial):
+            beat = self.ledger.start('latido', token)
+            time.sleep(2)
+            self.assertIsNone(beat.poll(), 'el latido no esperó al corte')
+            codes.append(beat)
+            return publish(auth, initial)
+        with patch.object(authority.Authority, 'publish', publishing):
+            code, _, err = self.inside('cobertura')
+        self.assertEqual(code, 0, err)
+        beat, = codes
+        beat.communicate(timeout=60)
+        self.assertEqual(beat.returncode, 0)
 
     def test_corte_al_encender_reserva_de_nuevo(self):
         self.inaugurate(raw=600000)

@@ -771,8 +771,10 @@ class Authority:
     def check_generation(self, book, op):
         require(self.installation() == book['generation'])
         data = read(self.proof)
+        if digest(data) != book['proof']:
+            raise Moved('corte sin asentar')
         row = data['sesiones'][op['id']]
-        require(digest(data) == book['proof'] and op['session'] == digest([op['id'], row['generacion']])
+        require(op['session'] == digest([op['id'], row['generacion']])
                 and not book['settled'].get(op['session'], {}).get('closed'), 'generación sin acreditar')
         self.require_no_stop(book, op['id'])
 

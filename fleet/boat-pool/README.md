@@ -371,8 +371,11 @@ salen con 75 sin escribir. Un corte en cualquier punto se recupera en la pasada
 siguiente: antes de publicar no cambia nada, entre publicar y conciliar el
 corte nuevo no concede plazas hasta asentarse, y tras conciliar sólo falta el
 estado. Un `pedir` que lee un corte recién sustituido o aún sin asentar no
-bloquea el libro: hace su propia pasada y vuelve a financiar la misma VM, hasta
-tres veces por pedido y sin encender otra. El LaunchAgent nunca usa `--inicio`.
+bloquea el libro: espera a que se asiente y repite el paso sobre la misma VM,
+sin soltarla ni encender otra. Lo repite hasta tres veces y, si no basta, hace
+una pasada propia. Si aun así cambia, sale con 75. Encender una VM y renovar un
+arriendo siguen la misma regla, y `despertar` vuelve a comprobar su lote en cada
+intento. El LaunchAgent nunca usa `--inicio`.
 
 ### Modo en seco
 

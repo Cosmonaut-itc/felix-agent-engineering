@@ -933,8 +933,6 @@ class Pool:
                     raise BoatError('reanudación anterior sin confirmar')
                 if not restart:
                     operation['inicio'] = previous.get('inicio', previous['desde'])
-            if before_resume is not None:
-                before_resume(resume_deadline(operation))
         if action == 'stop' and previous and (previous['accion'] == 'resume' or previous.get('credenciales')):
             operation['credenciales'] = True
         if action == 'stop':
@@ -946,12 +944,13 @@ class Pool:
         ticket = None
         if action == 'resume':
             ttl = vm.resume_ttl
-            try:
-                ticket = self.authority.expansion(vm, 'resume', ttl)
-            except Moved:
-                # Otro corte entró a mitad de la reserva. Nada se envió: pide uno propio y reserva una vez más.
-                self.refresh_coverage()
-                ticket = self.authority.expansion(vm, 'resume', ttl)
+
+            def reserve():
+                # Se confirma en cada intento: mientras entraba otro corte pudo irse la demanda.
+                if before_resume is not None:
+                    before_resume(resume_deadline(operation))
+                return self.authority.expansion(vm, 'resume', ttl)
+            ticket = self.recut(reserve, Moved)
         atomic_json(vm.path / 'operacion.json', operation)
         remove(vm.path / 'auto-stop.json')
         if ticket is None:
@@ -1351,7 +1350,6 @@ class Pool:
         reservation_delayed = False
         probed_until = {}
         discard_causes = set()
-        refunds = REFUND_MAX
         try:
             while candidates:
                 blocked.clear()
@@ -1388,9 +1386,10 @@ class Pool:
                             if state in READY:
                                 if can_grant:
                                     probe = self.probes.get(args.repo) if args.clase != 'preparar' else None
-                                    args.funding, info = self.fund(
-                                        vm, info, 'pedir:' + self.authority.request(args).key,
-                                        args.ttl + (probe.timeout if probe else 0), self.authority.request(args))
+                                    request = self.authority.request(args)
+                                    funded = ('pedir:' + request.key, args.ttl + (probe.timeout if probe else 0),
+                                              request)
+                                    args.funding, info = self.fund(vm, info, *funded)
                                 if (not can_grant and vm.name not in blocked
                                         and (pending_until is not None or vm.id in followed)
                                         and vm.fits(leases, turn['clase'])):
@@ -1434,6 +1433,8 @@ class Pool:
                         except JournalError as rejected:
                             self.reject(str(rejected), nombre=vm.name, repo=args.repo, corrida=args.corrida)
                             error = rejected
+                        except Moved:
+                            raise  # El corte es de la organización: otra VM no lo evita, sólo gastaría un arranque.
                         except (Unavailable, BoatError, Denied) as rejected:
                             self.reject(str(rejected), vm, repo=args.repo, corrida=args.corrida)
                             error = rejected
@@ -1442,27 +1443,28 @@ class Pool:
                             if can_grant and state in READY:
                                 if vm.idle is not None:
                                     self.try_renew_vm(vm, info)
-                                # Otra VM pudo conceder durante la consulta a Boat.
-                                # Quien toma espera.lock primero nunca espera el candado de una VM.
-                                with lock(self.state / 'espera.lock'):
-                                    now = self.now()
-                                    pending, capacity = (self.reservation_loads(args.repo, now)
-                                                         if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
-                                                         else ([], []))
-                                    if fits_reservations(vm, args.clase, pending, capacity):
+                                for refunds in range(REFUND_MAX, -1, -1):
+                                    # Otra VM pudo conceder durante la consulta a Boat.
+                                    # Quien toma espera.lock primero nunca espera el candado de una VM.
+                                    with lock(self.state / 'espera.lock'):
+                                        now = self.now()
+                                        pending, capacity = (self.reservation_loads(args.repo, now)
+                                                             if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
+                                                             else ([], []))
+                                        if not fits_reservations(vm, args.clase, pending, capacity):
+                                            blocked.add(vm.name)
+                                            break
                                         try:
                                             grant = self.grant(vm, args, now)
                                         except Moved:
                                             if not refunds:
                                                 raise
-                                            # Entró otro corte tras financiar: suelta los candados y financia de
-                                            # nuevo esta VM. Pasar a otra podría encenderla sin necesidad.
-                                            refunds -= 1
-                                            ordered = chain([vm], ordered)
-                                            continue
-                                        remove(path)
-                                        return grant
-                                    blocked.add(vm.name)
+                                        else:
+                                            remove(path)
+                                            return grant
+                                    # Entró otro corte tras financiar. Financia de nuevo sin soltar esta VM: pasar a
+                                    # otra podría encenderla sin necesidad.
+                                    args.funding, info = self.fund(vm, self.sandbox_info(vm), *funded)
                     if error is not None:
                         last_error = error
                         discard_causes.add(getattr(error, 'cause', 'api'))
@@ -1508,12 +1510,31 @@ class Pool:
                 remove(path)
 
     def fund(self, vm, info, action, duration, request):
-        """Reserva el plazo de un arriendo. Renueva el TTL y pide otro corte si hace falta, una vez."""
-        try:
-            return self.fund_once(vm, info, action, duration, request)
-        except Refresh:
-            self.refresh_coverage()
-        return self.fund_once(vm, self.sandbox_info(vm), action, duration, request)
+        """Reserva el plazo de un arriendo. Renueva el TTL y pide otro corte si hace falta."""
+        fresh = [info]
+        return self.recut(lambda: self.fund_once(vm, fresh.pop() if fresh else self.sandbox_info(vm),
+                                                 action, duration, request))
+
+    def recut(self, step, retry=Refresh):
+        """Repite `step` si el corte le cambia a mitad. Quien llama conserva el candado de su VM.
+
+        Un corte ajeno sólo se espera, hasta REFUND_MAX veces: publicar otro movería el de los demás pedidos.
+        Si el corte no sirve, o quien publicaba murió sin asentarlo, hace una sola pasada propia.
+        """
+        moves, own = REFUND_MAX, True
+        while True:
+            try:
+                return step()
+            except retry as stale:
+                if isinstance(stale, Moved) and moves:
+                    moves -= 1
+                    with lock(self.state / 'cobertura.lock'):
+                        pass
+                elif own:
+                    own = False
+                    self.refresh_coverage()
+                else:
+                    raise
 
     def fund_once(self, vm, info, action, duration, request):
         try:
@@ -1639,7 +1660,8 @@ class Pool:
                     else:
                         lease.update(latido=stamp(now), vence=stamp(now + ttl))
                         try:
-                            if not self.authority.update(vm, lease, False):
+                            # Un latido que cae mientras se asienta otro corte no perdió su arriendo.
+                            if not self.recut(lambda: self.authority.update(vm, lease, False), Moved):
                                 return 69
                         except Denied:
                             return 69
