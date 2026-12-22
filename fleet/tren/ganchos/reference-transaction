@@ -1,0 +1,30 @@
+#!/bin/sh
+# Rechaza un `git pull` o `git merge` en el checkout instalado del tren si nadie tiene
+# `programa.lock` en exclusiva. Git mueve ORIG_HEAD antes de tocar archivos, así que el
+# rechazo no cambia nada. `reset` pasa: llega aquí con los archivos ya cambiados.
+[ "$1" = prepared ] || exit 0
+case "$GIT_REFLOG_ACTION" in pull*|merge*) ;; *) exit 0 ;; esac
+grep -q ' ORIG_HEAD$' || exit 0
+# Las demás copias de trabajo comparten este gancho y no son el checkout instalado.
+[ "$(git rev-parse --absolute-git-dir)" = "$(cd "$(git rev-parse --git-common-dir)" && pwd -P)" ] || exit 0
+
+candado="${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/programa.lock"
+motivo=$(python3 -I -c '
+import fcntl, sys
+try:
+    with open(sys.argv[1]) as candado:
+        fcntl.flock(candado, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("tomado")
+except OSError as error:
+    print("no se puede saber si el candado está tomado:", error)
+else:
+    print("nadie tiene el candado del programa")
+' "$candado" 2>&1) || motivo="no se puede saber si el candado está tomado: ${motivo:-python3 falló}"
+[ "$motivo" = tomado ] && exit 0
+cat >&2 <<FIN
+tren: actualización rechazada, $motivo.
+Este checkout es el motor instalado. Actualízalo con:
+  pao-tren candado -- git -C '$(git rev-parse --show-toplevel)' merge --ff-only <sha>
+FIN
+exit 1

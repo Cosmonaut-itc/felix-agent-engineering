@@ -1190,6 +1190,36 @@ En una instalación del tren sin Boat, usa el comando de avance del checkout.
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
+**Gancho del candado.** Un gancho de Git rechaza un `git pull` o un `git merge`
+en el checkout instalado cuando nadie tiene el candado del programa. Se instala
+una vez, desde el checkout:
+
+```sh
+python3 -I fleet/tren/instalar.py --gancho
+```
+
+`--gancho --retirar` lo quita. El instalador crea un enlace en `.git/hooks`. Se
+detiene con 2 y no toca nada si ya hay otro gancho `reference-transaction` o si
+`core.hooksPath` manda los ganchos a otro directorio.
+
+- El rechazo llega antes de que Git cambie archivos o ramas, y su mensaje trae
+  el comando correcto. Si no puede saber si el candado está tomado, también
+  rechaza y dice por qué.
+- Sólo actúa en el checkout instalado. `git fetch` y las demás copias de
+  trabajo del mismo repositorio siguen igual.
+- El gancho comprueba que alguien tenga el candado, no que sea quien actualiza.
+- `git reset`, `git checkout` y `git rebase` pasan sin comprobación. Para volver
+  a la versión anterior, toma el candado tú:
+  `pao-tren candado -- git -C <checkout instalado> reset --keep <sha anterior>`.
+- Si `pao update` no puede usar `pao-tren candado`, intenta avanzar sin él. Con
+  el gancho, ese avance se rechaza y el checkout se queda en su versión.
+
+Si una actualización se corta a la mitad, el checkout puede quedar con archivos
+de dos versiones y la rama en la anterior. Comprueba que ningún proceso de Git
+siga vivo en él y quita `.git/index.lock` si quedó. Después corre, bajo el
+candado, `git reset --hard` y otra vez el `merge --ff-only`. `reset --hard`
+descarta cambios locales, así que mira antes `git status`.
+
 El candado del programa es `programa.lock`, en el directorio de estado. Cada
 proceso `pao-tren tick`, activo o `--seco` y de cualquier carril, lo toma
 compartido al arrancar y lo conserva hasta salir: mientras corre sus ticks,
