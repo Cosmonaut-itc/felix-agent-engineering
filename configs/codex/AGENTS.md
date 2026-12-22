@@ -47,13 +47,14 @@ guardado, `git worktree remove --force` vale también sobre un árbol sucio.
 
 ## Preguntas a Felix
 
-De 8:00 a 22:00, hora de Ciudad de México, haz con `request_user_input_async`
-o `request_user_input`, según el modo actual, toda pregunta que necesite una
-respuesta, decisión o autorización de Felix, aunque también la cuentes en un
-reporte. Fuera de ese horario, deja la decisión anotada con sus opciones,
-avanza en lo que no dependa de ella y pregunta a las 8:00. Un trabajador
-devuelve la decisión con sus opciones a quien le delegó, y ése le pregunta a
-Felix.
+De 8:00 a 22:00, en la hora local de donde esté Felix, haz con
+`request_user_input_async` o `request_user_input`, según el modo actual, toda
+pregunta que necesite una respuesta, decisión o autorización de Felix, aunque
+también la cuentes en un reporte. Fuera de ese horario, deja la decisión
+anotada con sus opciones, avanza en lo que no dependa de ella y pregunta a las
+8:00. Un trabajador devuelve la decisión con sus opciones a quien le delegó, y
+ése le pregunta a Felix. Si no sabes en qué zona horaria está, usa la hora de
+la Mac Mini.
 
 ## Roles
 
