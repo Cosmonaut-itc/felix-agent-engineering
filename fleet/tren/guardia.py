@@ -181,6 +181,7 @@ def cargar(ruta):
     estado = estado or {"version": 1, "ultima_pasada": None, "episodios": {}, "dias": {}}
     estado.setdefault("rachas", {})
     estado.setdefault("absoluciones", [])
+    estado.setdefault("t3", {})
     for episodio in estado["episodios"].values():
         episodio.setdefault("seguimiento", "abierto")
         if episodio.get("resultado") == "lanzado":
@@ -203,6 +204,7 @@ def guardar(ruta, estado, ahora):
     estado["dias"] = dict(sorted(estado["dias"].items())[-EPISODIOS_DIAS:])
     estado["absoluciones"] = [a for a in estado["absoluciones"]
                               if ahora - a["instante"] <= 2 * ABSOLUCION_VENTANA_S]
+    estado["t3"] = {k: v for k, v in estado["t3"].items() if v["desde"] >= corte}
     atomico(ruta, json.dumps(estado, sort_keys=True).encode("utf-8"))
 
 
@@ -1211,12 +1213,10 @@ def enviar(repo, destino, texto, registro, estado_g, ruta_g, efectos):
     if destino.get("aviso") in AVISO_TERMINAL or llave in efectos.intentos_aviso:
         return
     efectos.intentos_aviso.add(llave)
-    # El tope diario y el aviso normal de un episodio comparten clave: a T3 va uno solo.
-    if not any(e["clave"] == registro["clave"] for _, e in entregas_t3(estado_g)):
-        destino["t3"] = {"estado": "pendiente", "clave": registro["clave"],
-                         "detalle": registro.get("detalle", texto),
-                         "directo": registro["resultado"].startswith("juicio-"),
-                         "marca": clave("aviso-t3", *llave)[:12]}
+    # Una entrega por episodio, sin importar cuántos avisos de macOS produzca.
+    entrega = estado_g["t3"].setdefault(registro["clave"], {
+        "estado": "pendiente", "desde": ahora, "marca": clave("aviso-t3", repo, registro["clave"])[:12]})
+    entrega["detalle"] = registro.get("detalle", texto)
     destino.update(aviso="reservado", reservado_en=ahora, registro_aviso=registro)
     guardar(ruta_g, estado_g, ahora)
     estado = efectos.avisar(texto)
@@ -1273,31 +1273,17 @@ def texto_t3(repo, caso, detalle, marca, ahora):
     return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
 
 
-def entregas_t3(estado_g):
-    return [(destino, destino["t3"]) for destino in [*estado_g["dias"].values(), *estado_g["episodios"].values()]
-            if "t3" in destino]
-
-
 def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, ahora):
-    """Lleva a T3 los avisos ya decididos. No toca el aviso de macOS ni el curso del episodio."""
-    vigentes = {caso["clave"]: caso for caso in casos}
-    for destino, entrega in entregas_t3(estado_g):
-        if not hilos:
-            # Al configurar los hilos, un rechazo de antes sólo sale si su caso sigue detenido.
-            entrega["directo"] = False
-            continue
-        if entrega["estado"] in ("entregado", "caducado"):
+    """Lleva a T3 los avisos ya decididos cuyo caso sigue detenido. No toca el aviso de macOS."""
+    for caso in casos:
+        entrega = estado_g["t3"].get(caso["clave"])
+        if not entrega or entrega["estado"] == "entregado":
             continue
         anterior = entrega["estado"]
-        # El rechazo de un juicio se avisa aunque su caso ya no exista; lo demás, sólo si sigue detenido.
-        caso = destino if entrega["directo"] else vigentes.get(entrega["clave"])
-        if caso:
-            texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
-            aviso_t3.entregar(entrega, hilos, texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
-        elif estado_g["episodios"].get(entrega["clave"], {}).get("carril") != "bloqueado":
-            entrega["estado"] = "caducado"
+        texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
+        aviso_t3.entregar(entrega, hilos, texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
         if entrega["estado"] != anterior:
-            registrar(repo, "guardia-t3", {"clave": entrega["clave"], "estado": entrega["estado"],
+            registrar(repo, "guardia-t3", {"clave": caso["clave"], "estado": entrega["estado"],
                                            "hilo": entrega.get("hilo"), "marca": entrega["marca"],
                                            "contesto": entrega.get("contesto", False)}, ahora)
         guardar(ruta_g, estado_g, ahora)
@@ -1801,7 +1787,8 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                 elif episodio.get("carril") == "libre":
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
-        avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
+        if cfg["hilos_t3"]:
+            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())

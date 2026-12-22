@@ -90,11 +90,13 @@ def entregar(entrega, hilos, texto, ahora, guardar):
             entrega["estado"] = "entregado"
         if llegada is not False:
             return
-        entrega["fallo"] = entrega.pop("hilo")
+        fallos = entrega.setdefault("fallos", {})
+        fallos[destino] = fallos.get(destino, 0) + 1
+        del entrega["hilo"]
     espera = ahora - entrega.setdefault("primer_intento", ahora)
     candidatos = hilos[:1 + int(max(0, espera) // RESPALDO_S)]
-    # El hilo donde el último envío no llegó va al final: aunque siga libre, no tapa al siguiente.
-    for hilo in sorted(candidatos, key=lambda h: h == entrega.get("fallo")):
+    # Primero los hilos con menos envíos fallidos: uno libre que siempre falla no tapa a los demás.
+    for hilo in sorted(candidatos, key=lambda h: entrega.get("fallos", {}).get(h, 0)):
         lectura = mostrar(hilo, 1)
         if not libre(lectura):
             continue

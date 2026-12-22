@@ -898,10 +898,11 @@ añade `utiles`, las decisiones admitidas en ese momento, y `habria_lanzado`, si
 sin esta opción habría lanzado al agente.
 
 **Avisos en T3 Code.** `guardia.hilos_t3` es una lista ordenada de ids de hilo
-(vacía por defecto). Cada aviso de la guardia se entrega también a uno de ellos
-con `~/.t3/bin/t3`, sin quitar la notificación de macOS. El texto dice que es
-automático y que no es respuesta ni autorización de Felix, y da repositorio,
-causa, minutos detenido y lote.
+(vacía por defecto). Cada episodio que se avisa por macOS se entrega también a
+uno de ellos con `~/.t3/bin/t3`, una sola vez y sólo mientras el tren siga
+detenido por esa causa. El rechazo de un juicio cuya pausa ya no existe sale
+sólo por macOS. El texto dice que es automático y que no es respuesta ni
+autorización de Felix, y da repositorio, causa, minutos detenido y lote.
 
 `t3 thread send` contesta la pregunta pendiente del hilo si la hay. Por eso la
 guardia lee el hilo justo antes y envía sólo con `activeRunId` nulo,
@@ -914,10 +915,9 @@ el evento lo registra con `contesto: true`.
 Un envío sin confirmar queda incierto: antes de repetirlo, la guardia busca la
 referencia del aviso entre los últimos 200 mensajes del hilo. Mientras no pueda
 leerlo, o esos mensajes no alcancen hasta el momento del envío, no reenvía ni
-cambia de hilo. A los 30 min del primer intento prueba
-también el segundo hilo de la lista, y así sucesivamente, con las mismas
-comprobaciones. Cada aviso llega a un solo hilo. Uno que aún no salió caduca si
-el tren vuelve a caminar.
+cambia de hilo. A los 30 min del primer intento prueba también el segundo hilo
+de la lista, y así sucesivamente, con las mismas comprobaciones. Un hilo donde
+el envío falló va después de los que han fallado menos.
 
 **El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
 herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail -n 200`
@@ -1190,7 +1190,7 @@ aplicado) o `guardia-escalo` (aviso o reintento) en el ledger, con causa,
 modelo, duración y resultado, sin el texto libre del agente. Se escriben sin el
 candado del repo, con un plazo de 2 s, como `cadena-cortada`. Los cambios de
 estado de una entrega a T3 dejan `guardia-t3` con el hilo, la referencia y el
-estado (`ocupado`, `incierto`, `entregado` o `caducado`). Si el ledger no los
+estado (`ocupado`, `incierto` o `entregado`). Si el ledger no los
 acepta, la línea del JSONL queda con `en_ledger: false`.
 
 `--seco` imprime el plan de cada repo (casos, acción y el argv del agente) sin

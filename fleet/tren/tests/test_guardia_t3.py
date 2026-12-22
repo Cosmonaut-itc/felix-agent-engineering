@@ -6,10 +6,12 @@ from unittest.mock import patch
 
 from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, entrega
 import aviso_t3
-from dominio import Entrada, Motivo, Retenido
+from dominio import Entrada, Motivo, Pausa, Retenido
 import guardia
 
-PRIMERO, SEGUNDO = "hilo-1", "hilo-2"
+PRIMERO, SEGUNDO, TERCERO = "hilo-1", "hilo-2", "hilo-3"
+RETENIDO = dict(entradas=(Entrada(entrega(7, "e" * 40), 1.0, Retenido(Motivo.INFRAESTRUCTURA)),),
+                relegaciones=((7, 2),))
 CLI = '''#!%s
 import json, os, sys, time
 ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hilos.json")
@@ -48,7 +50,7 @@ class AvisoT3Tests(GuardiaBase):
         self.cli.chmod(0o755)
         libre = {"activeRunId": None, "pendingRequestCount": 0, "archived": False}
         self.escribir({"llamadas": [], **{h: {"thread": dict(libre), "mensajes": [], "respuestas": []}
-                                          for h in (PRIMERO, SEGUNDO)}})
+                                          for h in (PRIMERO, SEGUNDO, TERCERO)}})
         self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
 
     def hilos(self):
@@ -70,8 +72,8 @@ class AvisoT3Tests(GuardiaBase):
         return [hilo for orden, hilo in self.hilos()["llamadas"] if orden == "send"]
 
     def entrega(self):
-        episodio, = self.estado_guardia()["episodios"].values()
-        return episodio["t3"]
+        entrega, = self.estado_guardia()["t3"].values()
+        return entrega
 
     def test_hilo_libre_recibe_un_solo_aviso_con_los_datos_del_episodio(self):
         self.seguir(0, 60)
@@ -152,12 +154,16 @@ class AvisoT3Tests(GuardiaBase):
         self.seguir(30, 90)
         self.assertEqual((self.envios(), self.recibidos(SEGUNDO)), ([PRIMERO], []))
 
-    def test_un_hilo_libre_donde_el_envio_falla_no_tapa_al_respaldo(self):
+    def test_los_hilos_libres_donde_el_envio_falla_no_tapan_al_siguiente(self):
+        self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO, TERCERO])
         self.cambiar(PRIMERO, falla="send")
+        self.cambiar(SEGUNDO, falla="send")
         self.seguir(0, 45)
-        self.assertEqual((set(self.envios()), self.recibidos(SEGUNDO)), ({PRIMERO}, []))
-        self.seguir(50, 90)
-        self.assertEqual((len(self.recibidos(SEGUNDO)), self.envios().count(SEGUNDO)), (1, 1))
+        self.assertEqual(set(self.envios()), {PRIMERO})
+        self.seguir(50, 75)
+        self.assertEqual(set(self.envios()), {PRIMERO, SEGUNDO})
+        self.seguir(80, 120)
+        self.assertEqual((len(self.recibidos(TERCERO)), self.envios().count(TERCERO)), (1, 1))
 
     def test_un_historial_recortado_no_acredita_que_el_aviso_no_llego(self):
         self.cambiar(PRIMERO, mensajes=["previo"] * 10, tarda_despues=30)
@@ -182,18 +188,49 @@ class AvisoT3Tests(GuardiaBase):
         self.seguir(60, 100, pausa=OTRA, candidato=OTRO_CANDIDATO)
         self.assertEqual(self.envios(), [PRIMERO])
 
-    def test_al_configurar_los_hilos_no_salen_rechazos_ya_resueltos(self):
+    def test_un_aviso_de_macos_repetido_no_repite_el_de_t3(self):
+        opciones = dict(RETENIDO, candidato=OTRO_CANDIDATO)
+        ajustes = dict(minutos=5, hilos_t3=[PRIMERO])
+        self.configurar(max_diario=1, **ajustes)
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        self.aviso_falla = True
+        self.seguir(30, 40, pausa=OTRA, **opciones)
+        self.aviso_falla = False
+        self.seguir(45, 50, pausa=OTRA, **opciones)
+        self.configurar(solo_aviso=True, **ajustes)
+        self.seguir(55, 70, pausa=OTRA, **opciones)
+        causas = [linea for texto in self.recibidos() for linea in texto.splitlines() if linea.startswith("Causa")]
+        self.assertEqual(sorted(causas), ["Causa: necesita-juicio:" + OTRA.detalle,
+                                          "Causa: retencion:infraestructura-reincidente"])
+
+    def test_un_rechazo_solo_sale_si_el_tren_sigue_detenido(self):
         for nombre, pausa, esperados in (("resuelto", None, 0), ("vigente", CONFIRMACION, 1)):
-            with self.subTest(nombre):
-                self.setUp()
-                self.configurar()
-                self.respuesta, self.codigos_juicio = self.propuesta(), [2]
-                self.pasar(self.pausar(25))
-                self.assertEqual(self.entrega()["estado"], "pendiente")
-                self.seguir(30, 35, pausa=pausa)
-                self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
-                self.seguir(40, 60, pausa=pausa)
-                self.assertEqual(len(self.recibidos()), esperados)
+            for corte in (False, True):
+                with self.subTest(nombre, corte=corte):
+                    self.setUp()
+                    self.configurar()
+                    self.respuesta, self.codigos_juicio = self.propuesta(), [2]
+                    ahora = self.pausar(25)
+                    if corte:
+                        with patch.object(self, "notificar", side_effect=SystemExit), self.assertRaises(SystemExit):
+                            self.pasar(ahora)
+                    else:
+                        self.pasar(ahora)
+                    self.assertEqual(self.entrega()["estado"], "pendiente")
+                    self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
+                    self.seguir(30, 50, pausa=pausa)
+                    self.assertEqual(len(self.recibidos()), esperados)
+
+    def test_una_pausa_de_felix_no_pierde_el_aviso_retenido(self):
+        self.cambiar(PRIMERO, {"activeRunId": "run-1"})
+        self.seguir(0, 30, pausa=None, **RETENIDO)
+        self.assertEqual((self.envios(), len(self.avisos)), ([], 1))
+        self.cambiar(PRIMERO, {"activeRunId": None})
+        self.seguir(35, 45, pausa=Pausa("manual"), **RETENIDO)
+        self.assertEqual(self.envios(), [])
+        self.seguir(50, 55, pausa=None, **RETENIDO)
+        self.assertEqual((self.envios(), len(self.avisos)), ([PRIMERO], 1))
 
     def test_respaldo_tras_30_min_con_las_mismas_comprobaciones(self):
         self.cambiar(PRIMERO, {"pendingRequestCount": 1})
@@ -221,7 +258,7 @@ class AvisoT3Tests(GuardiaBase):
         self.seguir(0, 30)
         self.cambiar(PRIMERO, {"activeRunId": None})
         self.seguir(35, 45, pausa=None)
-        self.assertEqual((self.envios(), self.entrega()["estado"]), ([], "caducado"))
+        self.assertEqual(self.envios(), [])
 
     def test_otra_pausa_es_otro_aviso(self):
         self.seguir(0, 25)
@@ -264,9 +301,7 @@ class SoloAvisoTests(GuardiaBase):
         self.assertEqual((registro["habria_lanzado"], registro["utiles"]), (True, ["absolver"]))
 
     def test_infraestructura_reincidente_solo_avisa(self):
-        opciones = dict(con_tren=False, relegaciones=((7, 2),),
-                        entradas=(Entrada(entrega(7, "e" * 40), 1.0, Retenido(Motivo.INFRAESTRUCTURA)),))
-        ahora = self.pausar(25, None, **opciones)
+        ahora = self.pausar(25, None, con_tren=False, **RETENIDO)
         self.configurar()
         plan, = self.casos(self.pasar(ahora, seco=True))
         self.assertEqual(plan["accion"], "lanzar")
