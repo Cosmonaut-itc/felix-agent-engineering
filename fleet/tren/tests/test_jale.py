@@ -251,6 +251,8 @@ if consulta or salida_pueue == 'PUEUE_STATE=Done\nPUEUE_EXIT=75\n' or (
                   f'PUEUE_STATE=Done\nPUEUE_EXIT=130\nPUEUE_CANCELLED=1\n{recibo}'
                   f'PUEUE_CANCEL_ORIGIN={f.get("origen", "")}\nPUEUE_CANCEL_ACCEPTED_AT=\n'
                   'PUEUE_CANCEL_METADATA_ERROR=\n')
+        if f.get('origen') and not consulta:
+            linea += 'Cancelada desde el panel del rack a las 05:00; no la relances sin preguntar\n'
     elif codigo:
         linea += f'Pueue: tarea {numero} fallida\n'
     if not f.get('cancelada'):
@@ -2137,6 +2139,23 @@ class JaleTests(Aislado):
 
     def test_suite_cancelada_con_recibo_impreso_no_acredita_veredicto(self):
         self.comprobar_suite_cancelada('desktop', 'acreditada', 2, recibo_en_consulta=True)
+
+    def comprobar_cancelada_tras_recibo(self, host, cancelada, trabajos, **plan):
+        self.comprobar_suite_cancelada(host, cancelada, trabajos, sin_linea=False, canonico=True,
+                                       cambiar={'codigo': 0}, **plan)
+
+    def test_suite_cancelada_tras_imprimir_recibo_abre_clave(self):
+        self.comprobar_cancelada_tras_recibo('desktop', 'acreditada', 2)
+
+    def test_suite_cancelada_tras_imprimir_recibo_con_bytes_ilegales_abre_clave(self):
+        self.comprobar_cancelada_tras_recibo('desktop', 'acreditada', 2, log_no_utf8=True)
+
+    def test_suite_cancelada_tras_imprimir_recibo_en_fallback_abre_clave(self):
+        self.comprobar_cancelada_tras_recibo('boat', 'acreditada', 2, origen='rack-panel',
+                                             cobertura='PARTIAL: boat omitted=1\n')
+
+    def test_suite_cancelada_tras_imprimir_recibo_sin_acreditar_conserva_clave(self):
+        self.comprobar_cancelada_tras_recibo('desktop', 'sin-recibo', 1, origen='rack-panel')
 
     def test_suite_cancelada_sin_acreditar_conserva_clave(self):
         self.comprobar_suite_cancelada('desktop', 'sin-recibo', 1)

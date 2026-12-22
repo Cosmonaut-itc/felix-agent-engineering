@@ -256,9 +256,9 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
         return RechazoLanzador(str(Path(log).with_name('coordinador.log')))
     releer = lineas is None and host != 'boat' and codigo == SALIDA_ESPERA
     if lineas is None:
-        # Boat, un 75 del desk o un 79 que soltó la espera pueden traer salida de pruebas
-        # con bytes no UTF-8.
-        errores = 'replace' if host == 'boat' or codigo in (75, SALIDA_ESPERA) else 'strict'
+        # Boat, un 75 del desk, una cancelación o un 79 que soltó la espera pueden traer
+        # salida de pruebas con bytes no UTF-8.
+        errores = 'replace' if host == 'boat' or codigo in (75, 130, SALIDA_ESPERA) else 'strict'
         try:
             lineas, _ = leer_log_corrida(log, errores=errores)
         except UnicodeError:
@@ -273,6 +273,10 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
                 lineas, _ = leer_log_corrida(log, errores='strict')
             except UnicodeError:
                 return RechazoLanzador(str(log), 'recibo-malformado')
+    # Una suite cancelada no tiene veredicto, aunque alcanzara a imprimir algo. El 130 del
+    # lanzador sólo la anuncia: la consulta de la misma tarea confirma el final.
+    if codigo == 130 and 'PUEUE_CANCELLED=1' in lineas:
+        return RechazoLanzador(str(Path(log).with_name('coordinador.log')), 'salida-sin-recibo')
     if codigo == 75 and any(l.startswith('REMOTE_RUN_RELEVO:') for l in lineas):
         tramo = tramo_final(lineas, commit, modo, filtros)
         if tramo is None:
@@ -280,9 +284,9 @@ def leer_recibo(log, codigo, commit, modo, filtros, *, host, lineas=None):
             return None
         exigir(host in ('desktop', 'auto'), 'salida-no-corresponde')
         lineas = tramo
-    # Una suite cancelada no tiene veredicto, aunque alcanzara a imprimir algo.
-    if codigo == 75 and fin_cancelado_pueue(lineas):
-        return FIN_PUEUE_75
+    # Una consulta sin confirmar deja el log del lanzador, con el recibo que alcanzó a imprimir.
+    if codigo == 75 and 'PUEUE_CANCELLED=1' in lineas:
+        return FIN_PUEUE_75 if fin_cancelado_pueue(lineas) else None
     if any(re.fullmatch(r'PARTIAL: boat omitted=0*[1-9][0-9]*', linea) for linea in lineas):
         return RechazoLanzador(str(log), 'cobertura-parcial-boat')
     recibos = [linea for linea in lineas if linea.startswith('RECIBO')]
