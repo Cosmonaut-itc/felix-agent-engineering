@@ -1,0 +1,482 @@
+{
+ "tipos": {
+  "Admitido": [],
+  "Armado": [
+   "candidato"
+  ],
+  "Atasco": [
+   "lote",
+   "B",
+   "C",
+   "motivo",
+   "referencia",
+   "archivos"
+  ],
+  "Aterrizado": [
+   "B",
+   "C",
+   "arbol"
+  ],
+  "Atribucion": [
+   "minimos"
+  ],
+  "BloqueoPrevia": [
+   "B",
+   "C",
+   "motivo",
+   "ci"
+  ],
+  "Candidato": [
+   "B",
+   "eslabones",
+   "C",
+   "arbol"
+  ],
+  "Causa": [
+   "fallo",
+   "minimos"
+  ],
+  "Certificado": [
+   "C",
+   "arbol",
+   "suite",
+   "ci",
+   "B",
+   "ci_pendiente_desde",
+   "ci_ilegible_desde"
+  ],
+  "Completo": [
+   "veredicto",
+   "fallos",
+   "costo_s",
+   "restantes"
+  ],
+  "ConflictoCadena": [
+   "pr",
+   "archivos"
+  ],
+  "Congelado": [
+   "B"
+  ],
+  "Continuacion": [
+   "version",
+   "repo",
+   "conjunto",
+   "vuelta",
+   "recibos",
+   "antiguedad",
+   "estado",
+   "tope_s",
+   "gastado_s",
+   "huellas",
+   "intentos",
+   "previos",
+   "motivo",
+   "retenida_desde"
+  ],
+  "Continuar": [
+   "modo",
+   "numero",
+   "tren",
+   "base",
+   "candidato",
+   "huella",
+   "presupuesto_s",
+   "invalidados"
+  ],
+  "Corriendo": [
+   "candidato",
+   "suite",
+   "ci",
+   "reanudaciones",
+   "esperar_hasta",
+   "reanudar",
+   "reintentos_lanzador",
+   "reenganches",
+   "registro_reenganche",
+   "registro_absuelto"
+  ],
+  "Decision": [
+   "id",
+   "repo",
+   "tren",
+   "decision",
+   "pr",
+   "motivo",
+   "instante",
+   "pausa_id",
+   "pausa",
+   "minutos"
+  ],
+  "Diagnosticando": [
+   "candidato",
+   "fallos",
+   "suite",
+   "ci",
+   "presupuesto_s",
+   "evidencias",
+   "pendiente",
+   "subconjunto",
+   "reanudaciones",
+   "esperar_hasta",
+   "reanudar",
+   "costo_infra_s",
+   "restantes",
+   "reintentos_lanzador",
+   "reenganches",
+   "registro_reenganche",
+   "registro_absuelto",
+   "origen_sha256",
+   "continua",
+   "heredadas"
+  ],
+  "Efecto": [
+   "clave",
+   "tipo",
+   "datos"
+  ],
+  "EnBase": [
+   "B",
+   "C"
+  ],
+  "Entrada": [
+   "entrega",
+   "recibida",
+   "admision",
+   "admitida",
+   "solo",
+   "tren",
+   "terminal",
+   "caducada",
+   "partida",
+   "rearmada",
+   "particion",
+   "rearme_ci",
+   "ci_ref_nueva",
+   "aplazada_en_base",
+   "prefijo_en_conflicto",
+   "relegada_en_base",
+   "relegaciones",
+   "ultimo_atasco",
+   "solo_por_atasco"
+  ],
+  "Entrega": [
+   "repo",
+   "pr",
+   "head",
+   "apto",
+   "dirigida"
+  ],
+  "EscritorExterno": [
+   "B",
+   "C",
+   "main"
+  ],
+  "EsperaPrevia": [
+   "B",
+   "C",
+   "ci",
+   "caducidades"
+  ],
+  "EsperandoCI": [
+   "candidato",
+   "desde",
+   "solicitud",
+   "suite_solicitada"
+  ],
+  "Estado": [
+   "repo",
+   "entradas",
+   "trenes",
+   "pausa",
+   "costo_suite_sana_s",
+   "relegaciones_sin_atribucion",
+   "hueco",
+   "tren_pausa",
+   "pausa_diferida",
+   "aparicion",
+   "recuperar_main"
+  ],
+  "Evidencia": [
+   "solicitud",
+   "resultado"
+  ],
+  "Expediente": [
+   "tren",
+   "entradas",
+   "pausa",
+   "sha256",
+   "detectado",
+   "inconcluso",
+   "politica",
+   "identidad_politica",
+   "conjunto",
+   "oferta",
+   "reingreso"
+  ],
+  "Fallo": [
+   "unidad",
+   "firma",
+   "clase",
+   "check",
+   "etapa",
+   "parte",
+   "duracion_s"
+  ],
+  "Hueco": [
+   "hasta",
+   "motivo"
+  ],
+  "Incierto": [
+   "B",
+   "C",
+   "motivo"
+  ],
+  "Incompleto": [
+   "codigo",
+   "reanudar"
+  ],
+  "Intento": [
+   "n",
+   "veredicto",
+   "firma",
+   "duracion_s",
+   "ensayo",
+   "huella_entorno",
+   "caso_ejecutado"
+  ],
+  "IntentoContinuacion": [
+   "numero",
+   "tren",
+   "modo",
+   "base",
+   "candidato",
+   "huella",
+   "presupuesto_s",
+   "gastado_s",
+   "fin",
+   "clase_fin",
+   "fallos",
+   "invalidados"
+  ],
+  "Lanzamiento": [
+   "decision",
+   "apartado",
+   "antiguedad"
+  ],
+  "NoLlegado": [
+   "B",
+   "C"
+  ],
+  "Pausa": [
+   "motivo",
+   "pr",
+   "main",
+   "archivos",
+   "detalle",
+   "relegable",
+   "hasta",
+   "tren_externo"
+  ],
+  "Promoviendo": [
+   "certificado",
+   "intentos",
+   "reintento_pendiente",
+   "reintento_autorizado",
+   "caducidades"
+  ],
+  "RamaOcupada": [
+   "ref",
+   "esperado",
+   "actual"
+  ],
+  "Rechazado": [
+   "motivo"
+  ],
+  "RechazoLanzador": [
+   "evidencia",
+   "detalle",
+   "relanzable"
+  ],
+  "Repeticion": [
+   "sha",
+   "origen_sha",
+   "base",
+   "origen_sha256",
+   "unidades",
+   "comando"
+  ],
+  "Reproduccion": [
+   "id",
+   "fallo",
+   "objetivo",
+   "prs",
+   "costo_s"
+  ],
+  "ResultadoCI": [
+   "estado",
+   "rojos",
+   "ilegible",
+   "infraestructura"
+  ],
+  "Retenido": [
+   "motivo"
+  ],
+  "Terminal": [
+   "resultado",
+   "expediente"
+  ],
+  "Tren": [
+   "id",
+   "recibos",
+   "fase",
+   "relanzamientos_automaticos",
+   "fase_desde",
+   "ancla_margen_ci",
+   "infraestructura_en_fase"
+  ],
+  "UnidadRepetida": [
+   "check",
+   "unidad",
+   "parte",
+   "definicion",
+   "intentos",
+   "existe"
+  ],
+  "VentanaAutorizada": [
+   "inicio",
+   "fin"
+  ]
+ },
+ "motivos": [
+  "alto-riesgo-excluido-del-piloto",
+  "apto-no-vigente",
+  "base-no-main",
+  "ci-no-verde",
+  "conflicto",
+  "custodia",
+  "dirigida-no-limpia",
+  "falta-verificado",
+  "hallazgos-abiertos",
+  "head-cambiado",
+  "infraestructura-reincidente",
+  "merge-ready",
+  "observacion-incompleta",
+  "pr-no-abierto"
+ ],
+ "tablas": {
+  "decisions": [
+   "id",
+   "repo",
+   "payload",
+   "estado",
+   "resultado"
+  ],
+  "effect_results": [
+   "clave",
+   "payload"
+  ],
+  "effects": [
+   "clave",
+   "repo",
+   "payload"
+  ],
+  "entries": [
+   "recibo",
+   "repo",
+   "payload"
+  ],
+  "event_payloads": [
+   "id",
+   "payload",
+   "tamano",
+   "tipo",
+   "prefijo",
+   "sufijo"
+  ],
+  "event_rows": [
+   "seq",
+   "repo",
+   "tipo",
+   "instante",
+   "payload_id"
+  ],
+  "liberaciones": [
+   "repo",
+   "tren",
+   "confirmada",
+   "avance"
+  ],
+  "obligaciones": [
+   "repo",
+   "tipo",
+   "identidad",
+   "payload"
+  ],
+  "outbox": [
+   "clave",
+   "estado"
+  ],
+  "pre_aterrizajes": [
+   "id",
+   "repo",
+   "payload",
+   "pendiente"
+  ],
+  "requests": [
+   "recibo",
+   "repo",
+   "pr",
+   "head",
+   "payload",
+   "recibida"
+  ],
+  "snapshots_lanzamientos": [
+   "ruta",
+   "tren",
+   "recibo"
+  ],
+  "snapshots_operador": [
+   "ruta",
+   "repo",
+   "checkout"
+  ],
+  "snapshots_reservados": [
+   "ruta"
+  ],
+  "snapshots_usados": [
+   "ruta",
+   "tren"
+  ],
+  "sqlite_sequence": [
+   "name",
+   "seq"
+  ],
+  "trains": [
+   "id",
+   "repo",
+   "payload"
+  ]
+ },
+ "versiones": [
+  1,
+  2,
+  3,
+  4,
+  11,
+  12,
+  14,
+  21,
+  22,
+  24,
+  31,
+  32,
+  34,
+  41,
+  42,
+  44,
+  51,
+  52,
+  54
+ ]
+}

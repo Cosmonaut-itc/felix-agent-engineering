@@ -179,6 +179,7 @@ def parser():
     alcance.add_argument("--repo", type=repositorio)
     alcance.add_argument("--todos", action="store_true")
     candado = comandos.add_parser("candado")
+    candado.add_argument("--version", type=head, help="SHA que instala el comando; dice si puede convivir con ticks")
     candado.add_argument("orden", nargs="+", help="comando que corre sin ningún tick activo")
     return cli
 
@@ -252,12 +253,15 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         # Sin ledger no hay tick que excluir, y este comando no lo crea.
         if not (directorio_estado() / "ledger.sqlite3").exists():
             return 2, {"error": "ledger no disponible"}
+        from compatibilidad import exclusiva
+        extra = {} if args.version is None else {
+            "exclusiva": exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)}
         with candado_programa(exclusivo=True) as libre:
             if not libre:
-                return 75, {"candado": "ocupado"}
+                return 75, {"candado": "ocupado", **extra}
             codigo = subprocess.run(args.orden).returncode
             time.sleep(GRACIA_INSTALACION_S)
-        return codigo, {"candado": "tomado", "codigo": codigo}
+        return codigo, {"candado": "tomado", "codigo": codigo, **extra}
     plazo = plazo_candado() if decide else None
     if decide and plazo is None:
         return 2, {"error": "PAO_TREN_PLAZO_CANDADO_S inválido: segundos, número no negativo"}
