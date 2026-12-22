@@ -65,7 +65,7 @@ RACHA_TRAMO = 100
 RESULTADOS_EN_EXPEDIENTE = 3
 DECISIONES_EN_EXPEDIENTE = 20
 
-AJUSTES = {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-5",
+AJUSTES = {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-6",
            "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60}
 LIMITES = {"minutos": (1, 1440), "plazo_agente_s": (30, 3600), "max_diario": (1, 100),
            "tick_atorado_min": (60, 1440)}
