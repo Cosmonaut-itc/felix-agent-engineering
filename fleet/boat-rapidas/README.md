@@ -66,7 +66,8 @@ completo.
 - **Nunca corre dos veces.** Sólo baja al desk si el recibo dice `capacidad-agotada`. Si
   la corrida quedó pendiente por otra causa, sale con 75 e imprime el comando `recover`
   que la recoge. Cada lanzamiento es una corrida nueva: rechaza `SEN_RUN_ID` y un log ya
-  usado, también con el interruptor apagado.
+  usado, también con el interruptor apagado. Antes de lanzar reserva el log con
+  `<log>.boat-rapidas`, que se queda; si no puede crearlo, sale con 2 sin lanzar nada.
 - **Otros rechazos.** Si Boat falla antes de arrancar la prueba, el lanzador de Jale la
   manda él mismo al desk, en el carril normal.
 

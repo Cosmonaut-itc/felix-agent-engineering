@@ -215,7 +215,8 @@ class PruebasJale(Base):
         r = self.jale(BOAT_DOBLE='sin_lugar', DESK_RC='1', SEN_RUN_OWNER='yo')
         self.assertEqual((r.returncode, self.hosts()), (1, ['boat', 'desktop']))
         self.assertIn('desktop dueno=yo id= prioridad= espera= contract', self.llamadas.read_text())
-        self.assertEqual(sorted(p.name for p in self.raiz.glob('x.log*')), ['x.log', 'x.log.boat-rechazo'])
+        self.assertEqual(sorted(p.name for p in self.raiz.glob('x.log*')),
+                         ['x.log', 'x.log.boat-rapidas', 'x.log.boat-rechazo'])
 
     def test_lo_que_no_cabe_va_directo_al_desk(self):
         sha = 'a' * 40
@@ -239,6 +240,18 @@ class PruebasJale(Base):
                     self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
                     self.assertEqual((self.raiz / nombre).read_text(), '{}')
                     (self.raiz / nombre).unlink()
+
+    def test_pendiente_sin_recibo_no_baja_al_desk(self):
+        pedido = ('jale', '--worktree', str(self.wt), str(self.log), 'contract', 'a' * 40, 'f')
+        self.assertEqual(self.correr(*pedido, BOAT_DOBLE='sin_recibo').returncode, 75)
+        self.assertEqual([p.name for p in self.raiz.glob('x.log*')], ['x.log.boat-rapidas'])
+        self.correr('apagar', 'jale')
+        self.assertEqual((self.correr(*pedido).returncode, self.hosts()), (2, ['boat']))
+
+    def test_log_sin_reservar_no_lanza_nada(self):
+        r = self.correr('jale', '--worktree', str(self.wt), str(self.raiz / 'falta/x.log'), 'contract', 'a' * 40, 'f')
+        self.assertEqual((r.returncode, self.llamadas.exists()), (2, False))
+        self.assertIn('no pude reservar', r.stderr)
 
     def test_id_repetido_no_lanza_nada(self):
         r = self.jale(BOAT_DOBLE='verde', SEN_RUN_ID='intento1')

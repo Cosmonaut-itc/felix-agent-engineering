@@ -166,6 +166,16 @@ def jale_solo_desk(run, pedido, entorno):
     return ''
 
 
+def reservar(ruta):
+    """Crea la marca del log o falla si ya existe. Vuelve cuando está en disco."""
+    for abrir in ((ruta, os.O_CREAT | os.O_EXCL | os.O_WRONLY), (ruta.parent, os.O_RDONLY)):
+        descriptor = os.open(*abrir, 0o600)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+
 def lanzar_jale(argumentos):
     parser = argparse.ArgumentParser(prog='boat-rapidas jale', usage=USO, allow_abbrev=False)
     parser.add_argument('--worktree', default='.')
@@ -184,6 +194,12 @@ def lanzar_jale(argumentos):
     # Con un ID repetido, Boat admitiría otra vez la corrida que ya bajó al desk.
     if os.environ.get('SEN_RUN_ID'):
         print('boat-rapidas: quita SEN_RUN_ID; cada lanzamiento es una corrida nueva', file=sys.stderr)
+        return 2
+    # Queda aunque Jale no logre escribir su recibo: sin ella, un reintento correría la prueba dos veces.
+    try:
+        reservar(Path(pedido[0] + '.boat-rapidas'))
+    except OSError as error:
+        print(f'boat-rapidas: no pude reservar {log} ({error.strerror}); usa otro log', file=sys.stderr)
         return 2
     run = ['bash', str(Path(propias.worktree) / 'scripts/test-hosts/run-remote.sh')]
     entorno = dict(os.environ)
