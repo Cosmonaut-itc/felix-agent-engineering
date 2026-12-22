@@ -16,7 +16,12 @@ with open('llamadas', 'a') as f:
                         os.environ['PATH'].split(os.pathsep)[0]]) + '\\n')
 if Path('sin-resolver').exists():
     sys.exit(1)
-Path('exit').write_text(str(json.loads(Path('pueue.worker-result.json').read_text())['exit']) + '\\n')
+resultado = Path('pueue.worker-result.json')
+if not resultado.exists() and not Path('pueue.recovery').exists():
+    Path('pueue.recovery').touch()  # El real espera diez minutos antes de dar por perdida la tarea.
+    sys.exit(1)
+codigo = json.loads(resultado.read_text())['exit'] if resultado.exists() else 125
+Path('exit').write_text(str(codigo) + '\\n')
 '''
 RESERVA_PY = '''import sys
 from pathlib import Path
@@ -130,6 +135,32 @@ class CierreTests(Fixture):
         self.pasar()
         self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
         self.assertEqual(self.marca.read_text().strip(), '20261222-130000-fedcba')
+
+    def test_repetir_el_cierre_no_cambia_nada_aunque_el_espejo_ya_sea_de_otra(self):
+        self.pasar()
+        self.marca.write_text('20261222-130000-fedcba\n')
+        for _ in range(2):
+            self.assertEqual(self.pasar(), 0)
+        self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
+        self.assertEqual(self.marca.read_text().strip(), '20261222-130000-fedcba')
+        self.assertEqual(len(self.llamadas()), 1)
+        self.assertEqual(len(self.filas('cierre')), 1)
+
+    def test_killed_sin_resultado_queda_en_125(self):
+        (self.corrida / 'pueue.worker-result.json').unlink()
+        t = self.tarea()
+        t.update(path=str(self.corrida), command='python3 pueue.py exec',
+                 status={'Done': dict(start=fecha(self.ahora - 90), end=fecha(self.ahora - 60),
+                                      result='Killed')})
+        self.escribir([t])
+        self.pasar()
+        self.assertFalse((self.corrida / 'exit').exists())
+        self.assertEqual(self.marca.read_text().strip(), CORRIDA)
+        self.assertEqual(len(self.filas('cierre_pendiente')), 1)
+        self.pasar()
+        self.assertEqual((self.corrida / 'exit').read_text(), '125\n')
+        self.assertFalse(self.marca.exists())
+        self.assertEqual(self.filas('cierre')[0]['codigo'], 125)
 
     def test_un_fallo_no_impide_cerrar_las_demas(self):
         t = self.terminada()
