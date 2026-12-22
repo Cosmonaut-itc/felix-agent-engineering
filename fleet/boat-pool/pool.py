@@ -672,7 +672,8 @@ class VM:
 
 
 def fits_reservations(vm, kind, pending, capacity):
-    if not pending:
+    # Una VM que ni vacía admite lo pendiente no le quita lugar, aunque las clases reservadas no quepan juntas.
+    if not any(vm.fits([], reserved) for reserved in pending):
         return True
     loads = [(candidate, leases + ([{'clase': kind}] if candidate is vm else []))
              for candidate, leases in capacity]

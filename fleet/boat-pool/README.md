@@ -607,6 +607,8 @@ de log. El stderr del agente queda en `launchd.err.log`.
   protege del apagado por inactividad ni renueva el auto-stop.
   Mientras viva la reserva, un turno `suite` u `otra` entra sólo si deja lugar
   para las clases pendientes. Los arriendos vivos del tren cubren sus clases.
+  Si las clases pendientes no caben juntas, la reserva protege entera cada VM que
+  admite alguna, el tren las corre una tras otra y las demás VMs siguen abiertas.
   Un turno `preparar` no queda frenado por la reserva del lote.
   Si la reserva impide la concesión hasta vencer la espera, `pedir` devuelve `sin_lugar`.
 - `reservar --repo R --lote ID --clases C1,C2 --vence EPOCH` usa un instante
