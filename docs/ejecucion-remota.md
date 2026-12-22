@@ -34,8 +34,8 @@ desk:
 
   Para desahogar los hosts, `boat-rapidas encender hasito` deja que las
   dirigidas vayan a Boat y `boat-rapidas apagar hasito` lo quita, para todas
-  las sesiones de ese equipo; `boat-rapidas estado` dice cómo está. Lanza con
-  `boat-rapidas` en lugar de `run.sh`, o añade
+  las sesiones de ese usuario en ese equipo; `boat-rapidas estado` dice cómo
+  está. Lanza con `boat-rapidas` en lugar de `run.sh`, o añade
   `--lanzador ~/.local/bin/boat-rapidas` a `verificar.py` y `rojo.py`, siempre
   con `--entorno auto` y una etiqueta `dirigida-`, `repro-` o `diag-`. Si Boat
   rechaza la corrida sin arrancarla, sigue sola en el desk o la Mini. Si
