@@ -50,8 +50,13 @@ cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
 expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
 `TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
 acaba antes y niega una expansión que pase de ese fin, así que ninguna
-expansión cuenta con crédito que la VM sin plazo ya gasta. Lo único que
-puede escapar a la proyección es una
+expansión cuenta con crédito que la VM sin plazo ya gasta. Una VM del
+pool que sigue facturando pasado su plazo (`vencida`) se proyecta igual y tiene
+las mismas dos comprobaciones. Si el crédito no alcanza para esa proyección, el
+corte sale como déficit y no abre plazas. Entre el fin acreditado de esa VM y
+el corte siguiente su gasto no está en la proyección: el arriendo de otra VM
+pide antes otro corte, y ese corte lo cobra desde el inicio de la sesión.
+Lo único que puede escapar a la proyección es una
 petición de un emisor muerto que Boat aplica más de `APPLY_MARGIN` (600 s)
 después de que una pasada viera muerto al emisor. Por petición cuesta como
 mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
@@ -271,7 +276,8 @@ publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
 - **Boat**: `limites` completos, inventario de la organización, y por VM viva
   nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
   (`servicio_hasta`). Una VM en transición (arrancando o parando) entra
-  como viva. Un `stoppedAt` de una VM detenida o archivada fija el
+  como viva. Una VM del pool que Boat no apagó en su plazo entra con
+  `vencida: true` (ver «VM fuera de plazo»). Un `stoppedAt` de una VM detenida o archivada fija el
   cierre de su generación.
 - **Estado local**: `revision` y sesiones del libro, `instalacion` de
   `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
@@ -350,6 +356,30 @@ exige una expansión del libro que lo explique. Una sesión nueva empieza en el
 mayor de `createdAt`, el corte asentado, el `stoppedAt` de la sesión anterior
 y el último cierre resumido de esa VM. Una sesión nueva de la misma VM no
 pide editar `operador.json`.
+
+**VM fuera de plazo.** `archiveAfter` es el plazo en que Boat debe apagar la
+VM, no una garantía: puede seguir encendida, arrancando o apagándose después,
+y factura. Si es del pool y su sesión sigue abierta en el libro, el corte se
+publica con ella y las demás conceden, se renuevan y se apagan como siempre:
+
+- Su fila conserva `servicio_hasta` y lleva `vencida: true`. Cada corte
+  liquida todo el tiempo corrido y proyecta su gasto hasta
+  `vigente_hasta + HORIZON + cola_s`, con su multiplicador.
+- La autoridad sólo la acepta si identidad, `createdAt`, generación, tipo y
+  multiplicador cuadran con la sesión y `archiveAfter` es exactamente el plazo
+  acreditado: el del último corte (`plazos` en el libro) o el que respondió una
+  expansión suya. Uno distinto, ausente o ilegible no publica. Un libro
+  anterior a `plazos` usa el fin de la sesión menos `cola_s`.
+- No concede, no se renueva y no se puede encender. `estado` lo dice en
+  `fuera_de_plazo` y `pedir` en el detalle de `sin_lugar`. Un pedido con
+  `--esperar` puede encenderla cuando Boat la apague.
+- Con un plazo nuevo vuelve al trato normal sólo si lo explica una expansión
+  del libro.
+- Al parar se liquida hasta `stoppedAt`, también si paró después de su fin
+  acreditado y ningún corte la vio vencida. En ese caso la autoridad exige la
+  misma identidad y que `archiveAfter`, si Boat aún lo informa, sea el acreditado.
+
+Una VM ajena con el plazo pasado sigue sin publicar.
 
 Si falta una fuente, vence, contradice a Boat o al libro, o el candidato no
 pasa la autoridad, el generador no toca el comprobante y sale con 75. El

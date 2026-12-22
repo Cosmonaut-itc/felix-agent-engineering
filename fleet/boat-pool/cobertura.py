@@ -221,9 +221,12 @@ def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
         raise Rejected(f'{name} sin archiveAfter o createdAt de Boat legibles '
                        f'({vm.get("archiveAfter")!r}, {vm.get("createdAt")!r})') from None
     tail = whole(declared.get('cola_s'), f'cola_s de {name} inválida')
-    # La sin plazo se proyecta hasta el horizonte de cualquier expansión que este corte conceda.
-    end = deadline + (HORIZON if open_ended else 0) + tail
     ours = name in pool.vms
+    # Una VM del pool que Boat no apagó en su plazo sigue gastando sin un fin conocido, como la sin
+    # plazo. La autoridad exige que ese plazo sea el acreditado en el libro.
+    overdue = ours and identifier in open_sessions and deadline <= cutoff
+    # Las dos se proyectan hasta el horizonte de cualquier expansión que este corte conceda.
+    end = (valid + HORIZON if open_ended or overdue else deadline) + tail
     rotated = None
     if identifier in open_sessions:
         # La misma sesión sigue viva: se conservan generación e inicio; renovar sólo alarga.
@@ -253,6 +256,8 @@ def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
                factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
     if open_ended:
         row['sin_plazo'] = True
+    if overdue:
+        row['vencida'] = True
     return identifier, row, owner, rotated
 
 
@@ -291,8 +296,12 @@ def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
     return rows, sessions, owners, rotated
 
 
-def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=None):
-    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron o se partieron (`rotated`)."""
+def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=None, own=frozenset()):
+    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron o se partieron (`rotated`).
+
+    Una VM del pool (`own`) que paró después de su fin acreditado se cobra hasta su parada: la
+    autoridad comprueba esa parada en Boat y alarga la sesión.
+    """
     rotated = rotated or {}
     stopped = {vm.get('id'): vm for vm in observed if condition(vm.get('state')) == 'detenido'}
     listed = {vm.get('id') for vm in observed}
@@ -319,6 +328,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         closure = operator.get('cierres', {}).get(key)
         vm = stopped.get(session['vm'])
         name = book['inventory'].get(key, {}).get('nombre') if book else None
+        limit = min(session['end'], cutoff)
         if key in rotated:
             # Tramo de más de 31 días partido en este corte: se cierra donde empieza el siguiente.
             through = rotated[key]
@@ -336,6 +346,8 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
                 raise Rejected(f'{session["vm"]} paró en el segundo del corte ({vm["stoppedAt"]}); '
                                'la pasada siguiente la cierra', 'la siguiente pasada reintenta sola')
             proof = f'boat-parada-{session["vm"]}-{through}'
+            if name in own:
+                limit = cutoff
         elif session['vm'] not in listed and policy_of(operator, name):
             # VM de una política que Boat ya no lista: su coste real sale del
             # saldo vivo. El cierre declara sólo lo ya liquidado.
@@ -344,7 +356,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         else:
             raise Rejected(f'sesión {key[:12]} de {session["vm"]} sin cierre: ni parada en Boat ni cierre declarado')
         whole(through, f'cierre de {key[:12]} sin through entero')
-        need(start <= through <= min(session['end'], cutoff),
+        need(start <= through <= limit,
              f'cierre de {key[:12]} fuera de la sesión acreditada')
         rows.append(dict(id=f'cierre-{key[:24]}-{through}', session=key, through=through,
                          seconds=weighted(through - start, factor), closed=True, proof=proof))
@@ -426,7 +438,7 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
                     limites=limits, externos=externals(operator, live, owners, cutoff), sesiones=rows,
                     garantias=guarantees(pool, operator, cutoff),
                     liquidaciones=settlements(book, operator, observed, live, cutoff,
-                                              'boat-limites-' + digest(limits), rotated),
+                                              'boat-limites-' + digest(limits), rotated, pool.vms.keys()),
                     **{name: operator[name] for name in FIELDS})
     except Rejected as error:
         if problems is None:

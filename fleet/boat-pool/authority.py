@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import budget
 from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
-from admission import separate_external, utc, weighted
+from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
+from admission import same_factor, separate_external, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
 from pool import remove
 
@@ -416,29 +416,89 @@ class Authority:
         live = physical_inventory(data, observed, None if publish else self.covered(book),
                                   between=not publish, ours=ours)
         for key, row in data['sesiones'].items():
-            # Una VM sin plazo se proyecta hasta donde puede llegar una expansión de este corte.
-            if row.get('sin_plazo') is True:
+            # Una VM sin plazo, o con él vencido, se proyecta hasta donde puede llegar una expansión de este corte.
+            kind = self.unbounded(row)
+            if kind:
                 need = amount(data['vigente_hasta']) + HORIZON + amount(row['cola_s'])
                 require(amount(row['fin']) >= need,
-                        f'VM sin plazo {key} ({row["nombre"]}) proyectada hasta {row["fin"]}, antes del horizonte '
+                        f'VM {kind} {key} ({row["nombre"]}) proyectada hasta {row["fin"]}, antes del horizonte '
                         f'de expansión {need} (vigente_hasta + HORIZON {HORIZON} s + cola_s)')
         if publish:
             self.apply_releases(book)
-            book.update(charges=charges, cutoff=data['corte'], generation=generation,
-                        proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data)
+            self.extend_late_stops(book, data, observed)
+            book.update(charges=charges, cutoff=data['corte'], generation=generation,
+                        proof=digest(data), policy=digest(data['politica']), blocked=False,
+                        plazos={digest([key, row['generacion']]): row['servicio_hasta']
+                                for key, row in data['sesiones'].items() if row['nombre'] in self.pool.vms})
             reconcile(book, data, args, live)
             prune(book, data['corte'], observed)
 
+    @staticmethod
+    def unbounded(row):
+        """Por qué el gasto de la fila no tiene un fin conocido; None si lo tiene."""
+        return 'sin plazo' if row.get('sin_plazo') is True else 'vencida' if row.get('vencida') is True else None
+
+    @staticmethod
+    def credited(book, key, tail):
+        """Los plazos exactos que el libro acreditó a una sesión: el del último corte y los de sus expansiones."""
+        session = book['sessions'][key]
+        # Un libro anterior a `plazos` sólo guarda el fin, que es ese plazo más la cola.
+        return {book.get('plazos', {}).get(key, session['end'] - tail)} | {
+            item['hasta'] for item in book['expansions'].values()
+            if item['vm'] == session['vm'] and item['state'] == 'respondida'}
+
     def check_renewals(self, book, data):
-        """Una VM del pool alarga su sesión sólo con una expansión del libro que lo explique."""
+        """Una VM del pool alarga su sesión, o deja de estar vencida, sólo con una expansión que lo explique.
+
+        Una `vencida` conserva su plazo: vale si es exactamente el acreditado. Va antes de asentar el corte.
+        """
         pool_vms = {item['id'] for item in data['garantias'].values()}
         covered = self.covered(book)
         for key, row in data['sesiones'].items():
-            old = book['sessions'].get(digest([key, row['generacion']]))
+            session = digest([key, row['generacion']])
+            old = book['sessions'].get(session)
             ours = key in pool_vms or row.get('nombre') in self.pool.vms
-            if ours and old and row['fin'] > old['end']:
+            if row.get('vencida') is True:
+                require(ours and old and row['servicio_hasta'] in self.credited(book, session, row['cola_s']),
+                        f'VM vencida {key} ({row["nombre"]}): archiveAfter {row["servicio_hasta"]} '
+                        'distinto del plazo acreditado')
+                continue
+            # El fin proyectado de una vencida puede llegar más lejos que su plazo nuevo.
+            before = book.get('plazos', {}).get(session)
+            revived = before is not None and before <= book['cutoff'] and row['servicio_hasta'] != before
+            if ours and old and (row['fin'] > old['end'] or revived):
                 require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
+
+    def extend_late_stops(self, book, data, observed):
+        """Alarga hasta su parada la sesión de una VM del pool que Boat apagó pasado el fin acreditado.
+
+        Sólo con la parada que Boat muestra ahora y la misma identidad: es gasto ya hecho, no un plazo nuevo.
+        """
+        vms = {vm.get('id'): vm for vm in observed}
+        for row in data['liquidaciones']:
+            session = book['sessions'].get(row['session'])
+            if not session or row['closed'] is not True or amount(row['through']) <= session['end']:
+                continue
+            vm, identity = vms.get(session['vm'], {}), book['inventory'][row['session']]
+            tail = data['garantias'].get(identity['nombre'], {}).get('cola_s', 0)
+            require(identity['nombre'] in self.pool.vms and not billing(vm.get('state'))
+                    and boat_end(vm, 'stoppedAt') == row['through']
+                    and (vm.get('name'), vm.get('createdAt')) == (identity['nombre'], identity['creada'])
+                    and vm.get('type', identity['tipo']) == identity['tipo']
+                    and same_factor(vm.get('billingMultiplier', session['factor']), session['factor'])
+                    and (vm.get('archiveAfter') is None
+                         or boat_end(vm, 'archiveAfter') in self.credited(book, row['session'], tail)),
+                    f'parada posterior al fin acreditado de {session["vm"]} sin explicar')
+            session['end'] = row['through']
+
+    def outlived(self, data, observed):
+        """Pide otro corte si una VM del pool sigue viva pasado su fin acreditado: el siguiente la da por vencida."""
+        for vm in observed:
+            row = data['sesiones'].get(vm.get('id'))
+            if (row and vm.get('name') in self.pool.vms and billing(vm.get('state'))
+                    and row['fin'] <= self.pool.now() and boat_deadline(vm) == row['servicio_hasta']):
+                raise Refresh(f'{vm["name"]} sigue encendida pasado el fin acreditado')
 
     @staticmethod
     def unabsorbed(book, data):
@@ -519,6 +579,8 @@ class Authority:
                     and same_factor(info.get('billingMultiplier', guarantee['factor']), guarantee['factor']),
                     'VM sin garantía de expansión')
             require(info.get('state') in (READY if action == 'renew' else STOPPED), 'estado sin expansión')
+            late = self.pool.out_of_time(vm, info)
+            require(not late, late)
             self.require_no_stop(book, vm.id)
             tail = amount(guarantee['cola_s'])
             seconds = weighted(ttl + tail, guarantee['factor'])
@@ -529,14 +591,14 @@ class Authority:
                 # Los arranques son volátiles entre cortes: el de este POST se mide con lo vivo.
                 require(quantity(limits.get('nextStartDollars', 0)) == 0, 'arranque con coste en Boat')
             now = int(self.pool.now())
-            # Ninguna expansión pasa del fin acreditado de una VM sin plazo: después
+            # Ninguna expansión pasa del fin acreditado de una VM sin plazo o vencida: después
             # de él, el gasto de esa VM no está en la proyección (defensa del horizonte).
             reach = now + EXPANSION_WINDOW + APPLY_MARGIN + ttl + tail
             for key, row in data['sesiones'].items():
-                if row.get('sin_plazo') is True:
+                if self.unbounded(row):
                     require(reach <= row['fin'],
                             f'expansión de {vm.name} hasta {reach} pasa del fin acreditado {row["fin"]} '
-                            f'de la VM sin plazo {key} ({row["nombre"]})')
+                            f'de la VM {self.unbounded(row)} {key} ({row["nombre"]})')
             open_ = self.unabsorbed(book, data)
             projection = book['projection']
             free = min(int(v) for v in projection['cycles'].values()) - sum(e['seconds'] for e in open_)
@@ -694,6 +756,7 @@ class Authority:
         with self.transaction() as book:
             try:
                 require(not book.get('blocked'), 'conciliación pendiente')
+                self.outlived(sample[0], sample[2])
                 self.validate(book, sample)
                 data = sample[0]
                 covered = self.covered(book)
@@ -737,7 +800,7 @@ class Authority:
             if self.pool.now() + duration >= deadline:
                 if after > deadline:
                     raise Refresh('plazo renovado después del corte')
-                raise Denied('plazo sin cubrir')
+                raise Denied(self.pool.out_of_time(vm, info) or 'plazo sin cubrir')
             self.require_no_stop(book, vm.id)
             if request:
                 self.bind(book, request, s.key)

@@ -401,8 +401,11 @@ def physical_mismatch(data, row, vm, s, covered):
 
     En arranque o en parada, la misma sesión conserva identidad y plazo.
     Parar y volver a arrancar cambia archiveAfter: no cuadra con el corte.
+    Una fila `vencida` es una VM del pool que sigue facturando pasado su plazo:
+    la autoridad comprueba al publicar que ese plazo es el acreditado en el libro.
     """
     deadline = amount(row['servicio_hasta'])
+    overdue = row.get('vencida') is True
     after = boat_deadline(vm)
     if row.get('sin_plazo') is True:
         # VM ajena sin plazo en Boat: acreditada hasta el fin del corte, mientras siga sin plazo.
@@ -423,7 +426,10 @@ def physical_mismatch(data, row, vm, s, covered):
         (row['creada'] == vm['createdAt'], f'createdAt {vm["createdAt"]} distinto de {row["creada"]}'),
         (created <= s.start, f'inicio {s.start} anterior a createdAt {created}'),
         (s.start <= data['corte'], f'inicio {s.start} posterior al corte {data["corte"]}'),
-        (data['corte'] < deadline, f'servicio_hasta {deadline} no posterior al corte {data["corte"]}'),
+        (overdue or data['corte'] < deadline,
+         f'servicio_hasta {deadline} no posterior al corte {data["corte"]}'),
+        (not overdue or deadline <= data['corte'],
+         f'vencida con servicio_hasta {deadline} posterior al corte {data["corte"]}'),
         (deadline + amount(row['cola_s']) <= s.end,
          f'servicio_hasta {deadline} + cola_s {row["cola_s"]} pasa del fin {s.end}'),
         (row['tipo'] == vm.get('type', row['tipo']), f'tipo {vm.get("type")!r} distinto de {row["tipo"]!r}'),

@@ -906,6 +906,17 @@ class Pool:
             append_event(vm.journal, vm.event('encendida', self.now()))
         return state
 
+    def out_of_time(self, vm, info):
+        """El motivo si el plazo de Boat ya pasó y la VM sigue facturando; None si no."""
+        state = info.get('state')
+        try:
+            deadline = epoch(info['archiveAfter'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if state in STOPPED or self.now() < deadline:
+            return None
+        return f'{vm.name} fuera de plazo: venció en {stamp(deadline)} y Boat la da como {state}'
+
     def stop_pending(self, operation):
         return bool(operation and operation['accion'] == 'stop' and (
             operation.get('credenciales') or self.now() - epoch(operation['desde']) < POWER_TIMEOUT
@@ -1412,6 +1423,7 @@ class Pool:
         reservation_delayed = False
         probed_until = {}
         discard_causes = set()
+        overdue = {}
         try:
             while candidates:
                 # `mas` y `reanudar` también sirven a los turnos que ya esperan.
@@ -1447,6 +1459,13 @@ class Pool:
                             self.check_identity(vm)
                             info = self.sandbox_info(vm)
                             state = self.observe(vm, info)
+                            late = self.out_of_time(vm, info)
+                            if late:
+                                # No concede. El turno puede esperar a que Boat la apague y encenderla de nuevo.
+                                overdue[vm.name] = late
+                                can_grant = False
+                            else:
+                                overdue.pop(vm.name, None)
                             pending = self.power_operation(vm)
                             pending_until = resume_deadline(pending)
                             if resume_replaced(followed.get(vm.id), pending_until):
@@ -1534,6 +1553,8 @@ class Pool:
                                     # otra podría encenderla sin necesidad.
                                     args.funding, _ = self.fund(vm, self.sandbox_info(vm), *funded)
                     if error is not None:
+                        if vm.name in overdue and isinstance(error, BoatError):
+                            error = Unavailable('sin_lugar', overdue[vm.name])
                         last_error = error
                         discard_causes.add(getattr(error, 'cause', 'api'))
                         blocked.discard(vm.name)
@@ -1576,7 +1597,7 @@ class Pool:
                 raise Unavailable('sin_lugar', 'sin lugar al vencer la espera (una reserva del tren frenó el turno)')
             if last_error is not None:
                 raise self.sick_or(registered, turn, last_error) if discard_causes == {'enferma'} else last_error
-            raise Unavailable('sin_lugar', 'sin lugar al vencer la espera')
+            raise Unavailable('sin_lugar', '; '.join(['sin lugar al vencer la espera', *overdue.values()]))
         finally:
             with lock(self.state / 'espera.lock'):
                 remove(path)
@@ -1940,17 +1961,22 @@ class Pool:
                         rows.append(row)
                         continue
                     row.update(apta=vm.apt, estado='desconocido', arriendos=vm.leases(self.now()))
+                    late = None
                     try:
                         self.check_identity(vm)
-                        row['estado'] = self.observe(vm)
+                        info = self.sandbox_info(vm)
+                        row['estado'] = self.observe(vm, info)
+                        late = self.out_of_time(vm, info)
                     except (Unavailable, BoatError):
                         pass
+                    if late:
+                        row['fuera_de_plazo'] = late
                     mark = vm.sick()
                     if vm.paused:
                         row['pausada'] = True
                     elif mark is not None:
                         row['enferma'] = {key: mark[key] for key in ('causa', 'desde', 'fase')}
-                    elif vm.apt and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
+                    elif vm.apt and not late and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
                         row['lugares_libres'] = max(0, vm.places - vm.used_places(row['arriendos']))
             rows.append(row)
         try:
@@ -2604,6 +2630,8 @@ def main(argv=None, **pool_options):
                     print(f"{vm['vm']}\t{vm['estado']}\t{vm['lugares_libres']}")
                     if 'pausada' in vm:
                         print('\ten pausa')
+                    if 'fuera_de_plazo' in vm:
+                        print('\t' + vm['fuera_de_plazo'])
                     if 'enferma' in vm:
                         sick = vm['enferma']
                         print(f"\tenferma\t{sick['causa']}\t{sick['fase']}\t{sick['desde']}")
