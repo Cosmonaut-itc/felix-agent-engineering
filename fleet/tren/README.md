@@ -1190,9 +1190,9 @@ En una instalación del tren sin Boat, usa el comando de avance del checkout.
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
-**Convive o exclusiva.** Cada PR que cambia el motor (`pao-tren` o un `.py` de
-este directorio, sin contar `tests/`) dice si su versión puede convivir con un
-tick de la anterior.
+**Convive o exclusiva.** Cada PR que cambia el motor (cualquier archivo de este
+directorio, salvo `tests/` y la documentación) dice si su versión puede convivir
+con un tick de la anterior.
 
 - **Convive:** el PR añade un archivo `convive/<tema>.md` con una frase que
   dice por qué.
@@ -1200,13 +1200,25 @@ tick de la anterior.
 
 Es exclusivo un cambio de formato del ledger, de los tipos o campos guardados,
 del significado de un campo o de lo que el tick acuerda con sus coordinadores.
-`formato_guardado.json` resume tipos, campos, motivos, versiones, las sentencias
-del código que crean o alteran tablas y los disparadores que el tick deja en el
-ledger. Si cambia, la instalación es exclusiva aunque el PR declare otra cosa.
-Una prueba falla si el resumen no corresponde al código; lo reescribe
-`python3 -I fleet/tren/compatibilidad.py`.
-El resumen no ve un campo que conserva su nombre y cambia de tipo o de
-significado: eso lo juzgan quien escribe el PR y quien lo revisa.
+Parte de eso no depende de la declaración. La instalación es exclusiva, diga lo
+que diga el PR, si entre la versión instalada y la nueva cambia cualquier línea de:
+
+- `dominio.py`, que define los tipos guardados, u `operativo.py`, que elige qué
+  campos de un resultado se guardan;
+- un módulo que, en cualquiera de las dos versiones, contiene una orden SQL de
+  escritura o ejecuta algo que no es una lectura escrita a la vista. Si la orden se
+  arma por partes o llega de otro archivo, cuenta como escritura. También cuenta
+  un archivo que no se puede analizar.
+
+El resto no se ve en el código. El PR que se declara «convive» copia estas tres
+preguntas, y quien lo revisa contesta cada una:
+
+1. ¿Cambia el contenido de un evento u otro dato que este código entrega a otro
+   módulo para guardarlo?
+2. ¿Cambia el significado de un campo guardado, aunque sólo cambie quien lo lee?
+3. ¿Cambia un archivo que comparten el tick y sus coordinadores?
+
+Con un «sí», o sin respuesta, el PR es exclusivo.
 
 También es siempre exclusivo un cambio en `fleet/boat-pool`, salvo sus `tests/` y
 su documentación. Su instalador sustituye el paquete activo, y con eso niega la

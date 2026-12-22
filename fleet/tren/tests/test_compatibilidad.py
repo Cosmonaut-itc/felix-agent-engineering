@@ -1,9 +1,9 @@
 """Qué versión del motor puede convivir con un tick de la anterior. Git real, repositorio desechable."""
 import fcntl
+import inspect
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -13,8 +13,8 @@ from unittest.mock import patch
 
 RAIZ = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(RAIZ))
-from compatibilidad import exclusiva, formato_guardado  # noqa: E402
-import ledger as ledger_modulo  # noqa: E402
+from compatibilidad import FORMATO, escribe, exclusiva  # noqa: E402
+import dominio  # noqa: E402
 from ledger import Ledger  # noqa: E402
 
 TREN = "fleet/tren/"
@@ -51,26 +51,6 @@ class CompatibilidadTests(unittest.TestCase):
         self.git("commit", "-qm", "x", "--allow-empty")
         return self.git("rev-parse", "HEAD")
 
-    def test_el_resumen_corresponde_al_codigo(self):
-        self.assertEqual(json.loads((RAIZ / "formato_guardado.json").read_text()), formato_guardado(),
-                         "corre python3 -I fleet/tren/compatibilidad.py; el PR es exclusivo")
-
-    def test_el_resumen_lee_todas_las_tablas_y_reglas_del_codigo(self):
-        sentencias = formato_guardado()["tablas"]
-        # Un tick sólo crea archivo_fotos al retirar filas, y continuaciones al abrir una.
-        for tabla in ("archivo_fotos", "continuaciones", "recuperacion_main", "respuestas"):
-            self.assertTrue(any(s.startswith("CREATE TABLE IF NOT EXISTS " + tabla) for s in sentencias), tabla)
-        reglas = formato_guardado()["disparadores"]
-        for regla in ("continuaciones_cambio", "v4_compatible_recuperacion_main_INSERT", "events_insertar"):
-            self.assertIn(regla, reglas)
-        self.assertIn(ledger_modulo.disparadores_continuaciones()["continuaciones_cambio"], reglas.values())
-        ledger = Ledger()
-        self.addCleanup(ledger.close)
-        for tabla, in ledger.db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
-                                        "AND name NOT LIKE 'sqlite_%'"):
-            self.assertTrue(any(re.match(r"CREATE (TABLE|VIEW) (IF NOT EXISTS )?%s\b" % tabla, s)
-                                for s in sentencias), tabla)
-
     def test_sin_declararlo_un_cambio_del_motor_es_exclusivo(self):
         base = self.repositorio()
         ajeno = self.confirmar(**{"README.md": "x", "tests/test_x.py": "x", "../otro.py": "x"})
@@ -82,18 +62,80 @@ class CompatibilidadTests(unittest.TestCase):
                 self.git("reset", "-q", "--hard", declarado)
                 # Tocar una declaración anterior no declara este cambio.
                 culpable = self.confirmar(**{ruta: "x", "convive/efectos.md": "Otra."})
-                ultimo = self.confirmar(**{"dominio.py": "x", "convive/dominio.md": "No guarda nada."})
+                ultimo = self.confirmar(**{"feedback.py": "x", "convive/feedback.md": "No guarda nada."})
                 self.assertEqual(exclusiva(self.checkout, base, ultimo),
                                  culpable[:12] + " no declara que convive")
 
-    def test_declararlo_no_vale_si_cambia_el_formato_guardado_o_se_vuelve_atras(self):
+    def test_declararlo_no_vale_si_cambia_lo_guardado(self):
         base = self.repositorio()
-        nuevo = self.confirmar(**{"formato_guardado.json": "{}", "convive/x.md": "Falso."})
-        self.assertEqual(exclusiva(self.checkout, base, nuevo), "cambia el formato guardado")
-        (self.checkout / TREN / "formato_guardado.json").unlink()
-        sin_resumen = self.confirmar()
-        self.assertEqual(exclusiva(self.checkout, sin_resumen, sin_resumen), "cambia el formato guardado")
+        for ruta, antes, despues in (
+                ("dominio.py", "    apto: str\n", "    apto: str\n    otro: str = None\n"),
+                ("ledger.py", '"repeticion", "reproduccion_id")', '"repeticion", "reproduccion_id", "pausa_id")'),
+                ("ledger.py", "ON continuaciones(repo) WHERE", "ON continuaciones(repo, conjunto) WHERE"),
+                ("archivo_foto.py", '"foto_compacta"', '"foto_archivada"'),
+                ("operativo.py", "CAMPOS_RESULTADO", "CAMPOS_EFECTO"),
+                ("obligaciones.py", "INSERT INTO", "INSERT OR IGNORE INTO")):
+            with self.subTest(ruta, antes=antes):
+                self.git("reset", "-q", "--hard", base)
+                codigo = (RAIZ / ruta).read_text()
+                self.assertIn(antes, codigo)
+                nuevo = self.confirmar(**{ruta: codigo.replace(antes, despues), "convive/x.md": "Falso."})
+                self.assertEqual(exclusiva(self.checkout, base, nuevo), TREN + ruta + " puede cambiar lo guardado")
+
+    def test_un_modulo_que_puede_escribir_en_el_ledger_es_exclusivo(self):
+        base = self.repositorio()
+        for codigo in ('db.execute("INSERT INTO x VALUES (1)")',
+                       'db.execute(verbo + " INTO x VALUES (1)")',
+                       'db.execute(f"{verbo} INTO x VALUES (1)")',
+                       'from otro import ORDEN\ndb.executemany(ORDEN, filas)',
+                       'correr = db.execute',
+                       'getattr(db, "execute")(orden)',
+                       'ORDEN = "create table x (y)"',
+                       'esto no es Python'):
+            with self.subTest(codigo):
+                self.git("reset", "-q", "--hard", base)
+                nuevo = self.confirmar(**{"nuevo.py": codigo, "convive/x.md": "Falso."})
+                motivo = TREN + "nuevo.py puede cambiar lo guardado"
+                self.assertEqual(exclusiva(self.checkout, base, nuevo), motivo)
+                # También al dejar de escribir.
+                vacio = self.confirmar(**{"nuevo.py": "", "convive/y.md": "Falso."})
+                self.assertEqual(exclusiva(self.checkout, nuevo, vacio), motivo)
         self.git("reset", "-q", "--hard", base)
+        lee = self.confirmar(**{"nuevo.py": 'db.execute("SELECT 1")', "convive/x.md": "Sólo lee."})
+        self.assertIsNone(exclusiva(self.checkout, base, lee))
+
+    def test_lo_que_no_es_un_archivo_de_python_legible_es_exclusivo(self):
+        base = self.repositorio()
+        for ruta, crear in (("esquema.sql", lambda r: r.write_text("create table x (y);")),
+                            ("enlace.py", lambda r: r.symlink_to("nuevo.py")),
+                            ("binario.py", lambda r: r.write_bytes(b"\xff\x00\xfe"))):
+            with self.subTest(ruta):
+                self.git("reset", "-q", "--hard", base)
+                crear(self.checkout / TREN / ruta)
+                nuevo = self.confirmar(**{"convive/x.md": "Falso."})
+                self.assertEqual(exclusiva(self.checkout, base, nuevo), TREN + ruta + " puede cambiar lo guardado")
+
+    def test_compara_con_la_version_instalada_aunque_se_salten_otras(self):
+        instalada = self.repositorio()
+        self.confirmar(**{"archivo_foto.py": (RAIZ / "archivo_foto.py").read_text() + "\n", "convive/x.md": "Falso."})
+        self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
+        ultima = self.confirmar(**{"feedback.py": "x", "convive/feedback.md": "No guarda nada."})
+        self.assertIsNone(exclusiva(self.checkout, ultima + "~2", ultima))
+        self.assertEqual(exclusiva(self.checkout, instalada, ultima), TREN + "archivo_foto.py puede cambiar lo guardado")
+
+    def test_los_tipos_guardados_y_las_tablas_salen_de_modulos_exclusivos(self):
+        for tipo in dominio._TIPOS.values():
+            ruta = TREN + str(Path(inspect.getsourcefile(tipo)).resolve().relative_to(RAIZ))
+            self.assertTrue(ruta in FORMATO or escribe((RAIZ.parents[1] / ruta).read_bytes()), tipo)
+        ledger = Ledger()
+        self.addCleanup(ledger.close)
+        exclusivos = " ".join(m.read_text() for m in RAIZ.rglob("*.py")
+                              if "tests" not in m.relative_to(RAIZ).parts and escribe(m.read_bytes()))
+        for tabla, in ledger.db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+            self.assertRegex(exclusivos, r"CREATE TABLE (IF NOT EXISTS )?%s\b" % tabla)
+
+    def test_volver_atras_es_exclusivo(self):
+        base = self.repositorio()
         declarado = self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
         self.assertEqual(exclusiva(self.checkout, declarado, base), "no es un avance directo")
 
