@@ -6,7 +6,8 @@
 [ "$1" = prepared ] || exit 0
 case "$GIT_REFLOG_ACTION" in pull*|merge*) ;; *) exit 0 ;; esac
 # Las demás copias de trabajo comparten este gancho, y otro clon puede pasar a ser el instalado.
-[ "$HOME/.local/bin/pao-tren" -ef "$(git rev-parse --show-toplevel)/fleet/tren/pao-tren" ] || exit 0
+# Compara carpetas: una actualización cortada puede dejar el enlace sin su archivo.
+[ "$(dirname "$(readlink "$HOME/.local/bin/pao-tren")")" -ef "$(git rev-parse --show-toplevel)/fleet/tren" ] || exit 0
 
 candado="${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/programa.lock"
 motivo=$(python3 -I -c '

@@ -296,11 +296,8 @@ def instalar_gancho(retirar: bool = False) -> None:
         return
     if not origen.is_file():
         raise ValueError("el checkout instalado no trae el gancho: " + str(origen))
-    ruta.parent.mkdir(exist_ok=True)
-    nuevo = ruta.with_name(ruta.name + ".nuevo")
-    nuevo.write_bytes(origen.read_bytes())
-    nuevo.chmod(0o755)
-    nuevo.replace(ruta)
+    atomico(ruta, origen.read_bytes())
+    ruta.chmod(0o755)
     print("gancho: " + str(ruta))
 
 

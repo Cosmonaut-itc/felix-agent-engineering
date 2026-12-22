@@ -215,13 +215,34 @@ class GanchoTests(unittest.TestCase):
         self.assertEqual(self.avanzar().returncode, 0)
         self.assertEqual(self.versiones(), ("nuevo",) * 3)
 
+    def test_un_corte_que_deja_ausente_el_ejecutable_no_abre_la_puerta(self):
+        self.instalar()
+        cli = "fleet/tren/pao-tren"
+        with (self.origen / cli).open("a") as archivo:
+            archivo.write("\n# otra version\n")
+        self.nuevo = self.confirmar("nuevo")
+        self.git("fetch", "-q")
+        (self.motor / ".git/info/attributes").write_text(cli + " filter=corte\n")
+        self.git("config", "filter.corte.smudge", "kill -9 $PPID; cat")
+        self.assertNotEqual(self.avanzar().returncode, 0)
+        self.assertFalse(self.cli.exists())
+        self.git("config", "--unset", "filter.corte.smudge")
+        (self.motor / ".git/index.lock").unlink()
+        antes = self.versiones(), self.git("status", "--porcelain").stdout
+        for orden in (("pull", "--rebase", "--autostash"), ("merge", "--autostash", "--ff-only", self.nuevo)):
+            with self.subTest(orden):
+                resultado = self.git(*orden, comprobar=False)
+                self.assertNotEqual(resultado.returncode, 0)
+                self.assertIn("nadie tiene el candado", resultado.stderr)
+                self.assertEqual((self.versiones(), self.git("status", "--porcelain").stdout), antes)
+                self.assertFalse((self.motor / ".git/MERGE_AUTOSTASH").exists())
+
     def test_instalar_repite_sin_cambiar_y_retirar_quita_solo_el_propio(self):
         ruta = self.motor / ".git/hooks/reference-transaction"
         for _ in range(2):
             self.assertEqual(self.instalar()[0], 0)
             self.assertEqual(ruta.read_bytes(), (self.motor / GANCHO).read_bytes())
             self.assertTrue(os.access(ruta, os.X_OK))
-            self.assertEqual(list(ruta.parent.glob("*.nuevo")), [])
             ruta.write_bytes(instalador.MARCA_GANCHO + b"\n# de otra version\n")
         self.assertEqual(self.instalar("--retirar")[0], 0)
         self.assertFalse(os.path.lexists(ruta))
