@@ -45,7 +45,7 @@ En sombra no edites `heads_autorizados`.
    ```json
    {"veredicto":"APTO","head":"<SHA40>","hallazgos_abiertos":0,"verificado":"Verificado",
     "revisores":[{"modelo":"gpt-6.3-astra","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"},
-                 {"modelo":"opus-5.5","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
+                 {"modelo":"opus-5.6","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
    ```
 
    Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que

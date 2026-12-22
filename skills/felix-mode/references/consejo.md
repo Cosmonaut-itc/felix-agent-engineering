@@ -9,7 +9,7 @@ una decisión. Corre sólo cuando el usuario lo pide con «consejo» o
 | Miembro | Esfuerzo |
 |---|---|
 | gpt-6.2-sol | `high` |
-| opus-5.5 | `high` |
+| opus-5.6 | `high` |
 | fable-5.2 | `high` |
 
 Despacha a los tres en paralelo, cada uno por su ruta de Transporte del
@@ -86,7 +86,7 @@ Rondas: 2
 | Miembro | Ronda 1 | Ronda 2 |
 | --- | --- | --- |
 | gpt-6.2-sol high | 7/10 NO APTO | 9/10 APTO |
-| opus-5.5 high | 8/10 APTO | 9/10 APTO |
+| opus-5.6 high | 8/10 APTO | 9/10 APTO |
 | fable-5.2 high | 6/10 NO APTO | 9/10 APTO |
 ```
 
