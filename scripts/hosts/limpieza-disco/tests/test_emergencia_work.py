@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+from shlex import quote
 import subprocess
 import time
 import unittest
@@ -120,6 +121,17 @@ exec /usr/bin/grep "$@"
 ''')
         self.ejecutar(dry=False)
         self.assertTrue((p / 'dato').exists(), self.log)
+        self.assertIn('falló lectura de las copias de la fila (estado 2)', self.log)
+
+    def test_lista_de_la_fila_a_medias_no_borra(self):
+        self.copia(horas=8 * 24)
+        self.tarea({'Queued': {}})
+        # work/ deja de poder listarse sólo mientras se construye la lista.
+        self.executable('pueue', '#!/bin/bash\nchmod 300 "$HOME/remote-run/work"\n'
+                                 'echo ' + quote(self.config['pueue']) + '\n')
+        self.executable('mktemp', '#!/bin/bash\nchmod 700 "$HOME/remote-run/work"\n'
+                                  'exec /usr/bin/mktemp "$@"\n')
+        self.assertEqual(self.ejecutar(stderr_esperado=True), [])
         self.assertIn('falló lectura de las copias de la fila (estado 2)', self.log)
 
     def test_fila_protege_la_copia_con_otra_escritura_del_nombre(self):

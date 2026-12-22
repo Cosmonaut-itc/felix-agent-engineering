@@ -609,8 +609,9 @@ estado_lock=$?
 trap soltar_lock EXIT
 
 # Regla temporal hasta SEN-7602. Imprime las copias de work/ que nombran las
-# tareas no terminales de Pueue. Si alguna no se puede comprobar sale con 1,
-# pero imprime las que sí identificó.
+# tareas no terminales de Pueue. Sale con 2 si no puede leer la fila y con 3 si
+# alguna tarea no se puede comprobar, pero imprime las que sí identificó. Otro
+# código, incluido el 1 de una excepción, deja la lista incompleta.
 PY_EXCLUIR_PUEUE=$(cat <<'PY'
 import json
 import os
@@ -652,7 +653,7 @@ for numero, tarea in tareas:
 for nombre in os.listdir(sys.argv[2]):
     if clave_copia(nombre) in protegidas:
         sys.stdout.buffer.write(os.fsencode(nombre) + b'\n')
-sys.exit(0 if completa else 1)
+sys.exit(0 if completa else 3)
 PY
 )
 # Instalado junto a este script; desde un temporal permite una pasada en seco previa.
@@ -682,6 +683,8 @@ if [ "$antes" -lt 40 ]; then
   pueue status --json 2>/dev/null \
     | /usr/bin/python3 -I -B -c "$PY_EXCLUIR_PUEUE" "$INVENTARIO" "$RR/work" > "$EXCLUIR_PUEUE"
   estados_fila=("${PIPESTATUS[@]}")
+  # Sin una lista completa de lo identificado, la regla 1 no borra: no podrá leerla.
+  case "${estados_fila[1]}" in 0|2|3) ;; *) rm -f -- "$EXCLUIR_PUEUE" ;; esac
   if [ "${estados_fila[*]}" != "0 0" ]; then
     log "EMERGENCIA work sin ventana de 1 h: no pude comprobar toda la fila de Pueue (estados ${estados_fila[*]}); sigo con la regla de 7 días"
     WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
