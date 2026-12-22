@@ -97,8 +97,10 @@ Actúa sólo si se cumple todo esto:
 - El proceso con el pid y la hora de arranque guardados en `pid` ya no
   existe. Si ese archivo falta o no se puede leer, no toca la corrida.
 
-Registra `cierre` con el código y si soltó el espejo. Si `publish` aún no
-puede dar un código, registra `cierre_pendiente` una vez y reintenta después.
+Registra `cierre` con el código y, en `release_ok`, si `release` salió con 0.
+También sale con 0 cuando el espejo ya es de otra corrida y lo deja como está.
+Si `publish` aún no puede dar un código, registra `cierre_pendiente` una vez
+y reintenta después.
 En `informe` sólo registra `cerraria`, también una vez por corrida.
 Una pasada empieza por las más recientes y deja de abrir cierres a los 60 s.
 La siguiente continúa después de la última intentada, que guarda en

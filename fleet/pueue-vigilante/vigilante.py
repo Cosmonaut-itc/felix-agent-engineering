@@ -392,12 +392,13 @@ def cerrar(h: Host, t: Tarea) -> bool:
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
     try:
-        espejo, = [linea[len('mirror='):] for linea in (corrida / 'meta').read_text().splitlines()
-                   if linea.startswith('mirror=')]
-        libre = paso('reserva.py', 'release', str(h.home / espejo), corrida.name)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        libre = False
-    bitacora(h, 'cierre', tarea=t.id, corrida=corrida.name, codigo=codigo, espejo_libre=libre)
+        # remote-run escribe mirror antes de cmd, y cmd puede traer otra línea igual u otros bytes.
+        espejo = next(linea[len(b'mirror='):] for linea in (corrida / 'meta').read_bytes().splitlines()
+                      if linea.startswith(b'mirror='))
+        release = paso('reserva.py', 'release', str(h.home / os.fsdecode(espejo)), corrida.name)
+    except (OSError, StopIteration, ValueError, subprocess.SubprocessError):
+        release = False
+    bitacora(h, 'cierre', tarea=t.id, corrida=corrida.name, codigo=codigo, release_ok=release)
     return True
 
 

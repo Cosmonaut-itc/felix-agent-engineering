@@ -82,7 +82,7 @@ class CierreTests(Fixture):
         self.assertFalse(self.marca.exists())
         self.assertEqual(self.llamadas(), [[['publish'], 'desk', str(self.bin)]])
         fila = self.filas('cierre')[0]
-        self.assertEqual((fila['tarea'], fila['corrida'], fila['codigo'], fila['espejo_libre']),
+        self.assertEqual((fila['tarea'], fila['corrida'], fila['codigo'], fila['release_ok']),
                          (7, CORRIDA, 3, True))
         self.assertEqual(self.kills(), [])
         self.assertEqual(self.pasar(), 0)
@@ -137,6 +137,23 @@ class CierreTests(Fixture):
         self.pasar()
         self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
         self.assertEqual(self.marca.read_text().strip(), '20261222-130000-fedcba')
+
+    def test_cmd_multilinea_o_no_utf8_no_oculta_el_espejo(self):
+        for cmd in (b'set -e\nmirror=local\ntrue\n', b'echo \xff\n'):
+            with self.subTest(cmd=cmd):
+                (self.corrida / 'exit').unlink(missing_ok=True)
+                self.marca.write_text(CORRIDA + '\n')
+                (self.corrida / 'meta').write_bytes(f'mirror={ESPEJO}\ncmd='.encode() + cmd)
+                self.pasar()
+                self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
+                self.assertFalse(self.marca.exists())
+                self.assertTrue(self.filas('cierre')[-1]['release_ok'])
+
+    def test_release_fallido_queda_anotado(self):
+        (self.corrida / 'reserva.py').write_text('raise SystemExit(3)\n')
+        self.pasar()
+        self.assertEqual((self.corrida / 'exit').read_text(), '3\n')
+        self.assertFalse(self.filas('cierre')[0]['release_ok'])
 
     def test_repetir_el_cierre_no_cambia_nada_aunque_el_espejo_ya_sea_de_otra(self):
         self.pasar()
