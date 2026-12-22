@@ -1459,34 +1459,18 @@ class Pool:
                                 if vm.idle is not None:
                                     self.try_renew_vm(vm, info)
                                 for refunds in range(REFUND_MAX, -1, -1):
-                                    # Otra VM pudo conceder durante la consulta a Boat.
-                                    # Quien toma espera.lock primero nunca espera el candado de una VM.
-                                    with lock(self.state / 'espera.lock'):
-                                        if refunds < REFUND_MAX:
-                                            # Mientras financiaba pudo entrar un turno con más prioridad.
-                                            line = self.accepting(vm, turn, leases, self.turns(), blocked)
-                                            if not line or line[0]['turno'] != turn['turno']:
-                                                break
-                                        now = self.now()
-                                        pending, capacity = (self.reservation_loads(args.repo, now)
-                                                             if args.prioridad not in RESERVATION_EXEMPT_PRIORITIES
-                                                             else ([], []))
-                                        if not fits_reservations(vm, args.clase, pending, capacity):
-                                            blocked.add(vm.name)
+                                    try:
+                                        grant = self.place(vm, args, turn, path, blocked)
+                                    except Moved:
+                                        if not refunds:
+                                            raise
+                                    else:
+                                        if grant is None:
                                             break
-                                        try:
-                                            grant = self.grant(vm, args, now)
-                                        except Moved:
-                                            if not refunds:
-                                                raise
-                                        else:
-                                            remove(path)
-                                            return grant
+                                        return grant
                                     # Entró otro corte tras financiar. Financia de nuevo sin soltar esta VM: pasar a
                                     # otra podría encenderla sin necesidad.
-                                    args.funding, info = self.fund(vm, self.sandbox_info(vm), *funded)
-                                    # El turno no vence por lo que tardó el corte.
-                                    self.extend_turn(turn, path, self.now() + LOCK_WAIT, resuming)
+                                    args.funding, _ = self.fund(vm, self.sandbox_info(vm), *funded)
                     if error is not None:
                         last_error = error
                         discard_causes.add(getattr(error, 'cause', 'api'))
@@ -1594,8 +1578,6 @@ class Pool:
         else:
             remove(vm.path / 'aviso-sonda.json')
         if verdict.kind == 'enferma' and config.mode == 'activa':
-            if args.funding:
-                self.authority.discard_probe(args)
             self.mark_sick(vm, verdict, args)
             raise Unavailable('enferma', f'{vm.name}: {verdict.cause}')
         probed_until[vm.id] = self.now() + PROBE_REUSE
@@ -1619,6 +1601,24 @@ class Pool:
             'repo': args.repo, 'corrida': args.corrida, 'fase': 'fuera', 'intentos': 0, 'repreparacion': None,
         })
         append_event(vm.journal, vm.event('enferma', self.now(), causa=verdict.cause, fase='fuera'))
+
+    def place(self, vm, args, turn, path, blocked):
+        """Única puerta de una concesión: decide y concede sin soltar `espera.lock`. None si el turno cede.
+
+        Lo que `claim` vio en la fila, los arriendos y las reservas ya caducó: entre medias hubo Boat, sonda y cortes.
+        Quien toma espera.lock primero nunca espera el candado de una VM.
+        """
+        with lock(self.state / 'espera.lock'):
+            now = self.now()
+            # El turno no vence por lo que tardó en financiarse, y conserva su orden en la fila.
+            turn['vence'] = stamp(max(epoch(turn['vence']), now + LOCK_WAIT))
+            atomic_json(path, turn)
+            line = self.accepting(vm, turn, vm.leases(now), self.turns(), blocked)
+            if not line or line[0]['turno'] != turn['turno']:
+                return None
+            grant = self.grant(vm, args, now)
+            remove(path)
+            return grant
 
     def grant(self, vm, args, now):
         lease = {'arriendo': uuid4().hex, 'repo': args.repo, 'corrida': args.corrida,

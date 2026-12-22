@@ -748,25 +748,15 @@ class Authority:
 
     @staticmethod
     def bind(book, req, session):
-        binding = dict(body=req.body, session=session)
-        current = book['requests'].setdefault(req.key, binding)
-        if current.get('discarded') and current['body'] == req.body and req.key not in book['operations']:
-            require(current['session'] == session or
-                    book['sessions'][current['session']]['vm'] != book['sessions'][session]['vm'],
-                    'generación distinta')
-            book['requests'][req.key] = binding
-            return
-        require(current == binding,
-                'corrida con cuerpo o generación distintos')
+        """Financiar fija el cuerpo de la corrida. La sesión sólo la fija una concesión.
 
-    def discard_probe(self, args):
-        req = self.request(args)
-        with self.transaction() as book:
-            require(self.installation() == book['generation'] and req.key not in book['operations'])
-            binding = book['requests'][req.key]
-            require(binding == dict(body=req.body, session=args.funding[0]))
-            binding['discarded'] = True
-            self.commit(book)
+        Hasta entonces `session` es la última financiada, y otra VM puede sustituirla: el pedido
+        que cede su plaza no queda atado a ella ni descubre el rechazo tras encender la siguiente.
+        """
+        require(req.key not in book['operations'], 'recuperar corrida existente')
+        current = book['requests'].get(req.key)
+        require(current is None or current['body'] == req.body, 'corrida con cuerpo distinto')
+        book['requests'][req.key] = dict(body=req.body, session=session)
 
     def check_generation(self, book, op):
         require(self.installation() == book['generation'])
@@ -807,7 +797,6 @@ class Authority:
             self.bind(book, req, key)
             self.require_no_stop(book, vm.id)
             require(utc(int(self.pool.now())).date() == utc(book['cutoff']).date())
-            require(req.key not in book['operations'], 'recuperar corrida existente')
             require(book['generation'] == self.installation() and not book['blocked'])
             data = read(self.proof)
             if not proof == book['proof'] == digest(data):

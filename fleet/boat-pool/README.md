@@ -228,8 +228,9 @@ cuerpo para recuperar el arriendo vivo. Tras soltar o vencer, el propietario
 debe confirmar el cierre del trabajo anterior y asignar otra identidad.
 Una repetición idéntica tras soltar recibe `sin_lugar` (75). El trabajo
 queda en espera de capacidad incluso si se soltó antes del despacho.
-Un veredicto activo de sonda enferma permite probar otra VM cubierta
-antes de conceder. El cuerpo queda fijado desde la primera reserva.
+El cuerpo queda fijado desde la primera reserva. La VM sólo la fija la
+concesión: hasta entonces, el pedido que cede ante otro turno o una reserva,
+recibe un veredicto de sonda enferma o se corta puede obtener otra VM cubierta.
 
 ### Multiplicador y estados de Boat
 
@@ -375,7 +376,8 @@ bloquea el libro: espera a que se asiente y repite el paso sobre la misma VM,
 sin soltarla ni encender otra. Lo repite hasta tres veces y, si no basta, hace
 una pasada propia. Si aun así cambia, sale con 75. Encender una VM y renovar un
 arriendo siguen la misma regla, y `despertar` vuelve a comprobar su lote en cada
-intento. El LaunchAgent nunca usa `--inicio`.
+intento. Justo antes de cada concesión, `pedir` vuelve a mirar la fila y las
+reservas de lote, haya o no corte nuevo. El LaunchAgent nunca usa `--inicio`.
 
 ### Modo en seco
 

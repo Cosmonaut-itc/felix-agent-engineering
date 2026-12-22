@@ -472,15 +472,16 @@ class Ledger(unittest.TestCase):
         self.assertEqual(self.cli(*self.args)['vm'], 'vm-dos')
         self.assertEqual(len(self.book()['operations']), 1)
 
-    def test_sonda_sin_veredicto_no_cambia_reserva(self):
+    def test_sonda_sin_veredicto_no_ata_la_corrida_a_la_vm(self):
         self.two_candidates()
         with patch.object(pool.Pool, 'check_health', side_effect=OSError):
             self.assertEqual(self.h.run_cli(*self.args)[0], 75)
-        # Otra solicitud descarta la primera. La que se cortó antes del
-        # veredicto sigue ligada a ella aunque la segunda esté disponible.
+        # Otra solicitud descarta la primera. La que se cortó antes del veredicto no
+        # obtuvo nada en ella: conserva su cuerpo y puede concederse en la segunda.
         self.h.sicken()
-        self.cli(*self.args, expected=75)
-        self.assertFalse(self.book()['operations'])
+        self.cli(*self.h.args(kind='e2e'), expected=75)
+        self.assertEqual(self.cli(*self.args)['vm'], 'vm-dos')
+        self.assertEqual(len(self.book()['operations']), 1)
 
     def race(self, *commands):
         procs = [self.start(*args, barrier='start-' + str(i)) for i, args in enumerate(commands)]

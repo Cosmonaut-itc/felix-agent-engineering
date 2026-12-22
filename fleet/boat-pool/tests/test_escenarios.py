@@ -4,6 +4,7 @@ Boat doble, reloj controlado y entrada instalada. Cada relajación trae su
 prueba negativa: TTL por encima del máximo, reserva insuficiente, límites que
 suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la poda.
 """
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -514,24 +515,211 @@ class Operacion(Escenario):
             self.resume_dos(NOW + 83 - pool.RESUME_TIMEOUT)
         self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
 
-    def test_corte_al_conceder_cede_a_una_preparacion(self):
-        self.inaugurate(raw=600000)
-        self.at(80)
-        crossing, crossed = self.cross('grant', False)
+    def prepare_waits(self):
+        """Una preparación de la primera VM entra en la fila: va por delante de cualquier otro turno."""
+        path = pool.private_dir(self.h.state / 'espera') / 'prep.json'
+        now = self.h.api.now
+        pool.atomic_json(path, dict(
+            turno='prep', repo=fixture.REPO, corrida='prep', clase='preparar', vm=NAME, prioridad='preparar',
+            orden=time.time_ns(), host=socket.gethostname(), pid=os.getpid(), descartadas=[],
+            desde=pool.stamp(now), vence=pool.stamp(now + 600)))
+        return path
+
+    def cross_with_prepare(self, hook, after):
+        """Como `cross`, con una preparación que entra en la fila mientras se publica el corte."""
+        crossing, crossed = self.cross(hook, after)
         generate = self.generate
 
         def generate_with_prepare():
-            now = self.h.api.now
-            pool.atomic_json(pool.private_dir(self.h.state / 'espera') / 'prep.json', dict(
-                turno='prep', repo=fixture.REPO, corrida='prep', clase='preparar', vm=NAME, prioridad='preparar',
-                orden=time.time_ns(), host=socket.gethostname(), pid=os.getpid(), descartadas=[],
-                desde=pool.stamp(now), vence=pool.stamp(now + 600)))
+            self.prepare_waits()
             return generate()
-        with crossing, patch.object(self, 'generate', generate_with_prepare):
+        both = ExitStack()
+        both.enter_context(crossing)
+        both.enter_context(patch.object(self, 'generate', generate_with_prepare))
+        return both, crossed
+
+    def after_funding(self, change):
+        """`change` ocurre una vez, justo después de financiar y sin corte nuevo."""
+        fund, pending = pool.Pool.fund, [change]
+
+        def funding(*args):
+            funded = fund(*args)
+            if pending:
+                pending.pop()()
+            return funded
+        return patch.object(pool.Pool, 'fund', funding)
+
+    def second_archived(self, **limits):
+        """Dos candidatas del mismo repositorio, de un lugar: la primera lista y la segunda archivada."""
+        self.h.config['vms'].pop()
+        self.h.config['vms'][0]['lugares'] = 1
+        self.h.add_vm('vm-dos', DOS, remote_state='archived', overrides=limits)
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        sleep = self.h.api.sleep
+
+        def passing(seconds):
+            # El arranque tarda: el corte que incluye la VM encendida es posterior al que la encendió.
+            self.at(self.h.api.now - NOW + 1)
+            sleep(seconds)
+        clock = patch.object(self.h.api, 'sleep', passing)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def check_yields_to_prepare(self, crossing):
+        with crossing:
             code, _, err = self.inside(*self.h.args())
-        self.assertEqual((code, crossed), (75, [True]), err)
+        self.assertEqual((code, self.book()['operations']), (75, {}), err)
         self.assertEqual(list((self.h.state / 'vms' / NAME / 'arriendos').glob('*.json')), [])
         self.assertTrue((self.h.state / 'espera' / 'prep.json').exists())
+
+    def test_corte_al_conceder_cede_a_una_preparacion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross_with_prepare('grant', False)
+        self.check_yields_to_prepare(crossing)
+        self.assertEqual(crossed, [True])
+
+    def test_corte_dentro_del_primer_financiamiento_cede_a_una_preparacion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross_with_prepare('sample', True)
+        self.check_yields_to_prepare(crossing)
+        self.assertEqual(crossed, [True])
+
+    def test_preparacion_tras_financiar_sin_corte_nuevo_frena_la_concesion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        self.check_yields_to_prepare(self.after_funding(self.prepare_waits))
+
+    def test_turno_que_vence_al_financiar_conserva_su_lugar(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        with self.after_funding(lambda: self.at(80 + pool.RESUME_TIMEOUT + pool.LOCK_WAIT)):
+            code, out, err = self.inside(*self.h.args())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out['id'], VM)
+
+    def check_granted_on_second(self, code, out, err):
+        """El arranque de la segunda VM sirvió: la corrida quedó concedida en ella."""
+        self.assertEqual(code, 0, (err, self.h.writes()))
+        self.assertEqual(out['id'], DOS)
+        self.assertEqual([call[1] for call in self.h.writes()], ['/sandboxes/' + DOS + '/resume'])
+        operation, = self.book()['operations'].values()
+        self.assertEqual((operation['id'], self.book()['blocked']), (DOS, False))
+
+    def test_ceder_a_una_preparacion_concede_en_la_otra_vm(self):
+        self.second_archived()
+        crossing, crossed = self.cross_with_prepare('grant', False)
+        with crossing:
+            code, out, err = self.inside(*self.h.args(), '--esperar', '30')
+        self.assertEqual(crossed, [True])
+        self.check_granted_on_second(code, out, err)
+
+    def test_ceder_a_una_reserva_de_lote_concede_en_la_otra_vm(self):
+        # Sólo la primera VM admite e2e: la reserva del lote la frena y deja libre la segunda.
+        self.second_archived(limite_clase={'e2e': 0})
+
+        def reserve():
+            code, _, err = self.inside('reservar', '--repo', fixture.REPO, '--lote', 'tren',
+                                       '--clases', 'e2e', '--ttl', '900')
+            self.assertEqual(code, 0, err)
+        with self.after_funding(reserve):
+            code, out, err = self.inside(*self.h.args(), '--esperar', '30')
+        self.check_granted_on_second(code, out, err)
+
+    def test_ceder_a_una_preparacion_concede_despues_en_la_misma_vm(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        sleep, waited = self.h.api.sleep, []
+
+        def prepared(seconds):
+            # La preparación termina mientras el pedido espera.
+            waited.append((self.h.state / 'espera' / 'prep.json').exists())
+            pool.remove(self.h.state / 'espera' / 'prep.json')
+            sleep(seconds)
+        with self.after_funding(self.prepare_waits), patch.object(self.h.api, 'sleep', prepared):
+            code, out, err = self.inside(*self.h.args(), '--esperar', '30')
+        self.assertEqual((code, waited[:1]), (0, [True]), err)
+        self.assertEqual((out['id'], self.h.writes()), (VM, []))
+
+    def test_corte_dentro_de_la_primera_reserva_cede_y_recupera_la_misma_vm(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        generate = self.generate
+
+        def generate_with_prepare():
+            self.prepare_waits()
+            return generate()
+        cutting, made = self.cuts('reserve', 1)
+        with cutting, patch.object(self, 'generate', generate_with_prepare):
+            code, _, err = self.inside(*self.h.args())
+        self.assertEqual((code, made, self.book()['operations']), (75, [True], {}), err)
+        pool.remove(self.h.state / 'espera' / 'prep.json')
+        self.assertEqual(self.h.get_grant()['id'], VM)
+
+    def test_arriendo_que_vence_al_financiar_deja_pasar_al_turno_que_ya_cabe(self):
+        self.rate = 2
+        self.h.config['vms'][0]['peso_clase'] = {'e2e': 2}
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.assertEqual(self.inside(*self.h.args('previa', 'contract', '--ttl', '300'))[0], 0)
+        self.at(299)
+
+        def train_waits():
+            path = self.prepare_waits()
+            pool.atomic_json(path, dict(pool.read_json(path), clase='e2e', prioridad='tren', vm=None))
+            self.at(301)
+        with self.after_funding(train_waits):
+            code, _, err = self.inside(*self.h.args())
+        self.assertEqual(code, 75, err)
+        operation, = self.book()['operations'].values()
+        self.assertEqual(operation['lease']['corrida'], 'previa')
+
+    def interrupted_after_funding(self):
+        """La corrida financió la primera VM y se cortó sin veredicto; después entra una preparación."""
+        self.second_archived()
+        with patch.object(pool.Pool, 'check_health', side_effect=OSError):
+            self.assertEqual(self.inside(*self.h.args())[0], 75)
+        self.assertEqual((len(self.book()['requests']), self.book()['operations']), (1, {}))
+        self.prepare_waits()
+
+    def test_otro_proceso_repite_la_corrida_interrumpida_en_la_otra_vm(self):
+        self.interrupted_after_funding()
+        self.assertEqual(self.cli(*self.h.args(kind='e2e'))[0], 75)
+        self.assertEqual([call for call in self.calls() if call.startswith('POST')], [])
+        code, out, err = self.cli(*self.h.args())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)['id'], DOS)
+        self.assertEqual([call for call in self.calls() if call.startswith('POST')],
+                         ['POST /sandboxes/' + DOS + '/resume'])
+        self.assertEqual(json.loads(self.cli(*self.h.args())[1]), json.loads(out))
+        self.assertEqual(len(self.book()['operations']), 1)
+
+    def test_libro_con_un_pedido_descartado_de_la_version_anterior(self):
+        self.interrupted_after_funding()
+        authority_pool, _ = self.authority_pool()
+        with authority_pool.authority.transaction() as book:
+            next(iter(book['requests'].values()))['discarded'] = True
+            authority_pool.authority.commit(book)
+        self.check_granted_on_second(*self.inside(*self.h.args()))
+        self.assertEqual(len(self.book()['effects']), 2)
+
+    def test_ceder_y_reanudar_la_misma_vm_en_otra_sesion(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        with self.after_funding(self.prepare_waits):
+            self.assertEqual(self.inside(*self.h.args())[0], 75)
+        pool.remove(self.h.state / 'espera' / 'prep.json')
+        binding, = self.book()['requests'].values()
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 90))
+        self.passed(100)
+        self.at(110)
+        code, _, err = self.cli(*self.h.args())
+        self.assertEqual(code, 0, err)
+        operation, = self.book()['operations'].values()
+        self.assertNotEqual(operation['session'], binding['session'])
 
     def test_latido_mientras_se_asienta_un_corte(self):
         self.inaugurate(raw=600000)
