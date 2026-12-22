@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import json
 import os
 import socket
+import subprocess
 import threading
 import time
 import unittest
@@ -323,6 +324,30 @@ class Medianoche(Escenario):
         code, _, err = self.pedir('medianoche')
         self.assertEqual(code, 0, err)
         self.assertEqual(self.published()['corte'], base.MIDNIGHT + 30)
+
+    def test_concesion_que_cruza_la_medianoche_espera_el_corte_del_dia(self):
+        self.start_near(20)
+        grant, publish, moved = authority.Authority.grant, authority.Authority.publish, []
+
+        def crossing(auth, *args):
+            if moved:
+                return grant(auth, *args)
+            self.clock(base.MIDNIGHT + 2, consumed=604)
+
+            def publishing(other, initial):
+                try:
+                    grant(auth, *args)
+                except pool.Denied as rejected:
+                    moved.append(rejected)
+                return publish(other, initial)
+            with patch.object(authority.Authority, 'publish', publishing):
+                code, _, err = self.inside('cobertura')
+            self.assertEqual(code, 0, err)
+            raise moved[0]
+        with patch.object(authority.Authority, 'grant', crossing):
+            code, out, err = self.inside(*self.h.args())
+        self.assertEqual((code, len(moved)), (0, 1), err)
+        self.assertEqual(out['id'], VM)
 
 
 class Operacion(Escenario):
@@ -721,24 +746,107 @@ class Operacion(Escenario):
         operation, = self.book()['operations'].values()
         self.assertNotEqual(operation['session'], binding['session'])
 
+    def while_settling(self, change):
+        """Publica un corte y ejecuta `change` con el comprobante ya escrito y el libro aún sin asentar."""
+        publish, seen = authority.Authority.publish, []
+
+        def publishing(auth, initial):
+            if not seen:
+                seen.append(True)
+                change()
+            return publish(auth, initial)
+        with patch.object(authority.Authority, 'publish', publishing):
+            code, _, err = self.inside('cobertura')
+        self.assertEqual((code, seen), (0, [True]), err)
+
+    def waiting(self, *args):
+        """Una orden de otro proceso que espera a que el corte se asiente."""
+        proc = self.ledger.start(*args)
+        time.sleep(2)
+        self.assertIsNone(proc.poll(), 'no esperó al corte')
+        return proc
+
     def test_latido_mientras_se_asienta_un_corte(self):
         self.inaugurate(raw=600000)
         token = self.ledger.cli(*self.ledger.args)['arriendo']
         self.at(200)
-        publish, codes = authority.Authority.publish, []
+        beats = []
+        self.while_settling(lambda: beats.append(self.waiting('latido', token)))
+        beats[0].communicate(timeout=60)
+        self.assertEqual(beats[0].returncode, 0)
 
-        def publishing(auth, initial):
-            beat = self.ledger.start('latido', token)
-            time.sleep(2)
-            self.assertIsNone(beat.poll(), 'el latido no esperó al corte')
-            codes.append(beat)
-            return publish(auth, initial)
-        with patch.object(authority.Authority, 'publish', publishing):
-            code, _, err = self.inside('cobertura')
-        self.assertEqual(code, 0, err)
-        beat, = codes
-        beat.communicate(timeout=60)
-        self.assertEqual(beat.returncode, 0)
+    def test_latido_que_espera_un_corte_no_detiene_la_fila(self):
+        self.inaugurate(raw=600000)
+        token = self.ledger.cli(*self.ledger.args)['arriendo']
+        self.at(200)
+        beats, reserved = [], []
+
+        def both():
+            beats.append(self.waiting('latido', token))
+            other = self.ledger.start('reservar', '--repo', fixture.REPO, '--lote', 'tren', '--clases', 'contract',
+                                      '--ttl', '900')
+            try:
+                other.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+            reserved.append(other.returncode)
+        self.while_settling(both)
+        beats[0].communicate(timeout=60)
+        self.assertEqual((beats[0].returncode, reserved), (0, [0]))
+
+    def test_repetir_una_corrida_concedida_mientras_se_asienta_un_corte(self):
+        self.inaugurate(raw=600000)
+        token = self.ledger.cli(*self.ledger.args)['arriendo']
+        self.at(200)
+        again = []
+        self.while_settling(lambda: again.append(self.waiting(*self.ledger.args)))
+        out, err = again[0].communicate(timeout=60)
+        self.assertEqual(again[0].returncode, 0, err)
+        self.assertEqual((json.loads(out)['arriendo'], len(self.book()['operations'])), (token, 1))
+
+    def cut_with_reservation(self):
+        """El primer corte que entra al encender la segunda VM trae una reserva de su único lugar."""
+        self.h.config['vms'][1]['lugares'] = 1
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        generate = self.generate
+
+        def generate_with_reservation():
+            code, _, err = self.inside('reservar', '--repo', 'ejemplo/dos', '--lote', 'tren',
+                                       '--clases', 'contract', '--ttl', '900')
+            self.assertEqual(code, 0, err)
+            return generate()
+        cutting, made = self.cuts('expansion', 1)
+        both = ExitStack()
+        both.enter_context(cutting)
+        both.enter_context(patch.object(self, 'generate', generate_with_reservation))
+        args = list(self.h.args())
+        args[2] = 'ejemplo/dos'
+        return both, made, args
+
+    def test_reserva_que_entra_al_encender_evita_el_arranque(self):
+        crossing, made, args = self.cut_with_reservation()
+        with crossing:
+            code, _, err = self.inside(*args)
+        self.assertEqual((code, made, self.h.writes(), self.book()['expansions']), (75, [True], [], {}), err)
+
+    def test_reserva_que_termina_deja_encender_dentro_de_la_espera(self):
+        crossing, made, args = self.cut_with_reservation()
+        sleep, freed = self.h.api.sleep, []
+
+        def passing(seconds):
+            if not freed:
+                freed.append(self.h.writes())
+                code, _, err = self.inside('liberar-reserva', '--repo', 'ejemplo/dos', '--lote', 'tren')
+                self.assertEqual(code, 0, err)
+            self.at(self.h.api.now - NOW + 1)
+            sleep(seconds)
+        with crossing, patch.object(self.h.api, 'sleep', passing):
+            code, out, err = self.inside(*args, '--esperar', '60')
+        self.assertEqual((code, made, freed), (0, [True], [[]]), err)
+        self.assertEqual(out['id'], DOS)
+        self.assertEqual([call[1] for call in self.h.writes()], ['/sandboxes/' + DOS + '/resume'])
 
     def test_corte_al_encender_reserva_de_nuevo(self):
         self.inaugurate(raw=600000)

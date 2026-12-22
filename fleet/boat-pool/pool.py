@@ -1224,6 +1224,12 @@ class Pool:
         return [item for item in accepting if item['prioridad'] in RESERVATION_EXEMPT_PRIORITIES
                 or item['clase'] not in refused]
 
+    @staticmethod
+    def may_start(vm, turn, accepting):
+        # Un turno que sigue otra VM conserva su lugar para conceder cuando esté lista.
+        starter = next((item for item in accepting if item.get('reanudando') in (None, vm.name)), None)
+        return starter is not None and starter['turno'] == turn['turno']
+
     def claim(self, candidates, turn, path, followed, reclaim_by, locks, blocked):
         contended = False
         eligible = False
@@ -1275,10 +1281,8 @@ class Pool:
                 accepting = self.accepting(vm, turn, leases, queue, blocked)
                 fits = vm.fits(leases, turn['clase'])
                 first = accepting[0] if accepting else None
-                # Un turno que sigue otra VM conserva su lugar para conceder cuando esté lista.
-                starter = next((item for item in accepting if item.get('reanudando') in (None, vm.name)), None)
                 can_grant = fits and first is not None and first['turno'] == turn['turno']
-                can_resume = fits and starter is not None and starter['turno'] == turn['turno']
+                can_resume = fits and self.may_start(vm, turn, accepting)
                 if (can_grant or can_resume or vm.id in followed
                         or self.registered_resume_deadline(vm) is not None):
                     if can_resume and not turn.get('reanudando'):
@@ -1309,6 +1313,20 @@ class Pool:
                 turn.update(vence=stamp(max(current, expiry)), reanudando=resuming)
                 atomic_json(path, turn)
 
+    def confirm_resume(self, vm, turn, path, expiry, blocked):
+        """Prolonga el turno justo antes de encender. Cede si, desde `claim`, otro turno o una reserva tomó la VM."""
+        with lock(self.state / 'espera.lock'):
+            now = self.now()
+            turn['vence'] = stamp(max(epoch(turn['vence']), expiry + LOCK_WAIT))
+            atomic_json(path, turn)
+            leases = vm.leases(now)
+            if not (vm.fits(leases, turn['clase'])
+                    and self.may_start(vm, turn, self.accepting(vm, turn, leases, self.turns(), blocked))):
+                raise WakeSkipped
+            turn.pop('comprobando_hasta', None)
+            turn['reanudando'] = vm.name
+            atomic_json(path, turn)
+
     def ask(self, args):
         if args.vm in self.vms and self.vms[args.vm].repo != args.repo:
             raise InvalidUse('la VM pertenece a otro repositorio')
@@ -1324,12 +1342,12 @@ class Pool:
             turn['candidatas'] = args.candidatas
         key = self.authority.request(args).key
         with lock(private_dir(self.state / 'solicitudes') / (key + '.lock')):
-            op = self.authority.recover(args)
+            op = self.recut(lambda: self.authority.recover(args), Moved)
             if op:
                 vm = self.vms[op['vm']]
                 with lock(vm.path / 'lock'):
                     vm.id, vm.prepared, vm.apt = vm.registration(self.now())
-                    op = self.authority.recover(args)
+                    op = self.recut(lambda: self.authority.recover(args), Moved)
                     if op['id'] != vm.id:
                         raise Denied('VM sustituida')
                     lease = op['lease']
@@ -1423,8 +1441,7 @@ class Pool:
                                 send = can_resume and (self.now() >= wait_before_resume or pending_until is not None)
                                 until = self.ask_resume(
                                     vm, state, pending, waits, send=send, requested_at=requested_at, deadline=deadline,
-                                    before_resume=lambda expiry: self.extend_turn(
-                                        turn, path, expiry + LOCK_WAIT, vm.name),
+                                    before_resume=lambda expiry: self.confirm_resume(vm, turn, path, expiry, blocked),
                                 )
                                 if until is not None:
                                     if state in STARTING | STOPPED:
@@ -1448,6 +1465,10 @@ class Pool:
                         except JournalError as rejected:
                             self.reject(str(rejected), nombre=vm.name, repo=args.repo, corrida=args.corrida)
                             error = rejected
+                        except WakeSkipped:
+                            eligible = True  # Cede sin descartar la VM: puede caber cuando salga quien va delante.
+                            if resuming == vm.name:
+                                resuming = None
                         except Moved:
                             raise  # El corte es de la organización: otra VM no lo evita, sólo gastaría un arranque.
                         except (Unavailable, BoatError, Denied) as rejected:
@@ -1668,30 +1689,36 @@ class Pool:
                         self.power_operation(vm)
                     except BoatError:
                         return 69
-                with lock(self.state / 'espera.lock'):
-                    now = self.now()
-                    if expiry <= now:
-                        vm.change_lease('vencido', expiry, lease)
-                        vm.clear_grant(lease)
-                        return 0 if ttl is None else 69
-                    if ttl is None:
-                        atomic_json(private_dir(vm.path / 'sueltos') / (token + '.json'), True)
-                        with suppress(Denied):
-                            self.authority.update(vm, lease, True)
-                        vm.change_lease('soltado', now, lease)
-                    else:
-                        lease.update(latido=stamp(now), vence=stamp(now + ttl))
-                        try:
-                            # Un latido que cae mientras se asienta otro corte no perdió su arriendo.
-                            if not self.recut(lambda: self.authority.update(vm, lease, False), Moved):
+
+                def change():
+                    # Cada intento toma `espera.lock` de nuevo: quien espera un corte no detiene la fila.
+                    with lock(self.state / 'espera.lock'):
+                        now = self.now()
+                        if expiry <= now:
+                            vm.change_lease('vencido', expiry, lease)
+                            vm.clear_grant(lease)
+                            return 0 if ttl is None else 69
+                        if ttl is None:
+                            atomic_json(private_dir(vm.path / 'sueltos') / (token + '.json'), True)
+                            with suppress(Denied):
+                                self.authority.update(vm, lease, True)
+                            vm.change_lease('soltado', now, lease)
+                            vm.clear_grant(lease)
+                        else:
+                            renewed = dict(lease, latido=stamp(now), vence=stamp(now + ttl))
+                            if not self.authority.update(vm, renewed, False):
                                 return 69
-                        except Denied:
-                            return 69
-                        atomic_json(path, lease)
-                    vm.clear_grant(lease)
-                if ttl is not None and vm.idle is not None:
+                            atomic_json(path, renewed)
+                            vm.clear_grant(renewed)
+                        return 0
+                try:
+                    # Un latido que cae mientras se asienta otro corte no perdió su arriendo.
+                    code = self.recut(change, Moved)
+                except Denied:
+                    return 69
+                if code == 0 and ttl is not None and vm.idle is not None:
                     self.try_renew_vm(vm)
-                return 0
+                return code
         if ttl is None:
             self.authority.release_unknown(token)
         return 0 if ttl is None else 69

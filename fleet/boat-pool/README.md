@@ -376,8 +376,10 @@ bloquea el libro: espera a que se asiente y repite el paso sobre la misma VM,
 sin soltarla ni encender otra. Lo repite hasta tres veces y, si no basta, hace
 una pasada propia. Si aun así cambia, sale con 75. Encender una VM y renovar un
 arriendo siguen la misma regla, y `despertar` vuelve a comprobar su lote en cada
-intento. Justo antes de cada concesión, `pedir` vuelve a mirar la fila y las
-reservas de lote, haya o no corte nuevo. El LaunchAgent nunca usa `--inicio`.
+intento. Repetir una corrida ya concedida también espera, y devuelve el mismo
+arriendo. Justo antes de cada arranque y de cada concesión, `pedir` vuelve a
+mirar la fila y las reservas de lote, haya o no corte nuevo. Un latido que
+espera un corte no detiene la fila. El LaunchAgent nunca usa `--inicio`.
 
 ### Modo en seco
 

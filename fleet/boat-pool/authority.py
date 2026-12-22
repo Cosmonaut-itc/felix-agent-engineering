@@ -796,11 +796,11 @@ class Authority:
         with self.transaction() as book:
             self.bind(book, req, key)
             self.require_no_stop(book, vm.id)
-            require(utc(int(self.pool.now())).date() == utc(book['cutoff']).date())
             require(book['generation'] == self.installation() and not book['blocked'])
             data = read(self.proof)
             if not proof == book['proof'] == digest(data):
                 raise Moved('cambió el corte')
+            require(utc(int(self.pool.now())).date() == utc(book['cutoff']).date())
             require(data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
             require(self.pool.now() < epoch(lease['vence']) <= limit, 'plazo sin cubrir')
             book['operations'][req.key] = dict(body=req.body, session=key, lease=lease,
