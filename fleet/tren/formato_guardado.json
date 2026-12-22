@@ -364,100 +364,33 @@
   "observacion-incompleta",
   "pr-no-abierto"
  ],
- "tablas": {
-  "decisions": [
-   "id",
-   "repo",
-   "payload",
-   "estado",
-   "resultado"
-  ],
-  "effect_results": [
-   "clave",
-   "payload"
-  ],
-  "effects": [
-   "clave",
-   "repo",
-   "payload"
-  ],
-  "entries": [
-   "recibo",
-   "repo",
-   "payload"
-  ],
-  "event_payloads": [
-   "id",
-   "payload",
-   "tamano",
-   "tipo",
-   "prefijo",
-   "sufijo"
-  ],
-  "event_rows": [
-   "seq",
-   "repo",
-   "tipo",
-   "instante",
-   "payload_id"
-  ],
-  "liberaciones": [
-   "repo",
-   "tren",
-   "confirmada",
-   "avance"
-  ],
-  "obligaciones": [
-   "repo",
-   "tipo",
-   "identidad",
-   "payload"
-  ],
-  "outbox": [
-   "clave",
-   "estado"
-  ],
-  "pre_aterrizajes": [
-   "id",
-   "repo",
-   "payload",
-   "pendiente"
-  ],
-  "requests": [
-   "recibo",
-   "repo",
-   "pr",
-   "head",
-   "payload",
-   "recibida"
-  ],
-  "snapshots_lanzamientos": [
-   "ruta",
-   "tren",
-   "recibo"
-  ],
-  "snapshots_operador": [
-   "ruta",
-   "repo",
-   "checkout"
-  ],
-  "snapshots_reservados": [
-   "ruta"
-  ],
-  "snapshots_usados": [
-   "ruta",
-   "tren"
-  ],
-  "sqlite_sequence": [
-   "name",
-   "seq"
-  ],
-  "trains": [
-   "id",
-   "repo",
-   "payload"
-  ]
- },
+ "tablas": [
+  "ALTER TABLE event_payloads RENAME TO event_payloads_anteriores",
+  "ALTER TABLE event_rows RENAME TO event_rows_anteriores",
+  "ALTER TABLE events RENAME TO events_anteriores",
+  "CREATE TABLE IF NOT EXISTS archivo_fotos (repo TEXT NOT NULL, tipo TEXT NOT NULL, campo TEXT NOT NULL, id TEXT NOT NULL, desde INTEGER NOT NULL, hasta INTEGER, pos INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (repo, tipo, campo, id, desde)) WITHOUT ROWID",
+  "CREATE TABLE IF NOT EXISTS continuaciones (id TEXT PRIMARY KEY, repo TEXT NOT NULL, conjunto TEXT NOT NULL, estado TEXT NOT NULL CHECK(estado IN ('apartada','en-curso','retenida','cerrada')), tren TEXT NOT NULL, payload TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, estado TEXT NOT NULL, resultado TEXT)",
+  "CREATE TABLE IF NOT EXISTS effect_results (clave TEXT PRIMARY KEY REFERENCES effects(clave), payload TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS liberaciones (repo TEXT NOT NULL, tren TEXT NOT NULL, confirmada REAL, avance REAL, PRIMARY KEY(repo, tren))",
+  "CREATE TABLE IF NOT EXISTS pre_aterrizajes (id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL, pendiente INTEGER NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS recuperacion_main (repo TEXT PRIMARY KEY, payload TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS recuperacion_repos (repo TEXT PRIMARY KEY)",
+  "CREATE TABLE IF NOT EXISTS respuestas( endpoint TEXT PRIMARY KEY, etag TEXT NOT NULL, cuerpo TEXT NOT NULL, siguiente TEXT, usado REAL NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS snapshots_lanzamientos (ruta TEXT NOT NULL REFERENCES snapshots_operador(ruta) ON DELETE CASCADE, tren TEXT NOT NULL, recibo TEXT NOT NULL, PRIMARY KEY(ruta, tren, recibo))",
+  "CREATE TABLE IF NOT EXISTS snapshots_operador (ruta TEXT PRIMARY KEY, repo TEXT NOT NULL, checkout TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS snapshots_reservados (ruta TEXT PRIMARY KEY)",
+  "CREATE TABLE IF NOT EXISTS snapshots_usados (ruta TEXT NOT NULL REFERENCES snapshots_operador(ruta) ON DELETE CASCADE, tren TEXT NOT NULL, PRIMARY KEY(ruta, tren))",
+  "CREATE TABLE effects (clave TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL)",
+  "CREATE TABLE entries (recibo TEXT PRIMARY KEY REFERENCES requests(recibo), repo TEXT NOT NULL, payload TEXT NOT NULL)",
+  "CREATE TABLE event_payloads ( id INTEGER PRIMARY KEY, payload BLOB NOT NULL, tamano INTEGER NOT NULL, tipo TEXT NOT NULL, prefijo BLOB NOT NULL, sufijo BLOB NOT NULL)",
+  "CREATE TABLE event_rows (seq INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, tipo TEXT NOT NULL, instante REAL NOT NULL, payload_id INTEGER NOT NULL REFERENCES event_payloads(id))",
+  "CREATE TABLE obligaciones (repo TEXT, tipo TEXT, identidad TEXT, payload TEXT NOT NULL, PRIMARY KEY(repo,tipo,identidad)) WITHOUT ROWID",
+  "CREATE TABLE outbox (clave TEXT PRIMARY KEY REFERENCES effects(clave), estado TEXT NOT NULL)",
+  "CREATE TABLE requests (recibo TEXT PRIMARY KEY, repo TEXT NOT NULL, pr INTEGER NOT NULL, head TEXT NOT NULL, payload TEXT NOT NULL, recibida REAL NOT NULL)",
+  "CREATE TABLE trains (id TEXT PRIMARY KEY, repo TEXT NOT NULL, payload TEXT NOT NULL)",
+  "CREATE VIEW events AS SELECT e.seq, e.repo, e.tipo, e.instante, CASE p.tipo WHEN 'text' THEN CAST(sqlar_uncompress(p.payload, p.tamano) AS TEXT) ELSE sqlar_uncompress(p.payload, p.tamano) END AS payload FROM event_rows e CROSS JOIN event_payloads p WHERE p.id=e.payload_id"
+ ],
  "versiones": [
   1,
   2,

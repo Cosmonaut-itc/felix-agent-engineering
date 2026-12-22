@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -50,10 +51,20 @@ class CompatibilidadTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def test_el_resumen_corresponde_al_codigo(self):
+        self.assertEqual(json.loads((RAIZ / "formato_guardado.json").read_text()), formato_guardado(),
+                         "corre python3 -I fleet/tren/compatibilidad.py; el PR es exclusivo")
+
+    def test_el_resumen_lee_todas_las_tablas_del_codigo(self):
+        sentencias = formato_guardado()["tablas"]
+        # Un tick sólo crea archivo_fotos al retirar filas, y continuaciones al abrir una.
+        for tabla in ("archivo_fotos", "continuaciones", "recuperacion_main", "respuestas"):
+            self.assertTrue(any(s.startswith("CREATE TABLE IF NOT EXISTS " + tabla) for s in sentencias), tabla)
         ledger = Ledger()
         self.addCleanup(ledger.close)
-        self.assertEqual(json.loads((RAIZ / "formato_guardado.json").read_text()), formato_guardado(ledger.db),
-                         "corre python3 -I fleet/tren/compatibilidad.py; el PR es exclusivo")
+        for tabla, in ledger.db.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') "
+                                        "AND name NOT LIKE 'sqlite_%'"):
+            self.assertTrue(any(re.match(r"CREATE (TABLE|VIEW) (IF NOT EXISTS )?%s\b" % tabla, s)
+                                for s in sentencias), tabla)
 
     def test_sin_declararlo_un_cambio_del_motor_es_exclusivo(self):
         base = self.repositorio()
@@ -61,7 +72,7 @@ class CompatibilidadTests(unittest.TestCase):
         self.assertIsNone(exclusiva(self.checkout, base, ajeno))
         declarado = self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
         self.assertIsNone(exclusiva(self.checkout, base, declarado))
-        for ruta in ("pao-tren", "adaptadores/jale.py", "nuevo.py"):
+        for ruta in ("pao-tren", "adaptadores/jale.py", "nuevo.py", "../boat-pool/pool.py"):
             with self.subTest(ruta):
                 self.git("reset", "-q", "--hard", declarado)
                 # Tocar una declaración anterior no declara este cambio.
@@ -80,6 +91,16 @@ class CompatibilidadTests(unittest.TestCase):
         self.git("reset", "-q", "--hard", base)
         declarado = self.confirmar(**{"efectos.py": "x", "convive/efectos.md": "No guarda nada."})
         self.assertEqual(exclusiva(self.checkout, declarado, base), "no es un avance directo")
+
+    def test_desde_el_head_de_un_pr_no_se_salta_lo_que_el_pr_cambio_despues(self):
+        base = self.repositorio()
+        self.git("switch", "-qc", "paquete")
+        instalado = self.confirmar(**{"feedback.py": "provisional", "convive/x.md": "x"})
+        self.confirmar(**{"feedback.py": "final"})
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "--no-ff", "paquete", "-m", "x")
+        self.assertIsNone(exclusiva(self.checkout, base, "HEAD"))
+        self.assertEqual(exclusiva(self.checkout, instalado, "HEAD"), "no es un avance directo")
 
     def test_instalar_dice_la_clase_y_no_corre_con_un_tick_vivo(self):
         base = self.repositorio()
