@@ -52,9 +52,14 @@ De 8:00 a 22:00, en la hora local de donde esté Felix, haz con
 pregunta que necesite una respuesta, decisión o autorización de Felix, aunque
 también la cuentes en un reporte. Fuera de ese horario, deja la decisión
 anotada con sus opciones, avanza en lo que no dependa de ella y pregunta a las
-8:00. Un trabajador devuelve la decisión con sus opciones a quien le delegó, y
-ése le pregunta a Felix. Si no sabes en qué zona horaria está, usa la hora de
-la Mac Mini.
+8:00. Un trabajador devuelve la decisión con sus opciones a quien le delegó.
+Así sube hasta el orquestador que recibió la tarea de Felix, el único que le
+pregunta.
+
+Su zona horaria está en `~/.config/pao/zona-felix`:
+`TZ="$(cat ~/.config/pao/zona-felix)" date` da su hora. Si falta el archivo,
+usa la zona que Felix haya dicho; si no la ha dicho, pregúntale cuando escriba
+en el hilo.
 
 ## Roles
 
