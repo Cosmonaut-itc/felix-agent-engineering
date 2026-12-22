@@ -890,7 +890,7 @@ Las 3 h son el valor por omisión de `guardia.tick_atorado_min` (180, entre
 la suite, que pueden pasar de 3 h sin estar atoradas: su repo sube el umbral.
 El mismo umbral decide si el tick sigue vivo antes de ejecutar un juicio.
 
-**El agente.** Por defecto `claude -p` con `claude-sonnet-5-5`, salida JSON y
+**El agente.** Por defecto `claude -p` con `claude-sonnet-5-6`, salida JSON y
 herramientas de sólo lectura: `cat` de este playbook y del expediente, `tail -n 200`
 y `cat` de los logs de `launchd` y de la guardia, `pao-tren estado --repo R`,
 `pao-tren pausas` y `git log|show|diff|rev-parse` en los checkouts del repo. Quedan

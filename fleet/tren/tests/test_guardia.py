@@ -34,7 +34,7 @@ CAUSA = "necesita-juicio:confirmacion-candidato:" + UNIDAD
 REGLA = "necesita-juicio:confirmacion-candidato:"
 CONFIRMACION = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD)
 OTRA = Pausa("necesita-juicio", detalle="confirmacion-candidato:" + UNIDAD + "-2")
-MODELO = "claude-sonnet-5-5"
+MODELO = "claude-sonnet-5-6"
 REPO2 = REPO + "-b"
 LIBRE = "SECRETO leído de un archivo local del usuario"
 

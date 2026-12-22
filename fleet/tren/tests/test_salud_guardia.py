@@ -337,7 +337,7 @@ if sys.argv[1:] == ['--version']:
     print('1.2.3')
 else:
     assert sys.argv[1:] == ['-p', {s.consulta(s.lectura()['casos'][0])[2]!r},
-        '--model', 'claude-sonnet-5-5', '--effort', 'medium', '--output-format', 'json',
+        '--model', 'claude-sonnet-5-6', '--effort', 'medium', '--output-format', 'json',
         '--max-budget-usd', '1.5', '--safe-mode', '--setting-sources', 'project',
         '--no-session-persistence', '--tools', '', '--permission-mode', 'dontAsk',
         '--disable-slash-commands', '--strict-mcp-config']
@@ -426,7 +426,7 @@ else:
     print({respuesta()!r})
 """)
             def argv(settings):
-                return ["-p", s.consulta(s.lectura()["casos"][0])[2], "--model", "claude-sonnet-5-5",
+                return ["-p", s.consulta(s.lectura()["casos"][0])[2], "--model", "claude-sonnet-5-6",
                         "--effort", "medium", "--output-format", "json", "--max-budget-usd", "1.5",
                         "--safe-mode", "--setting-sources", "project", *settings,
                         "--no-session-persistence", "--tools", "", "--permission-mode", "dontAsk",
