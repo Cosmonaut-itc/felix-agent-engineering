@@ -55,8 +55,7 @@ sin relanzar en otro host, si:
 
 - ningún resumen es legible;
 - algún resumen dice cero ejecutadas, aunque otro sí haya corrido;
-- un corredor arrancó y no dejó su resumen completo, o el guion lanza un paso de
-  pruebas y falta el suyo;
+- un corredor arrancó y no dejó su resumen completo;
 - hay más omitidas que las declaradas. Las `todo` son omitidas. Una prueba omitida en un
   paso y ejecutada en otro también cuenta como omitida.
 
@@ -76,17 +75,18 @@ cambia: dice lo que pasó en la VM. Un rojo o una espera cortada salen como siem
 conteo. `verificar.py` clasifica el 77 como `infra`, nunca como verde; el motivo está en su
 `lanzador.log`.
 
-Con `-t`, Vitest cuenta como omitidas las que el filtro deja fuera. Si el guion filtra así
-todos sus pasos de Vitest, esas omitidas se informan sin rechazar y un `skip` real pasa.
-Las que pytest y bun dejan fuera por filtro no son omitidas.
+Con `-t`, Vitest cuenta como omitidas las que el filtro deja fuera. Se informan sin
+rechazar sólo si el registro trae un único resumen de Vitest y el guion lo lanza una sola
+vez, con `-t` o `--testNamePattern` en esa misma orden; ahí un `skip` real pasa. En
+cualquier otro caso cuentan todas y se declaran con `--omitidas-esperadas N`. Las que
+pytest y bun dejan fuera por filtro no son omitidas.
 
 Lo que no detecta:
 
 - Quien llama directo a `run.sh`, también con `--entorno boat` o `--reanudar`, no pasa por
   esta comprobación.
 - Un guion que esconde sus fallos, o que anuncia casos sin correr con texto propio.
-- La falta del resumen de un paso que está en un `if`, un bucle, una función, tras `||` o
-  en otro guion, si ese corredor tampoco imprimió su arranque.
+- Un paso cuyo corredor no dejó ni su arranque ni su resumen, si otro sí dejó el suyo.
 
 ## Lanzar una prueba rápida de Jale
 

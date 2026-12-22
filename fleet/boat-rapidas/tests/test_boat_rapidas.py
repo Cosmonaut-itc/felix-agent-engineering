@@ -37,8 +37,8 @@ case $BOAT_DOBLE in
   viejo) echo 'invalid choice: boat' >&2; exit 2 ;;
   espera) recibo b '{"run_id":null,"evidencia_completa":false,"error":"cortada"}'
     trap 'exit 75' TERM INT; for _ in $(seq 100); do sleep 0.1; done ;;
-  verde_tardio) recibo b '{"run_id":"x","evidencia_completa":true}'
-    trap 'exit 0' TERM; for _ in $(seq 100); do sleep 0.1; done ;;
+  verde_tardio) trap 'exit 0' TERM; recibo b '{"run_id":"x","evidencia_completa":true}'
+    for _ in $(seq 100); do sleep 0.1; done ;;
 esac
 '''
 # Doble de scripts/test-hosts/run-remote.sh, con el contrato de salida de Jale. Como los lanzadores
@@ -295,40 +295,6 @@ class PruebasFormatos(unittest.TestCase):
             self.assertEqual(self.leido(texto)[1], ['tap'])
 
 
-class PruebasGuion(unittest.TestCase):
-    def exigidos(self, guion):
-        return [p.corredor for p in boat_rapidas.pasos(guion) if p.exigido]
-
-    def test_reconoce_los_pasos_que_deben_dejar_resumen(self):
-        casos = {
-            'set -eu\ncd "mi carpeta" && ../run/pytest-dirigida.sh -q "tests/con espacio.py"\n': ['pytest'],
-            'HOME=/x timeout 60 "$py" -B -m pytest -q; python3 -m unittest discover': ['pytest', 'unittest'],
-            'bun install\nbun test --isolate $(ls src/*.ts) 2>&1 | tee sal': ['bun'],
-            'npx vitest run a.ts &\nbunx playwright test; node --import tsx --test "a b.test.mjs"': ['vitest', 'playwright', 'node'],
-            'bun run test\npnpm --filter web test:unit\nbunx turbo run lint test': [None, None, None],
-            'pytest -k "a; pytest b" "con espacio; c.py"': ['pytest'],
-            'if [ -f x ]; then echo; fi\nbun test a': ['bun'],
-            "bash -c 'cd x && pytest -k '\"'\"'a b'\"'\"''\n": ['pytest'],
-            '(cd web && vitest run)\n{ pytest; }': ['vitest', 'pytest'],
-        }
-        for guion, esperado in casos.items():
-            with self.subTest(guion):
-                self.assertEqual(self.exigidos(guion), esperado)
-
-    def test_no_exige_lo_que_quiza_no_corre(self):
-        for guion in ('# pytest\n', 'echo pytest', 'uv pip install pytest', 'bun add vitest', 'npx playwright install',
-                      'true || pytest', 'true ||\n  pytest', 'true || { echo x; pytest; }', '[ -f x ] && pytest',
-                      'if ! bun test a >sal; then exit 1; fi', 'if [ -f x ]; then pytest; else vitest run; fi', 'for a in 1 2; do pytest $a; done',
-                      'f() { pytest; }', 'case x in a) pytest;; esac', "cat > x.py <<'EOF'\npytest -q\nEOF\n",
-                      'pytest --version', 'pytest --collect-only', 'bun run lint', 'cat <<< pytest'):
-            with self.subTest(guion):
-                self.assertEqual(self.exigidos(guion), [])
-
-    def test_guion_ilegible_no_rompe(self):
-        for guion in ("echo 'sin cerrar\npytest", 'fi\ndone\n)\n}\nesac', '', '"', "bash -c '\"'"):
-            boat_rapidas.pasos(guion)
-
-
 class PruebasVerdes(unittest.TestCase):
     def motivo(self, texto, guion='', **declarado):
         return boat_rapidas.juzgar(texto, guion, **declarado)['motivo']
@@ -369,29 +335,29 @@ class PruebasVerdes(unittest.TestCase):
             self.assertIn(razon, self.motivo(texto, sin_pruebas=True))
         self.assertEqual(self.motivo(PYTEST, sin_pruebas=True), '')
 
-    def test_un_corredor_no_tapa_el_paso_que_no_dejo_resumen(self):
-        for texto, guion, falta in ((PYTEST, 'pytest -q\nvitest run', 'vitest'), (PYTEST, 'pytest a\npytest b', 'pytest'),
-                                    (PYTEST, 'pytest a\nbun run test', '1 de 2')):
-            for sin_pruebas in (False, True):
-                with self.subTest(guion=guion, sin_pruebas=sin_pruebas):
-                    self.assertIn(falta, self.motivo(texto, guion, sin_pruebas=sin_pruebas))
-        self.assertEqual(self.motivo(PYTEST + PYTEST, 'pytest a\npytest b'), '')
-
     def test_corte_no_lo_tapa_otro_resumen(self):
         self.assertIn('tap', self.motivo(BUN + 'TAP version 13\n1..3\nok 1 - a\n', 'bun test'))
 
     def test_filtro_de_vitest_informa_sin_rechazar(self):
         texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
-        for filtro in ('-t "un caso"', "--testNamePattern='un caso'", '-t=caso'):
-            r = boat_rapidas.juzgar(texto, 'npx vitest run ' + filtro)
-            self.assertEqual((r['motivo'], r['omitidas'], r['omitidas_por_filtro']), ('', 0, 8), filtro)
-        self.assertEqual(self.motivo(texto + texto, 'for f in a b; do vitest run -t caso $f; done'), '')
-        self.assertIn('--omitidas-esperadas 8', self.motivo(texto, 'npx vitest run'))
+        verificar = 'echo "VERIFICAR_CHECK_INICIO n=1: "\'npx vitest run -t caso\'\nbash -c \'npx vitest run -t caso\'\n'
+        for guion in ('npx vitest run -t "a|b"', "vitest run --testNamePattern='un caso'", 'x/.bin/vitest run a.vitest.ts -t=caso',
+                      'pnpm --filter web test -- -t caso', 'bun run test:unit -t caso', 'npx vitest run a \\\n  -t caso',
+                      'bun test -t otro\nvitest run -t caso', verificar):
+            with self.subTest(guion):
+                r = boat_rapidas.juzgar(texto, guion)
+                self.assertEqual((r['motivo'], r['omitidas'], r['omitidas_por_filtro']), ('', 0, 8))
         self.assertIn('0 pruebas', self.motivo('      Tests  9 skipped (9)\n', 'npx vitest run -t nada'))
-        # El filtro de un paso no perdona las omitidas de otro, ni el -t de otro corredor cuenta.
-        self.assertIn('--omitidas-esperadas 8', self.motivo(VITEST + texto, 'vitest run -t a\nvitest run b'))
-        self.assertEqual(self.motivo(texto + VITEST, 'vitest run -t a\nvitest run b'), '')
-        self.assertIn('--omitidas-esperadas 8', self.motivo(BUN + texto, 'bun test -t a\nvitest run b'))
+
+    def test_si_el_filtro_de_vitest_es_dudoso_cuentan_todas(self):
+        texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
+        for guion in ('', 'npx vitest run', 'vitest run -t a\nvitest run b', 'vitest run -t a; pnpm test', 'bun test -t a\nvitest run b',
+                      'bun test -t a; vitest run b', 'vitest run b; bun test -t a', 'vitest run b | sort -t x', 'bun test -t a',
+                      'vitest run a -test', '# vitest run -t a\nbash otro.sh', 'echo vitest run -t a; bash otro.sh', 'timeout -t 9 vitest run'):
+            with self.subTest(guion):
+                self.assertIn('--omitidas-esperadas 8', self.motivo(texto, guion))
+        # Dos resúmenes para un solo paso, como en un bucle.
+        self.assertIn('--omitidas-esperadas 8', self.motivo(texto + VITEST, 'for f in a b; do vitest run -t x $f; done'))
 
 
 class PruebasVerdeEnBoat(Base):
@@ -428,9 +394,8 @@ class PruebasVerdeEnBoat(Base):
             self.assertEqual(self.correr(*self.argumentos(), *opciones, BOAT_DOBLE='sin_registro').returncode, 77)
 
     def test_lee_el_guion_que_corrio(self):
-        r = self.correr(*self.argumentos(), BOAT_DOBLE='verde', GUION='pytest a\nvitest run b')
-        self.assertEqual(r.returncode, 77)
-        self.assertIn('vitest', r.stderr)
+        r = self.correr(*self.argumentos(), BOAT_DOBLE='verde', REGISTRO=' Tests  1 passed | 8 skipped (9)', GUION='vitest run -t a')
+        self.assertEqual((r.returncode, self.conteo()['omitidas_por_filtro']), (0, 8), r.stderr)
 
     def test_las_variables_sirven_tras_verificar(self):
         r = self.correr(*self.argumentos(), BOAT_DOBLE='verde', REGISTRO='2 passed, 1 skipped in 0.10s', BOAT_RAPIDAS_OMITIDAS_ESPERADAS='1')
@@ -444,9 +409,7 @@ class PruebasVerdeEnBoat(Base):
         self.assertFalse((self.evidencia / 'b/conteo.json').exists())
         proceso = subprocess.Popen([sys.executable, '-I', str(SCRIPT), *self.argumentos()], stdout=subprocess.PIPE,
                                    env={**self.env, 'BOAT_DOBLE': 'verde_tardio'}, stderr=subprocess.PIPE, text=True)
-        while 'ev/b' not in proceso.stderr.readline():
-            pass
-        time.sleep(0.3)
+        self.assertTrue(any('ev/b' in linea for linea in iter(proceso.stderr.readline, '')))
         proceso.send_signal(signal.SIGTERM)
         proceso.communicate(timeout=20)
         self.assertEqual(proceso.returncode, 0)

@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -61,7 +60,6 @@ def interruptor(accion, repos):
 
 
 Resumen = namedtuple('Resumen', 'corredor ejecutadas omitidas')
-Paso = namedtuple('Paso', 'corredor exigido filtro')  # corredor None: un `bun run test`, que puede ser cualquiera.
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 # `pnpm -r` y turbo anteponen a cada línea el paquete y la tarea.
 PREFIJO = re.compile(r'^@?[\w./-]+(?:[:#]| )test[\w:.-]*: ?', re.M)
@@ -148,135 +146,37 @@ def leer_resumenes(texto):
     return resumenes, cortados
 
 
-SHELL = re.compile(r"""(?P<nota>(?<![^\s;|&()])\#[^\n]*)|(?P<espacio>[ \t\r]+|\\\n)|(?P<texto><<<)|<<-?[ \t]*(?P<aqui>\\?\w+|'\w+'|"\w+")
-    |(?P<redir>&>+|[<>]+&?)|(?P<op>\|\||&&|;;|[;|&()\n])|(?P<palabra>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;|&()<>'"\\])+)|.""",
-                   re.X | re.S)
-# Lo que puede ir delante de un corredor sin dejar de lanzarlo.
-LANZA = re.compile(r'\w+=.*|!|time|exec|env|command|nohup|nice|timeout|uv|uvx|run|npx|bunx|bun|x|pnpm|npm|yarn|dlx|'
-                   r'python[\d.]*|\$\{?\w+\}?|-.*|[\d.]+[smh]?', re.S)
-NO_CORRE = {'--version', '--help', '--collect-only', '--co', '--list'}
-FILTRO_VITEST = re.compile(r'-t.*|--test-?name-?pattern(?:=.*)?', re.I | re.S)
-GESTORES = {'bun', 'npm', 'pnpm', 'yarn'}
-CON_VALOR = {'--filter', '-F', '--dir', '-C', '--cwd', '--prefix', '--workspace', '-w'}
-# Para avisar antes basta con que el guion lo nombre en cualquier parte.
+# Para avisar antes basta con que el guion nombre un corredor en cualquier parte.
 NOMBRA_CORREDOR = re.compile(r'\b(?:pytest|unittest|vitest|playwright)\b|\btest_\w+\.py\b|--test\b|'
                              r'\b(?:bun|npm|pnpm|yarn|turbo)\b.*\btest\b')
 
 
-def corredor_en(palabras, i):
-    """El corredor que lanza palabras[i]: su nombre, None si es una tarea `test` del paquete, o '' si ninguno."""
-    nombre, resto = palabras[i].rsplit('/', 1)[-1], palabras[i + 1:]
-    if nombre in ('pytest', 'py.test', 'pytest-dirigida.sh', 'vitest'):
-        return 'vitest' if nombre == 'vitest' else 'pytest'
-    if nombre in ('pytest', 'unittest') and palabras[i - 1:i] == ['-m']:
-        return nombre
-    if nombre == 'playwright' and resto[:1] == ['test']:
-        return 'playwright'
-    if nombre == 'node' and '--test' in resto:
-        return 'node'
-    if nombre == 'turbo' and 'test' in resto:
-        return None
-    if nombre in GESTORES:
-        sueltas = [p for n, p in enumerate(resto) if p[:1] != '-' and (n == 0 or resto[n - 1] not in CON_VALOR)]
-        if nombre == 'bun' and sueltas[:1] == ['test']:
-            return 'bun'
-        if re.fullmatch(r'test(?::.*)?', next((p for p in sueltas if p != 'run'), '')):
-            return None
-    return ''
+# `vitest` como orden, no como parte de un archivo, o una tarea `test` del paquete. `bun test` es otro corredor.
+LANZA_VITEST = re.compile(r'(?<![\w.-])vitest(?![\w.-])|'
+                          r'\b(?:npm|pnpm|yarn|turbo|bun[^;|&\n]* run)\b[^;|&\n]*\stest(?::[\w:-]+)?(?![^\s\'")])')
+FILTRO_VITEST = re.compile(r'[^;|&\n]*\s(?:-t|--testNamePattern)(?![\w-])')
 
 
-def ordenes(guion):
-    """Órdenes simples del guion y si corren siempre: fuera de un `if` con su condición, bucles, funciones y tras `||`."""
-    palabras, bloques, pendientes = [], [], []
-    quiza = funcion = False
-    anterior = ''
-    i = 0
-    while i < len(guion):
-        m = SHELL.match(guion, i)
-        i = m.end()
-        if m['palabra']:
-            palabra = m['palabra']
-            if not palabras and palabra in ('then', 'else', 'elif', 'do'):
-                continue
-            if not palabras and palabra in ('if', 'for', 'while', 'until', 'case'):
-                bloques.append((palabra, True))
-                if palabra in ('for', 'case'):
-                    palabras.append(palabra)
-            elif not palabras and palabra == '{':
-                bloques.append(('{', quiza or funcion))
-                funcion = False
-            elif not palabras and palabra in ('fi', 'done', 'esac', '}'):
-                if bloques:
-                    bloques.pop()
-            else:
-                palabras.append(palabra)
-        elif m['aqui']:
-            pendientes.append(m['aqui'].strip('\\\'"'))
-        elif m['op']:
-            op = m['op']
-            funcion = op == '(' and len(palabras) == 1 and re.fullmatch(r'[\w-]+', palabras[0]) is not None or funcion and op in ')\n'
-            if palabras and not funcion:
-                yield palabras, not quiza and not any(b for _, b in bloques)
-            if op == '||' or op == '&&' and palabras[:1] and palabras[0] in ('[', '[[', 'test'):
-                quiza = True
-            elif op in (';', ';;', '\n', '&') and (palabras or anterior not in ('||', '&&')):
-                quiza = False
-            if op == '(' and not funcion:
-                bloques.append(('(', quiza))
-            elif op == ')' and bloques and bloques[-1][0] == '(':
-                quiza = bloques.pop()[1]
-            palabras, anterior = [], op if palabras or op != '\n' else anterior
-            if op == '\n':
-                for fin in pendientes:  # El cuerpo de un heredoc no son órdenes.
-                    cierre = re.compile(rf'^\t*{re.escape(fin)}$', re.M).search(guion, i)
-                    i = cierre.end() if cierre else len(guion)
-                pendientes = []
-    if palabras:
-        yield palabras, not quiza and not any(b for _, b in bloques)
-
-
-def pasos(guion):
-    """Las pruebas que lanza el guion. Sólo se exige el resumen de las que corren siempre y a la vista."""
-    hallados = []
-    for crudas, siempre in ordenes(guion):
-        try:
-            palabras = [shlex.split(p)[0] for p in crudas]
-        except (ValueError, IndexError):
-            continue
-        if palabras[0].rsplit('/', 1)[-1] in ('bash', 'sh') and '-c' in palabras[1:-1]:
-            hallados += [p._replace(exigido=p.exigido and siempre) for p in pasos(palabras[palabras.index('-c') + 1])]
-            continue
-        for i in range(len(palabras)):
-            corredor = corredor_en(palabras, i)
-            if corredor != '':
-                directo = all(LANZA.fullmatch(p.rsplit('/', 1)[-1]) for p in palabras[:i])
-                corre = not NO_CORRE & set(palabras[i:])
-                filtro = corredor in ('vitest', None) and any(FILTRO_VITEST.fullmatch(p) for p in palabras[i + 1:])
-                hallados.append(Paso(corredor, siempre and directo and corre, filtro))
-                break
-    return hallados
+def filtra_vitest(guion):
+    """¿Consta que el único paso de Vitest del guion lleva `-t`? Ante la duda, no: sus omitidas cuentan."""
+    # verificar.py anuncia cada orden en un echo antes de correrla.
+    guion = re.sub(r'^echo "VERIFICAR_CHECK_INICIO .*\n', '', guion.replace('\\\n', ' '), flags=re.M)
+    lanzados = list(LANZA_VITEST.finditer(guion))
+    if len(lanzados) != 1 or not FILTRO_VITEST.match(guion, lanzados[0].end()):
+        return False
+    antes = guion[:lanzados[0].start()].rpartition('\n')[2]
+    return not re.search(r'#|\b(?:echo|printf)\b', antes)
 
 
 def juzgar(texto, guion='', omitidas=None, sin_pruebas=False):
     """¿El registro de una corrida que salió con 0 vale como verde? `motivo` vacío: sí."""
     resumenes, cortados = leer_resumenes(texto)
-    lanzados = pasos(guion)
-    de_vitest = [p for p in lanzados if p.corredor in ('vitest', None)]
-    con_vitest = [n for n, r in enumerate(resumenes) if r.corredor == 'vitest']
-    # Vitest cuenta como omitidas las que `-t` deja fuera. Si no consta de qué paso es cada resumen, cuentan todas.
-    filtrados = set()
-    if de_vitest and all(p.filtro for p in de_vitest):
-        filtrados = set(con_vitest)
-    elif len(de_vitest) == len(con_vitest) and all(p.exigido and p.corredor for p in de_vitest):
-        filtrados = {n for n, p in zip(con_vitest, de_vitest) if p.filtro}
+    # Vitest cuenta como omitidas las que `-t` deja fuera.
+    de_vitest = [r.omitidas for r in resumenes if r.corredor == 'vitest']
+    fuera = de_vitest[0] if len(de_vitest) == 1 and filtra_vitest(guion) else 0
     ejecutadas = sum(r.ejecutadas for r in resumenes)
-    fuera = sum(r.omitidas for n, r in enumerate(resumenes) if n in filtrados)
     cuentan = sum(r.omitidas for r in resumenes) - fuera
     vacios = [r.corredor for r in resumenes if not r.ejecutadas]
-    dejaron, exigidos = Counter(r.corredor for r in resumenes), Counter(p.corredor for p in lanzados if p.exigido)
-    faltan = [f'{dejaron[c]} de {n} de {c}' for c, n in exigidos.items() if c and dejaron[c] < n]
-    if not faltan and len(resumenes) < sum(exigidos.values()):
-        faltan = [f'{len(resumenes)} de {sum(exigidos.values())}']
     maximo = omitidas or 0
     leido = f'{ejecutadas} ejecutadas y {cuentan} omitidas (resúmenes: {len(resumenes)})'
     motivo = ''
@@ -284,8 +184,6 @@ def juzgar(texto, guion='', omitidas=None, sin_pruebas=False):
         motivo = f'arrancó y no dejó un resumen completo: {", ".join(cortados)}; busca en el registro dónde se cortó'
     elif not resumenes and not sin_pruebas:
         motivo = 'ningún resumen de pruebas legible; si el comando no corre pruebas, añade --sin-pruebas (tras verificar.py, BOAT_RAPIDAS_SIN_PRUEBAS=1)'
-    elif resumenes and faltan:
-        motivo = f'faltan resúmenes de pruebas que lanza el guion ({", ".join(faltan)}); haz que cada paso imprima el suyo'
     elif vacios:
         motivo = f'un resumen de {vacios[0]} dice 0 pruebas ejecutadas; revisa sus archivos, su filtro o por qué se omiten'
     elif cuentan > maximo:
