@@ -913,7 +913,8 @@ el evento lo registra con `contesto: true`.
 
 Un envío sin confirmar queda incierto: antes de repetirlo, la guardia busca la
 referencia del aviso entre los últimos 200 mensajes del hilo. Mientras no pueda
-leerlo, no reenvía ni cambia de hilo. A los 30 min del primer intento prueba
+leerlo, o esos mensajes no alcancen hasta el momento del envío, no reenvía ni
+cambia de hilo. A los 30 min del primer intento prueba
 también el segundo hilo de la lista, y así sucesivamente, con las mismas
 comprobaciones. Cada aviso llega a un solo hilo. Uno que aún no salió caduca si
 el tren vuelve a caminar.

@@ -46,14 +46,14 @@ def mostrar(hilo, mensajes):
     """(hilo, mensajes) según `t3 thread show`, o None si la lectura no es la esperada."""
     valor = correr(["show", hilo, "--messages", str(mensajes), "--json"], PLAZO_LECTURA_S) or {}
     datos, lista = valor.get("thread"), valor.get("messages")
-    if not isinstance(datos, dict) or datos.get("threadId") != hilo or not isinstance(lista, list):
+    if (not isinstance(datos, dict) or datos.get("threadId") != hilo or not isinstance(lista, list)
+            or not all(isinstance(m, dict) and isinstance(m.get("text"), str) for m in lista)):
         return None
     return datos, lista
 
 
-def libre(hilo):
+def libre(lectura):
     """True sólo si consta que el hilo puede recibir el aviso sin tomarlo como respuesta."""
-    lectura = mostrar(hilo, 1)
     if lectura is None:
         return False
     datos, _ = lectura
@@ -62,12 +62,19 @@ def libre(hilo):
             and type(preguntas) is int and preguntas == 0 and datos.get("archived") is False)
 
 
-def llego(hilo, marca):
-    """Si el aviso ya está en el hilo; None si no se pudo leer."""
-    lectura = mostrar(hilo, MENSAJES)
+def llego(lectura, marca, ancla):
+    """Si el aviso está en el hilo; None si la lectura no alcanza a decirlo.
+
+    `ancla` es la corrida del último mensaje que había antes de enviar: si aparece, o si la lectura
+    trae el hilo entero, no quedó fuera ningún mensaje posterior.
+    """
     if lectura is None:
         return None
-    return any(isinstance(m, dict) and marca in str(m.get("text")) for m in lectura[1])
+    _, mensajes = lectura
+    if any(marca in m["text"] for m in mensajes):
+        return True
+    completa = len(mensajes) < MENSAJES or (ancla and any(m.get("runId") == ancla for m in mensajes))
+    return False if completa else None
 
 
 def entregar(entrega, hilos, texto, ahora, guardar):
@@ -78,17 +85,21 @@ def entregar(entrega, hilos, texto, ahora, guardar):
     """
     destino = entrega.get("hilo")
     if destino:
-        llegada = llego(destino, entrega["marca"])
+        llegada = llego(mostrar(destino, MENSAJES), entrega["marca"], entrega.get("ancla"))
         if llegada:
             entrega["estado"] = "entregado"
         if llegada is not False:
             return
-        del entrega["hilo"]
+        entrega["fallo"] = entrega.pop("hilo")
     espera = ahora - entrega.setdefault("primer_intento", ahora)
-    for hilo in hilos[:1 + int(max(0, espera) // RESPALDO_S)]:
-        if not libre(hilo):
+    candidatos = hilos[:1 + int(max(0, espera) // RESPALDO_S)]
+    # El hilo donde el último envío no llegó va al final: aunque siga libre, no tapa al siguiente.
+    for hilo in sorted(candidatos, key=lambda h: h == entrega.get("fallo")):
+        lectura = mostrar(hilo, 1)
+        if not libre(lectura):
             continue
-        entrega.update(hilo=hilo, estado="incierto")
+        ultimos = lectura[1]
+        entrega.update(hilo=hilo, estado="incierto", ancla=ultimos[-1].get("runId") if ultimos else None)
         guardar()
         recibo = correr(["send", hilo, "-", "--json"], PLAZO_ENVIO_S, texto)
         if recibo and recibo.get("threadId") == hilo and recibo.get("delivery"):

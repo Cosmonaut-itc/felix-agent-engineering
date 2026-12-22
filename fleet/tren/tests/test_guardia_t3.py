@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, REPO, T0, GuardiaBase, entrega
+from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, entrega
 import aviso_t3
 from dominio import Entrada, Motivo, Retenido
 import guardia
@@ -25,7 +25,8 @@ if orden == "show":
     if "crudo" in h: print(h["crudo"]); sys.exit()
     n = int(sys.argv[5])
     print(json.dumps({"thread": dict(h["thread"], threadId=hilo), "error": None,
-                      "messages": [{"role": "user", "runId": None, "text": t} for t in h["mensajes"][-n:]]}))
+                      "messages": [{"role": "user", "runId": "run-%%d" %% i, "text": t}
+                                   for i, t in enumerate(h["mensajes"])][-n:]}))
 else:
     texto = sys.stdin.read()
     if h.get("tarda_antes"): time.sleep(h["tarda_antes"])
@@ -105,6 +106,7 @@ class AvisoT3Tests(GuardiaBase):
         completo = {"threadId": PRIMERO, "activeRunId": None, "pendingRequestCount": 0, "archived": False}
         crudos = {"no es JSON": "hola", "otra forma": "[]", "sin mensajes": json.dumps({"thread": completo}),
                   "otro hilo": json.dumps({"thread": dict(completo, threadId="x"), "messages": []}),
+                  "mensaje sin texto": json.dumps({"thread": completo, "messages": [{"role": "user"}]}),
                   "preguntas no numéricas": json.dumps(
                       {"thread": dict(completo, pendingRequestCount=False), "messages": []})}
         for campo in ("activeRunId", "pendingRequestCount", "archived"):
@@ -149,6 +151,49 @@ class AvisoT3Tests(GuardiaBase):
         self.cambiar(PRIMERO, falla="show")
         self.seguir(30, 90)
         self.assertEqual((self.envios(), self.recibidos(SEGUNDO)), ([PRIMERO], []))
+
+    def test_un_hilo_libre_donde_el_envio_falla_no_tapa_al_respaldo(self):
+        self.cambiar(PRIMERO, falla="send")
+        self.seguir(0, 45)
+        self.assertEqual((set(self.envios()), self.recibidos(SEGUNDO)), ({PRIMERO}, []))
+        self.seguir(50, 90)
+        self.assertEqual((len(self.recibidos(SEGUNDO)), self.envios().count(SEGUNDO)), (1, 1))
+
+    def test_un_historial_recortado_no_acredita_que_el_aviso_no_llego(self):
+        self.cambiar(PRIMERO, mensajes=["previo"] * 10, tarda_despues=30)
+        with patch.object(aviso_t3, "PLAZO_ENVIO_S", 1), patch.object(aviso_t3, "MENSAJES", 5):
+            self.pasar(self.pausar(25))
+            aviso, = self.recibidos()[10:]
+            self.cambiar(PRIMERO, mensajes=self.recibidos() + ["posterior"] * 5)
+            self.seguir(30, 90)
+            self.assertEqual((self.envios(), self.entrega()["estado"]), ([PRIMERO], "incierto"))
+            # Sin el aviso y con la corrida anterior al envío a la vista, consta que no llegó.
+            self.cambiar(PRIMERO, mensajes=[m for m in self.recibidos() if m != aviso][:12], tarda_despues=0)
+            self.seguir(95, 95)
+        self.assertEqual(self.entrega()["estado"], "entregado")
+
+    def test_el_tope_diario_y_su_episodio_son_un_solo_aviso(self):
+        self.configurar(max_diario=1, hilos_t3=[PRIMERO, SEGUNDO])
+        self.respuesta = self.propuesta()
+        self.pasar(self.pausar(25))
+        self.seguir(30, 55, pausa=OTRA, candidato=OTRO_CANDIDATO)
+        self.assertEqual(len(self.recibidos()), 1)
+        self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
+        self.seguir(60, 100, pausa=OTRA, candidato=OTRO_CANDIDATO)
+        self.assertEqual(self.envios(), [PRIMERO])
+
+    def test_al_configurar_los_hilos_no_salen_rechazos_ya_resueltos(self):
+        for nombre, pausa, esperados in (("resuelto", None, 0), ("vigente", CONFIRMACION, 1)):
+            with self.subTest(nombre):
+                self.setUp()
+                self.configurar()
+                self.respuesta, self.codigos_juicio = self.propuesta(), [2]
+                self.pasar(self.pausar(25))
+                self.assertEqual(self.entrega()["estado"], "pendiente")
+                self.seguir(30, 35, pausa=pausa)
+                self.configurar(solo_aviso=True, hilos_t3=[PRIMERO, SEGUNDO])
+                self.seguir(40, 60, pausa=pausa)
+                self.assertEqual(len(self.recibidos()), esperados)
 
     def test_respaldo_tras_30_min_con_las_mismas_comprobaciones(self):
         self.cambiar(PRIMERO, {"pendingRequestCount": 1})

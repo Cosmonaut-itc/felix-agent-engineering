@@ -1211,9 +1211,12 @@ def enviar(repo, destino, texto, registro, estado_g, ruta_g, efectos):
     if destino.get("aviso") in AVISO_TERMINAL or llave in efectos.intentos_aviso:
         return
     efectos.intentos_aviso.add(llave)
-    destino.setdefault("t3", {"estado": "pendiente", "clave": registro["clave"], "detalle": registro.get("detalle", texto),
-                              "directo": registro["resultado"].startswith("juicio-"),
-                              "marca": clave("aviso-t3", *llave)[:12]})
+    # El tope diario y el aviso normal de un episodio comparten clave: a T3 va uno solo.
+    if not any(e["clave"] == registro["clave"] for _, e in entregas_t3(estado_g)):
+        destino["t3"] = {"estado": "pendiente", "clave": registro["clave"],
+                         "detalle": registro.get("detalle", texto),
+                         "directo": registro["resultado"].startswith("juicio-"),
+                         "marca": clave("aviso-t3", *llave)[:12]}
     destino.update(aviso="reservado", reservado_en=ahora, registro_aviso=registro)
     guardar(ruta_g, estado_g, ahora)
     estado = efectos.avisar(texto)
@@ -1270,12 +1273,20 @@ def texto_t3(repo, caso, detalle, marca, ahora):
     return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
 
 
+def entregas_t3(estado_g):
+    return [(destino, destino["t3"]) for destino in [*estado_g["dias"].values(), *estado_g["episodios"].values()]
+            if "t3" in destino]
+
+
 def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, ahora):
     """Lleva a T3 los avisos ya decididos. No toca el aviso de macOS ni el curso del episodio."""
     vigentes = {caso["clave"]: caso for caso in casos}
-    for destino in [*estado_g["dias"].values(), *estado_g["episodios"].values()]:
-        entrega = destino.get("t3")
-        if not entrega or entrega["estado"] in ("entregado", "caducado"):
+    for destino, entrega in entregas_t3(estado_g):
+        if not hilos:
+            # Al configurar los hilos, un rechazo de antes sólo sale si su caso sigue detenido.
+            entrega["directo"] = False
+            continue
+        if entrega["estado"] in ("entregado", "caducado"):
             continue
         anterior = entrega["estado"]
         # El rechazo de un juicio se avisa aunque su caso ya no exista; lo demás, sólo si sigue detenido.
@@ -1790,8 +1801,7 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                 elif episodio.get("carril") == "libre":
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
-        if cfg["hilos_t3"]:
-            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
+        avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())
