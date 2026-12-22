@@ -900,9 +900,11 @@ sin esta opción habría lanzado al agente.
 **Avisos en T3 Code.** `guardia.hilos_t3` es una lista ordenada de ids de hilo
 (vacía por defecto). Cada episodio que se avisa por macOS se entrega también a
 uno de ellos con `~/.t3/bin/t3`, una sola vez y sólo mientras el tren siga
-detenido por esa causa. El rechazo de un juicio cuya pausa ya no existe sale
-sólo por macOS. El texto dice que es automático y que no es respuesta ni
-autorización de Felix, y da repositorio, causa, minutos detenido y lote.
+detenido por esa causa: la guardia relee el ledger antes de cada entrega. El
+rechazo de un juicio cuya pausa ya no existe sale sólo por macOS. Una entrega
+sin hilo libre se conserva mientras dure su episodio. El texto dice que es
+automático y que no es respuesta ni autorización de Felix, y da repositorio,
+causa, minutos detenido y lote.
 
 `t3 thread send` contesta la pregunta pendiente del hilo si la hay. Por eso la
 guardia lee el hilo justo antes y envía sólo con `activeRunId` nulo,

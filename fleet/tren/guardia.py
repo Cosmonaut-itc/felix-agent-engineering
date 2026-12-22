@@ -204,7 +204,9 @@ def guardar(ruta, estado, ahora):
     estado["dias"] = dict(sorted(estado["dias"].items())[-EPISODIOS_DIAS:])
     estado["absoluciones"] = [a for a in estado["absoluciones"]
                               if ahora - a["instante"] <= 2 * ABSOLUCION_VENTANA_S]
-    estado["t3"] = {k: v for k, v in estado["t3"].items() if v["desde"] >= corte}
+    # Una entrega vive lo que su episodio: el hilo puede seguir ocupado más días que la retención.
+    estado["t3"] = {k: v for k, v in estado["t3"].items()
+                    if k in estado["episodios"] or v["desde"] >= corte}
     atomico(ruta, json.dumps(estado, sort_keys=True).encode("utf-8"))
 
 
@@ -1273,11 +1275,22 @@ def texto_t3(repo, caso, detalle, marca, ahora):
     return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {marca}"])
 
 
-def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, ahora):
+def sigue_detenido(repo, caso, estado_g, ahora):
+    """Relee el ledger: el agente o el juicio de esta pasada pudieron tardar más que la detención."""
+    lectura = leer(repo, ahora, estado_g["rachas"], vigencia_tick=False)
+    if caso["tipo"] == "tick":
+        return lectura["ultimo_tick"] == caso["desde"]
+    return caso["clave"] in {c["clave"] for c in lectura["casos"]}
+
+
+def avisar_hilos(repo, hilos, casos, estado_g, ruta_g, reloj):
     """Lleva a T3 los avisos ya decididos cuyo caso sigue detenido. No toca el aviso de macOS."""
     for caso in casos:
         entrega = estado_g["t3"].get(caso["clave"])
         if not entrega or entrega["estado"] == "entregado":
+            continue
+        ahora = reloj()
+        if not sigue_detenido(repo, caso, estado_g, ahora):
             continue
         anterior = entrega["estado"]
         texto = texto_t3(repo, caso, entrega["detalle"], entrega["marca"], ahora)
@@ -1788,7 +1801,7 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
         if cfg["hilos_t3"]:
-            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj())
+            avisar_hilos(repo, cfg["hilos_t3"], casos, estado_g, ruta_g, reloj)
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())

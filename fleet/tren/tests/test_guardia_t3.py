@@ -4,7 +4,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, entrega
+from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, cli, entrega
 import aviso_t3
 from dominio import Entrada, Motivo, Pausa, Retenido
 import guardia
@@ -259,6 +259,39 @@ class AvisoT3Tests(GuardiaBase):
         self.cambiar(PRIMERO, {"activeRunId": None})
         self.seguir(35, 45, pausa=None)
         self.assertEqual(self.envios(), [])
+
+    def test_un_hilo_ocupado_mas_de_14_dias_recibe_el_aviso_si_sigue_retenido(self):
+        self.configurar(hilos_t3=[PRIMERO])
+        self.cambiar(PRIMERO, {"pendingRequestCount": 1})
+        self.seguir(0, 25, pausa=None, **RETENIDO)
+        minuto = 15 * 1440
+        self.seguir(minuto, minuto + 5, pausa=None, **RETENIDO)
+        self.cambiar(PRIMERO, {"pendingRequestCount": 0})
+        self.seguir(minuto + 10, minuto + 15, pausa=None, **RETENIDO)
+        self.assertEqual((self.entrega()["estado"], self.envios()), ("entregado", [PRIMERO]))
+
+    def test_una_detencion_resuelta_durante_la_pasada_no_sale_a_t3(self):
+        self.configurar(hilos_t3=[PRIMERO])
+        self.respuesta = self.propuesta()
+        ahora = self.pausar(25)
+
+        def juicio(argv):
+            self.sembrar(ahora, None)
+            return cli.ejecutar(cli.parser().parse_args(argv), ahora=ahora)
+        self.juicio = juicio
+        caso, = self.casos(self.pasar(ahora))
+        self.assertEqual((caso["detalle"], len(self.avisos), self.envios()), ("tren-no-corresponde", 1, []))
+
+    def test_un_tick_que_vuelve_durante_la_pasada_no_sale_a_t3(self):
+        ahora = self.pausar(0)
+        notificar = self.notificar
+
+        def vuelve(*args):
+            self.sembrar(ahora + 60 * MIN, None)
+            return notificar(*args)
+        self.notificar = vuelve
+        self.pasar(ahora + 60 * MIN)
+        self.assertEqual((len(self.avisos), self.envios()), (1, []))
 
     def test_otra_pausa_es_otro_aviso(self):
         self.seguir(0, 25)
