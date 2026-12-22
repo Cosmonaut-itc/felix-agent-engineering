@@ -691,7 +691,7 @@ class Ledger(unittest.TestCase):
     def advance(self, elapsed=200, raw=193200):
         rows = []
         for key, s in self.book()['sessions'].items():
-            rows.append(dict(id='usage-' + key, session=key, through=NOW + elapsed,
+            rows.append(dict(id=f'usage-{elapsed}-{key}', session=key, through=NOW + elapsed,
                              seconds=elapsed * 2, closed=False, proof='usage'))
         self.data.update(corte=NOW + elapsed, vigente_hasta=NOW + elapsed + 900,
                          revision=self.book()['revision'], liquidaciones=rows)
@@ -741,18 +741,21 @@ class Ledger(unittest.TestCase):
     def test_corte_entre_financiar_y_conceder(self):
         self.activate()
         original = authority.Authority.grant
-        def publish_first(auth, *args):
-            with patch.object(authority.Authority, 'grant', original):
-                self.advance()
-                self.cli('conciliar')
-                return original(auth, *args)
         calls = []
         def grant(auth, *args):
             calls.append(args)
-            return publish_first(auth, *args) if len(calls) == 1 else original(auth, *args)
-        with patch.object(authority.Authority, 'grant', grant):
-            code, _, err = self.h.run_cli(*self.args, '--esperar', '300')
-        self.assertEqual((code, len(calls)), (0, 2), err)
+            if len(calls) <= cuts:
+                self.advance(self.data['corte'] - NOW + 1)
+                self.cli('conciliar')
+            return original(auth, *args)
+        retries = pool.REFUND_MAX
+        for cuts, expected in ((retries + 1, (75, retries + 1)), (1, (0, 2))):
+            with self.subTest(cortes=cuts), patch.object(authority.Authority, 'grant', grant):
+                calls.clear()
+                # Sin --esperar: el reintento no depende de la espera del pedido.
+                code, _, err = self.h.run_cli(*self.args)
+                self.assertEqual((code, len(calls)), expected, err)
+                self.assertFalse(self.book()['blocked'])
         self.assertEqual(len(self.book()['operations']), 1)
 
     def test_traspaso_externo(self):

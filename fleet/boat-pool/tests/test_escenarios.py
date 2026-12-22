@@ -325,6 +325,46 @@ class Operacion(Escenario):
     # Holgado: hasta cinco sesiones vivas de multiplicador 2 a la vez.
     rate = 10
 
+    def cross(self, hook, after):
+        """Publica otro corte la primera vez que se cruza `hook` tras el arranque del escenario."""
+        original, crossed = getattr(authority.Authority, hook), []
+
+        def crossing(auth, *args):
+            if crossed:
+                # Cada lectura posterior cuesta un segundo: dos cortes no comparten hora.
+                self.at(self.h.api.now - NOW + 1)
+            result = original(auth, *args) if after else None
+            if not crossed and self.h.api.now == NOW + 80:
+                crossed.append(True)
+                self.at(90)
+                self.generate()
+            return result if after else original(auth, *args)
+        return patch.object(authority.Authority, hook, crossing), crossed
+
+    def test_corte_al_conceder_no_enciende_otra_vm(self):
+        self.h.config['vms'].pop()
+        self.h.add_vm('vm-dos', DOS, remote_state='archived')
+        self.h.save()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross('grant', False)
+        with crossing:
+            code, out, err = self.inside(*self.h.args(), '--esperar', '300')
+        self.assertEqual((code, crossed), (0, [True]), err)
+        self.assertEqual((out['id'], self.h.writes()), (VM, []))
+
+    def test_corte_al_encender_reserva_de_nuevo(self):
+        self.inaugurate(raw=600000)
+        self.at(80)
+        crossing, crossed = self.cross('sample', True)
+        args = list(self.h.args())
+        args[2] = 'ejemplo/dos'
+        with crossing:
+            code, out, err = self.inside(*args)
+        self.assertEqual((code, crossed), (0, [True]), err)
+        self.assertEqual(out['id'], DOS)
+        self.assertEqual([call[1] for call in self.h.writes()], ['/sandboxes/' + DOS + '/resume'])
+
     def test_e05_dia_sin_editar_al_operador(self):
         raw = self.with_policies(600000, ci=CI, otros=AJENA)
         self.inaugurate(raw=raw)

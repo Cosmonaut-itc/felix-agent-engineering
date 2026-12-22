@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
 from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
 from admission import separate_external, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
@@ -398,7 +398,7 @@ class Authority:
         # Una publicación en curso cambia el comprobante antes que el libro. Para
         # quien lee es otro corte, no una inconsistencia: se niega sin bloquear.
         if digest(self.stored()) != digest(data):
-            raise Refresh('cambió el corte')
+            raise Moved('cambió el corte')
         require(data['instalacion'] == generation and data['config'] == self.config)
         if publish:
             require(amount(data['revision']) == book['revision'], 'recalcular sobre revisión actual')
@@ -406,7 +406,7 @@ class Authority:
         else:
             require(book['generation'] == generation, 'conciliación pendiente')
             if book['proof'] != digest(data):
-                raise Refresh('corte sin asentar')
+                raise Moved('corte sin asentar')
         self.settle_expansions(book, observed)
         reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
@@ -809,7 +809,7 @@ class Authority:
             require(book['generation'] == self.installation() and not book['blocked'])
             data = read(self.proof)
             if not proof == book['proof'] == digest(data):
-                raise Refresh('cambió el corte')
+                raise Moved('cambió el corte')
             require(data['corte'] <= self.pool.now() < min(data['vigente_hasta'], book['cycle']['hasta']))
             require(self.pool.now() < epoch(lease['vence']) <= limit, 'plazo sin cubrir')
             book['operations'][req.key] = dict(body=req.body, session=key, lease=lease,

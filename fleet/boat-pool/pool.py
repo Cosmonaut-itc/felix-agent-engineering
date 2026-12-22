@@ -26,7 +26,7 @@ import time
 from uuid import uuid4
 
 from boat_api import Boat, BoatError
-from admission import LIVE, OFF, Denied, Refresh
+from admission import LIVE, OFF, Denied, Moved, Refresh
 
 
 POOL_TYPES = ('default', 'large', 'xlarge')
@@ -63,6 +63,8 @@ TTL_MAX = 3 * 3600
 RENEW_BEFORE = 2 * 3600
 STOPPED_NOTICE = 12 * 86400
 LOCK_WAIT = 10
+# Cortes que un pedido absorbe entre financiar y conceder antes de salir con 75.
+REFUND_MAX = 3
 INCIERTO = 1.0
 # preparada_en sale del reloj del lanzador y createdAt del de Boat. El 2026-11-29
 # una VM recién creada se vio 0,88 s «creada después»; 60 s deja margen (SEN-7745).
@@ -944,7 +946,12 @@ class Pool:
         ticket = None
         if action == 'resume':
             ttl = vm.resume_ttl
-            ticket = self.authority.expansion(vm, 'resume', ttl)
+            try:
+                ticket = self.authority.expansion(vm, 'resume', ttl)
+            except Moved:
+                # Otro corte entró a mitad de la reserva. Nada se envió: pide uno propio y reserva una vez más.
+                self.refresh_coverage()
+                ticket = self.authority.expansion(vm, 'resume', ttl)
         atomic_json(vm.path / 'operacion.json', operation)
         remove(vm.path / 'auto-stop.json')
         if ticket is None:
@@ -1344,6 +1351,7 @@ class Pool:
         reservation_delayed = False
         probed_until = {}
         discard_causes = set()
+        refunds = REFUND_MAX
         try:
             while candidates:
                 blocked.clear()
@@ -1444,8 +1452,13 @@ class Pool:
                                     if fits_reservations(vm, args.clase, pending, capacity):
                                         try:
                                             grant = self.grant(vm, args, now)
-                                        except Refresh:
-                                            # Entró otro corte tras financiar: el turno sigue y vuelve a financiar.
+                                        except Moved:
+                                            if not refunds:
+                                                raise
+                                            # Entró otro corte tras financiar: suelta los candados y financia de
+                                            # nuevo esta VM. Pasar a otra podría encenderla sin necesidad.
+                                            refunds -= 1
+                                            ordered = chain([vm], ordered)
                                             continue
                                         remove(path)
                                         return grant
