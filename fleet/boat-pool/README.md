@@ -629,6 +629,21 @@ de log. El stderr del agente queda en `launchd.err.log`.
   dejan su stderr en `launchd.err.log`. La causa `lanzamiento` indica que
   falló el inicio del proceso y la reserva sigue vigente.
 - `estado [--json]` muestra VMs, arriendos, lugares, puertas de arranque y reservas vivas.
+- `menos PROYECTO|VM` pone en pausa la VM abierta con menos pruebas, o la que
+  nombres. `pausar PROYECTO|VM` pone en pausa todas las del proyecto. El proyecto
+  es el nombre del repositorio, como `hasito`, o `dueño/proyecto`.
+  Una VM en pausa no recibe pruebas nuevas, `pedir`, `encender` y las reservas
+  del tren no la despiertan. La excepción es la clase `preparar`, que sí la
+  enciende: así vuelve con el runner al día, y `vigilar` la apaga después.
+  Lo que ya corre termina. Si está vacía se apaga enseguida; si no, la apaga `vigilar`.
+  Los pedidos en espera pasan a otra VM o salen con 75 y `sin_vm`.
+- `mas PROYECTO|VM` abre una VM en pausa y `reanudar PROYECTO|VM` las abre todas.
+  No las encienden: lo hace la primera prueba, también si ya esperaba en la fila.
+  Las VMs no aptas o enfermas siguen en pausa. El tope es de 4 VMs abiertas por proyecto. Pasarlo con `--tope N`
+  requiere permiso de Felix. Ambos imprimen el saldo del plan y los días que
+  dura al ritmo de las últimas 24 horas. Todavía no crean VMs nuevas.
+  La pausa vive en `vms/<nombre>/pausa.json`, fuera de `pool.json`, así que no
+  invalida el corte de cobertura ni los pedidos en curso.
 - `encender NOMBRE|--todas` y `apagar NOMBRE|--todas` actúan sobre VMs
   declaradas y registradas. `encender` espera hasta 420 s a que Boat confirme
   la reanudación. Una VM con arriendos vivos se protege del apagado.
