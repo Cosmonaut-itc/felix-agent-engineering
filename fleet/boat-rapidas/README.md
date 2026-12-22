@@ -50,12 +50,13 @@ ni si se omite sola cuando le falta algo. En esos casos llama a `run.sh`.
 ### Qué verde cuenta
 
 Cuando la prueba termina con 0 en Boat, `boat-rapidas` suma los resúmenes de pytest,
-unittest, bun, Vitest, `node --test` y Playwright que haya en `remoto.log`. Sale con 77,
-sin relanzar en otro host, si:
+unittest, bun, Vitest y Playwright que haya en `remoto.log`. Sale con 77, sin relanzar en
+otro host, si:
 
 - ningún resumen es legible;
 - algún resumen dice cero ejecutadas, aunque otro sí haya corrido;
 - un corredor arrancó y no dejó su resumen completo;
+- hay salida de `node --test` o de TAP, que no se leen, aunque otro resumen sea bueno;
 - hay más omitidas que las declaradas. Las `todo` son omitidas. Una prueba omitida en un
   paso y ejecutada en otro también cuenta como omitida.
 
@@ -78,9 +79,10 @@ conteo. `verificar.py` clasifica el 77 como `infra`, nunca como verde; el motivo
 Con `-t`, Vitest cuenta como omitidas las que el filtro deja fuera. Se informan sin
 rechazar sólo si el registro trae un único resumen de Vitest y el guion lo lanza una sola
 vez, con `-t` o `--testNamePattern` en esa misma orden; ahí un `skip` real pasa. Un `-t`
-detrás de `--` no vale: `pnpm test -- -t caso` se lo entrega a Vitest sin filtrar. En
-cualquier otro caso cuentan todas y se declaran con `--omitidas-esperadas N`. Las que
-pytest y bun dejan fuera por filtro no son omitidas.
+detrás de `--` no vale: `pnpm test -- -t caso` se lo entrega a Vitest sin filtrar. Con npm
+tampoco, porque puede quedarse con el `-t`. En cualquier otro caso cuentan todas y se
+declaran con `--omitidas-esperadas N`. Las que pytest y bun dejan fuera por filtro no son
+omitidas.
 
 Lo que no detecta:
 
@@ -89,10 +91,8 @@ Lo que no detecta:
 - Un guion que esconde sus fallos, o que anuncia casos sin correr con texto propio.
 - Un paso cuyo corredor no dejó ni su arranque ni su resumen, si otro sí dejó el suyo.
 
-Rechaza de más un unittest en el que todas las pruebas que corrieron omitieron algún
-`subTest`, porque su registro es igual al de una omitida entera, y uno con `-q` en el que
-los `SkipTest` de `setUpClass` igualan a las que corrieron. Tampoco distingue de un archivo
-vacío la prueba de `node --test` que se llama como uno.
+Puede rechazar de más un unittest con `SkipTest` en `setUpClass` o en `subTest`: suman como
+omitidas sin estar entre las que cuenta `Ran`.
 
 ## Lanzar una prueba rápida de Jale
 

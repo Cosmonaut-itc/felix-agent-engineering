@@ -195,18 +195,11 @@ VITEST = ' RUN  v3.2.4 /copia\n\n Test Files  1 passed (1)\n      Tests  2 passe
 BUN = 'bun test v1.3.0 (abc)\n\n 4 pass\n 0 fail\n 9 expect() calls\nRan 4 tests across 1 file. [83.00ms]\n'
 
 
-def nodo(total, omitidas=0, por_hacer=0, marca='ℹ'):
-    pasan = total - omitidas - por_hacer
-    datos = (('tests', total), ('suites', 0), ('pass', pasan), ('fail', 0), ('cancelled', 0),
-             ('skipped', omitidas), ('todo', por_hacer), ('duration_ms', 9.5))
-    return ''.join(f'{marca} {nombre} {valor}\n' for nombre, valor in datos)
-
-
 class PruebasFormatos(unittest.TestCase):
     """Cada texto imita lo que imprime el corredor; los números esperados están contados a mano."""
 
     def leido(self, texto):
-        resumenes, cortados = boat_rapidas.leer_resumenes(texto)
+        resumenes, cortados, _ = boat_rapidas.leer_resumenes(texto)
         return [tuple(r) for r in resumenes], cortados
 
     def test_lee_cada_corredor(self):
@@ -222,13 +215,9 @@ class PruebasFormatos(unittest.TestCase):
             'Ran 2 tests in 0.012s\n\nOK\n': ('unittest', 2, 0),
             'Ran 0 tests in 0.000s\n\nNO TESTS RAN\n': ('unittest', 0, 0),
             'Ran 0 tests in 0.000s\n\nOK (skipped=1)\n': ('unittest', 0, 1),
-            # `SkipTest` en `setUpClass` suma en skipped y no en Ran; en `subTest`, una por caso.
-            's.\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n': ('unittest', 1, 1),
-            's.sssx\n---\nRan 4 tests in 0.012s\n\nOK (skipped=4, expected failures=1)\n': ('unittest', 2, 4),
-            "setUpClass (t.A) ... skipped 'x'\ntest_c (t.B.test_c) ... ok\n\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n":
-                ('unittest', 1, 1),
-            's\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n': ('unittest', 0, 1),
-            'sss\n---\nRan 1 test in 0.012s\n\nOK (skipped=3)\n': ('unittest', 0, 3),
+            # `SkipTest` en `setUpClass` o en `subTest` suma en skipped y no en Ran: se queda corta, sin bajar de cero.
+            's.\n---\nRan 1 test in 0.012s\n\nOK (skipped=1)\n': ('unittest', 0, 1),
+            'sss.\n---\nRan 2 tests in 0.012s\n\nOK (skipped=3)\n': ('unittest', 0, 3),
             BUN: ('bun', 4, 0),
             ' 1 pass\n 1 skip\n 2 todo\n 30 filtered out\n 0 fail\nRan 4 tests across 1 file. [1.20s]\n': ('bun', 1, 3),
             'bun test v1.3.0 (abc)\n....\n\n2 pass\n1 skip\n1 todo\n5 filtered out\n0 fail\n1 snapshots, 2 expect() calls\n'
@@ -245,8 +234,6 @@ class PruebasFormatos(unittest.TestCase):
             'No test files found, exiting with code 0\n': ('vitest', 0, 0),
             'web:test:       Tests  2 passed (2)\n': ('vitest', 2, 0),
             'packages/web test:       Tests  2 passed (2)\n': ('vitest', 2, 0),
-            nodo(5, 1, 1): ('node', 3, 2),
-            nodo(5, 1, marca='#'): ('node', 4, 1),
             'Running 4 tests using 1 worker\n\n  1 flaky\n    [chromium] › a.ts:1:1 › a\n  2 skipped\n'
             '  1 passed (30.5s)\n': ('playwright', 2, 2),
             'Running 9 tests using 2 workers\n  1 failed\n    a.ts › a\n  3 did not run\n  5 passed (1.1m)\n':
@@ -268,51 +255,12 @@ class PruebasFormatos(unittest.TestCase):
             with self.subTest(texto):
                 self.assertEqual(self.leido(texto), ([], []))
 
-    def test_archivo_de_node_sin_pruebas_no_cuenta_como_ejecutada(self):
-        for nombre in ('vacio.test.mjs', 'con espacio/vacio uno.test.mjs', '/copia/otro-test.js', 'test.js', 'test-x.mjs', 'algo_test.cjs',
-                       'test/foo.js', 'test/sub/foo.ts', '/una copia/test/foo.js', '/una copia/a b/test.js', 'a/test-x.mjs'):
-            with self.subTest(nombre):
-                self.assertEqual(self.leido(f'✔ {nombre} (12.5ms)\n' + nodo(1)), ([('node', 0, 0)], []))
-                tap = f'TAP version 13\n# Subtest: {nombre}\nok 1 - {nombre}\n1..1\n' + nodo(1, marca='#')
-                self.assertEqual(self.leido(tap), ([('node', 0, 0)], []))
-
-    def test_archivo_vacio_de_node_tras_un_texto_sin_salto(self):
-        self.assertEqual(self.leido('pegado✔ a.test.mjs (12.5ms)\n' + nodo(1)), ([('node', 0, 0)], []))
-
-    def test_prueba_de_node_con_titulo_parecido_a_una_ruta_cuenta(self):
-        for titulo in ('lee test/foo.js', 'corre el test', 'contest.js', 'a/latest.js', 'test/foo.js con datos'):
-            with self.subTest(titulo):
-                self.assertEqual(self.leido(f'✔ {titulo} (12.5ms)\n' + nodo(1)), ([('node', 1, 0)], []))
-        # Un archivo vacío sale siempre sin sangría.
-        self.assertEqual(self.leido('▶ rutas\n  ✔ test/foo.js (1ms)\n✔ rutas (2ms)\n' + nodo(1)), ([('node', 1, 0)], []))
-
-    def test_grupo_omitido_de_node_cuenta_aunque_su_resumen_diga_cero(self):
-        casos = (('✔ a (1ms)\n﹣ grupo (0.1ms) # SKIP\n', 1, 0, 0, 1),
-                 ('✔ a (1ms)\n﹣ grupo (0.1ms) # sin red\n', 1, 0, 0, 1),
-                 ('✔ a (1ms)\n▶ grupo\n  ✔ b (1ms) # TODO\n✔ grupo (2ms) # TODO\n', 2, 0, 1, 2),
-                 ('✔ a (1ms)\n﹣ grupo (0.1ms) # SKIP\n⚠ falla (1ms) # luego\n', 2, 0, 1, 2),
-                 # Sin marcas vale el resumen.
-                 ('✔ a # raro (1ms)\n', 3, 1, 1, 2))
-        for texto, total, omitidas, por_hacer, esperadas in casos:
-            with self.subTest(texto):
-                esperado = ([('node', total - omitidas - por_hacer, esperadas)], [])
-                self.assertEqual(self.leido(texto + nodo(total, omitidas, por_hacer)), esperado)
-        tap = ('TAP version 13\nok 1 - a \\# raro\n# Subtest: g\nok 2 - g # SKIP\n    ok 1 - b # TODO luego\n    1..1\n'
-               'ok 3 - h # TODO\n1..3\n')
-        self.assertEqual(self.leido(tap + nodo(2, 0, 1, marca='#')), ([('node', 1, 3)], []))
-
     def test_una_linea_larga_no_frena_la_lectura_de_pytest(self):
         for trozo in ('1 passed, ', '1 a, ', '1 passed '):
             with self.subTest(trozo):
                 inicio = time.process_time()
                 self.assertEqual(self.leido(trozo * (100_000 // len(trozo)) + '\n' + PYTEST), ([('pytest', 3, 0)], []))
                 self.assertLess(time.process_time() - inicio, 2)
-
-    def test_tap_sin_pie_vale_si_su_plan_cuadra(self):
-        tap = ('TAP version 13\n1..2\nok 1 - a.test.ts # time=9ms {\n    1..2\n    ok 1 - x # time=1ms\n'
-               '    ok 2 - y # SKIP\n}\nok 2 - z # TODO luego\n')
-        self.assertEqual(self.leido(tap), ([('tap', 1, 2)], []))
-        self.assertEqual(self.leido('TAP version 13\n1..0\n'), ([('tap', 0, 0)], []))
 
     def test_corredor_que_arranco_sin_resumen_queda_cortado(self):
         casos = {
@@ -322,10 +270,6 @@ class PruebasFormatos(unittest.TestCase):
             'Ran 4 tests across 1 file. [83.00ms]\n': 'bun',
             ' RUN  v3.2.4 /copia\n ✓ a.test.ts\n': 'vitest',
             'Running 4 tests using 1 worker\n  ✓ a\n': 'playwright',
-            'ℹ tests 5\nℹ suites 0\n': 'node',
-            'TAP version 13\n1..3\nok 1 - a\n': 'tap',
-            'TAP version 13\nok 1 - a\n': 'tap',
-            'TAP version 13\n1..1\nok 1 - a\nBail out! sin base\n': 'tap',
         }
         for texto, corredor in casos.items():
             with self.subTest(texto):
@@ -334,11 +278,6 @@ class PruebasFormatos(unittest.TestCase):
                 otro = BUN if corredor != 'bun' else VITEST
                 self.assertEqual(self.leido(otro + texto)[1], [corredor])
                 self.assertEqual(self.leido(texto + otro)[1], [corredor])
-
-    def test_tap_cortado_no_lo_tapa_otro_tap(self):
-        cortado, entero = 'TAP version 13\n1..3\nok 1 - a\n', 'TAP version 13\n1..1\nok 1 - a\n'
-        for texto in (cortado + entero, entero + cortado, cortado + entero + nodo(1, marca='#')):
-            self.assertEqual(self.leido(texto)[1], ['tap'])
 
 
 class PruebasVerdes(unittest.TestCase):
@@ -377,18 +316,24 @@ class PruebasVerdes(unittest.TestCase):
 
     def test_sin_pruebas_no_apaga_las_demas_reglas(self):
         for texto, razon in (('no tests ran in 0.01s\n', '0 pruebas'), ('1 passed, 1 skipped in 0.10s\n', '--omitidas-esperadas 1'),
-                             ('TAP version 13\n1..3\nok 1 - a\n', 'tap'), (' RUN  v3.2.4 /x\n', 'vitest')):
+                             (' RUN  v3.2.4 /x\n', 'vitest')):
             self.assertIn(razon, self.motivo(texto, sin_pruebas=True))
         self.assertEqual(self.motivo(PYTEST, sin_pruebas=True), '')
 
-    def test_corte_no_lo_tapa_otro_resumen(self):
-        self.assertIn('tap', self.motivo(BUN + 'TAP version 13\n1..3\nok 1 - a\n', 'bun test'))
+    def test_node_y_tap_no_se_leen(self):
+        for salida in ('TAP version 13\n1..1\nok 1 - a\n', 'packages/web test: TAP version 13\n', '# tests 1\n',
+                       '✔ a (1ms)\n\x1b[34mℹ tests 1\x1b[39m\nℹ suites 0\n', 'texto sin salto ℹ tests 1\n'):
+            for texto in (salida, salida + BUN, BUN + salida):
+                for sin_pruebas in (False, True):
+                    with self.subTest(texto, sin_pruebas=sin_pruebas):
+                        self.assertIn('no se lee', self.motivo(texto, omitidas=9, sin_pruebas=sin_pruebas))
 
     def test_filtro_de_vitest_informa_sin_rechazar(self):
         texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
         verificar = 'echo "VERIFICAR_CHECK_INICIO n=1: "\'npx vitest run -t caso\'\nbash -c \'npx vitest run -t caso\'\n'
         for guion in ('npx vitest run -t "a|b"', "vitest run --testNamePattern='un caso'", 'x/.bin/vitest run a.vitest.ts -t=caso',
-                      'pnpm --filter web test -t caso', 'pnpm exec -- vitest run -t caso', 'bun run test:unit -t caso', 'npx vitest run a \\\n  -t caso',
+                      'pnpm --filter web test -t caso', 'pnpm exec -- vitest run -t caso', 'bun run test:unit -t caso',
+                      'npx vitest run a \\\n  -t caso', 'npm ci && npx vitest run -t caso',
                       'bun test -t otro\nvitest run -t caso', verificar):
             with self.subTest(guion):
                 r = boat_rapidas.juzgar(texto, guion)
@@ -399,8 +344,9 @@ class PruebasVerdes(unittest.TestCase):
         texto = VITEST.replace('2 passed (2)', '1 passed | 8 skipped (9)')
         for guion in ('', 'npx vitest run', 'vitest run -t a\nvitest run b', 'vitest run -t a; pnpm test', 'bun test -t a\nvitest run b',
                       'bun test -t a; vitest run b', 'vitest run b; bun test -t a', 'vitest run b | sort -t x', 'bun test -t a',
-                      'vitest run a -test',
-                      'pnpm --filter web test -- -t caso', 'vitest run -- a -t caso', 'vitest run a # -t caso', '# vitest run -t a\nbash otro.sh', 'echo vitest run -t a; bash otro.sh', 'timeout -t 9 vitest run'):
+                      'vitest run a -test', 'pnpm --filter web test -- -t caso', 'vitest run -- a -t caso', 'vitest run a # -t caso',
+                      'npm test --testNamePattern=caso a.ts', 'npm test -t a.ts', 'npm test -- -t caso', 'npm exec vitest -t caso',
+                      'npm test\nvitest run -t a', '# vitest run -t a\nbash otro.sh', 'echo vitest run -t a; bash otro.sh', 'timeout -t 9 vitest run'):
             with self.subTest(guion):
                 self.assertIn('--omitidas-esperadas 8', self.motivo(texto, guion))
         # Dos resúmenes para un solo paso, como en un bucle.

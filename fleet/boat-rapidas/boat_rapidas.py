@@ -69,30 +69,18 @@ PYTEST = re.compile(rf'(?:^|(?<=[^,] ))(?P<p>no tests ran|{_PARTES}) in [\d.]+s(
 PYTEST_ALGO = re.compile(r'\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?)\b')
 PYTEST_AVISOS = re.compile(r'(?:=+ )?\d+ warnings? in ')
 UNITTEST = re.compile(r'^Ran (\d+) tests? in [\d.]+s\n+(?:OK|FAILED|NO TESTS RAN)(?: \((.*)\))?$', re.M)
-# Lo que unittest muestra de cada prueba que corrió: `.` o `x` en la última línea antes del resumen, o su línea con `-v`.
-UNITTEST_CORRIO = re.compile(r'^[.sx]+(?=\n-+\n\Z)|^test\w* \(.*\) \.\.\. (?:ok|expected failure)$', re.M)
 VITEST = re.compile(r'^ *Tests  (?:no tests|(\d+ [a-z][\w |]*) \((\d+)\))$|^No test files found', re.M)
-NODE = re.compile(r'^[ℹ#] tests (\d+)\n(?:[ℹ#] suites \d+\n)?[ℹ#] pass \d+\n[ℹ#] fail \d+\n[ℹ#] cancelled \d+\n'
-                  r'[ℹ#] skipped (\d+)\n[ℹ#] todo (\d+)$', re.M)
-# node --test da por pasada, con su ruta por nombre y sin sangría, la prueba de un archivo que no registra ninguna. Son las
-# rutas que Node busca, y `.spec`. Delante de ✔ puede ir pegado lo que imprimió el archivo.
-NODE_VACIO = re.compile(r'(?:(?<! )✔|^ok \d+ -) (?:(?:.*/)?(?:test/.*|test(?:-[^/\n]*)?)|.*[._-](?:test|spec))\.[cm]?[jt]sx?'
-                        r'(?: \([\d.]+ms\))?$', re.M)
-# Node marca así toda prueba o grupo omitido o por hacer. Los grupos no suman en `skipped` ni en `todo`.
-NODE_OMITIDA = re.compile(r'[✔﹣⚠] .* \([\d.]+ms\) # |^ *(?:not )?ok \d+ - .*(?<!\\)# (?:SKIP|TODO)\b', re.M)
 BUN = re.compile(r'((?:^(?: *\d+ (?:pass|fail|skip|todo|filtered out|expect\(\)|errors?|snapshots?)|snapshots: )[^\n]*\n){1,12})'
                  r'^Ran \d+ tests? across|^error: regex .* matched 0 tests|^The following filters did not match any test files', re.M)
 PLAYWRIGHT = re.compile(r'(?:^  \d+ (?:failed|interrupted|flaky|skipped|did not run|passed \([\d.]+m?[smh]\))$\n?(?:^    .*\n|^\n)*)+'
                         r'|^Error: No tests found', re.M)
-TAP = re.compile(r'^TAP version 1[34]$', re.M)
-TAP_PRUEBA = re.compile(r'^ *(?:not )?ok \d+\b.*$', re.M)
-TAP_PLAN = re.compile(r'^ *1\.\.(\d+)', re.M)
-# Lo que cada corredor imprime al arrancar o al empezar su resumen. TAP se revisa aparte, por tramos.
+# Arranque o pie de `node --test` y de TAP, que no se leen. Delante puede ir pegado lo que imprimió una prueba.
+SIN_LECTOR = re.compile(r'(?:TAP version 1[34]|ℹ tests \d+|^# tests \d+)$', re.M)
+# Lo que cada corredor imprime al arrancar o al empezar su resumen.
 ARRANQUES = {
     'pytest': re.compile(r'^=+ test session starts =+$', re.M),
     'unittest': re.compile(r'^Ran \d+ tests? in ', re.M),
     'vitest': re.compile(r'^ *(?:RUN|DEV)  v\d', re.M),
-    'node': re.compile(r'^[ℹ#] tests \d+$', re.M),
     'bun': re.compile(r'^bun test v\d', re.M),
     'playwright': re.compile(r'^Running \d+ tests? using \d+ workers?', re.M),
 }
@@ -104,7 +92,7 @@ def cuantas(texto, nombres):
 
 
 def leer_resumenes(texto):
-    """Lee el registro completo. Devuelve (resúmenes, corredores que arrancaron y no dejaron el suyo).
+    """Lee el registro completo. Devuelve (resúmenes, corredores que arrancaron y no dejaron el suyo, si hay un formato sin lector).
 
     Omitida es también la prueba por hacer (`todo`); las que un filtro deja fuera de pytest o bun, no.
     """
@@ -118,22 +106,12 @@ def leer_resumenes(texto):
         inicio = texto.rfind('\n', 0, m.start()) + 1
         if m['p'] == 'no tests ran' or PYTEST_ALGO.search(m['p']) or PYTEST_AVISOS.match(texto, inicio):
             anotar('pytest', cuantas(m['p'], 'passed|failed|xfailed|xpassed'), cuantas(m['p'], 'skipped|subtests skipped'))
-    desde = 0
     for m in UNITTEST.finditer(texto):
         omitidas = sum(map(int, re.findall(r'skipped=(\d+)', m[2] or '')))
-        # Un `SkipTest` en `setUpClass` o en `subTest` suma en skipped y no en Ran: la resta puede quedarse corta.
-        corrieron = sum(1 if v[0] == 't' else len(v) - v.count('s') for v in UNITTEST_CORRIO.findall(texto, desde, m.start()))
-        anotar('unittest', max(int(m[1]) - omitidas, corrieron), omitidas)
-        desde = m.end()
+        anotar('unittest', int(m[1]) - omitidas, omitidas)
     for m in VITEST.finditer(texto):
         ejecutadas = cuantas(m[1], 'passed|failed|expected fail')
         anotar('vitest', ejecutadas, int(m[2] or 0) - ejecutadas)
-    desde = 0
-    for m in NODE.finditer(texto):
-        omitidas = int(m[2]) + int(m[3])
-        marcadas = len(NODE_OMITIDA.findall(texto, desde, m.start()))
-        anotar('node', int(m[1]) - omitidas - len(NODE_VACIO.findall(texto, desde, m.start())), max(omitidas, marcadas))
-        desde = m.end()
     for m in BUN.finditer(texto):
         anotar('bun', cuantas(m[1], 'pass|fail'), cuantas(m[1], 'skip|todo'))
     for m in PLAYWRIGHT.finditer(texto):
@@ -145,21 +123,11 @@ def leer_resumenes(texto):
     bloques_bun = sum(m[1] is not None for m in BUN.finditer(texto))
     if 'bun' not in cortados and len(BUN_CIERRE.findall(texto)) > bloques_bun:
         cortados.append('bun')
-    for tramo in TAP.split(texto)[1:]:
-        if re.search(r'^# tests \d+$', tramo, re.M):
-            continue  # Pie de node --test: ya se contó, o quedó cortado, arriba.
-        lineas, planes = TAP_PRUEBA.findall(tramo), TAP_PLAN.findall(tramo)
-        if not planes or len(lineas) != sum(map(int, planes)) or re.search(r'^ *Bail out!', tramo, re.M):
-            cortados.append('tap')
-            continue
-        pruebas = [linea for linea in lineas if not linea.endswith('{')]
-        omitidas = sum(bool(re.search(r'(?i)(?<!\\)# (?:skip|todo)\b', linea)) for linea in pruebas)
-        anotar('tap', len(pruebas) - omitidas, omitidas)
-    return resumenes, cortados
+    return resumenes, cortados, bool(SIN_LECTOR.search(texto))
 
 
 # Para avisar antes basta con que el guion nombre un corredor en cualquier parte.
-NOMBRA_CORREDOR = re.compile(r'\b(?:pytest|unittest|vitest|playwright)\b|\btest_\w+\.py\b|--test\b|'
+NOMBRA_CORREDOR = re.compile(r'\b(?:pytest|unittest|vitest|playwright)\b|\btest_\w+\.py\b|'
                              r'\b(?:bun|npm|pnpm|yarn|turbo)\b.*\btest\b')
 
 
@@ -171,19 +139,22 @@ FILTRO_VITEST = re.compile(r'(?:(?!\s--\s)[^;|&\n#])*\s(?:-t|--testNamePattern)(
 
 
 def filtra_vitest(guion):
-    """¿Consta que el único paso de Vitest del guion lleva `-t`? Ante la duda, no: sus omitidas cuentan."""
+    """¿Consta que el único paso de Vitest del guion lleva `-t`? Ante la duda, no: sus omitidas cuentan.
+
+    Con npm nunca consta: puede quedarse con el `-t` sin pasarlo.
+    """
     # verificar.py anuncia cada orden en un echo antes de correrla.
     guion = re.sub(r'^echo "VERIFICAR_CHECK_INICIO .*\n', '', guion.replace('\\\n', ' '), flags=re.M)
     lanzados = list(LANZA_VITEST.finditer(guion))
     if len(lanzados) != 1 or not FILTRO_VITEST.match(guion, lanzados[0].end()):
         return False
-    antes = guion[:lanzados[0].start()].rpartition('\n')[2]
-    return not re.search(r'#|\b(?:echo|printf)\b', antes)
+    linea = guion[:lanzados[0].end()].rpartition('\n')[2]
+    return not re.search(r'#|\b(?:echo|printf)\b|\bnpm\b[^;|&]*$', linea)
 
 
 def juzgar(texto, guion='', omitidas=None, sin_pruebas=False):
     """¿El registro de una corrida que salió con 0 vale como verde? `motivo` vacío: sí."""
-    resumenes, cortados = leer_resumenes(texto)
+    resumenes, cortados, sin_lector = leer_resumenes(texto)
     # Vitest cuenta como omitidas las que `-t` deja fuera.
     de_vitest = [r.omitidas for r in resumenes if r.corredor == 'vitest']
     fuera = de_vitest[0] if len(de_vitest) == 1 and filtra_vitest(guion) else 0
@@ -193,7 +164,9 @@ def juzgar(texto, guion='', omitidas=None, sin_pruebas=False):
     maximo = omitidas or 0
     leido = f'{ejecutadas} ejecutadas y {cuentan} omitidas (resúmenes: {len(resumenes)})'
     motivo = ''
-    if cortados:
+    if sin_lector:
+        motivo = 'el registro trae salida de `node --test` o TAP, que aquí no se lee; usa otro reportero o --entorno desk'
+    elif cortados:
         motivo = f'arrancó y no dejó un resumen completo: {", ".join(cortados)}; busca en el registro dónde se cortó'
     elif not resumenes and not sin_pruebas:
         motivo = 'ningún resumen de pruebas legible; si el comando no corre pruebas, añade --sin-pruebas (tras verificar.py, BOAT_RAPIDAS_SIN_PRUEBAS=1)'
