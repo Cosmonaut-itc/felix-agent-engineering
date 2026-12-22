@@ -36,6 +36,8 @@ boat-rapidas --entorno auto --worktree "$PWD" --owner sesion-1 \
 - **Nunca corre dos veces.** Si Boat la arrancó, si queda una reserva por conciliar o
   si cortaste la espera, devuelve el código de `run.sh` y su carpeta, que dice cómo
   reanudar.
+- **Un verde vacío no cuenta.** Si Boat termina con 0, el comando lee el registro y
+  puede salir con 77. Lo explica «Qué verde cuenta».
 - **Evidencia.** stdout trae sólo la carpeta de la corrida que vale. El intento
   rechazado queda en `<evidencia>/boat-rechazos/`.
 
@@ -43,8 +45,48 @@ boat-rapidas --entorno auto --worktree "$PWD" --owner sesion-1 \
 Linux y recibe sólo los archivos rastreados del commit: instala las dependencias en
 el guion. Tiene `bun`, `pytest-dirigida.sh` y Docker con PostgreSQL. No la uses si la
 prueba necesita `.env`, `excels/`, la historia de Git, macOS o un servicio del desk,
-ni si se omite sola cuando le falta algo: saldría verde sin haber corrido. En esos
-casos llama a `run.sh`.
+ni si se omite sola cuando le falta algo. En esos casos llama a `run.sh`.
+
+### Qué verde cuenta
+
+Cuando la prueba termina con 0 en Boat, `boat-rapidas` suma los resúmenes de pytest,
+unittest, bun, Vitest, `node --test` y Playwright que haya en `remoto.log`. Sale con 77,
+sin relanzar en otro host, si:
+
+- ningún resumen es legible;
+- algún resumen dice cero ejecutadas, aunque otro sí haya corrido;
+- un corredor arrancó y no dejó su resumen completo, o el guion lanza un paso de
+  pruebas y falta el suyo;
+- hay más omitidas que las declaradas. Las `todo` son omitidas. Una prueba omitida en un
+  paso y ejecutada en otro también cuenta como omitida.
+
+El mensaje dice qué leyó y qué opción falta:
+
+| Opción | Tras `verificar.py` o `rojo.py` | Declara |
+|---|---|---|
+| `--omitidas-esperadas N` | `BOAT_RAPIDAS_OMITIDAS_ESPERADAS=N` | el máximo de omitidas; sin ella es 0 |
+| `--sin-pruebas` | `BOAT_RAPIDAS_SIN_PRUEBAS=1` | el comando no corre pruebas, como lint o tipos; si aparece un resumen, valen las demás reglas |
+
+Pon la variable sólo en esa invocación, sin exportarla. Si la corrida sale al desk o a la
+Mini, las dos se ignoran con un aviso. Si el guion no nombra un corredor conocido y falta
+`--sin-pruebas`, el comando avisa antes de pedir lugar.
+
+El conteo, lo declarado y el motivo quedan en `conteo.json`, junto a `recibo.json`, que no
+cambia: dice lo que pasó en la VM. Un rojo o una espera cortada salen como siempre, sin
+conteo. `verificar.py` clasifica el 77 como `infra`, nunca como verde; el motivo está en su
+`lanzador.log`.
+
+Con `-t`, Vitest cuenta como omitidas las que el filtro deja fuera. Si el guion filtra así
+todos sus pasos de Vitest, esas omitidas se informan sin rechazar y un `skip` real pasa.
+Las que pytest y bun dejan fuera por filtro no son omitidas.
+
+Lo que no detecta:
+
+- Quien llama directo a `run.sh`, también con `--entorno boat` o `--reanudar`, no pasa por
+  esta comprobación.
+- Un guion que esconde sus fallos, o que anuncia casos sin correr con texto propio.
+- La falta del resumen de un paso que está en un `if`, un bucle, una función, tras `||` o
+  en otro guion, si ese corredor tampoco imprimió su arranque.
 
 ## Lanzar una prueba rápida de Jale
 
@@ -68,6 +110,7 @@ completo.
   que la recoge. Cada lanzamiento es una corrida nueva: rechaza `SEN_RUN_ID` y un log ya
   usado, también con el interruptor apagado. Antes de lanzar reserva el log con
   `<log>.boat-rapidas`, que se queda; si no puede crearlo, sale con 2 sin lanzar nada.
+- **Sin revisión del verde.** «Qué verde cuenta» no se aplica a Jale.
 - **Otros rechazos.** Si Boat falla antes de arrancar la prueba, el lanzador de Jale la
   manda él mismo al desk, en el carril normal.
 
