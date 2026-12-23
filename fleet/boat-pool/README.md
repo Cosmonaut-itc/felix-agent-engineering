@@ -50,6 +50,9 @@ renovación es una **expansión acotada**:
   admitiría más plazo que el reservado. Dentro de ese margen no se
   distingue de un alargue ajeno, pero su coste ya está reservado. Un plazo
   mayor se rechaza como alargue sin expansión.
+- Si el primer plazo que se conoce ya pasa de lo reservado, porque la respuesta
+  se perdió o Boat aplicó tarde la petición, la reserva crece hasta cubrirlo
+  desde el momento en que se hizo.
 - El corte que ya proyecta el primer plazo deja contado sólo lo que aún puede
   crecer. Ese resto se suelta con la VM lista y `RECOUNT` vencido.
 - Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM

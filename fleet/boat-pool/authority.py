@@ -488,6 +488,20 @@ class Authority:
             session['end'] = row['through']
 
     @staticmethod
+    def note_deadline(item, hasta):
+        """Anota un plazo y deja reservado todo el gasto posible hasta él y su cola, desde que se reservó.
+
+        Sin la respuesta no se sabe si un plazo mayor es una petición aplicada tarde o un segundo conteo:
+        se reserva el caso caro.
+        """
+        tail = item.get('cola_s', 0)
+        span, need = item['ttl'] + tail + item.get('conteo_s', 0), hasta + tail - item['creada']
+        if need > span:
+            for field in ('seconds', 'micro'):
+                item[field] = -(-item[field] * need // span)
+        item['hasta'] = hasta
+
+    @staticmethod
     def latest(item):
         """El mayor archiveAfter que explica una respondida, con el segundo conteo que Boat aún puede hacer."""
         recount = item.get('conteo_s')
@@ -553,11 +567,12 @@ class Authority:
                     if vm is None or now >= dead + APPLY_MARGIN + item['ttl'] + item.get('cola_s', 86400):
                         del expansions[key]
                     continue
-                item.update(state='respondida', respondida=now, hasta=after if after else now + item['ttl'])
+                item.update(state='respondida', respondida=now)
+                self.note_deadline(item, after if after else now + item['ttl'])
             if item.get('conteo_s') and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
                 after = boat_end(vm, 'archiveAfter')
                 if item['hasta'] < after <= self.latest(item):
-                    item['hasta'] = after
+                    self.note_deadline(item, after)
                 if now > item['creada'] + item['conteo_s']:
                     item['conteo_s'] = 0
             if vm is None or (not live and vm.get('stoppedAt')
@@ -643,7 +658,8 @@ class Authority:
                 after = boat_end(sandbox, 'archiveAfter')
             except (KeyError,) + INVALID:
                 after = now + item['ttl']
-            item.update(state='respondida', respondida=now, hasta=after)
+            item.update(state='respondida', respondida=now)
+            self.note_deadline(item, after)
             self.commit(book)
 
     def publish(self, initial):

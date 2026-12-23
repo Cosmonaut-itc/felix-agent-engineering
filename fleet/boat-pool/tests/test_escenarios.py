@@ -212,7 +212,7 @@ class Expansiones(Escenario):
         self.at(200)
         self.rejected('plazo alargado sin expansión del libro')
 
-    def corte_durante_el_arranque(self, raw=600000, respuesta=0, perdida=False):
+    def corte_durante_el_arranque(self, raw=600000, respuesta=0, perdida=False, corte=True):
         """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista.
 
         Boat aplica el arranque al recibirlo; su respuesta llega `respuesta` segundos después, o se pierde.
@@ -237,8 +237,9 @@ class Expansiones(Escenario):
                 ticket.send(envio)
         else:
             ticket.send(envio)
-        with patch.object(authority, 'pid_alive', return_value=not perdida):
-            self.passed(100 + respuesta)
+        if corte:
+            with patch.object(authority, 'pid_alive', return_value=not perdida):
+                self.passed(100 + respuesta)
         return p, vm
 
     def lista(self, plazo):
@@ -277,14 +278,26 @@ class Expansiones(Escenario):
                 self.at(210)
                 self.rejected('plazo alargado sin expansión del libro')
 
+    def test_respuesta_perdida_con_el_plazo_ya_crecido_reserva_todo_su_gasto(self):
+        # 211160 es lo justo para el arranque y 800 para renovar 300 s; el plazo recuperado pasa en 1 s de lo reservado.
+        p, vm = self.corte_durante_el_arranque(raw=211160 + 800, perdida=True, corte=False)
+        self.lista(80 + authority.RECOUNT + 9000)
+        self.at(80 + authority.RECOUNT + 1)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
+                p.authority.expansion(vm, 'renew', 300)
+            p.authority.expansion(vm, 'renew', 299)
+        item, = (row for row in self.book()['expansions'].values() if row['vm'] == DOS)
+        self.assertEqual(item['seconds'], 2 * (item['hasta'] + 100 - item['creada']))
+        self.assertEqual(item['seconds'], 2 * (authority.RECOUNT + 1 + 9100))
+
     def test_arranque_guardado_sin_segundo_conteo_no_gana_margen(self):
         # Lo escribió una versión que no reservaba el segundo conteo: nada paga un plazo mayor.
-        self.corte_durante_el_arranque()
-        path = self.root / 'book.json'
-        book = pool.read_json(path)
+        p, _ = self.corte_durante_el_arranque()
+        book = self.book()
         item, = book['expansions'].values()
         del item['conteo_s']
-        pool.atomic_json(path, book)
+        p.authority.commit(book)
         self.lista(130 + 9000)
         self.at(150)
         self.rejected('plazo alargado sin expansión del libro')
