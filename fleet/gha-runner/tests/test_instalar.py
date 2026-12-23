@@ -1,11 +1,13 @@
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tarfile
 import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'instalar.sh'
+PLIST_PUEUED = SCRIPT.parents[1] / 'pueue-desk/launchagents/local.pao.pueue-mini.daemon.plist'
 TOKEN = 'token-de-prueba'
 RUTA = '/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin'
 
@@ -96,8 +98,9 @@ class Instalador(unittest.TestCase):
         # La actualización del runner localiza el servicio por <raíz>/runsvc.sh.
         self.assertIn(f'<string>{self.dir}/runsvc.sh</string>', self.plist.read_text())
         # Misma clase de launchd que pueued: un trabajo de Jale no adelanta a las tareas de Pueue.
-        self.assertIn('<key>ProcessType</key><string>Standard</string>', self.plist.read_text())
-        self.assertNotIn('Interactive', self.plist.read_text())
+        runner, pueued = (plistlib.loads(p.read_bytes()) for p in (self.plist, PLIST_PUEUED))
+        for clave in ('ProcessType', 'Nice'):
+            self.assertEqual(runner[clave], pueued[clave])
         self.assertEqual((self.dir / 'runsvc.sh').read_text(), '#!/bin/bash\n# runsvc de prueba\n')
         self.assertTrue(os.access(self.dir / 'runsvc.sh', os.X_OK))
         self.assertIn(f'bootstrap gui/{os.getuid()} {self.plist}', self.leer('launchctl.log'))
