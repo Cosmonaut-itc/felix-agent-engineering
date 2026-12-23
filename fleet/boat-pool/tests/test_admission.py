@@ -226,7 +226,7 @@ class Ledger(unittest.TestCase):
     def save(self):
         cutoff = self.data['corte'] * 1000
         self.data['lectura'] = dict(desde_ms=cutoff, hasta_ms=cutoff, vivas={
-            rules.digest([key, row.get('generacion')]): cutoff for key, row in self.data['sesiones'].items()})
+            rules.digest([key, row.get('generacion')]): cutoff for key, row in self.data.get('sesiones', {}).items()})
         self.h.api.now = self.data['corte']
         self.h.api.limits = self.data['limites']
         (self.home / 'clock').write_text(str(self.h.api.now))
