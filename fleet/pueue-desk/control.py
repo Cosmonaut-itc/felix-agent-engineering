@@ -98,6 +98,9 @@ RETIRABLE_DESK_GROUPS = frozenset({"suites", "pg5434"}).union(*DESK_TABLES.value
 PERMIT_GROUPS = frozenset().union(*DESK_TABLES.values()) - {"rapidas"}
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
+REMOTE_RUN_COMMAND = re.compile(r'/\S+ (/\S+/remote-run/runs/\d{8}-\d{6}-[0-9a-f]{6})/pueue\.py exec')
+BODEGA_LABEL = 'apotheca-remote-run'
+JALE_JOB_COMMAND = re.compile(r'exec bash (/.+/\.local/state/jale/pueue/job-[A-Za-z0-9]{8})/task\.sh')
 LOG_MAX_BYTES = 1024 * 1024
 STATE_DIR = Path.home() / ".local/state/pao/pueue-desk"
 RACK_LOCK_SECONDS = 1.0
@@ -107,12 +110,14 @@ _CONTROL_HANDLES = ContextVar('control_handles', default=())
 # Historial: bloque independiente de cuotas y arranque. De la admisión sólo lee
 # qué tarea sigue siendo evidencia de un permiso incierto.
 PRUNE_RETENTION = 24 * 60 * 60
+PRUNE_RECEIPT_RETENTION = 6 * 60 * 60
 PRUNE_RAPIDAS_RETENTION = 3 * 60 * 60
 PRUNE_KILLED_RETENTION = 7 * 24 * 60 * 60
 PRUNE_INTERVAL = 60 * 60
 PRUNE_LIMIT = 500
 PRUNE_BATCH = 100
-PRUNE_POLICY = dict(retention=PRUNE_RETENTION, rapidas_retention=PRUNE_RAPIDAS_RETENTION,
+PRUNE_POLICY = dict(retention=PRUNE_RETENTION, receipt_retention=PRUNE_RECEIPT_RETENTION,
+                    rapidas_retention=PRUNE_RAPIDAS_RETENTION,
                     killed_retention=PRUNE_KILLED_RETENTION,
                     interval=PRUNE_INTERVAL, limit=PRUNE_LIMIT, batch=PRUNE_BATCH)
 
@@ -142,6 +147,26 @@ def run_closed(task):
     """False while a remote-run folder lacks exit: the vigilante finds that orphan only through Pueue."""
     path = task.get('path')
     return isinstance(path, str) and ('/remote-run/runs/' not in path or os.path.exists(os.path.join(path, 'exit')))
+
+
+def has_receipt(task):
+    """True once the launcher's own folder holds the result: remote-run's exit or Jale's result.json."""
+    command = task.get('command')
+    for pattern, receipt in ((REMOTE_RUN_COMMAND, 'exit'), (JALE_JOB_COMMAND, 'result.json')):
+        folder = pattern.fullmatch(command) if isinstance(command, str) else None
+        if folder:
+            return os.path.isfile(os.path.join(folder[1], receipt))
+    return False
+
+
+def prune_retention(task, result):
+    if result == 'Killed':
+        return 'killed_retention'
+    if task.get('label') == BODEGA_LABEL:  # Its launcher reports the run as lost once the task is gone.
+        return 'retention'
+    if task.get('group') == 'rapidas':
+        return 'rapidas_retention' if run_closed(task) else 'retention'
+    return 'receipt_retention' if has_receipt(task) else 'retention'
 
 
 def select_prune(tasks, now, policy=None, protected=()):
@@ -192,8 +217,7 @@ def select_prune(tasks, now, policy=None, protected=()):
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             counts['omitidas'] += 1
             continue
-        cutoff = now - policy['killed_retention' if result == 'Killed' else
-                              'rapidas_retention' if task.get('group') == 'rapidas' and run_closed(task) else 'retention']
+        cutoff = now - policy[prune_retention(task, result)]
         numerator, denominator = cutoff.as_integer_ratio()
         boundary = divmod(numerator * 1_000_000_000 // denominator, 1_000_000_000)
         if ident in protected:
