@@ -751,6 +751,148 @@ hook() {
     printf '%s' "$1" | LAPTOP_GUARD_LAPTOP=${2:-1} "$SCRIPTS/laptop-guard"
 }
 
+git_grep_guard() {
+    python3 - "$SCRIPTS/git-grep-guard" "$TEST_TMP/git-grep" "$BASH" <<'PY_GITGREP'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+script, root, bash = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+assert script.is_file() and os.access(str(script), os.X_OK), 'falta git-grep-guard ejecutable'
+# El hook sólo mira si las rutas existen: no hace falta un repositorio.
+repo = root / 'repo'
+(repo / 'src').mkdir(parents=True)
+(repo / 'src/a.ts').write_text('foo\n', encoding='utf-8')
+(repo / 'README.md').write_text('foo\n', encoding='utf-8')
+
+
+def raw(text, env=None):
+    result = subprocess.run([bash, str(script)], input=text, text=True, stdout=subprocess.PIPE, env=env)
+    assert result.returncode == 0, result
+    return result.stdout
+
+
+def run(command, tool='Bash', cwd=repo):
+    return raw(json.dumps({'tool_name': tool, 'cwd': str(cwd), 'tool_input': {'command': command}}))
+
+
+def allow(command, **options):
+    output = run(command, **options)
+    assert output == '', ('debía permitir', command, output)
+
+
+def deny(command, expected='-I', **options):
+    output = run(command, **options)
+    assert output, ('debía negar', command)
+    value = json.loads(output)
+    decision = value['hookSpecificOutput']
+    assert decision['hookEventName'] == 'PreToolUse', value
+    assert decision['permissionDecision'] == 'deny', value
+    reason = decision['permissionDecisionReason']
+    assert expected in reason and 'git grep -I' in reason, (command, reason)
+    assert value['systemMessage'].startswith('git-grep-guard:'), value
+
+
+# a) Revisiones sin -I.
+for command in (
+    'git grep foo HEAD', 'git grep -l -i -E "a|b" HEAD~3', 'git grep foo main -- src',
+    'git grep foo -- ; git grep foo v1.2.3', 'git grep -e foo HEAD', 'git grep -e foo -e bar abc1234',
+    'git grep -ie foo HEAD', 'git grep -f patrones.txt HEAD', 'git grep --threads 2 foo HEAD',
+    'git grep -A 3 foo HEAD', 'git grep -C3 foo HEAD', r'git grep \( -e a --and -e b \) HEAD',
+    'git grep foo HEAD:src', 'git grep foo HEAD^{tree}', 'git grep foo stash@{0}',
+    'git grep foo origin/main src', 'git grep foo HEAD src', 'git grep -- foo HEAD',
+    'git -C src grep foo HEAD', 'git -c grep.threads=1 grep foo HEAD', 'git --no-pager grep foo HEAD',
+    'git --git-dir .git grep foo HEAD', '/usr/bin/git grep foo HEAD', '"/opt/x y/git" grep foo HEAD',
+    '/x/git-core/git-grep foo HEAD', 'LC_ALL=C git grep foo HEAD', 'env LC_ALL=C git grep foo HEAD',
+    'nice -n 10 git grep foo HEAD', 'timeout 60 git grep foo HEAD', 'time git grep foo HEAD',
+    'command git grep foo HEAD', 'nohup git grep foo HEAD &',
+    'git grep foo $(git rev-list --all)', 'git grep foo `git rev-list --all`',
+    'git grep foo "$rev"', 'git grep foo ${revs[@]}', 'git grep foo "$rev" -- src', 'git grep -l "$pat" $rev',
+    'git rev-list --all | while read -r c; do git grep foo "$c"; done',
+    'for c in $(git rev-list HEAD); do git grep -l foo $c -- src; done',
+    'if ! git grep -q foo HEAD; then echo no; fi', '(cd src && git grep foo HEAD)',
+    'out=$(git grep foo HEAD)', 'echo "$(git grep foo HEAD)"', 'cat <(git grep foo HEAD)',
+    'git log | head; git grep foo HEAD | sort', 'true\ngit grep foo HEAD > out 2>&1',
+    'git grep foo \\\n  HEAD', '2>/dev/null git grep foo HEAD',
+    'bash -c "git grep foo HEAD"', "bash -lc 'git grep foo $1' _ HEAD", 'eval "git grep foo HEAD"',
+    "bash <<'EOF'\ngit grep foo HEAD\nEOF\n", 'cat <<EOF\n$(git grep foo HEAD)\nEOF\n',
+    'f() { git grep foo "$1"; }; f HEAD',
+    # -I que no vale: es el patrón, una ruta, de otro programa o -a lo anula.
+    'git grep -e -I HEAD', 'git grep foo HEAD -- -I', 'git grep foo -I HEAD', 'git grep -I -a foo HEAD',
+    # Antes de -- todo es revisión, aunque exista una ruta con ese nombre.
+    'git grep foo src -- src',
+    # stdin de xargs son argumentos.
+    'git rev-list --all | xargs git grep foo', 'git rev-list --all | xargs -n 40 git grep -l -i -E "a|b"',
+    'git rev-list --all | xargs -I{} git grep foo {}', 'git rev-list --all | xargs -I {} git grep foo {} -- src',
+    'git rev-list --all | xargs -I % sh -c "git grep foo %"', 'xargs -P1 git grep foo < revs',
+    "git rev-list --all | xargs -n 40 sh -c 'git grep -l foo \"$@\"' _",
+    "git rev-list --all | xargs sh -c 'git grep \"$@\"' _", 'xargs -0 -r git grep < args',
+    'xargs env LC_ALL=C git grep foo < revs',
+):
+    deny(command)
+
+# b) Paralelo con xargs, lleve o no -I.
+for command in (
+    'git rev-list --all | xargs -n 40 -P 6 git grep -l -i -E "a|b"',
+    'git rev-list --all | xargs -n 40 -P 6 git grep -I -l foo', 'xargs -P6 git grep -I foo < revs',
+    'xargs -P0 git grep -I foo < revs', 'xargs -P 0 git grep -I foo < revs',
+    'xargs -0P4 git grep -I foo < revs', 'xargs -n1 -P"$(nproc)" git grep -I foo < revs',
+    'xargs -P "$N" git grep -I foo < revs', 'xargs --max-procs=6 git grep -I foo < revs',
+    'xargs --max-procs 6 git grep -I foo < revs', '/usr/bin/xargs -P2 /usr/bin/git -C src grep -I foo < revs',
+    'git ls-files | xargs -P6 git grep foo --', "xargs -P 6 -I{} sh -c 'git grep -I foo {}' < revs",
+    "xargs -P 6 -n 1 bash -c 'x=$0; git grep -I foo \"$x\" | head' < revs",
+    'xargs -P4 nice git grep -I foo < revs', 'xargs -P1 -P4 git grep -I foo < revs',
+):
+    deny(command, expected='xargs -P')
+
+for command in (
+    # Árbol de trabajo e índice.
+    'git grep foo', 'git grep -n foo src', 'git grep foo src/a.ts README.md', 'git grep foo -- HEAD',
+    'git grep -l -i -E "a|b" -- "*.ts"', 'git grep foo "*.ts"', 'git grep foo src/*.ts',
+    'git grep foo src/{a.ts,b.ts}', 'git grep foo ":(exclude)src"', 'git grep --cached foo', 'git grep --cached foo src',
+    'git grep HEAD', 'git grep -e HEAD', 'git grep -e foo -e HEAD', 'git grep "$pat"', 'git grep -e "$pat" -- "$dir"',
+    'git grep foo -- $(git ls-files src)', 'git -C src grep foo a.ts', 'cd src && git grep foo a.ts',
+    'cd src; git grep foo a.ts; cd ..; git grep foo src', '(cd src && git grep foo a.ts); git grep foo src',
+    'cd "$otro" && git grep foo lib/x', 'git grep -A 3 HEAD src', 'git grep --max-depth 1 foo src',
+    'git grep "$@"', 'git grep foo > HEAD', 'git grep foo 2>/dev/null | head -3',
+    # -I antes del patrón.
+    'git grep -I foo HEAD', 'git grep -Ili foo HEAD', 'git grep -lIe foo HEAD', 'git grep -I -l -i -E "a|b" HEAD~3 -- src',
+    'git grep -a -I foo HEAD', 'git -C src grep -I foo $(git rev-list --all)', 'git grep -I foo "$rev"',
+    'git rev-list --all | xargs -n 40 git grep -I -l foo', 'xargs -P1 git grep -I foo < revs',
+    'xargs -P 1 -n 40 git grep -I foo < revs', 'xargs --max-procs=1 git grep -I foo < revs',
+    'xargs -I{} git grep -I foo {} < revs',
+    # xargs con rutas o patrones, o en paralelo sin git grep.
+    'git ls-files | xargs git grep foo --', 'xargs -I{} git grep foo -- {} < rutas',
+    'xargs -I{} git grep {} < palabras', 'git ls-files | xargs -P6 grep foo', 'xargs -P6 -n1 git show < revs | git grep foo',
+    # Texto, no comandos.
+    'echo git grep foo HEAD', 'echo "xargs -P6 git grep foo HEAD"', "grep -rn 'git grep foo HEAD' .",
+    'git commit -m "usa git grep foo HEAD"', "git commit -m 'xargs -P 6 git grep x HEAD'",
+    'git commit -m "$(cat <<\'EOF\'\nno corras git grep foo HEAD; it\'s malo\ngit grep foo HEAD\nEOF\n)"',
+    "cat <<'EOF' > nota.md\ngit grep foo HEAD\nEOF\n", 'cat <<-EOF\n\tgit grep foo HEAD\n\tEOF\n',
+    '# git grep foo HEAD\ngit grep foo', 'git log --grep=foo HEAD', 'git log --grep foo HEAD', 'git help grep',
+    'rg "git grep" HEAD', 'ssh host git grep foo HEAD', 'echo $((1<<2)) grep', '((x = 1<<2)); git grep foo',
+    # Lo que no se puede analizar pasa: lo cubre el vigilante.
+    'git grep foo HEAD "', 'git grep foo $(HEAD', 'git grep "',
+):
+    allow(command)
+
+allow('git grep foo HEAD', tool='Read')
+deny('git grep foo HEAD', cwd=root / 'no-existe')
+allow('git grep foo lib/x', cwd=root / 'no-existe')
+for text in ('', 'no es JSON', '[]', '{}', '{"tool_input":{"command":["git","grep"]}}'):
+    assert raw(text) == '', text
+assert raw(json.dumps({'tool_input': {'command': 'git grep foo HEAD'}})), 'falta tool_name'
+empty_path = root / 'sin-python'
+empty_path.mkdir()
+if os.name != 'nt':
+    env = dict(os.environ, PATH=str(empty_path))
+    assert raw(json.dumps({'tool_input': {'command': 'git grep foo HEAD'}}), env=env) == ''
+print('git-grep-guard: revisiones, paralelo, citas y fallos abiertos verificados')
+PY_GITGREP
+}
+
 rerun_guard() {
     python3 - "$SCRIPTS/rerun-guard" "$TEST_TMP/rerun" "$BASH" <<'PY_RERUN'
 import json
@@ -2929,7 +3071,7 @@ case "$(uname)" in
         ;;
     *) TEST_CASES+=(lifecycle write_options resume_run resume_rejections stop_and_wait_timeout stop_without_supervisor done_after_leftover_child resume_while_resuming execution_timeout stop_tool timeout_tool normal_exit_tool killed_supervisor_tool concurrent_stop impossible_confirmation post_launch_exception popen_failure codex_without_snapshot state_during_launch foreign_group launch_window foreign_supervisor_pid concurrent_resume lost_and_nonzero default_out_and_home store_warnings store_silent launcher_guard merge_train_regressions) ;;
 esac
-TEST_CASES+=(friccion_registrar rerun_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
+TEST_CASES+=(friccion_registrar rerun_guard git_grep_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
 TEST_CASES+=(apto_vigente_cierre)
 # Permite repetir sólo las regresiones contra una copia temporal de otra versión.
 if [ -n "${CODEX_RUN_TEST_CASES:-}" ]; then
