@@ -1295,9 +1295,10 @@ razones efectivas exactamente `pressure` (un tombstone manual también bloquea).
 Una marca con bytes exactos `pressure\n` aporta la misma razón que SQLite;
 conserva la selección FIFO y los gates de la candidatura.
 La Mini y la vía legacy no obtienen admisión incremental. Por debajo de los
-umbrales de reanudar se abren grupos como antes, sin consultar este permiso.
+umbrales de reanudar se abren grupos como antes, sin consultar este permiso, salvo
+que espere una parte del tren (véase «El tren primero»).
 
-Se elige FIFO global por fecha `enqueued_at` UTC, id numérico y grupo; esto no
+Se elige primero una parte del tren y después FIFO global por fecha `enqueued_at` UTC, id numérico y grupo; esto no
 reproduce las prioridades de Pueue. Sólo Queued, con identidad y dependencias
 presentes Done/Success. Running, Paused y Locked cuentan contra el
 `parallel_tasks` vigente. No se alteran cuotas ni se mata trabajo. Pueue 4.0.4
@@ -1360,6 +1361,26 @@ pasada que pausa no lee ni escribe la marca, para que cerrar no dependa de ella.
 completa desde ese momento y el orden empieza de nuevo. Con el reloj ilegible, los
 grupos pesados siguen cerrados. La espera aparece como `cooldown` en `bloqueos`.
 Para revertir basta el controlador anterior, que ignora la marca.
+
+**El tren primero (sólo el desk).** Una parte del tren de merges que espera con lugar
+en su grupo toma el siguiente turno de la guardia. Con presión media, gana la
+candidatura de a una tarea; entre partes del tren, y entre las demás, sigue el FIFO.
+Con presión baja, arranca por id antes de abrir un grupo, con los mismos gates y los
+60 s entre admisiones, y esa pasada no abre ninguno. No se abre su grupo porque
+Pueue tomaría la primera de la fila, que puede ser de una sesión.
+
+La reconoce la etiqueta completa, en los grupos de `TRAIN_GROUPS`: nombre
+`suite-`, `diag-` o `repro-` con el identificador del lote, `repo=` con un commit de 40
+hexadecimales y `sha=` igual al principio de ese commit. El motor trabaja en una
+copia sin `origin` cuya carpeta se llama como el commit, y `remote-run` escribe ese
+nombre; una sesión lleva el nombre de su repositorio. Evita accidentes, no es una
+credencial. Si la etiqueta falta o no cumple, la tarea espera como cualquiera.
+
+Los demás grupos conservan su turno: el tren ocupa como máximo los lugares de sus
+grupos y, con ellos llenos, deja de competir. Si una parte del tren no puede arrancar
+(espera entre admisiones, permiso incierto o error), la pasada abre un grupo como
+antes. No cambia umbrales, cupos ni prioridades de Pueue, y con presión alta no entra
+nadie. Para revertir basta el controlador anterior: no hay estado nuevo.
 
 **Recuperación operativa de unknown.** Primero mantener `maintenance`, detener
 los dos timers/oneshots y tomar el mismo `control.lock`. Inspeccionar una
