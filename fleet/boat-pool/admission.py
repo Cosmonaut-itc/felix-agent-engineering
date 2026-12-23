@@ -139,6 +139,11 @@ def billing(state):
     return condition(state) != 'detenido'
 
 
+def absence(vm, cutoff):
+    """Prueba del cierre, en ese corte, de una VM de política que Boat ya no lista."""
+    return f'boat-ausente-{vm}-{cutoff}'
+
+
 def multiplier(value):
     """El multiplicador exacto de un dato de Boat o de la declaración, como Fraction."""
     if isinstance(value, float):

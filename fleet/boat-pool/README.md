@@ -236,11 +236,14 @@ terminó la lectura anterior hasta que empezó la nueva, las sesiones vivas en l
 dos inventarios, sin margen. A una VM que se enciende, se apaga, cierra o falta no
 se le exige nada en ese cruce: Boat puede listarla sin descontarla. Una sesión
 recién vista viva se exige desde ese corte. Lo que se cobra sigue contando hasta
-el corte o la parada, y lo gastado entre la lectura y el corte, que el saldo leído
-aún no refleja, se resta del crédito disponible. El libro guarda `lectura`
-dentro de `cycle`. El primer corte sobre un libro que no trae `vivas` compara los dos
-cortes, como hacían las versiones anteriores, y si se rechaza lo repite la pasada
-siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
+el corte o la parada. Lo que cada sesión del libro gastó entre la lectura y el
+corte, que el saldo leído aún no refleja, se resta del crédito disponible en ese
+corte. De una VM que Boat dejó de listar no se sabe cuándo paró: se le cuenta hasta
+el corte que la cierra. Una que apareció y desapareció sin salir en ningún
+inventario no se puede contar: su gasto llega con el saldo siguiente. El libro
+guarda `lectura` dentro de `cycle`. El primer corte sobre un libro que no trae
+`vivas` compara los dos cortes, como hacían las versiones anteriores, y si se
+rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
 en qué tramo y cuánto faltó.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un

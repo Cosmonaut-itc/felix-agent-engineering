@@ -12,6 +12,7 @@ import cobertura
 pool = fixture.pool
 NAME, VM, NOW = fixture.NAME, fixture.FAKE_ID, int(fixture.NOW)
 DAY = NOW - NOW % 86400
+CI = 'bx_ci00001'
 # Lo que un libro anterior guardaba además de los instantes.
 ANTERIOR = dict(paradas={}, nuevas={})
 
@@ -263,6 +264,7 @@ class Demoras(esc.Escenario):
     def setUp(self):
         super().setUp()
         self.delay, self.stop, self.spare = 5, None, 0
+        self.after_reading = lambda: None
         self.h.api.limits = copy.deepcopy(self.ledger.data['limites'])
         transport = self.h.api.transport
 
@@ -270,7 +272,9 @@ class Demoras(esc.Escenario):
             if path == '/limits':
                 until = min(self.h.api.now, self.stop or self.h.api.now)
                 fixture.at_remaining(self.h.api.limits, self.raw - int(2 * (until - NOW)) + self.spare)
-                return copy.deepcopy(transport(method, path, headers, body, timeout))
+                limits = copy.deepcopy(transport(method, path, headers, body, timeout))
+                self.after_reading()
+                return limits
             result = transport(method, path, headers, body, timeout)
             if path.startswith('/sandboxes?'):
                 self.h.api.now += self.delay
@@ -334,6 +338,36 @@ class Demoras(esc.Escenario):
                 else:
                     p.authority.expansion(dos, 'resume', 9000)
                 self.assertEqual(len(self.book()['expansions']), int(free == need))
+
+    def closes_after_reading(self, change, closing):
+        """La VM de una política cambia con el saldo ya leído. `closing` son sus segundos ponderados sin leer."""
+        self.raw = self.with_policies(600000, ci=esc.CI)
+        self.h.api.sandbox(CI, name='ci-job-1', type='large', billingMultiplier=2)
+        self.publish(0, 5, '--inicio')
+        bound = sum(row['incluidos'] for row in self.operator['externos'].values())
+        self.after_reading = change
+        self.publish(180, 6)
+        row, = (row for row in self.published()['liquidaciones'] if row['closed'])
+        self.assertEqual(self.book()['sessions'][row['session']]['vm'], CI)
+        # La del pool gasta 6 s × 2 entre cada lectura y su corte.
+        self.assertEqual(self.book()['cycle']['externo'], bound + 12 + closing)
+        self.publish(360, 6)
+        self.assertIn(row, self.published()['liquidaciones'])
+        self.assertEqual(self.book()['cycle']['externo'], bound + 12)
+        return row['through']
+
+    def test_la_que_desaparece_tras_la_lectura_se_descuenta_una_vez(self):
+        def vanish():
+            rows = pool.read_json(self.h.api.path)
+            rows.pop(CI, None)
+            pool.atomic_json(self.h.api.path, rows)
+        # El cierre sigue declarando sólo lo liquidado en el corte anterior.
+        self.assertEqual(self.closes_after_reading(vanish, 2 * 6), NOW + 5)
+
+    def test_la_que_para_tras_la_lectura_se_descuenta_hasta_su_parada(self):
+        def stop():
+            self.h.api.sandbox(CI, state='archived', stoppedAt=pool.stamp(NOW + 183))
+        self.assertEqual(self.closes_after_reading(stop, 2 * 3), NOW + 183)
 
     def test_el_saldo_no_baja_lo_que_gasta_la_vm(self):
         self.publish(0, 5, '--inicio')

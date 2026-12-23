@@ -13,7 +13,8 @@ import sys
 from datetime import datetime, timezone
 
 import budget
-from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
+from admission import POLICY, SESSION_MAX, Deficit, Denied, absence, condition, digest, multiplier
+from admission import same_factor, weighted
 from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
 from pool import Unavailable, atomic_json, lock, missing_sessions, stamp
@@ -348,7 +349,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
             # VM de una política que Boat ya no lista: su coste real sale del
             # saldo vivo. El cierre declara sólo lo ya liquidado.
             through = previous['through'] if previous else start
-            proof = f'boat-ausente-{session["vm"]}-{cutoff}'
+            proof = absence(session['vm'], cutoff)
         else:
             raise Rejected(f'sesión {key[:12]} de {session["vm"]} sin cierre: ni parada en Boat ni cierre declarado')
         whole(through, f'cierre de {key[:12]} sin through entero')

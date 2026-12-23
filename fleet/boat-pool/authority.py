@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, absence, amount, canonical
+from admission import check_cut, digest
 from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
 from admission import check_deadline, same_factor, separate_external, utc, weighted
 from pool import READY, RESUME_TIMEOUT, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive
@@ -161,8 +162,10 @@ def reconcile(book, cut, budget_args, live):
         start = max(session.start, current['desde'])
         begin, through = start * 1000, item.through * 1000
         total += max(0, min(through, reading['desde_ms']) - begin) * Fraction(repr(session.factor)) / 1000
-        # Lo gastado después de esa lectura no está en el saldo.
-        unread += max(0, through - max(begin, reading['desde_ms'])) * multiplier(session.factor) / 1000
+        # Lo gastado después de esa lectura no está en el saldo. La que Boat deja de listar en este corte se
+        # cierra con lo ya liquidado, y pudo gastar hasta el corte.
+        spent_until = cut['corte'] * 1000 if item.proof == absence(session.vm, cut['corte']) else through
+        unread += max(0, spent_until - max(begin, reading['desde_ms'])) * multiplier(session.factor) / 1000
         if previous:
             start = max(start, previous['through'])
         # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
