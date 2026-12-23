@@ -125,7 +125,8 @@ ShellCheck: `shellcheck --severity=warning fleet/pueue-desk/*-desk.sh`.
 
 Después de una guardia exitosa, en desk y Mini, `control.py` suelta
 `control.lock` y ejecuta una pasada independiente de poda. Sólo selecciona
-`Done` con `end` válido y anterior a 24 h; `Killed` se conserva 7 días,
+`Done` con `end` válido y anterior a 24 h, o a 3 h en el grupo `rapidas`;
+`Killed` se conserva 7 días en cualquier grupo,
 incluidos los avisos de interrupción por reinicio del panel. Retiene cualquier
 dependencia de una tarea que aún no terminó. Si no puede leer las dependencias
 de una tarea no terminada, conserva todos los candidatos de esa lectura.
@@ -136,6 +137,12 @@ resultado sea `reserved` o `unknown`: esa tarea es la evidencia con la que la
 guardia y `resolver-admision` acreditan que el intento se ejecutó. Si no puede
 leer el permiso en `control.sqlite3`, la pasada no poda nada y registra
 `error: true`.
+
+`rapidas` tiene plazo propio porque aporta la mayor parte del historial y cada
+consulta a Pueue lo devuelve completo. Los demás grupos conservan 24 h porque el
+tren consulta en Pueue el resultado de tareas suyas ya terminadas. También las
+conserva una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
+encuentra esa corrida huérfana por su tarea en Pueue.
 
 La política está en `PRUNE_*` dentro del controlador único. `poda.json` limita
 la lectura adicional a una por hora; si se seleccionaron 500 tareas, el próximo

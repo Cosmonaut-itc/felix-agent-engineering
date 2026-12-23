@@ -95,11 +95,13 @@ _CONTROL_HANDLES = ContextVar('control_handles', default=())
 # Historial: bloque independiente de cuotas y arranque. De la admisión sólo lee
 # qué tarea sigue siendo evidencia de un permiso incierto.
 PRUNE_RETENTION = 24 * 60 * 60
+PRUNE_RAPIDAS_RETENTION = 3 * 60 * 60
 PRUNE_KILLED_RETENTION = 7 * 24 * 60 * 60
 PRUNE_INTERVAL = 60 * 60
 PRUNE_LIMIT = 500
 PRUNE_BATCH = 100
-PRUNE_POLICY = dict(retention=PRUNE_RETENTION, killed_retention=PRUNE_KILLED_RETENTION,
+PRUNE_POLICY = dict(retention=PRUNE_RETENTION, rapidas_retention=PRUNE_RAPIDAS_RETENTION,
+                    killed_retention=PRUNE_KILLED_RETENTION,
                     interval=PRUNE_INTERVAL, limit=PRUNE_LIMIT, batch=PRUNE_BATCH)
 
 
@@ -122,6 +124,12 @@ def admission_evidence(directory):
     if not client_support():
         raise ValueError('Diario cliente sin sus módulos; poda suspendida')
     return protected | client_module().protected_ids(MiniControl(None, directory))
+
+
+def run_closed(task):
+    """False while a remote-run folder lacks exit: the vigilante finds that orphan only through Pueue."""
+    path = task.get('path')
+    return isinstance(path, str) and ('/remote-run/runs/' not in path or os.path.exists(os.path.join(path, 'exit')))
 
 
 def select_prune(tasks, now, policy=None, protected=()):
@@ -172,7 +180,8 @@ def select_prune(tasks, now, policy=None, protected=()):
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             counts['omitidas'] += 1
             continue
-        cutoff = now - (policy['killed_retention'] if result == 'Killed' else policy['retention'])
+        cutoff = now - policy['killed_retention' if result == 'Killed' else
+                              'rapidas_retention' if task.get('group') == 'rapidas' and run_closed(task) else 'retention']
         numerator, denominator = cutoff.as_integer_ratio()
         boundary = divmod(numerator * 1_000_000_000 // denominator, 1_000_000_000)
         if ident in protected:
