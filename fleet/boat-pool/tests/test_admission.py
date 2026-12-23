@@ -23,6 +23,24 @@ class Admission(unittest.TestCase):
         self.h.setUp()
         self.addCleanup(self.h.doCleanups)
 
+    def test_cuenta_cubre_el_intervalo_con_ambos_redondeos(self):
+        for factor, rate, cola, retraso, resto, pendiente in itertools.product(
+                (2, 0.5, 1.25), (100000, 73001), (0, 100, 600), (0, 3), (0, 1, 480), (False, True)):
+            item = dict(action='resume', creada=80, ttl=9000, cola_s=cola, conteo_s=480, hasta=9131, starts=1,
+                        state='pendiente' if pendiente else 'respondida', factor=factor, rate=rate)
+            row = dict(inicio=80 + retraso, fin=9560 + cola - resto)
+            a = authority.account(item, row)
+            projected = rules.weighted(row['fin'] - row['inicio'], factor)
+            self.assertEqual(a.limit, 9560)
+            self.assertEqual(a.starts, int(pendiente))
+            self.assertGreaterEqual(a.seconds + projected, rules.weighted(9480 + cola, factor))
+            self.assertGreaterEqual(a.micro + (projected * rules.MICRO + rate - 1) // rate, a.total_micro)
+            span = 9480 + cola if pendiente else retraso + resto
+            self.assertEqual(a.seconds, rules.weighted(span, factor))
+            self.assertEqual(a.micro, (a.seconds * rules.MICRO + rate - 1) // rate)
+            if (factor, rate, span) == (0.5, 100000, 1):
+                self.assertEqual((a.seconds, a.micro), (1, 10))
+
     def test_ready_sin_evidencia(self):
         self.h.enable_probe()
         self.h.assert_unavailable('puerta', *self.h.args())

@@ -5,6 +5,8 @@ prueba negativa: TTL por encima del máximo, reserva insuficiente, límites que
 suben lo disponible, emisor suspendido que envía tarde y corte en mitad de la poda.
 """
 from contextlib import ExitStack
+from copy import deepcopy
+from itertools import product
 from datetime import datetime, timezone
 import json
 import os
@@ -212,7 +214,7 @@ class Expansiones(Escenario):
         self.at(200)
         self.rejected('plazo alargado sin expansión del libro')
 
-    def corte_durante_el_arranque(self, raw=600000, respuesta=0, perdida=False, corte=True):
+    def corte_durante_el_arranque(self, raw=600000, respuesta=0, perdida=False, corte=True, ttl=9000):
         """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista.
 
         Boat aplica el arranque al recibirlo; su respuesta llega `respuesta` segundos después, o se pierde.
@@ -224,10 +226,10 @@ class Expansiones(Escenario):
         p, vm = self.authority_pool()
         dos = p.vms['vm-dos']
         dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
-        ticket = p.authority.expansion(dos, 'resume', 9000)
+        ticket = p.authority.expansion(dos, 'resume', ttl)
 
         def envio():
-            result = p.boat.power(dos, 'resume', ttl=9000)
+            result = p.boat.power(dos, 'resume', ttl=ttl)
             self.h.api.now += respuesta
             if perdida:
                 raise OSError('respuesta perdida')
@@ -278,15 +280,50 @@ class Expansiones(Escenario):
                 self.at(210)
                 self.rejected('plazo alargado sin expansión del libro')
 
-    def test_primer_plazo_mayor_que_lo_reservado_no_da_credito_ni_se_publica(self):
-        # Sin corte entre el arranque y la VM lista, un plazo 1 s mayor deja 798 libres y no 800.
-        p, vm = self.corte_durante_el_arranque(raw=211160 + 800, corte=False)
-        self.lista(80 + authority.RECOUNT + 9000)
-        self.at(80 + authority.RECOUNT + 1)
-        with self.assertRaisesRegex(rules.Refresh, 'por encima de su expansión'):
-            p.authority.expansion(vm, 'renew', 300)
-        self.assertFalse(self.book()['blocked'])
-        self.rejected('plazo alargado sin expansión del libro')
+    def test_primer_plazo_tardio_se_paga_una_vez(self):
+        for emisor in ('vivo', 'remoto', 'muerto', 'respondida'):
+            with self.subTest(emisor=emisor), patch.object(authority, 'pid_alive', return_value=emisor == 'vivo'):
+                self.setUp()
+                p, vm = self.corte_durante_el_arranque(raw=211960, perdida=emisor != 'respondida', corte=False)
+                auth = p.authority
+                if emisor == 'remoto':
+                    book = self.book()
+                    next(iter(book['expansions'].values()))['host'] = 'otro'
+                    auth.commit(book)
+                self.lista(9560)
+                self.at(561)
+                self.assertEqual(min(self.book()['projection']['cycles'].values()), 19960)
+                with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
+                    auth.expansion(vm, 'renew', 300)
+                auth.expansion(vm, 'renew', 299)
+                item, = (i for i in auth.load()['expansions'].values() if i['vm'] == DOS)
+                self.assertEqual((item['hasta'] - NOW, item['seconds'], item['micro']), (9561, 19162, 191620))
+                self.at(562)
+                auth.reserve(vm, self.vm(), 'vigilar')
+                self.assertIn(item, auth.load()['expansions'].values())
+                self.lista(9561)
+                with self.assertRaises(rules.Refresh):
+                    auth.reserve(vm, self.vm(), 'vigilar')
+                self.rejected('plazo alargado sin expansión del libro')
+                self.lista(9560)
+                self.passed(570)
+                self.assertEqual(self.published()['sesiones'][DOS]['fin'], NOW + 9661)
+                self.assertFalse(auth.load()['blocked'])
+
+    def test_renovacion_sin_cambio_no_confirma_el_patch(self):
+        self.inaugurate(raw=231400)
+        self.at(200)
+        p, vm = self.authority_pool()
+        p.authority.expansion(vm, 'renew', 8800)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            self.passed(260)
+            item, = self.book()['expansions'].values()
+            self.assertEqual((item['state'], item['seconds']), ('pendiente', 17800))
+            self.assertEqual(self.saldo(p.authority), (17800, 178000, 0))
+            self.h.api.sandbox(VM, archiveAfter=pool.stamp(NOW + 9110))
+            self.passed(320)
+        item, = self.book()['expansions'].values()
+        self.assertEqual((item['state'], item['seconds']), ('respondida', 18020))
 
     def test_plazo_que_crece_antes_de_quedar_lista_la_vm(self):
         # Boat puede mostrar el segundo conteo mientras la VM aún arranca: su reserva ya lo cubre.
@@ -296,29 +333,50 @@ class Expansiones(Escenario):
         item, = self.book()['expansions'].values()
         self.assertEqual((item['hasta'], item['conteo_s']), (NOW + 130 + 9000, authority.RECOUNT))
 
-    def test_respuesta_perdida_con_el_plazo_ya_crecido_reserva_todo_su_gasto(self):
-        # 211160 es lo justo para el arranque y 800 para renovar 300 s; el plazo recuperado pasa en 1 s de lo reservado.
-        p, vm = self.corte_durante_el_arranque(raw=211160 + 800, perdida=True, corte=False)
-        self.lista(80 + authority.RECOUNT + 9000)
-        self.at(80 + authority.RECOUNT + 1)
-        with patch.object(authority, 'pid_alive', return_value=False):
-            with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
-                p.authority.expansion(vm, 'renew', 300)
-            p.authority.expansion(vm, 'renew', 299)
-        item, = (row for row in self.book()['expansions'].values() if row['vm'] == DOS)
-        self.assertEqual(item['seconds'], 2 * (item['hasta'] + 100 - item['creada']))
-        self.assertEqual(item['seconds'], 2 * (authority.RECOUNT + 1 + 9100))
+    def test_libro_v2_sin_margen_y_ajena_sin_plazo(self):
+        for perdida in (False, True):
+            with self.subTest(perdida=perdida):
+                self.setUp()
+                self.operator['garantias']['vm-dos']['cola_s'] = 600
+                self.operator['garantias'][base.ALIEN] = dict(AJENA, tipo='large', sin_plazo=True)
+                self.h.api.sandbox(base.ALIEN, name='ajena', type='large', billingMultiplier=2, archiveAfter=None)
+                p, _ = self.corte_durante_el_arranque(perdida=perdida, corte=False)
+                self.rate = 6
+                auth = p.authority
+                book = auth.load()
+                item, = book['expansions'].values()
+                for field in ('conteo_s', 'factor', 'rate'):
+                    item.pop(field, None)
+                item.update(seconds=19200, micro=192000)
+                auth.commit(book)
+                self.assertEqual(self.saldo(auth), (19200, 192000, 1))
+                with patch.object(authority, 'pid_alive', return_value=False):
+                    self.passed(100)
+                data = self.published()
+                self.assertEqual(data['sesiones'][base.ALIEN]['fin'], data['vigente_hasta'] + authority.HORIZON + 100)
+                self.assertEqual(self.saldo(auth), (0, 0, 0))
+                self.lista(9130)
+                self.at(150)
+                self.rejected('plazo alargado sin expansión del libro')
 
-    def test_arranque_guardado_sin_segundo_conteo_no_gana_margen(self):
-        # Lo escribió una versión que no reservaba el segundo conteo: nada paga un plazo mayor.
-        p, _ = self.corte_durante_el_arranque()
-        book = self.book()
+    def test_v2_sin_fila_paga_el_primer_exceso_sin_abrir_margen(self):
+        p, vm = self.corte_durante_el_arranque(corte=False)
+        auth = p.authority
+        book = auth.load()
         item, = book['expansions'].values()
-        del item['conteo_s']
-        p.authority.commit(book)
-        self.lista(130 + 9000)
-        self.at(150)
-        self.rejected('plazo alargado sin expansión del libro')
+        for field in ('conteo_s', 'factor', 'rate'):
+            del item[field]
+        item.update(hasta=NOW + 9082, seconds=18200, micro=182000)
+        auth.commit(book)
+        self.at(131)
+        self.lista(9130)
+        auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertEqual(self.saldo(auth), (18302, 183020, 1))
+        self.at(132)
+        self.lista(9131)
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertFalse(auth.load()['blocked'])
 
     def test_arranque_sin_credito_para_el_segundo_conteo_no_sale(self):
         # Alcanza para 2 × (9000 + 100) y no para los 480 s que puede crecer el plazo.
@@ -335,14 +393,230 @@ class Expansiones(Escenario):
         self.passed(80 + pool.RESUME_TIMEOUT + 60)
         self.assertFalse(self.book()['blocked'])
 
+    def saldo(self, auth):
+        a = auth.validate(auth.load(), auth.sample())
+        return a.seconds, a.micro, a.starts
+
     def test_el_resto_se_suelta_con_la_vm_lista(self):
-        self.corte_durante_el_arranque()
-        self.lista(130 + 9000)
-        pendiente = lambda: authority.Authority.unabsorbed(self.book(), self.published())
-        self.passed(80 + authority.RECOUNT)
-        self.assertEqual([row[0] for row in pendiente()], [2 * (authority.RECOUNT - 51)])
-        self.passed(80 + authority.RECOUNT + 1)
-        self.assertEqual(pendiente(), [])
+        p, vm = self.corte_durante_el_arranque()
+        auth = p.authority
+        self.lista(9130)
+        self.at(131)
+        self.assertEqual(self.book()['projection']['starts'], 1)
+        self.assertEqual(self.saldo(auth), (960, 9600, 0))
+        self.assertEqual(auth.reserve(p.vms['vm-dos'], self.vm(DOS), 'vigilar')[1], NOW + 9080)
+        self.passed(560)
+        self.assertEqual(self.saldo(auth), (858, 8580, 0))
+        self.passed(561)
+        self.assertEqual(self.saldo(auth), (0, 0, 0))
+
+    def test_matriz_de_arranque(self):
+        # Cada caso parte del mismo libro y comprueba las dos puertas, la publicación y la cabecera.
+        for fila in (False, True):
+            self.setUp()
+            p, vm = self.corte_durante_el_arranque(corte=fila)
+            auth, dos = p.authority, p.vms['vm-dos']
+            original, corte = auth.load(), self.published()
+            emisores = ('vivo', 'remoto', 'muerto', 'respondida')
+            fechas = (9080, 9131, 9560, 9561, 'ayer', None, 'omitida')
+            for emisor, estado, fecha in product(emisores, sorted(rules.LIVE | rules.TRANSIT), fechas):
+                with self.subTest(fila=fila, emisor=emisor, estado=estado, fecha=fecha), \
+                        patch.object(authority, 'pid_alive', return_value=emisor == 'vivo'):
+                    book = deepcopy(original)
+                    item, = book['expansions'].values()
+                    if emisor != 'respondida':
+                        item.update(state='pendiente', respondida=None, hasta=None)
+                    if emisor == 'remoto':
+                        item['host'] = 'otro'
+                    auth.commit(book)
+                    pool.atomic_json(auth.proof, corte)
+                    self.at(561 if fecha == 9561 else 560)
+                    vms = pool.read_json(self.h.api.path)
+                    vms[DOS]['state'] = estado
+                    legible = isinstance(fecha, int)
+                    if fecha == 'omitida':
+                        vms[DOS].pop('archiveAfter', None)
+                    else:
+                        vms[DOS]['archiveAfter'] = pool.stamp(NOW + fecha) if legible else fecha
+                    pool.atomic_json(self.h.api.path, vms)
+                    publicable = legible and not (fila and fecha > 9560)
+                    if publicable or not fila:
+                        auth.reserve(vm, self.vm(), 'vigilar')
+                        auth.expansion(vm, 'renew', 300)
+                    else:
+                        with self.assertRaises(rules.Refresh):
+                            auth.reserve(vm, self.vm(), 'vigilar')
+                        with self.assertRaises(rules.Refresh):
+                            auth.expansion(vm, 'renew', 300)
+                    if fila and publicable and estado in rules.LIVE:
+                        auth.reserve(dos, self.vm(DOS), 'vigilar')
+                    else:
+                        with self.assertRaises(rules.Refresh):
+                            auth.reserve(dos, self.vm(DOS), 'vigilar')
+                    antes = auth.load()
+                    code, status, err = self.inside('cobertura')
+                    if publicable:
+                        self.assertEqual(code, 0, err)
+                        self.assertEqual(self.published()['sesiones'][DOS]['fin'], NOW + fecha + 100)
+                    else:
+                        self.assertEqual((code, status['resultado']), (75, 'rechazado'))
+                        self.assertEqual(auth.load(), antes)
+                    self.assertFalse(auth.load()['blocked'])
+                    arranque, = (i for i in auth.load()['expansions'].values() if i['vm'] == DOS)
+                    self.assertEqual(arranque['seconds'], 19162 if publicable and fecha == 9561 else 19160)
+                    if emisor in ('remoto', 'vivo'):
+                        self.assertEqual(arranque['state'], 'pendiente')
+
+    def test_sin_fecha_solo_espera_la_que_arranca(self):
+        p, vm = self.corte_durante_el_arranque(raw=211960, corte=False)
+        auth = p.authority
+        self.h.api.sandbox(DOS, archiveAfter=None)
+        self.at(150)
+        auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertEqual(self.saldo(auth), (19160, 191600, 1))
+        with self.assertRaisesRegex(rules.Denied, 'crédito incluido'):
+            auth.expansion(vm, 'renew', 301)
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(p.vms['vm-dos'], self.vm(DOS), 'vigilar')
+        self.rejected('sin archiveAfter')
+        self.at(561)
+        with self.assertRaises(rules.Refresh):
+            auth.expansion(vm, 'renew', 299)
+        self.assertFalse(auth.load()['blocked'])
+        self.lista(9130)
+        self.passed(570)
+        auth.reserve(p.vms['vm-dos'], self.vm(DOS), 'vigilar')
+
+    def test_respuesta_directa_sin_fecha_se_completa_aun_con_emisor_vivo(self):
+        p, _ = self.corte_durante_el_arranque(perdida=True, corte=False)
+        auth = p.authority
+        key, = auth.load()['expansions']
+        self.at(90)
+        auth.answered(key, {'sandbox': {}})
+        item = auth.load()['expansions'][key]
+        self.assertEqual((item['respondida'], item['hasta']), (NOW + 90, None))
+        self.lista(9130)
+        self.passed(150)
+        item = auth.load()['expansions'][key]
+        self.assertEqual((item['state'], item['hasta']), ('respondida', NOW + 9131))
+        self.assertEqual(self.saldo(auth), (858, 8580, 0))
+
+    def test_info_ilegible_y_saldo_no_bloquean(self):
+        p, vm = self.corte_durante_el_arranque()
+        auth = p.authority
+        self.at(140, raw=590000)
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(p.vms['vm-dos'], dict(self.vm(DOS), state='ready', archiveAfter='ayer'), 'vigilar')
+        self.h.api.sandbox(DOS, archiveAfter='ayer')
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertFalse(auth.load()['blocked'])
+
+    def test_renovar_no_libera_el_prefijo_del_arranque(self):
+        p, _ = self.corte_durante_el_arranque(corte=False)
+        auth, dos = p.authority, p.vms['vm-dos']
+        self.lista(9130)
+        self.at(500)
+        auth.expansion(dos, 'renew', 9000).send(self.renew(dos, p, 9000))
+        self.at(510)
+        seconds, micro, starts = self.saldo(auth)
+        self.assertGreaterEqual(seconds - 18200, 840)
+        self.assertGreaterEqual(micro - 182000, 8400)
+        self.assertEqual(starts, 1)
+        self.passed(560)
+        self.assertEqual(self.saldo(auth), (0, 0, 0))
+
+    def test_reenvio_no_confirma_otra_pendiente(self):
+        self.ledger.data['limites']['starts']['day'].update(remaining=102, used=138)
+        p, vm = self.corte_durante_el_arranque(perdida=True, corte=False)
+        auth, dos = p.authority, p.vms['vm-dos']
+        self.h.api.sandbox(DOS, state='archived')
+        self.at(200)
+        auth.expansion(dos, 'resume', 9000).send(lambda: p.boat.power(dos, 'resume', ttl=9000))
+        self.lista(9600)
+        self.at(601)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            auth.reserve(vm, self.vm(), 'vigilar')
+            self.passed(681)
+        self.assertEqual(self.saldo(auth), (19160, 191600, 1))
+        antigua = min(auth.load()['expansions'].values(), key=lambda i: i['creada'])
+        self.assertEqual(antigua['state'], 'pendiente')
+
+    def test_parada_entre_cortes_y_desaparicion(self):
+        for externa, desaparece in product((0, 1000), (False, True)):
+            with self.subTest(externa=externa, desaparece=desaparece):
+                self.setUp()
+                self.operator['externos']['otros']['incluidos'] = externa
+                p, vm = self.corte_durante_el_arranque(raw=210960 + externa, corte=False)
+                auth = p.authority
+                vms = pool.read_json(self.h.api.path)
+                if desaparece:
+                    del vms[DOS]
+                else:
+                    vms[DOS].update(state='archived', stoppedAt=pool.stamp(NOW + 300))
+                pool.atomic_json(self.h.api.path, vms)
+                self.clock(NOW + 310, consumed=620 + 440)
+                auth.reserve(vm, self.vm(), 'vigilar')
+                with self.assertRaisesRegex(rules.Denied, 'crédito incluido'):
+                    auth.expansion(vm, 'renew', 301)
+                self.assertEqual(self.saldo(auth), (19160, 191600, 1))
+                self.passed(360)
+                self.assertEqual(auth.load()['expansions'], {})
+
+    def test_apagado_usa_plazo_fisico_y_solo_su_vm(self):
+        p, vm = self.corte_durante_el_arranque(ttl=200)
+        auth, dos = p.authority, p.vms['vm-dos']
+        otra = auth.expansion(vm, 'renew', 1000)
+        pendiente = auth.load()['expansions'][otra.key]
+        self.lista(330)
+        self.tick(331)  # Todavía quedan 229 s de margen económico.
+        with self.assertRaisesRegex(rules.Denied, 'registro de apagado incompatible'):
+            auth.before_stop(dos, dict(id='tarde'))
+        self.tick(150)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            auth.before_stop(dos, dict(id='ahora'))
+        self.assertEqual(auth.load()['expansions'][otra.key], pendiente)
+        self.assertIn('ahora', auth.load()['effects'])
+        self.assertIn(NOW + 331, [i['hasta'] for i in auth.load()['expansions'].values()])
+
+    def test_el_primer_exceso_se_fija_incluso_si_se_niega_otra_expansion(self):
+        p, vm = self.corte_durante_el_arranque(raw=211960, corte=False)
+        self.lista(9560)
+        self.at(561)
+        with self.assertRaisesRegex(rules.Denied, 'crédito incluido'):
+            p.authority.expansion(vm, 'renew', 300)
+        self.lista(9561)
+        self.at(562)
+        with self.assertRaises(rules.Refresh):
+            p.authority.expansion(vm, 'renew', 298)
+        self.assertFalse(p.authority.load()['blocked'])
+
+    def test_renovacion_no_se_atribuye_despues_del_margen_de_aplicacion(self):
+        self.inaugurate(raw=231400)
+        self.at(200)
+        p, vm = self.authority_pool()
+        p.authority.expansion(vm, 'renew', 8800)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            self.passed(260)
+            self.at(861)
+            self.h.api.sandbox(VM, archiveAfter=pool.stamp(NOW + 9661))
+            with self.assertRaises(rules.Refresh):
+                p.authority.reserve(vm, self.vm(), 'vigilar')
+            self.rejected('plazo alargado sin expansión del libro')
+
+    def test_seco_y_deficit_con_primer_plazo_tardio(self):
+        p, _ = self.corte_durante_el_arranque(corte=False)
+        self.lista(9560)
+        self.at(561)
+        antes = p.authority.load()
+        self.assertEqual(self.inside('cobertura', '--seco')[1]['resultado'], 'publicaria')
+        self.assertEqual(p.authority.load(), antes)
+        self.at(562, raw=200000)
+        status, _ = self.generate(expected=75)
+        self.assertEqual(status['resultado'], 'deficit')
+        book = p.authority.load()
+        self.assertTrue(book['blocked'])
+        self.assertEqual(next(iter(book['expansions'].values()))['seconds'], 19162)
 
 
 class Limites(Escenario):

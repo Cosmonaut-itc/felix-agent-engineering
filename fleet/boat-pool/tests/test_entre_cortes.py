@@ -313,14 +313,15 @@ class Reserva(Base):
     """A-07: la reserva de un emisor muerto sigue contada mientras Boat puede aplicar su petición."""
 
     def test_a07_reserva_sigue_y_patch_tardio_no_pasa_el_tope(self):
-        # Mes con USD 249.80 cargados: margen de USD 0.20 bajo el tope de 250 para toda la org.
+        # Mes con USD 249.80 cargados: quedan USD 0.19 tras la cota externa.
         self.rate = 10
         self.inaugurate(raw=231400)
         self.passed(180)
         p, vm = self.authority_pool()
         first = p.authority.expansion(vm, 'renew', 9000)
         item, = self.book()['expansions'].values()
-        self.assertLessEqual(item['micro'], 200000)
+        self.assertEqual(min(self.book()['projection']['months'].values()), 190000)
+        self.assertEqual(item['micro'], 182000)
         self.at(200)
         code, _, err = self.pedir('encender-control', repo='ejemplo/dos')
         self.assertEqual(code, 75)
@@ -344,7 +345,7 @@ class Reserva(Base):
             self.passed(400)
         reservations = list(self.book()['expansions'].values())
         self.assertEqual([e['state'] for e in reservations], ['respondida'])
-        self.assertLessEqual(sum(e['micro'] for e in reservations), 200000)
+        self.assertEqual((reservations[0]['seconds'], reservations[0]['micro']), (18460, 184600))
 
     def test_cola_y_factor_acotados(self):
         for field, value, fragment in (('cola_s', authority.COLA_MAX + 1, 'cola_s de ' + NAME + ' por encima de 600 s'),

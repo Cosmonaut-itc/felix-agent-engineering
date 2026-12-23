@@ -30,33 +30,32 @@ renovación es una **expansión acotada**:
   `RECOUNT` = 480 s más de VM, por lo que puede crecer su plazo.
 - La petición lleva un plazo local de 60 s que se comprueba justo antes de
   enviar. Vencido, no se envía y la reserva se suelta.
-- La reserva se libera sólo con hechos de Boat: la VM parada o archivada con
-  `stoppedAt` posterior a la respuesta, o la VM ausente. Una reserva
-  respondida cuyo plazo ya está dentro de la sesión del corte sigue abierta,
-  pero no se resta dos veces del crédito libre.
-- Que el emisor muera no basta: la petición pudo salir y Boat aplicarla
-  después. Una reserva pendiente de un emisor de este host cuyo proceso ya no
-  existe, y cuyo efecto Boat no muestra, sigue contada hasta que el peor caso
-  ya no puede ocurrir: `muerto + APPLY_MARGIN + TTL + cola_s`, donde `muerto`
-  es la primera pasada que vio el proceso terminado y `APPLY_MARGIN` = 600 s
-  el plazo que se da a Boat para aplicar una petición ya enviada. Si en ese
-  tiempo Boat muestra el plazo nuevo, la reserva pasa a respondida y sigue
-  hasta la parada.
-- El plazo de un arranque puede crecer cuando la VM queda lista, después de un
-  corte que ya lo anotó. Se observó una vez, con 50 s, y es compatible con que
-  Boat cuente el TTL de nuevo en ese momento; su documentación no lo dice. La
-  reserva sigue el plazo nuevo si cabe en `RECOUNT` desde que se reservó: los
-  60 s del envío y los 420 s de `RESUME_TIMEOUT`. Contar desde la respuesta
-  admitiría más plazo que el reservado. Dentro de ese margen no se
-  distingue de un alargue ajeno, pero su coste ya está reservado. Un plazo
-  mayor se rechaza como alargue sin expansión.
-- Si el primer plazo que se conoce ya pasa de lo reservado, porque la respuesta
-  se perdió o Boat aplicó tarde la petición, la reserva crece hasta cubrirlo
-  desde el momento en que se hizo.
-- El corte que ya proyecta el primer plazo deja contado sólo lo que aún puede
-  crecer. Ese resto se suelta con la VM lista y `RECOUNT` vencido.
-- Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
-  por petición pendiente, contado en el libro.
+- Cada expansión paga desde su creación hasta el plazo que puede explicar
+  más la cola. Se descuenta el intervalo que ya cubre el corte de esa misma
+  sesión. El resto se redondea primero a segundos ponderados y después a
+  microUSD. Un plazo mayor de la misma sesión no consume otro arranque.
+  Hasta que el corte incorpore una parada o desaparición, la reserva sigue
+  abierta. Una renovación posterior tampoco libera el tramo aún sin proyectar.
+- Una petición que todavía puede aplicarse mantiene como mínimo su reserva
+  independiente. Si murió el emisor local y no se ve el efecto, se conserva
+  hasta `muerto + APPLY_MARGIN + TTL + cola_s`. El margen de aplicación es
+  de 600 s desde que se detectó la muerte. Para recuperar una renovación
+  se exige un cambio respecto del plazo anterior al PATCH, compatible con
+  el instante de aplicación. Si la respuesta llegó sin fecha, la siguiente
+  lectura legible puede completar la confirmación aunque el emisor viva.
+- Boat puede volver a contar el TTL al quedar lista la VM. Los 480 s de
+  `RECOUNT` se miden desde la reserva del arranque e incluyen los 60 s de
+  envío y los 420 s de `RESUME_TIMEOUT`. El margen sobrante se libera con
+  la VM lista y la ventana vencida. El servicio concedido sigue limitado
+  al plazo del corte.
+- Antes de la primera sesión publicada, un primer plazo tardío atribuible
+  al arranque amplía la reserva hasta esa fecha exacta, aunque ya hubiera
+  respuesta inicial. No abre otro margen. Un alargue posterior sin explicación
+  pide otro corte y se rechaza al publicar.
+- Mientras arranca una VM sin fila ni fecha legible, su reserva íntegra
+  permite atender a las demás dentro de esa ventana. Para financiarla a
+  ella, publicar el corte o conceder más crédito pasada la ventana hace
+  falta un plazo legible.
 
 **Riesgo residual.** Una VM ajena sin plazo (`sin_plazo`) se proyecta en
 cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
@@ -76,10 +75,10 @@ por petición (USD 0.238 con multiplicador 2). Sólo las VMs del pool envían
 expansiones, así que `FACTOR_MAX` acota sus garantías y no las de VMs ajenas
 (una xlarge informa 5.555555555555555). Además, el plazo que esa petición
 alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad
-deniega ese inventario como alargue sin expansión. La suma de
-reservas abiertas nunca supera el crédito incluido libre ni el margen que
-deja el tope de USD 250 por mes de toda la organización, del que salen todas
-las reservas. Una fila o un lote sólo reserva capacidad. Cada VM necesita
+deniega ese inventario como alargue sin expansión. Cada concesión descuenta
+del crédito y del margen mensual todas las reservas aún sin proyectar. Si un plazo tardío agota
+el margen, no se concede otra expansión y el corte asienta el déficit
+que resulte del gasto físico. Una fila o un lote sólo reserva capacidad. Cada VM necesita
 cobertura propia para mantenerse activa.
 
 ### Actualización y recuperación

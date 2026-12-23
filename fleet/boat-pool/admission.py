@@ -335,6 +335,21 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
                 wallet=cash, starts=remaining, allocations=allocations)
 
 
+def check_deadline(vm, row, limit):
+    """Entre cortes, sólo el servicio publicado o un alargue pagado."""
+    after = boat_deadline(vm)
+    if after is None:
+        raise Refresh('sin archiveAfter legible en Boat')
+    if row is None:
+        if after <= limit:
+            return after
+    else:
+        previous = amount(row['servicio_hasta'])
+        if after == previous or previous < after <= limit:
+            return after
+    raise Refresh('plazo fuera de la expansión del libro')
+
+
 def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
     """Una fila por VM viva del corte, antes de elegir un destino. Sólo incluidos.
 
@@ -362,9 +377,7 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         key = vm['id']
         if key not in data['sesiones']:
             if between and key in covered:
-                after = boat_deadline(vm)
-                if covered[key] < (math.inf if after is None else after):
-                    raise Refresh(f'plazo de {key} ({vm.get("name")}) por encima de su expansión')
+                # La autoridad ya comprobó el plazo o retuvo el arranque íntegro sin fecha.
                 continue
             require(between, 'falta sesión viva')
             newcomers.append(vm)

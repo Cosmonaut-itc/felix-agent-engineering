@@ -79,7 +79,7 @@ class ParadaTardia(esc.Escenario):
                 self.assertEqual(self.closed(), (plazo + tarde, FACTOR * (plazo + tarde), True))
                 self.assertEqual(self.book()['expansions'], {})
 
-    def test_un_pedido_negado_antes_del_corte_conserva_la_renovacion(self):
+    def test_la_parada_pide_corte_sin_perder_la_renovacion(self):
         self.arranca()
         self.passed(PLAZO - 50)
         self.at(PLAZO - 40)
@@ -87,10 +87,12 @@ class ParadaTardia(esc.Escenario):
         parada = PLAZO + 680
         self.para(parada)
         self.at(parada)
-        code, _, _ = self.pedir('otro-proyecto', repo='ejemplo/dos')
-        self.assertNotEqual(code, 0)
-        # El rechazo bloquea hasta el corte siguiente, sin perder el plazo que Boat respondió.
-        self.assertTrue(self.book()['blocked'])
+        p, _ = self.authority_pool()
+        dos = p.vms['vm-dos']
+        dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
+        with self.assertRaises(rules.Refresh):
+            p.authority.reserve(dos, self.vm(DOS), 'vigilar')
+        self.assertFalse(p.authority.load()['blocked'])
         self.assertEqual([row['hasta'] - NOW for row in self.book()['expansions'].values()], [plazo])
         self.passed(parada + 60)
         self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
@@ -121,6 +123,14 @@ class ParadaTardia(esc.Escenario):
         self.passed(PLAZO + COLA + 180)
         for identifier, parada in paradas.items():
             self.assertEqual(self.closed(identifier), (parada, FACTOR * parada, True))
+
+    def test_parada_sin_fecha_valida_no_libera_la_reserva(self):
+        self.arranca()
+        p, _, _ = self.renueva()
+        self.h.api.sandbox(VM, state='archived', stoppedAt='ayer')
+        self.at(200)
+        self.assertEqual(self.inside('cobertura')[0], 75)
+        self.assertTrue(p.authority.load()['expansions'])
 
     def test_plazo_nulo_al_archivar(self):
         self.arranca()
