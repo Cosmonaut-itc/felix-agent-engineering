@@ -68,6 +68,15 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(self.select({'1': done(100, 'Killed')})[1]['retenidas_killed'], 1)
         self.assertEqual(self.select({'1': done(100)})[1]['retenidas'], 1)
 
+    def test_I2_rapidas_keeps_three_hours_without_touching_other_groups_or_killed(self):
+        for group, age, result, expected in [
+            ('rapidas', 10801, 'Success', ['1']), ('rapidas', 10801, {'Failed': 1}, ['1']),
+            ('rapidas', 10800, 'Success', []), ('rapidas', 10801, 'Killed', []),
+            ('jale', 10801, 'Success', []), ('jale', 86401, 'Success', ['1']),
+        ]:
+            with self.subTest(group=group, age=age, result=result):
+                self.assertEqual(self.select({'1': dict(done(age, result), group=group)})[0], expected)
+
     def test_I2_nanoseconds_and_timezone_never_shorten_retention(self):
         for end, now, expected in [
             ('2026-11-14T23:59:59.999999999Z', NOW, ['1']),

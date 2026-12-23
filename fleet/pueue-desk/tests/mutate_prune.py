@@ -13,6 +13,8 @@ CASES=[
     ('I1_live', "                counts['vivas'] += 1\n                continue", "                counts['vivas'] += 1\n                eligible.append((0, int(ident), ident))\n                continue", 'test_I1_only_exact_Done_and_unexpected_shapes'),
     ('I1_multivariant', "type(status) is not dict or len(status) != 1:", "type(status) is not dict or not status:", 'test_I1_only_exact_Done_and_unexpected_shapes'),
     ('I2_general', 'PRUNE_RETENTION = 24 * 60 * 60', 'PRUNE_RETENTION = 23 * 60 * 60', 'test_I2_retention_boundaries_and_results'),
+    ('I2_rapidas', 'PRUNE_RAPIDAS_RETENTION = 3 * 60 * 60', 'PRUNE_RAPIDAS_RETENTION = 2 * 60 * 60', 'test_I2_rapidas_keeps_three_hours_without_touching_other_groups_or_killed'),
+    ('I2_rapidas_scope', "if task.get('group') == 'rapidas' else", 'if True else', 'test_I2_rapidas_keeps_three_hours_without_touching_other_groups_or_killed'),
     ('I2_killed', 'PRUNE_KILLED_RETENTION = 7 * 24 * 60 * 60', 'PRUNE_KILLED_RETENTION = 6 * 24 * 60 * 60', 'test_I2_retention_boundaries_and_results'),
     ('I2_boundary', "elif end >= boundary:", "elif end > boundary:", 'test_I2_retention_boundaries_and_results'),
     ('I3_dependency', 'if unknown_dependencies or ident in referenced:', 'if False:', 'test_I3_dependencies_of_every_nonterminal_and_malformed_task'),
