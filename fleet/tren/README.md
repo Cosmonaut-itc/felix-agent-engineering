@@ -2946,9 +2946,13 @@ Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.3-astra`, `gpt-6.2-sol`,
 final, como `sonnet-5.5 (sustituye gpt-6.2-sol)`; `opus-5.5` no admite `opus-5.50` ni
 `opus-5.5-20261211`). Si los dos son Opus, cada entrada nombra en `reporte`
 el informe de su revisión y los dos difieren. Sin eso cuentan como un solo
-veredicto. La regla no vence. Con migración recibe ventana; sin migración entra
-como `{"head": SHA}`. La vieja preautorización por número de PR venció el
-2026-11-29 y ya no existe.
+veredicto. La regla no vence. Hasta el 2026-12-27 10:15Z el asiento de Sol
+acepta también `fable-5.2` (`ASIENTO_SOL_HASTA`): Felix decidió el 2026-12-23
+que, sin cuota de GPT, revisan «Opus y Fable» «En todos los proyectos». Desde
+esa hora una pasada ya no autoriza con ese par, aunque la entrega sea anterior,
+y lo autorizado antes conserva su permiso. Con migración recibe ventana; sin
+migración entra como `{"head": SHA}`. La vieja preautorización por número de PR
+venció el 2026-11-29 y ya no existe.
 
 **Escritura.** Cada repo tiene una pasada a la vez: toma
 `ventanas/<owner>__<repo>.lock` antes de planear y lo suelta después de guardar

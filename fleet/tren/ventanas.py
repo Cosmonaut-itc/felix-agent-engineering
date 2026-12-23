@@ -46,10 +46,13 @@ DURACION_DEFECTO_H = 72
 CANDADO_PLAZO_S = 1500
 REINTENTO_S = 2
 # Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217): asientos del APTO doble.
-# El de Opus es un prefijo de `modelo`. El de Sol son nombres exactos (ver `del_asiento_sol`). La regla no vence.
+# El de Opus es un prefijo de `modelo`. El de Sol son nombres exactos (ver `del_asiento_sol`). La regla no vence,
+# salvo para los nombres de `ASIENTO_SOL_HASTA`.
 ASIENTO_OPUS = "opus"
 # Los nombres 5.5 siguen porque hay entregas firmadas con ellos.
 ASIENTO_SOL = ("gpt-6.3-astra", "gpt-6.2-sol", "sonnet-5.6", "opus-5.6", "sonnet-5.5", "opus-5.5")
+# Felix 2026-12-23: sin cuota de GPT, «Opus y Fable» revisan «En todos los proyectos» hasta que vuelva.
+ASIENTO_SOL_HASTA = {"fable-5.2": calendar.timegm((2026, 12, 27, 10, 15, 0))}
 ERRORES = (subprocess.SubprocessError, OSError, ValueError, KeyError)
 # Motivos que corrige el dueño del PR: el resto (sensibles, alto riesgo, lecturas) no se le avisa.
 AVISABLES = {
@@ -257,13 +260,14 @@ def del_asiento_opus(modelo):
     return modelo.startswith(ASIENTO_OPUS)
 
 
-def del_asiento_sol(modelo):
-    """El campo entero es un nombre de `ASIENTO_SOL`, quizá con una sola nota cerrada al final.
+def del_asiento_sol(modelo, ahora):
+    """El campo entero es un nombre vigente del asiento, quizá con una sola nota cerrada al final.
 
     Vale `sonnet-5.5 (sustituye gpt-6.2-sol)`. `opus-5.5` no admite `opus-5.50`
     ni `opus-5.5-20261211`.
     """
-    return any(re.fullmatch(re.escape(n) + r"(?: \([^()]*\))?", modelo) for n in ASIENTO_SOL)
+    vigentes = (*ASIENTO_SOL, *(n for n, hasta in ASIENTO_SOL_HASTA.items() if ahora < hasta))
+    return any(re.fullmatch(re.escape(n) + r"(?: \([^()]*\))?", modelo) for n in vigentes)
 
 
 def revisor_apto(r, head, del_asiento):
@@ -280,13 +284,14 @@ def veredictos_distintos(opus, sol):
     return bool(a and b) and a != b
 
 
-def apto_doble(apto, head):
+def apto_doble(apto, head, ahora):
     """Un APTO high de Opus y otro del asiento de Sol sobre el head autorizan alto riesgo y sensibles.
 
     Felix 2026-11-27, 2026-11-28 y 2026-12-11 (SEN-8217). Si los dos son
     Opus, cada entrada nombra su `reporte` y los dos difieren: un veredicto no
-    ocupa dos asientos. El APTO de la entrega es una ruta local o un JSON en
-    línea. Una URL o un APTO sin `revisores` no autoriza nada.
+    ocupa dos asientos. Un nombre de `ASIENTO_SOL_HASTA` cuenta sólo si `ahora`
+    es anterior a su fecha. El APTO de la entrega es una ruta local o un JSON
+    en línea. Una URL o un APTO sin `revisores` no autoriza nada.
     """
     if not isinstance(apto, str):
         return False
@@ -309,7 +314,7 @@ def apto_doble(apto, head):
             isinstance(revisores, list)):
         return False
     opus = [r for r in revisores if revisor_apto(r, head, del_asiento_opus)]
-    sol = [r for r in revisores if revisor_apto(r, head, del_asiento_sol)]
+    sol = [r for r in revisores if revisor_apto(r, head, lambda m: del_asiento_sol(m, ahora))]
     return any(veredictos_distintos(o, s) for o in opus for s in sol)
 
 
@@ -382,7 +387,7 @@ def planear(repo, config_repo, co, directorios, vivas, ahora, etiquetas):
     previos = {cabeza(e) for e in config_repo.get("heads_autorizados", [])}
     resultado = Plan(main, {}, set(), {}, [], previos)
     for pr, head, apto in vivas:
-        doble = head not in previos and apto_doble(apto, head)
+        doble = head not in previos and apto_doble(apto, head, ahora)
         # Un head de journal mal formado (when no numérico, entries nulo, tag que no es texto)
         # lanza TypeError, AttributeError o IndexError: se niega ese head, no la pasada de todos.
         try:
