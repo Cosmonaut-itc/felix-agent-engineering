@@ -543,8 +543,9 @@ acquire_lock() {
 }
 
 # The train installs by fast-forwarding this checkout, so the merge waits for the
-# train's program lock (held by every live tick) and for Jale coordinators and
+# train's program lock (held by a tick while it loads) and for Jale coordinators and
 # Boat pool waits, which run outside the tick. Same gap test as instalar-paquete.sh.
+# A version that coexists with live ticks needs no gap; `candado --version` skips ticks.lock for it.
 # shellcheck disable=SC2329
 tren_gap() {
     local ps_bin=${PAO_TREN_PS:-ps} pool=${PAO_TREN_ESPERA_POOL:-$HOME/.local/state/boat-pool/espera}
@@ -555,10 +556,17 @@ tren_gap() {
     return 0
 }
 
+# True when pao-tren itself would let this advance coexist. HEAD cannot move: the lock is held.
+# shellcheck disable=SC2329
+tren_convive() {
+    python3 -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); from compatibilidad import exclusiva
+sys.exit(exclusiva(sys.argv[2], "HEAD", sys.argv[3]) is not None)' "$PAO_ROOT/fleet/tren" "$PAO_ROOT" "$PAO_TARGET" 2>/dev/null
+}
+
 # shellcheck disable=SC2329
 merge_under_lock() {
     local motivo
-    if ! motivo=$(tren_gap); then printf '%s\n' "$motivo" > "$STATE/merge.defer"; return 0; fi
+    if ! tren_convive && ! motivo=$(tren_gap); then printf '%s\n' "$motivo" > "$STATE/merge.defer"; return 0; fi
     "$GIT_BIN" -C "$PAO_ROOT" merge --ff-only --no-overwrite-ignore "$PAO_TARGET" > "$STATE/merge.out" 2>&1
     printf '%s\n' "$?" > "$STATE/merge.rc"
 }
@@ -585,10 +593,10 @@ advance_checkout() {
     fi
     rm -f "$STATE/merge.rc" "$STATE/merge.out" "$STATE/merge.defer"
     export GIT_BIN PAO_ROOT STATE PAO_TREN_PS PAO_TREN_ESPERA_POOL PAO_TARGET=$target
-    export -f merge_under_lock tren_gap
-    "$tren" candado -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
+    export -f merge_under_lock tren_convive tren_gap
+    "$tren" candado --version "$target" -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
     rc=$?
-    export -nf merge_under_lock tren_gap
+    export -nf merge_under_lock tren_convive tren_gap
     if [ -f "$STATE/merge.rc" ]; then
         output=$(cat "$STATE/merge.out" 2>/dev/null)
         [ "$(cat "$STATE/merge.rc")" = 0 ] && return 0
