@@ -1327,7 +1327,7 @@ class JaleTests(Aislado):
             with self.subTest(escenario=escenario):
                 plan = self.atribuir_con_casos(casos_suite, casos_repeticion)
                 self.assertFalse(plan.terminado)
-                self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+                self.assertEqual(plan.incierto, 'caso-no-ejecutado:' + UNIDAD)
                 self.assertEqual(plan.absoluciones, ())
 
     def test_atribucion_pide_juicio_si_b_no_acredita_el_caso(self):
@@ -1340,19 +1340,19 @@ class JaleTests(Aislado):
                 plan = self.atribuir_con_casos([falla], [pasa], acreditados=True,
                                                casos_base=casos_base, acreditados_base=False)
                 self.assertFalse(plan.terminado)
-                self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+                self.assertEqual(plan.incierto, 'caso-no-ejecutado:' + UNIDAD)
                 self.assertEqual(plan.absoluciones, ())
 
     def test_clave_duplicada_dentro_de_un_caso_descarta_evidencia_sin_rechazar(self):
         plan = self.atribuir_con_casos([dict(caso=CASO, resultado='falla')],
                                       [dict(caso=CASO, resultado='pasa', n=1)],
                                       campo_duplicado='n')
-        self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+        self.assertEqual(plan.incierto, 'caso-no-ejecutado:' + UNIDAD)
 
     def test_campo_duplicado_en_casos_solo_descarta_evidencia(self):
         plan = self.atribuir_con_casos([dict(caso=CASO, resultado='falla')],
                                       [dict(caso=CASO, resultado='pasa')], campo_duplicado='caso')
-        self.assertEqual(plan.incierto, 'confirmacion-candidato:' + UNIDAD)
+        self.assertEqual(plan.incierto, 'caso-no-ejecutado:' + UNIDAD)
 
     def test_sin_permiso_no_lanza_y_recupera_recibo_existente(self):
         self.assertIsNone(self.suite(permitir_lanzar=False))

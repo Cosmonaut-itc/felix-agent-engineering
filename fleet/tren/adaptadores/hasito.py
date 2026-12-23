@@ -134,8 +134,13 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(all(isinstance(u.get(k), str) and u[k] for k in ("check", "unidad", "parte", "definicion")))
         exigir(isinstance(u.get("intentos"), list) and len(u["intentos"]) == 2)
         archivo, _, caso = u["unidad"].partition("::")
-        testigo_caso = (c.get("protocolo") == "pytest-fases" and c["testigo"] == "junit"
+        pytest_fases = (c.get("protocolo") == "pytest-fases" and c["testigo"] == "junit"
                         and archivo.endswith(".py") and bool(caso))
+        # Un archivo bun sin `::`. `contexto` sólo aparece si el plan lo pidió, y `aislada` es
+        # la corrida que no reprodujo el contexto del fallo.
+        bun_casos = (c.get("protocolo") == "bun-casos" and c["testigo"] == "bun-junit"
+                     and not caso and c.get("contexto", "completa") == "completa")
+        testigo_caso = pytest_fases or bun_casos
         intentos = []
         for i in u["intentos"]:
             exigir(isinstance(i, dict) and type(i.get("n")) is int and i["n"] in (1, 2))

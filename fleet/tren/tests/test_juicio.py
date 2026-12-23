@@ -631,7 +631,8 @@ class JuicioTests(unittest.TestCase):
         self.assertEqual(self.remoto(), self.B)
         self.assertEqual(politica(Pausa("necesita-juicio", detalle="nuevo-no-revisado")), {})
         for detalle in ("sin-duracion:unidad", "presupuesto-agotado:unidad", "confirmacion-candidato:unidad",
-                        "definicion-distinta:unidad", "confirmacion-base:unidad", "reproduccion-incierta:unidad"):
+                        "definicion-distinta:unidad", "confirmacion-base:unidad", "reproduccion-incierta:unidad",
+                        "caso-no-ejecutado:unidad"):
             self.assertEqual(set(politica(Pausa("necesita-juicio", detalle=detalle))), {"absolver", "expulsar", "abortar"})
 
     def muerte_decision(self, punto):

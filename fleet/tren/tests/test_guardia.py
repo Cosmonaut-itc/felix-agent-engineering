@@ -1890,6 +1890,7 @@ class PlaybookTests(unittest.TestCase):
         self.assertEqual(guardia.permitidas("necesita-juicio:confirmacion-candidato:" + UNIDAD),
                          ("absolver", "expulsar"))
         self.assertEqual(guardia.permitidas("necesita-juicio:confirmacion-base:" + UNIDAD), ("absolver",))
+        self.assertEqual(guardia.permitidas("necesita-juicio:caso-no-ejecutado:" + UNIDAD), ())
         self.assertEqual(guardia.permitidas("infraestructura:checkout-operador:git-del-operador"), ("reanudar",))
 
     def test_playbook_y_readme_documentan_el_freno_el_tope_y_el_limite_del_permiso(self):
