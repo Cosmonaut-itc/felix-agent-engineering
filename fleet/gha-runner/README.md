@@ -20,6 +20,7 @@ Los runners de la Mini los corren sin costo.
 | `hasito-noche` | Gate completo nocturno de Hasito sobre `main` | `hasito-noche` | `mini-hasito-noche` |
 | `hasito-ci` | CI de los PR de Hasito; hoy ningún workflow lo pide | `hasito-ci` | `mini-hasito-ci` o `desk-hasito-ci` |
 | `migraciones` | «Pruebas de migraciones» de Jale, sólo en el desk; hoy ningún workflow lo pide | `jale-migraciones` | `desk-jale-migraciones` |
+| `cuenta-salud` | Revisión de salud de la Cuenta SEN, el workflow `salud.yml` de `sen-plataforma` | `cuenta-salud` | `mini-cuenta-salud` |
 
 Cada runner toma un trabajo a la vez y GitHub guarda su fila. Van separados
 porque los trabajos de Boat esperan al guard, que tarda segundos: con un solo
@@ -119,9 +120,11 @@ de `SEN-HASO/Hasito`. Usa la etiqueta `hasito-noche`, el directorio
 `local.pao.gha-runner-hasito-noche` y el log
 `~/Library/Logs/pao-gha-runner-hasito-noche.log`.
 
-`solo-main.sh` sólo acepta `GITHUB_REPOSITORY=SEN-HASO/Hasito`, el ref exacto
+`solo-main.sh` admite un solo workflow por repositorio. En este runner,
+`GITHUB_REPOSITORY=SEN-HASO/Hasito` con el ref exacto
 `SEN-HASO/Hasito/.github/workflows/gate-noche.yml@refs/heads/main` y los eventos
-`schedule` o `workflow_dispatch`. Con cualquier otro valor o variable ausente
+`schedule` o `workflow_dispatch`. El otro par que admite es el de «Revisión de
+salud de la Cuenta SEN». Con cualquier otro valor o variable ausente
 imprime una línea que identifica el valor rechazado y termina al proceso
 `Runner.Worker` del trabajo. Salir con error no basta: el runner marca el
 trabajo como fallido y sigue con los pasos `if: always()`. Con el proceso
@@ -182,6 +185,54 @@ gh api -X POST repos/SEN-HASO/Hasito/actions/runners/remove-token -q .token \
 
 Descarga el servicio y da de baja el registro como en Jale. Conserva el
 runner, el plist y la copia del hook renombrándolos a `.retirado-<fecha>`.
+
+## Revisión de salud de la Cuenta SEN
+
+El papel `cuenta-salud` ejecuta en la Mini la revisión de `/health` de la Cuenta
+SEN, el workflow `salud.yml` de `SEN-HASO/sen-plataforma`, que corre cada 5
+minutos. Corre en la Mini para no depender del saldo de Boat. Usa la etiqueta
+`cuenta-salud`, el directorio `~/actions-runner-cuenta-salud`, el LaunchAgent
+`local.pao.gha-runner-cuenta-salud` y el log
+`~/Library/Logs/pao-gha-runner-cuenta-salud.log`.
+
+Lleva el hook `solo-main.sh` en una copia propia,
+`~/.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh`, así que retirar este
+runner o el de `hasito-noche` no toca el hook del otro. Acepta sólo el ref
+`SEN-HASO/sen-plataforma/.github/workflows/salud.yml@refs/heads/main` con los
+eventos `schedule` o `workflow_dispatch`. Rechaza igual que en «Gate nocturno
+de Hasito» y tiene sus mismos dos límites: quien pueda cambiar `salud.yml` en
+`main` ejecuta código en la Mini, y ese workflow no debe llamar a workflows
+reutilizables.
+
+Para instalar, con el checkout de la Mini al día:
+
+```sh
+gh api -X POST repos/SEN-HASO/sen-plataforma/actions/runners/registration-token -q .token \
+  | ssh mini 'bash ~/.local/share/personal-agent-orchestration/fleet/gha-runner/instalar.sh cuenta-salud'
+```
+
+Comprueba que `mini-cuenta-salud` aparece `online` con su etiqueta:
+
+```sh
+gh api repos/SEN-HASO/sen-plataforma/actions/runners \
+  -q '.runners[] | [.name, .status, (.labels | map(.name) | join(","))] | @tsv'
+```
+
+Instala el runner antes de que `salud.yml` pida
+`runs-on: [self-hosted, cuenta-salud]`. Para enterarte desde la MacBook de que
+la revisión dejó de correr, activa la clave `chequeo` del vigía de
+`fleet/pueue-aviso`.
+
+Para volver a Boat, regresa `runs-on: boat` en `salud.yml` y, con el cambio ya
+en `main`, retira el runner:
+
+```sh
+gh api -X POST repos/SEN-HASO/sen-plataforma/actions/runners/remove-token -q .token \
+  | ssh mini 'bash ~/.local/share/personal-agent-orchestration/fleet/gha-runner/instalar.sh --retirar cuenta-salud'
+```
+
+Descarga el servicio y da de baja el registro. Conserva el runner, el plist y
+la copia del hook renombrándolos a `.retirado-<fecha>`.
 
 ## CI de los PR de Hasito
 
