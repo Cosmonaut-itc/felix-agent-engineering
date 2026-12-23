@@ -1869,7 +1869,9 @@ def reducir(estado, observacion):
                 para_certificar = replace(tren, fase=Corriendo(
                     fase.candidato, observacion.suite, observacion.ci_recibo))
             if isinstance(para_certificar.fase, (Corriendo, Diagnosticando)):
-                probado, avisos = avanzar_suite(estado, para_certificar, observacion,
+                # La pausa guarda Corriendo: sin esa fase, `reanudar` se rechaza.
+                probado, avisos = avanzar_suite(actualizar_tren(estado, para_certificar),
+                                                para_certificar, observacion,
                                                 despachar=False, al_vencer=True)
                 if probado.pausa and probado.pausa.motivo == "infraestructura":
                     return probado, tuple(efectos) + avisos
