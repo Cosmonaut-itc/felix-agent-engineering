@@ -46,6 +46,18 @@ class PaoLigero(unittest.TestCase):
         for (_, fin), (inicio, _) in zip(tramos, tramos[1:]):
             self.assertGreaterEqual(inicio, fin)
 
+    def test_entran_por_orden_de_llegada(self):
+        listo, orden = os.path.join(self.tmp, "listo"), os.path.join(self.tmp, "orden")
+        procesos = [self.lanzar("sh", "-c", f"touch '{listo}'; sleep 2")]
+        self.esperar(listo)
+        for i in range(6):
+            procesos.append(self.lanzar("sh", "-c", f"echo {i} >> '{orden}'; sleep 0.05"))
+            self.assertIn("espero turno", procesos[-1].stderr.readline())
+            time.sleep(0.05)
+        for proceso in procesos:
+            proceso.communicate(timeout=30)
+        self.assertEqual(pathlib.Path(orden).read_text().split(), list("012345"))
+
     def test_sin_turno_sale_con_75_y_no_corre(self):
         listo, corrio = os.path.join(self.tmp, "listo"), os.path.join(self.tmp, "corrio")
         primero = self.lanzar("sh", "-c", f"touch '{listo}'; exec sleep 20")

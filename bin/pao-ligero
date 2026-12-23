@@ -3,7 +3,7 @@
 
 uso: pao-ligero COMANDO [ARGUMENTO...]
 
-Espera a que termine el que esté corriendo y devuelve el código del comando.
+Los que esperan entran por orden de llegada. Devuelve el código del comando.
 Si pasan PAO_LIGERO_ESPERA segundos (600) sin turno, sale con 75 sin correrlo.
 """
 import fcntl
@@ -11,7 +11,28 @@ import os
 import signal
 import subprocess
 import sys
-import time
+
+
+class SinTurno(Exception):
+    pass
+
+
+def esperar(turno, segundos):
+    """Se forma en la fila del sistema; volver a preguntar perdería el lugar."""
+    def vencer(_numero, _marco):
+        raise SinTurno
+
+    if segundos <= 0:
+        return False
+    signal.signal(signal.SIGALRM, vencer)
+    signal.setitimer(signal.ITIMER_REAL, segundos)
+    try:
+        fcntl.flock(turno, fcntl.LOCK_EX)
+        return True
+    except SinTurno:
+        return False
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def main(argv):
@@ -21,23 +42,17 @@ def main(argv):
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     carpeta = os.path.join(base, "pao-ligero")
     os.makedirs(carpeta, exist_ok=True)
-    limite = time.monotonic() + float(os.environ.get("PAO_LIGERO_ESPERA", "600"))
+    espera = float(os.environ.get("PAO_LIGERO_ESPERA", "600"))
     # Python no hereda este descriptor: un demonio que deje el comando, como el
     # de turbo, no se queda con el turno.
     with open(os.path.join(carpeta, "turno"), "a", encoding="utf-8") as turno:
-        avisado = False
-        while True:
-            try:
-                fcntl.flock(turno, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= limite:
-                    print("pao-ligero: no hubo turno; el comando no corrió", file=sys.stderr)
-                    return 75
-                if not avisado:
-                    print("pao-ligero: otro comando está corriendo; espero turno", file=sys.stderr)
-                    avisado = True
-                time.sleep(0.2)
+        try:
+            fcntl.flock(turno, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("pao-ligero: otro comando está corriendo; espero turno", file=sys.stderr)
+            if not esperar(turno, espera):
+                print("pao-ligero: no hubo turno; el comando no corrió", file=sys.stderr)
+                return 75
         os.nice(5)
         try:
             hijo = subprocess.Popen(argv)

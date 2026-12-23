@@ -1,5 +1,6 @@
 #!/bin/bash
-# El hook siempre permite continuar, incluso sin sus dependencias.
+# Avisa del trabajo pesado y detiene tipos o lint sin `pao-ligero`, para que
+# corran de uno en uno. Si le falta una dependencia, deja continuar.
 set -uo pipefail
 
 case "${LAPTOP_GUARD_LAPTOP:-}" in
@@ -15,8 +16,10 @@ command -v python3 >/dev/null 2>&1 || exit 0
 
 python3 -c '
 import json
+import os
 import re
 import shlex
+import shutil
 import sys
 
 try:
@@ -34,7 +37,7 @@ try:
         except ValueError:
             tokens.append(";")
     boundaries = {";", ";;", "&", "&&", "|", "||", "|&", "(", ")"}
-    heavy = False
+    heavy = light = False
 
     def arguments(index):
         result = []
@@ -55,20 +58,30 @@ try:
         return args[0].split(":", 1)[0] if args else ""
 
     # Un segmento que corre en otra máquina se salta entero; el resto se revisa.
-    segment_start, remote = True, False
+    segment_start, remote, wrapped, previous = True, False, False, ""
     for index, token in enumerate(tokens):
         if token in boundaries:
-            segment_start, remote = True, False
+            segment_start, remote, wrapped, previous = True, False, False, ""
             continue
         name = token.rsplit("/", 1)[-1]
         if segment_start:
             if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
                 continue
+            if token in {"time", "do", "then", "else", "{", "!"}:
+                continue
             segment_start = False
             remote = name in {"ssh", "scp", "remote-run"}
+            wrapped = name in {"pao-ligero", "lockf"}
         if remote:
             continue
         args = arguments(index)
+        if not wrapped and not {"--version", "--help"} & set(args):
+            if name in {"tsc", "eslint", "oxlint"}:
+                light |= previous in {"", "bunx", "npx", "pnpx", "x", "exec", "dlx"}
+            elif name in {"bun", "pnpm", "npm", "yarn"} and not previous:
+                light |= action(args) in {"typecheck", "check-types", "lint"}
+        if not token.startswith("-"):
+            previous = name
         if name in {"orb", "orbctl", "vite", "vitest", "jest", "xcodebuild", "gradlew", "postgres"}:
             heavy = True
         elif name == "docker" and any(arg in {"run", "compose", "start", "up", "build"} for arg in args):
@@ -87,7 +100,10 @@ try:
             heavy = True
         elif name == "expo" and args and args[0].startswith("run:"):
             heavy = True
-    if heavy:
+    if light and (shutil.which("pao-ligero") or os.access(os.path.expanduser("~/.local/bin/pao-ligero"), os.X_OK)):
+        reason = "En la MacBook, tipos y lint corren de uno en uno para no saturarla. Repite el comando con `pao-ligero` delante de cada uno, por ejemplo `pao-ligero pnpm run typecheck`. Si hay fila espera su turno, así que dale un límite de tiempo amplio o córrelo en segundo plano."
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
+    elif heavy:
         context = "Estás en la MacBook de Felix, que edita, sirve Metro y comprueba tipos y lint con `pao-ligero COMANDO`. Corre gates completos, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": context}, "systemMessage": "laptop-guard: trabajo pesado en la MacBook"}, ensure_ascii=False))
 except Exception:
