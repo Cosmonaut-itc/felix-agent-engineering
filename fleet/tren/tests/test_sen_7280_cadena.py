@@ -146,7 +146,7 @@ class MainTests(unittest.TestCase):
         self.cortes = []
         with patch("sys.argv", ["pao-tren", *argv]), \
                 patch.object(cli, "intento", lambda args, instalando=False: next(intentos)), \
-                patch.object(cli, "candado_programa", lambda exclusivo: contextlib.nullcontext(True)), \
+                patch.object(cli, "candado_programa", lambda exclusivo, archivos=(): contextlib.nullcontext(True)), \
                 patch.object(cli, "huella", lambda repo: next(huellas)), \
                 patch.object(cli, "programa", programa), \
                 patch.object(cli, "corte_cuota",

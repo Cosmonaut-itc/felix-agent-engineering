@@ -76,8 +76,8 @@ class CandadoTests(unittest.TestCase):
         self.assertFalse(marca.exists())
 
 
-def instalable():
-    with cli.candado_programa(exclusivo=True) as libre:
+def instalable(**opciones):
+    with cli.candado_programa(exclusivo=True, **opciones) as libre:
         return libre
 
 
@@ -150,14 +150,14 @@ class ProcesoTests(unittest.TestCase):
                 self.assertEqual((codigo, [linea["error"] for linea in lineas]),
                                  (2, ["entrada u observación inválida"]))
 
-    def test_el_proceso_conserva_el_candado_entre_ticks_y_lo_suelta_al_salir(self):
+    def test_el_proceso_conserva_un_candado_entre_ticks_y_suelta_el_del_programa_al_cargar(self):
         for opciones in ((), ("--seco",)):
             with self.subTest(opciones=opciones):
                 vistos, huellas = [], iter("abb")
 
                 def espiar(valor):
                     def llamada(*args, **kwargs):
-                        vistos.append(instalable())
+                        vistos.append((instalable(), instalable(archivos=("programa.lock",))))
                         return valor() if callable(valor) else valor
                     return llamada
 
@@ -166,8 +166,8 @@ class ProcesoTests(unittest.TestCase):
                                 huella=espiar(lambda: next(huellas)), programa=lambda: "igual",
                                 ARRANQUE=float("-inf")),
                     (0, [{}] * (1 if opciones else 2)))
-                # Activo: huella, tick, huella, cuota, tick, huella. Seco: un tick.
-                self.assertEqual(vistos, [False] * (1 if opciones else 6))
+                # Activo: huella, tick, huella, cuota, tick, huella. Seco: un tick, que carga sobre la marcha.
+                self.assertEqual(vistos, [(False, False)] if opciones else [(False, True)] * 6)
                 with cli.candado_programa(exclusivo=True) as instalador:
                     self.assertTrue(instalador)
 

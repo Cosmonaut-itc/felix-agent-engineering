@@ -767,15 +767,15 @@ pao-tren ledger compactar
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
 payloads originales, únicos y comprimidos. El ahorro estimado por
 deduplicación excluye índices, metadatos y páginas de SQLite.
-En seco no se toma `programa.lock`, pero se lee el
+En seco no se toma ningún candado del programa, pero se lee el
 ledger entero en una sola transacción de lectura, con el candado de
 lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
 como mucho su plazo de 30 s.
 
-La conversión toma `programa.lock` en exclusivo y el candado exclusivo de
-SQLite. Si coincide con un tick o si SQLite está ocupado al tomar el
-candado, usa el código 75 para indicar que se puede reintentar. El
-ledger queda bloqueado durante toda la orden, no sólo durante la copia:
+La conversión toma `ticks.lock` y `programa.lock` en exclusivo y el candado
+exclusivo de SQLite. Si coincide con un tick o si SQLite está ocupado al tomar
+el candado, usa el código 75 para indicar que se puede reintentar. El ledger
+queda bloqueado durante toda la orden, no sólo durante la copia:
 
 - los ticks y `archivables` se omiten;
 - la vigía y la guardia registran una lectura fallida en las pasadas que
@@ -1275,26 +1275,32 @@ o `null` si todos conviven. En `main`, cada PR es un commit. El head de un PR
 todavía son varios: cada uno que toque el motor añade su propia declaración, o la
 instalación es exclusiva. Volver atrás, o avanzar desde una versión que no está
 en esa línea, es siempre exclusivo. Una instalación exclusiva no corre con ticks
-vivos. Hoy tampoco corre una que convive, porque cada tick conserva el candado
-del programa hasta salir.
+vivos. Una que convive sólo espera a que terminen de cargar.
 
-El candado del programa es `programa.lock`, en el directorio de estado. Cada
-proceso `pao-tren tick`, activo o `--seco` y de cualquier carril, lo toma
-compartido al arrancar y lo conserva hasta salir: mientras corre sus ticks,
-mientras espera el CI y mientras espera una suite.
+Hay dos candados en el directorio de estado. Cada proceso `pao-tren tick`,
+activo o `--seco` y de cualquier carril, los toma compartidos al arrancar:
 
-El coordinador de Jale prelanzado puede sobrevivir al tick y corre sin el
-candado del programa. Python lo ejecuta en modo aislado con importaciones
-de la biblioteca estándar. El tick espera hasta 5 s a que el coordinador
-tome el candado de la corrida o termine, para que cargue bajo el candado
-del programa. El coordinador ya podía sobrevivir sin ese candado cuando
-moría el tick que esperaba su resultado.
+- `ticks.lock` lo conserva hasta salir: mientras corre sus ticks, mientras
+  espera el CI y mientras espera una suite.
+- `programa.lock` lo suelta en cuanto carga todos sus módulos. Desde ahí no
+  carga nada más del checkout. Entre ticks compara fechas y tamaños de sus
+  archivos: si cambiaron, deja de encadenar y el siguiente disparo de launchd
+  corre con el programa nuevo. Un tick `--seco` carga sobre la marcha y lo
+  conserva hasta salir.
 
-`candado` lo toma en exclusiva sin esperar y corre el comando. Después
-conserva el candado 5 s más, lo suelta y sale con el código del comando. Su
-última línea es `{"candado": "tomado", "codigo": N}`. Si hay algún proceso de
-tick vivo, sale con 75 y `{"candado": "ocupado"}` sin correr el comando. No
-crea el ledger: sin él sale con 2.
+Los coordinadores de Jale y Hasito pueden sobrevivir al tick y corren sin
+candado. El tick lee su código al cargar, lo copia en la carpeta de cada
+corrida y lanza esa copia, así que no dependen del checkout.
+
+`candado` toma los dos en exclusiva, sin esperar, y corre el comando. Empieza
+por `programa.lock`, y con `--version` compara entonces la versión instalada, que
+ya no puede cambiar: si convive, no toma `ticks.lock`. Después
+los conserva 5 s más, los suelta y sale con el código del comando. Su
+última línea es `{"candado": "tomado", "codigo": N}`. Si alguno está tomado,
+sale con 75 y `{"candado": "ocupado"}` sin correr el comando; `exclusiva` falta
+si el ocupado era `programa.lock`. No crea el
+ledger: sin él sale con 2. Las órdenes que reescriben el ledger, como
+`ledger compactar`, toman siempre los dos.
 
 Un proceso de tick que arranca mientras alguien instala escribe
 `{"omitido": "instalacion-en-curso"}` y sale con 0. No abre el ledger, no
@@ -1311,8 +1317,8 @@ Cuándo sale 75:
   arranque. Si cierra el lote, espera sus candados hasta el segundo 110
   como máximo. Reintenta cada pocos segundos hasta caer en el hueco:
   `until pao-tren candado -- <comando>; [ $? -ne 75 ]; do sleep 2; done`.
-- Un tick activo puede impedir que `pao-tren candado` tome el candado de
-  instalación. Los coordinadores de Jale siguen entre ticks. Si la cola
+- Un tick activo impide una instalación exclusiva mientras vive. Una que
+  convive sólo espera su carga. Los coordinadores siguen entre ticks. Si la cola
   del host de pruebas está en pausa o retenida, la suite no termina sola.
 
 Límites conocidos:
@@ -1761,8 +1767,8 @@ ledger:**
 pao-tren ledger bajar-recuperacion
 ```
 
-La orden toma `programa.lock` en exclusivo. Rechaza la bajada con salida 2 y
-el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
+La orden toma `ticks.lock` y `programa.lock` en exclusivo. Rechaza la bajada
+con salida 2 y el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
 dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
 resolverlas. También la rechaza si el ledger no está en el formato físico 4.
 Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
@@ -1914,7 +1920,8 @@ bajar el ledger:**
 pao-tren ledger bajar-continuaciones
 ```
 
-La orden toma `programa.lock` en exclusivo y sale con 75 si está ocupado.
+La orden toma `ticks.lock` y `programa.lock` en exclusivo y sale con 75 si
+alguno está ocupado.
 Rechaza la bajada con salida 2 y el motivo si una continuación está en curso,
 si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un lote
 `CONTINUADO` o un diagnóstico que continúa otro. Desde que una continuación

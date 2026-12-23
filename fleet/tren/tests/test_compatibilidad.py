@@ -1,4 +1,5 @@
 """Qué versión del motor puede convivir con un tick de la anterior. Git real, repositorio desechable."""
+from contextlib import contextmanager
 import fcntl
 import inspect
 import json
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -176,32 +178,130 @@ class CompatibilidadTests(unittest.TestCase):
         self.assertIsNone(exclusiva(self.checkout, base, "HEAD"))
         self.assertEqual(exclusiva(self.checkout, instalado, "HEAD"), "no es un avance directo")
 
-    def test_instalar_dice_la_clase_y_no_corre_con_un_tick_vivo(self):
+    def compactar(self):
+        r = subprocess.run([sys.executable, "-B", str(self.checkout / TREN / "pao-tren"), "ledger", "compactar"],
+                           capture_output=True, text=True)
+        return r.returncode, json.loads(r.stdout)
+
+    @contextmanager
+    def tick_vivo(self):
+        """Un `pao-tren tick` real, detenido en su primera llamada a GitHub."""
+        config, bin_, vivo, salir = (self.raiz / n for n in ("config", "bin", "vivo", "salir"))
+        (config / "pao-tren").mkdir(parents=True)
+        (config / "pao-tren/inscritos").write_text("example/repo\n")
+        privada = self.raiz / "config.json"
+        privada.write_text(json.dumps({"repos": {"example/repo": {
+            "git": str(self.checkout), "remoto": str(self.checkout), "sensibles": {"ci": ["x"], "gobierno": ["x"], "lockfiles": ["x"]}}}}))
+        bin_.mkdir()
+        (bin_ / "gh").write_text('#!/bin/sh\ntouch "%s"\nn=0\nwhile [ ! -e "%s" ] && [ $n -lt 600 ]; do '
+                                 "sleep .1; n=$((n+1)); done\nexit 1\n" % (vivo, salir))
+        (bin_ / "gh").chmod(0o755)
+        tick = subprocess.Popen([sys.executable, "-I", "-B", str(self.checkout / TREN / "pao-tren"), "tick", "--repo",
+                                 "example/repo", "--config", str(privada)], stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, XDG_CONFIG_HOME=str(config),
+                                         PATH=str(bin_) + os.pathsep + os.environ["PATH"]))
+        try:
+            limite = time.monotonic() + 30
+            while not vivo.exists():
+                if tick.poll() is not None:
+                    self.fail("el tick salió sin consultar GitHub: " + tick.communicate()[0])
+                self.assertLess(time.monotonic(), limite)
+                time.sleep(.05)
+            yield
+            self.assertIsNone(tick.poll(), "el tick no siguió vivo")
+        finally:
+            salir.touch()
+            tick.communicate(timeout=60)
+
+    def test_un_tick_no_carga_modulos_despues_de_soltar_el_candado(self):
+        guion = """import argparse, ast, runpy, sys
+from pathlib import Path
+raiz = Path(sys.argv[1])
+class Suelto(Exception): pass
+def al_cargar(): raise Suelto
+try:
+    next(runpy.run_path(str(raiz / "pao-tren"), run_name="cli")["ticks"](argparse.Namespace(seco=False), al_cargar))
+except Suelto:
+    pass
+propios = {str(p.relative_to(raiz))[:-3].replace("/", ".") for p in raiz.rglob("*.py")
+           if "tests" not in p.parts}
+rutas = [Path(sys.modules[m].__file__) for m in propios & set(sys.modules)] + [raiz / "pao-tren"]
+for ruta in rutas:
+    for nodo in ast.walk(ast.parse(ruta.read_text())):
+        nombres = ([a.name for a in nodo.names] if isinstance(nodo, ast.Import) else
+                   [nodo.module] if isinstance(nodo, ast.ImportFrom) else [])
+        for nombre in set(nombres) & (propios - set(sys.modules)):
+            print(ruta.name, nombre)
+"""
+        salida = subprocess.run([sys.executable, "-I", "-B", "-c", guion, str(RAIZ)], check=True,
+                                capture_output=True, text=True).stdout
+        # Los de otras órdenes. Si un tick usa alguno, va en PEREZOSOS y no aquí.
+        self.assertEqual(set(salida.splitlines()), {"pao-tren " + m for m in (
+            "archivables", "compactacion_ledger", "compatibilidad", "fases", "guardia", "latencia",
+            "noche", "panel", "pausas", "resumen", "ventanas", "vigia")})
+
+    def test_instalar_dice_la_clase_y_una_exclusiva_no_corre_con_un_tick_vivo(self):
         base = self.repositorio()
         convive = self.confirmar(**{"efectos.py": (RAIZ / "efectos.py").read_text() + "\n", "convive/x.md": "x"})
         exclusivo = self.confirmar(**{"feedback.py": (RAIZ / "feedback.py").read_text() + "\n"})
         self.git("reset", "-q", "--hard", base)
         estado = self.raiz / "estado/pao-tren"
-        estado.mkdir(parents=True)
-        (estado / "ledger.sqlite3").touch()
+        Ledger().close()
 
-        def instalar(version):
-            r = subprocess.run([sys.executable, "-B", str(self.checkout / TREN / "pao-tren"), "candado", "--version", version,
+        def instalar(version, declara=True):
+            opciones = ["--version", version] if declara else []
+            r = subprocess.run([sys.executable, "-B", str(self.checkout / TREN / "pao-tren"), "candado", *opciones,
                                 "--", "git", "-C", str(self.checkout), "merge", "-q", "--ff-only", version],
                                capture_output=True, text=True)
             return r.returncode, json.loads(r.stdout), self.git("rev-parse", "HEAD")
 
         motivo = exclusivo[:12] + " no declara que convive"
-        with (estado / "programa.lock").open("a") as tick:
-            fcntl.flock(tick, fcntl.LOCK_SH)
+        with (estado / "programa.lock").open("a") as cargando:
+            fcntl.flock(cargando, fcntl.LOCK_SH)
+            self.assertEqual(instalar(convive), (75, {"candado": "ocupado"}, base))
+        with self.tick_vivo():
             self.assertEqual(instalar(exclusivo), (75, {"candado": "ocupado", "exclusiva": motivo}, base))
-            self.assertEqual(instalar(convive), (75, {"candado": "ocupado", "exclusiva": None}, base))
-        self.assertEqual(instalar(convive), (0, {"candado": "tomado", "codigo": 0, "exclusiva": None}, convive))
+            self.assertEqual(self.compactar(), (75, {"candado": "ocupado"}))
+            self.assertEqual(instalar(convive, declara=False), (75, {"candado": "ocupado"}, base))
+            self.assertEqual(instalar(convive), (0, {"candado": "tomado", "codigo": 0, "exclusiva": None}, convive))
+            # La versión nueva tampoco compacta mientras viva el tick de la anterior.
+            self.assertEqual(self.compactar(), (75, {"candado": "ocupado"}))
+        self.assertEqual(self.compactar(), (0, {"estado": "ya-compactado"}))
         self.assertEqual(instalar(exclusivo), (0, {"candado": "tomado", "codigo": 0, "exclusiva": motivo}, exclusivo))
         # Una versión que no está descargada no se instala.
         codigo, salida, head = instalar("f" * 40)
         self.assertEqual((codigo, head), (2, exclusivo))
         self.assertIn("error", salida)
+
+    def test_la_clase_se_decide_sobre_la_version_que_sigue_instalada(self):
+        """Otra instalación termina entre que la orden arranca y toma el candado."""
+        base = self.repositorio()
+        intermedia = self.confirmar(**{"feedback.py": (RAIZ / "feedback.py").read_text() + "\n"})
+        self.git("switch", "-qc", "paquete", base)
+        # Desde base conviviría; desde la intermedia, que no está en su línea, no.
+        self.git("merge", "-q", "--no-ff", "-s", "ours", "-m", "x", intermedia)
+        objetivo = self.git("rev-parse", "HEAD")
+        self.assertIsNone(exclusiva(self.checkout, base, objetivo))
+        self.git("checkout", "-q", "--detach", base)
+        Ledger().close()
+        guion = """import argparse, contextlib, json, runpy, subprocess, sys
+from pathlib import Path
+checkout, intermedia, objetivo = sys.argv[1:]
+cli = runpy.run_path(str(Path(checkout) / "fleet/tren/pao-tren"), run_name="cli")
+real = cli["candado_programa"]
+@contextlib.contextmanager
+def tras_otra_instalacion(*args, **kwargs):
+    subprocess.run(["git", "-C", checkout, "merge", "-q", "--ff-only", intermedia], check=True)
+    with real(*args, **kwargs) as libre:
+        yield libre
+cli["ejecutar"].__globals__["candado_programa"] = tras_otra_instalacion
+print(json.dumps(cli["ejecutar"](argparse.Namespace(comando="candado", version=objetivo, orden=["true"]))))
+"""
+        with self.tick_vivo():
+            r = subprocess.run([sys.executable, "-I", "-B", "-c", guion, str(self.checkout), intermedia, objetivo],
+                               check=True, capture_output=True, text=True)
+            self.assertEqual(json.loads(r.stdout),
+                             [75, {"candado": "ocupado", "exclusiva": "no es un avance directo"}])
 
 
 if __name__ == "__main__":

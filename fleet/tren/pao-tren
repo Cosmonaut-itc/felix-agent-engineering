@@ -254,9 +254,14 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         if not (directorio_estado() / "ledger.sqlite3").exists():
             return 2, {"error": "ledger no disponible"}
         from compatibilidad import exclusiva
-        extra = {} if args.version is None else {
-            "exclusiva": exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)}
-        with candado_programa(exclusivo=True) as libre:
+        extra = {}
+        with ExitStack() as pila:
+            libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("programa.lock",)))
+            if libre and args.version is not None:
+                # Con programa.lock tomado, otra instalación no mueve HEAD: la clase vale hasta el final.
+                extra["exclusiva"] = exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)
+            if libre and extra != {"exclusiva": None}:
+                libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("ticks.lock",)))
             if not libre:
                 return 75, {"candado": "ocupado", **extra}
             codigo = subprocess.run(args.orden).returncode
@@ -637,7 +642,7 @@ def intento(args, instalando=False):
         return 2, {"error": "ledger no disponible"}
 
 
-def ticks(args):
+def ticks(args, al_cargar=lambda: None):
     if args.seco:
         yield intento(args)
         return
@@ -645,6 +650,7 @@ def ticks(args):
     # Instalar durante un tick no debe mezclar versiones a medio paso.
     for modulo in PEREZOSOS:
         importlib.import_module(modulo)
+    al_cargar()
     limite = ARRANQUE + PLAZO_ESPERA_CI_S
     args.limite_cancelacion = ARRANQUE + PLAZO_TICK_CANCELACION_S
 
@@ -701,14 +707,15 @@ def main():
         return codigo if resultado is None else emitir([(codigo, resultado)])
     if args.comando != "tick":
         return emitir([intento(args)])
-    with ExitStack() as pila:
+    with ExitStack() as pila, ExitStack() as carga:
         try:
-            # El proceso de un tick conserva este candado hasta salir: instalar lo excluye entero.
-            libre = pila.enter_context(candado_programa(exclusivo=False))
+            # El tick conserva ticks.lock hasta salir y suelta programa.lock al terminar de cargar.
+            libre = (pila.enter_context(candado_programa(exclusivo=False, archivos=("ticks.lock",)))
+                     and carga.enter_context(candado_programa(exclusivo=False, archivos=("programa.lock",))))
         except OSError as exc:
             # Sin el candado no corre ningún tick.
             return emitir([error_entrada(exc)])
-        return emitir(ticks(args) if libre else [intento(args, instalando=True)])
+        return emitir(ticks(args, carga.close) if libre else [intento(args, instalando=True)])
 
 
 if __name__ == "__main__":

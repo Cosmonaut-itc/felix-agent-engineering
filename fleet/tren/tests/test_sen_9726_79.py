@@ -397,12 +397,10 @@ class CoordinadorTests(Espera79):
         self.comprobar_una_clave(1)
 
     def test_coordinador_anterior_escribe_79_y_el_adaptador_nuevo_lo_lee(self):
-        anterior = self.raiz / 'anterior'
-        anterior.mkdir()
-        (anterior / 'ejecucion_jale.py').write_text(COORDINADOR_ANTERIOR.format(adaptadores=str(ADAPTADORES)))
         self.adaptador('desktop', deduplica_clave=('desktop',))
         self.soltar({'contract': 99})
-        with patch.object(modulo_jale, '__file__', str(anterior / 'jale.py')):
+        with patch.object(modulo_jale, 'COORDINADOR',
+                          COORDINADOR_ANTERIOR.format(adaptadores=str(ADAPTADORES)).encode()):
             _, resultado = self.suite()
         self.assertEqual(resultado, Incompleto(79, str(self.registro.parent.parent)))
         self.assertEqual(len(self.soltadas()), 1)

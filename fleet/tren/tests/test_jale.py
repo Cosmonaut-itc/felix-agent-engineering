@@ -500,6 +500,11 @@ class JaleTests(Aislado):
         self.assertEqual(self.suite(), (ruta, r))
         self.assertEqual(len(self.lanzamientos()), 2)
 
+    def test_la_suite_no_lee_el_checkout(self):
+        with patch('adaptadores.jale.__file__', '/no/existe/jale.py'):
+            _, resultado = self.suite()
+        self.assertEqual(resultado.veredicto, 'verde')
+
     def test_suite_roja_firma_y_no_corrida_sin_preexistentes(self):
         self.plan({'contract': [{'estados': ['falla', 'no-corrida']}]})
         _, r = self.suite()
