@@ -55,8 +55,9 @@ done
 mkdir -p "$(dirname "$programa")" "$(dirname "$plist")" "$registro"
 # El registro lleva argumentos de comandos.
 chmod 700 "$registro"
-nuevo=$(mktemp "$plist.XXXXXX")
-trap 'rm -f "$nuevo" "$programa.nuevo" "$programa.anterior" "$plist.anterior"' EXIT
+temporal=$(mktemp -d)
+nuevo="$temporal/nuevo.plist"
+trap 'rm -rf "$temporal"' EXIT
 /usr/bin/python3 -I - "$nuevo" "$etiqueta" "$registro" /usr/bin/python3 -I "$programa" "$@" <<'PY'
 import plistlib
 import sys
@@ -81,20 +82,20 @@ if cmp -s "$origen" "$programa" && cmp -s "$nuevo" "$plist" && cargado; then
     exit
 fi
 # Las copias van antes de descargar: si fallan, el servicio actual sigue en marcha.
-cp "$origen" "$programa.nuevo"
+cp "$origen" "$temporal/nuevo.py"
 anterior=
-if [ -f "$programa" ] && [ -f "$plist" ]; then
-    cp -p "$programa" "$programa.anterior"
-    cp -p "$plist" "$plist.anterior"
+if cargado && [ -f "$programa" ] && [ -f "$plist" ]; then
+    cp -p "$programa" "$temporal/anterior.py"
+    cp -p "$plist" "$temporal/anterior.plist"
     anterior=1
 fi
 descargar
-mv "$programa.nuevo" "$programa"
+mv "$temporal/nuevo.py" "$programa"
 mv "$nuevo" "$plist"
 if ! cargar; then
     if [ -n "$anterior" ]; then
-        mv "$programa.anterior" "$programa"
-        mv "$plist.anterior" "$plist"
+        mv "$temporal/anterior.py" "$programa"
+        mv "$temporal/anterior.plist" "$plist"
         if cargar; then
             echo 'launchd no cargó la versión nueva: sigue la versión anterior' >&2
             exit 1

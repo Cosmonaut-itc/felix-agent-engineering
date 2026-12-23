@@ -121,6 +121,24 @@ class InstalarTests(unittest.TestCase):
             self.assertIn('sin vigilante', r.stdout)
             self.assertFalse((self.falso / 'cargado').exists())
 
+    def test_no_recupera_una_version_que_no_estaba_cargada(self):
+        for args in ((), ('--seco',)):
+            (self.falso / 'fallos').write_text('2')
+            r = self.correr(*args)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('sin vigilante', r.stdout)
+            self.assertEqual(self.acciones(), ['bootstrap', 'bootstrap'])
+            self.assertFalse((self.falso / 'cargado').exists())
+
+    def test_no_toca_archivos_ajenos(self):
+        self.correr('--seco')
+        ajenos = [Path(f'{x}.{fin}') for x in (self.programa, self.plist) for fin in ('anterior', 'nuevo')]
+        for ajeno in ajenos:
+            ajeno.write_text('ajeno')
+        for args in (('--seco',), ('--intervalo', '4')):
+            self.assertEqual(self.correr(*args).returncode, 0)
+            self.assertEqual([x.read_text() for x in ajenos], ['ajeno'] * 4)
+
     def test_opcion_invalida_no_instala(self):
         for args in (['--umbral-gb', '0'], ['--otra'], ['--una-vez'], ['--desinstalar', '--seco']):
             self.assertNotEqual(self.correr(*args).returncode, 0, args)
