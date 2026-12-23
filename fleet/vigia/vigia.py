@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import selectors
 import queue
+import random
 import threading
 import shlex
 import signal
@@ -53,7 +54,7 @@ def leer_pueue(pueue: str) -> dict[int, tuple[Token, Estado]]:
     env = dict(os.environ)
     env["PATH"] = env.get("PATH", "") + ":/opt/homebrew/bin:/usr/local/bin:" + str(Path.home()/".local/bin") + ":" + str(Path.home()/".cargo/bin")
     result = subprocess.run([pueue, "status", "--json"], capture_output=True,
-                            check=True, timeout=10, env=env)
+                            check=True, timeout=30, env=env)
     tasks = json.loads(result.stdout)["tasks"]
     return {int(k): (token_de(huella_de(v)), huella_de(v)["estado"]) for k, v in tasks.items()}
 
@@ -120,7 +121,6 @@ def flujo():
                         enviados[task] = valor
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 sano = False
-                enviados.clear()  # Tras E, el corredor descarta su caché.
                 print("E lectura-pueue", flush=True)
         if sano and now - latido >= tick:
             print("L", flush=True)
@@ -307,13 +307,12 @@ def corredor(host):
                     while b"\n" in buffer:
                         line, buffer = buffer.split(b"\n", 1)
                         parts = line.decode(errors="replace").split()
-                        contacto = now
                         retraso = 1
+                        # Un fallo de lectura no desmiente lo que se sabe: sólo deja que envejezca.
+                        if parts and parts[0] != "E":
+                            contacto = now
                         if len(parts) == 4 and parts[0] == "T":
                             tokens[parts[1]] = (parts[2], parts[3])
-                        elif parts and parts[0] == "E":
-                            tokens.clear()
-                            contacto = -float("inf")
                 else:
                     client = key.fileobj
                     info = clients[client]
@@ -335,6 +334,7 @@ def corredor(host):
                             task, visto, plazo = validar(*parts[2:])
                             info["peticion"] = (task, visto, plazo)
                             info["creada"] = now
+                            info["desfase"] = random.uniform(0, intervalo("DESFASE", 30))
                             usadas[task] = now
                             if task not in suscritas:
                                 tokens.pop(task, None)
@@ -350,11 +350,15 @@ def corredor(host):
                 elif info["peticion"] is not None:
                     task, visto, plazo = info["peticion"]
                     valor = tokens.get(task)
-                    sano = now - contacto <= intervalo("CONTACT", 45)
+                    vence = contacto + intervalo("CONTACT", 120)
+                    sano = now <= vence
                     if valor is not None and sano and valor[0] != visto:
                         respuesta = "cambio " + " ".join(valor)
                     elif now - info["creada"] >= plazo and valor is not None:
                         respuesta = ("plazo " + " ".join(valor)) if sano else "sin-vigia"
+                    elif valor is not None and now > max(vence, info["creada"]) + info["desfase"]:
+                        # Dato vencido: cada espera vuelve a preguntar por su cuenta, no todas a la vez.
+                        respuesta = "sin-vigia"
                     elif valor is None and (now - max(info["creada"], conectado_en) >= 12
                                             or now - info["creada"] >= max(plazo, 12)):
                         # Sin token: hasta 12 s desde la petición o la última conexión,
