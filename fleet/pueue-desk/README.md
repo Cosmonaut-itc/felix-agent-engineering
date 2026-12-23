@@ -104,7 +104,8 @@ bajo el mismo candado; una pausa directa de Pueue no puede expresar ese relevo.
 
 Cada 60 s el guardia lee PSI avg60 y MemAvailable. Pausa con E/S >40,
 CPU >30 o RAM <4 GiB; reanuda sólo sus grupos con E/S <20, CPU <15 y RAM ≥6 GiB.
-Los bordes intermedios mantienen el estado. `rapidas` sólo mira la memoria:
+Los bordes intermedios mantienen el estado. Cierra todos los grupos a la vez, pero
+los reabre por turnos (véase «Reapertura por turnos»). `rapidas` sólo mira la memoria:
 se pausa con RAM <4 GiB y se reanuda con RAM ≥6 GiB. Registro JSONL UTC, con
 lecturas, decisiones (`accion` para los demás grupos y `accion_rapidas`) y acciones: `ssh desk 'tail -f ~/.local/state/pao/pueue-desk/guardia.log'`.
 Rota a `.1` al llegar a 1 MiB. Estado y candado comparten ese directorio.
@@ -1253,6 +1254,27 @@ bloqueos y menos de 4 KiB. Se mantiene la rotación a 1 MiB y `.1`.
 registro se retienen aperturas/admisiones y aún se intentan cierres protectores.
 Sólo se registran campos operativos permitidos: nunca tareas crudas, envs,
 comandos, rutas ni mensajes arbitrarios de excepciones.
+
+**Reapertura por turnos (sólo el desk).** Con presión baja, cada pasada abre como
+mucho un grupo pesado. El siguiente espera 120 s completos desde que terminó la
+apertura anterior y una lectura tomada después de ese plazo que todavía permita
+reanudar: `avg60` tarda ese tiempo en mostrar lo que costó abrir. Va primero el
+grupo con trabajo en fila que lleva más tiempo sin que la guardia lo abra; los que
+no tienen nada en fila van al final. `rapidas` no espera turno, y cerrar por
+presión no espera nunca. La admisión de a una tarea en `mantener` también respeta
+el plazo. Reabrir los siete grupos pesados tarda unos 12 minutos o más, también
+tras reiniciar el desk; `control.py reanudar GRUPO` no usa turnos ni los gasta.
+
+La marca es `heavy_opening` en la fila `policy`: `boot_id`, `ns` de
+CLOCK_BOOTTIME y `turns`, del abierto hace más tiempo al más reciente. Se guarda
+antes del RPC con `ns: null` y se completa cuando el RPC termina bien. Si quedó en
+`null` por una caída o una respuesta perdida, no se sabe cuándo abrió: los 120 s
+empiezan en la primera pasada siguiente que no pausa y el orden se conserva. Una
+pasada que pausa no lee ni escribe la marca, para que cerrar no dependa de ella. Con otro boot se piden
+120 s de uptime. Una marca ilegible no abre nada: se reemplaza por una espera
+completa desde ese momento y el orden empieza de nuevo. Con el reloj ilegible, los
+grupos pesados siguen cerrados. La espera aparece como `cooldown` en `bloqueos`.
+Para revertir basta el controlador anterior, que ignora la marca.
 
 **Recuperación operativa de unknown.** Primero mantener `maintenance`, detener
 los dos timers/oneshots y tomar el mismo `control.lock`. Inspeccionar una

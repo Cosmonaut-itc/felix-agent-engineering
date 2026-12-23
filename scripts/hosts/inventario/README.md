@@ -105,7 +105,7 @@ El LaunchAgent `com.cosmonaut.limpieza-disco` ejecuta cada hora
 no ocultos de `~/remote-run/work/` que cumplen las cuatro condiciones:
 
 - no tienen un `.remote-run.lock` con reserva viva (un lock abandonado no cuenta);
-- no contienen nada modificado en 6 h, o en 2 h en emergencia (menos de 15 GB libres);
+- no contienen nada modificado en 7 días, o en 1 h en emergencia (menos de 40 GB libres);
 - no son la copia de una corrida con `meta` de las últimas 6 h;
 - no son el cwd de un proceso vivo del usuario.
 

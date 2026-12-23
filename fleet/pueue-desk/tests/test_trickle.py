@@ -72,6 +72,9 @@ class TrickleTests(DeskFixture):
         self.assertEqual(self.state()['reasons']['jale'],['pressure'])
         self.assertEqual(len(self.starts()),1)
         self.sample=self.low; self.run_guard(self.low)
+        self.assertEqual(self.p.groups['pesadas']['status'],'Running')  # still has work queued
+        self.assertEqual(self.p.groups['jale']['status'],'Paused')
+        self.ns += control.OPENING_GAP_NS; self.run_guard(self.low)
         self.assertEqual(self.p.groups['jale']['status'],'Running')
 
     def test_pressure_marker_candidate_matches_durable_pressure_and_manual_blocks(self):

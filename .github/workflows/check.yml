@@ -3,7 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
-# Las ramas corren sólo por su PR: los jobs de macOS van en serie, de 30 a 47 min cada uno.
+# Las ramas corren sólo por su PR. GitHub da pocas máquinas macOS a la vez (tope de 5 por cuenta),
+# así que un PR pide una y cada commit de main las cinco.
 # Un head nuevo del PR cancela la corrida del superado. Cada commit de main tiene su
 # propio grupo, porque un grupo compartido descartaría la corrida pendiente anterior.
 concurrency:
@@ -32,7 +33,7 @@ jobs:
               Windows) choco install shellcheck --yes --no-progress ;;
             esac
           fi
-      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh bin/pao-worktree tests/pao-worktree-test.sh
+      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/git-grep-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh fleet/git-memoria/instalar.sh bin/pao-worktree tests/pao-worktree-test.sh
       - name: Reject test cases run as an if condition
         run: |
           if grep -rnE 'if[[:space:]]+!?[[:space:]]*\(set -e' tests fleet skills configs bin; then
@@ -61,6 +62,9 @@ jobs:
             /usr/bin/python3 --version
             /usr/bin/python3 -I -m unittest discover -s fleet/pueue-vigilante/tests -v
           fi
+      - name: Test git-memoria
+        if: runner.os == 'macOS'
+        run: /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
       - name: Validate and test
         run: |
           export HOME="$RUNNER_TEMP/pao-check-home"
@@ -72,26 +76,30 @@ jobs:
           tests/felix-mode-scripts-test.sh
           tests/duplicate-session-guard-test.sh
   tren:
+    name: tren (ubuntu-latest, python3, 1/1)
+    runs-on: ubuntu-latest
+    # Un archivo colgado no tiene plazo propio: el job corta aquí y el log dice cuál arrancó sin terminar.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test tren
+        run: |
+          git version
+          python3 -I fleet/tren/probar_ci.py --parte 1 --partes 1 --procesos 1
+  tren-macos:
+    if: github.event_name == 'push'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-latest, python: python3, parte: 1, partes: 1, procesos: 1 }
-          - { os: macos-latest, python: python3, parte: 1, partes: 2, procesos: 3 }
-          - { os: macos-latest, python: python3, parte: 2, partes: 2, procesos: 3 }
-          - { os: macos-latest, python: /usr/bin/python3, parte: 1, partes: 2, procesos: 3 }
-          - { os: macos-latest, python: /usr/bin/python3, parte: 2, partes: 2, procesos: 3 }
-    name: tren (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.parte }}/${{ matrix.partes }})
-    runs-on: ${{ matrix.os }}
-    # Un archivo colgado no tiene plazo propio: el job corta aquí y el log dice cuál arrancó sin terminar.
+        python: [python3, /usr/bin/python3]
+        parte: [1, 2]
+    name: tren (macos-latest, ${{ matrix.python }}, ${{ matrix.parte }}/2)
+    runs-on: macos-latest
     timeout-minutes: 40
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Test tren
         run: |
           git version
           "${{ matrix.python }}" -I fleet/tren/probar_ci.py \
-            --parte ${{ matrix.parte }} --partes ${{ matrix.partes }} --procesos ${{ matrix.procesos }}
+            --parte ${{ matrix.parte }} --partes 2 --procesos 3

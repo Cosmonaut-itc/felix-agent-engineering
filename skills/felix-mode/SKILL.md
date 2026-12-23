@@ -84,7 +84,8 @@ El hook `scripts/store-guard` avisa cuando una herramienta toca un store sin
 `units.tsv` o sin `decisions.tsv`. En Write y Edit es exacto; en Bash deduce
 las rutas del comando sin ejecutarlo y puede fallar en los dos sentidos, así
 que su silencio no prueba que el store esté completo. Él,
-`scripts/laptop-guard`, `scripts/launcher-guard`, `scripts/merge-guard` y `scripts/rerun-guard` se registran en
+`scripts/laptop-guard`, `scripts/launcher-guard`, `scripts/merge-guard`,
+`scripts/rerun-guard` y `scripts/git-grep-guard` se registran en
 `~/.claude/settings.json`, como dice el README, porque T3 Code no ejecuta los
 hooks del frontmatter de una skill.
 

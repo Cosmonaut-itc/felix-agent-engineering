@@ -98,16 +98,29 @@ if sys.argv[1] == '-axww':
         sys.stderr.buffer.write(r.stderr)
         sys.exit(r.returncode)
     sys.exit(0)
-if sys.argv[1] == '-U':
+if sys.argv[1:] == ['-ax', '-o', 'pid=,uid=,stat=']:
     root = Path(os.environ['HARNESS'])
     c = json.loads((root / 'config.json').read_text())
     p = root / 'ps.index'
     i = int(p.read_text()) if p.exists() else 0
     p.write_text(str(i + 1))
     snapshots = c.get('ps_snapshots', [str(c.get('pid', 123)) + ' S'])
-    print(snapshots[min(i, len(snapshots) - 1)])
+    # Las capturas se escriben «pid estado»: el uid propio se intercala aquí.
+    for linea in snapshots[min(i, len(snapshots) - 1)].split('\\n'):
+        pid, _, resto = linea.partition(' ')
+        print(pid, os.getuid(), resto)
+    if 'ps_otro_uid' in c:
+        print(c['ps_otro_uid'], os.getuid() + 1, 'S')
     sys.exit(c.get('ps_rc', 0))
 os.execv('/bin/ps', ['ps'] + sys.argv[1:])
+''')
+        self.executable('pueue', '''#!/usr/bin/python3 -B
+import json, os, sys
+from pathlib import Path
+c = json.loads((Path(os.environ['HARNESS']) / 'config.json').read_text())
+assert sys.argv[1:] == ['status', '--json']
+print(c.get('pueue', '{"tasks": {}}'))
+sys.exit(c.get('pueue_rc', 0))
 ''')
         self.executable('find', '''#!/usr/bin/python3 -B
 import json, os, subprocess, sys
