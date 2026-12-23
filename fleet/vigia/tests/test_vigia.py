@@ -293,18 +293,21 @@ for line in b:
         self.assertGreater(len((self.root/'ssh-pids').read_text().splitlines()), 1)
 
     def fallar(self, veces=2):
-        """Pueue deja de contestar; vuelve cuando ya han fallado `veces` lecturas."""
+        """Pueue deja de contestar; vuelve cuando ya han fallado `veces` lecturas.
+        Necesita una espera abierta: sin clientes, el corredor se apaga a los 2 s."""
         (self.root/'fail').touch()
         lecturas = self.root/'lecturas'
         antes = len(lecturas.read_text())
         # La primera puede haber empezado antes del corte.
-        self.esperar(lambda: len(lecturas.read_text()) > antes+veces, 3+2*veces)
+        self.esperar(lambda: len(lecturas.read_text()) > antes+veces, 8)
 
     def test_un_fallo_de_lectura_no_borra_lo_que_sabe(self):
         self.env['PAO_VIGIA_CONTACT'] = '30'
         token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        p = self.timbre(token, '12')
         self.fallar()
-        r = self.resultado(self.timbre(token, '1'))
+        self.assertIsNone(p.poll(), 'un fallo soltó la espera')
+        r = self.resultado(p, timeout=30)
         self.assertEqual((r['VIGIA'], r.get('VIGIA_TOKEN')), ('plazo', token))
 
     def test_lo_que_cambia_durante_los_fallos_se_nota_en_la_siguiente_lectura(self):
@@ -336,14 +339,14 @@ for line in b:
     def test_con_el_dato_vencido_las_esperas_no_salen_a_la_vez(self):
         self.env.update(PAO_VIGIA_CONTACT='1', PAO_VIGIA_DESFASE='4')
         token = self.resultado(self.timbre())['VIGIA_TOKEN']
-        self.fallar()
+        (self.root/'fail').touch()
         esperas = {self.timbre(token, '30'): None for _ in range(8)}
         def todas():
             for p, fin in esperas.items():
                 if fin is None and p.poll() is not None:
                     esperas[p] = time.monotonic()
             return all(esperas.values())
-        self.esperar(todas, 8)
+        self.esperar(todas, 25)
         self.assertGreater(max(esperas.values())-min(esperas.values()), .7)
         for p in esperas:
             self.assertEqual(self.resultado(p), {'VIGIA': 'sin-vigia'})
