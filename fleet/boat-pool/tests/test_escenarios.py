@@ -772,7 +772,7 @@ class Expansiones(Escenario):
                 self.assertEqual((book['blocked'], book['cutoff']), (False, NOW))
 
     def test_toda_salida_sin_publicar_fija_el_primer_exceso(self):
-        for salida in ('vigilar', 'denegada'):
+        for salida in ('vigilar', 'denegada', 'ilegible'):
             with self.subTest(salida=salida):
                 self.setUp()
                 self.ledger.data['limites']['starts']['day'].update(remaining=102, used=138)
@@ -788,6 +788,10 @@ class Expansiones(Escenario):
                 def mira():
                     if salida == 'vigilar':
                         self.assertFalse(auth.reserve(vm, self.vm(), 'vigilar'))
+                    elif salida == 'ilegible':
+                        with patch.dict(self.h.api.limits, last24hUsageSeconds=0.5), \
+                                self.assertRaisesRegex(rules.Denied, 'libro o comprobante no disponible'):
+                            auth.expansion(vm, 'resume', 9000)
                     else:
                         with self.assertRaisesRegex(rules.Denied, 'estado sin expansión'):
                             auth.expansion(vm, 'renew', 300)
@@ -824,7 +828,8 @@ class Expansiones(Escenario):
                     self.passed(9660)
                     book = self.book()
                     row, = (r for k, r in book['settled'].items() if book['sessions'][k]['vm'] == DOS)
-                    self.assertEqual((row['through'], row['seconds'], row['closed']), (NOW + 9600, 19040, True))
+                    # La sesión nace en el corte asentado, no en la reserva.
+                    self.assertEqual((row['through'], row['seconds'], row['closed']), (NOW + 9600, 19200, True))
                 else:
                     self.at(9660)
                     self.rejected('no cuadra: archiveAfter')

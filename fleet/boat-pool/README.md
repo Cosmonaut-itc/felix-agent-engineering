@@ -49,12 +49,13 @@ renovación es una **expansión acotada**:
   lectura legible puede completar la confirmación aunque el emisor viva, y
   va antes que atribuir ese plazo al crecimiento de un arranque.
 - Si dos renovaciones de una VM quedan sin respuesta y el plazo nuevo pudo
-  ser de cualquiera, ninguna se confirma. Desde que Boat muestra ese plazo
-  y mientras la VM siga encendida, no se publica ningún corte ni se financia
-  ninguna VM. Cuando Boat la para, el corte siguiente liquida la parada si
-  una pendiente explica el plazo y la parada no pasa de él más su cola. Si
-  pasa, el corte se sigue rechazando y hace falta una persona. Las dos
-  reservas siguen hasta que ya no puedan aplicarse.
+  ser de cualquiera, sin otra expansión que lo pague, ninguna se confirma.
+  Desde que Boat muestra ese plazo y mientras la VM siga encendida, no se
+  publica ningún corte ni se financia ninguna VM. Cuando Boat la para, el
+  corte siguiente liquida la parada si una pendiente explica el plazo y la
+  parada no pasa de él más su cola. Si pasa, el corte se sigue rechazando y
+  hace falta una persona. Las dos reservas siguen hasta que ya no puedan
+  aplicarse.
 - Boat puede volver a contar el TTL al quedar lista la VM. Los 480 s de
   `RECOUNT` se miden desde la reserva del arranque e incluyen los 60 s de
   envío y los 420 s de `RESUME_TIMEOUT`. El margen sobrante se libera con

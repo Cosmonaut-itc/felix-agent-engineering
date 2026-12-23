@@ -453,9 +453,10 @@ class Authority:
                 before, revision, denied = deepcopy(book['expansions']), book['revision'], None
                 try:
                     yield book
-                except Denied as exc:
+                except (Denied,) + INVALID as exc:
                     denied = exc
                 # Salir sin asentar no vuelve a abrir el primer exceso ya observado. Publicar lo asienta o nada.
+                # `commit` sube la revisión antes de escribir: a medias, manda su recuperación.
                 if not publishing and book['revision'] == revision and book['expansions'] != before:
                     self.keep(book)
                 if denied:
