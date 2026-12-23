@@ -92,12 +92,28 @@ No reserves la Mini a mano ni esperes en un bucle. Mira la fila con
 dos usuarios a la vez, decláralo en `REMOTE_RUN_RECURSOS` (p. ej.
 `postgres:5434`).
 
-Una espera en segundo plano lleva el plazo máximo de tu herramienta. Si el
-plazo la corta con la corrida todavía en fila, la corrida se cancela. Si ya
-corría, la espera sale con 79 y la corrida sigue en el host: retómala con el
-comando que imprime la espera al cortarse, que conserva el host
-(`REMOTE_RUN_HOST=desk remote-run wait ID` en el desk, `remote-run wait ID` en
-la Mini).
+Una espera en segundo plano lleva el plazo máximo de tu herramienta. Lo que
+pasa si el plazo la corta depende del lanzador:
+
+- **`remote-run wait`, y `run.sh`, `verificar.py` y `rojo.py` de Hasito en el
+  desk o la Mini.** Con TERM o HUP, la espera sale con 79 y la corrida conserva
+  su lugar, esté en fila o corriendo. No la relances: retómala con el comando
+  que imprime la espera al cortarse. Si murió sin ese aviso, mira
+  `remote-run status ID` en el mismo host antes de relanzar: un corte antes de
+  que empiece la espera sí cancela la corrida. Si ya no te sirve, quítala con
+  `REMOTE_RUN_HOST=desk remote-run stop ID`, o con `REMOTE_RUN_HOST=mini` si
+  está en la Mini, porque soltar la espera no la retira. Ctrl-C pide
+  cancelarla. Los guiones de un repositorio que traen su propia copia de
+  `remote-run` siguen la versión de tu rama: con una anterior, cortar la espera
+  de una corrida en fila todavía la cancela.
+- **`run.sh --suite` de Hasito.** Las partes siguen en los hosts, también tras
+  Ctrl-C. Repite la misma orden para retomarla y usa
+  `run.sh --cancelar-suite <SHA>` para detenerla.
+- **Una dirigida de Hasito en Boat.** TERM o HUP antes de que la corrida se
+  despache la cancela. Después, la corrida sigue: retómala con la orden que
+  imprime el lanzador.
+- **`run-remote.sh` de Jale.** TERM puede cancelar la corrida. Sigue las reglas
+  de su `docs/agents/test-hosts.md`.
 
 Una sesión que corre en Felix DESKTOP llega a la Mini con `ssh mini`, desde
 Windows y desde WSL. Lanza `remote-run` desde un clon en WSL: el checkout de
