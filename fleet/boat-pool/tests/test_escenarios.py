@@ -378,7 +378,15 @@ class Expansiones(Escenario):
         self.lista(9130)
         auth.reserve(vm, self.vm(), 'vigilar')
         self.assertEqual(self.saldo(auth), (18302, 183020, 1))
-        self.at(132)
+        # Vuelve a faltar la fecha dentro de la ventana: la reserva sigue entera y sólo espera la que arranca.
+        self.at(150)
+        self.h.api.sandbox(DOS, state='provisioning', archiveAfter=None)
+        auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertEqual(self.saldo(auth), (18302, 183020, 1))
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(p.vms['vm-dos'], self.vm(DOS), 'vigilar')
+        self.rejected('sin archiveAfter')
+        self.at(151)
         self.lista(9131)
         with self.assertRaises(rules.Refresh):
             auth.reserve(vm, self.vm(), 'vigilar')
@@ -602,6 +610,34 @@ class Expansiones(Escenario):
         self.assertEqual([i['hasta'] for i in auth.load()['expansions'].values()], [NOW + 9300])
         self.assertEqual(self.saldo(auth), (0, 0, 0))
 
+    def test_tramo_comun_con_un_corte_entre_la_reserva_y_el_arranque(self):
+        self.rate = 4
+        self.roomy()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        p, _ = self.authority_pool()
+        auth, dos = p.authority, p.vms['vm-dos']
+        dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
+
+        def envio():
+            self.passed(100)
+            self.at(110)
+            return p.boat.power(dos, 'resume', ttl=9000)
+        auth.expansion(dos, 'resume', 9000).send(envio)
+        self.h.api.sandbox(DOS, state='ready')
+        self.passed(120)
+        row = self.published()['sesiones'][DOS]
+        self.assertEqual((row['inicio'], row['fin']), (NOW + 100, NOW + 9210))
+        # Los 20 s anteriores a la fila y los 450 que aún puede crecer.
+        self.assertEqual(self.saldo(auth), (940, 9400, 0))
+        self.at(200)
+        auth.expansion(dos, 'renew', 9000).send(self.renew(dos, p, 9000))
+        self.at(210)
+        self.assertEqual(self.saldo(auth), (940, 9400, 0))
+        self.passed(620)
+        # Vencido el margen queda el prefijo, que ningún corte proyecta.
+        self.assertEqual(self.saldo(auth), (40, 400, 0))
+
     def test_plazo_que_no_prueba_ninguna_renovacion(self):
         # Aplicada antes de reservarse, o atribuible a cualquiera de las dos: nadie queda respondida.
         for renovaciones, plazo in ((((200, 9000),), 9100), (((200, 9000), (300, 8900)), 9200)):
@@ -711,17 +747,29 @@ class Expansiones(Escenario):
         self.assertIn('ahora', auth.load()['effects'])
         self.assertIn(NOW + 331, [i['hasta'] for i in auth.load()['expansions'].values()])
 
-    def test_el_primer_exceso_se_fija_incluso_si_se_niega_otra_expansion(self):
-        p, vm = self.corte_durante_el_arranque(raw=211960, corte=False)
-        self.lista(9560)
-        self.at(561)
-        with self.assertRaisesRegex(rules.Denied, 'crédito incluido'):
-            p.authority.expansion(vm, 'renew', 300)
-        self.lista(9561)
-        self.at(562)
-        with self.assertRaises(rules.Refresh):
-            p.authority.expansion(vm, 'renew', 298)
-        self.assertFalse(p.authority.load()['blocked'])
+    def test_el_primer_exceso_se_fija_aunque_se_niegue_o_pida_corte(self):
+        for salida in ('saldo', 'corte'):
+            with self.subTest(salida=salida):
+                self.setUp()
+                p, vm = self.corte_durante_el_arranque(raw=211960, corte=False)
+                auth = p.authority
+                self.lista(9560)
+                self.at(561)
+                if salida == 'saldo':
+                    with self.assertRaisesRegex(rules.Denied, 'crédito incluido'):
+                        auth.expansion(vm, 'renew', 300)
+                else:
+                    with self.assertRaises(rules.Refresh):
+                        auth.reserve(p.vms['vm-dos'], self.vm(DOS), 'vigilar')
+                self.lista(9561)
+                self.at(562)
+                with self.assertRaises(rules.Refresh):
+                    auth.expansion(vm, 'renew', 298)
+                self.rejected('plazo alargado sin expansión del libro')
+                book = auth.load()
+                item, = book['expansions'].values()
+                self.assertEqual((item['hasta'], item['seconds']), (NOW + 9561, 19162))
+                self.assertEqual((book['blocked'], book['cutoff']), (False, NOW))
 
     def test_renovacion_no_se_atribuye_despues_del_margen_de_aplicacion(self):
         self.inaugurate(raw=231400)

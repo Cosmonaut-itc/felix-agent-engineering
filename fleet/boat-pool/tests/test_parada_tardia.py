@@ -17,7 +17,7 @@ pool = fixture.pool
 NAME, VM, NOW, DOS = fixture.NAME, fixture.FAKE_ID, int(fixture.NOW), esc.DOS
 AJENA = 'bx_ajena123'
 PLAZO, COLA, FACTOR = 9000, 100, 2
-TARDE = PLAZO + COLA + 3524
+TARDE = PLAZO + COLA + 3000
 
 
 class ParadaTardia(esc.Escenario):
@@ -53,7 +53,7 @@ class ParadaTardia(esc.Escenario):
         self.h.api.sandbox(VM, state='idle')
         self.at(plazo + 200)
         self.rejected('no posterior al corte')
-        parada = plazo + COLA + 3524
+        parada = plazo + COLA + 3000
         self.para(parada)
         self.passed(parada + 60)
         self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
@@ -156,13 +156,49 @@ class ParadaTardia(esc.Escenario):
                 self.at(TARDE + 60)
                 self.rejected(f'paró después de su fin acreditado y no cuadra: {fragment}')
 
-    def test_expansion_pendiente_no_acredita_la_parada(self):
+    def test_una_pendiente_liquida_la_parada_que_explica(self):
+        # Reservada en 100: aplicada en 200, paga hasta 9200 más su cola. Aplicada en 99 no la explica.
+        for plazo, parada, cierra in ((9200, 9300, True), (9200, 9301, False), (9099, 9150, False)):
+            with self.subTest(plazo=plazo, parada=parada):
+                self.setUp()
+                self.arranca()
+                p, vm = self.authority_pool()
+                p.authority.expansion(vm, 'renew', PLAZO)
+                self.para(parada, archiveAfter=pool.stamp(NOW + plazo))
+                if cierra:
+                    self.passed(parada + 60)
+                    self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
+                else:
+                    self.at(parada + 60)
+                    self.rejected('no cuadra: archiveAfter')
+                item, = self.book()['expansions'].values()
+                self.assertEqual((item['state'], item['hasta'], item['seconds']), ('pendiente', None, 18200))
+
+    def test_dos_renovaciones_sin_respuesta_hasta_el_cierre(self):
+        self.roomy()
         self.arranca()
+        self.passed(1990)
         p, vm = self.authority_pool()
-        p.authority.expansion(vm, 'renew', PLAZO)
-        self.para(TARDE + 500, archiveAfter=pool.stamp(NOW + PLAZO + 100))
-        self.at(TARDE + 560)
-        self.rejected('no cuadra: archiveAfter')
+        with patch.object(authority, 'pid_alive', return_value=False):
+            for t in (2000, 2300):
+                self.at(t)
+                p.authority.expansion(vm, 'renew', PLAZO)
+            # Aplicada en 2310: pudo ser cualquiera, y mientras siga encendida no hay corte.
+            self.h.api.sandbox(VM, archiveAfter=pool.stamp(NOW + 11310))
+            self.at(2320)
+            with self.assertRaises(rules.Refresh):
+                p.authority.reserve(vm, self.vm(), 'vigilar')
+            self.rejected('plazo alargado sin expansión del libro')
+            self.para(11310)
+            self.passed(11360)
+            self.assertEqual(self.closed(), (11310, FACTOR * 11310, True))
+            self.assertEqual([(i['state'], i['hasta']) for i in self.book()['expansions'].values()],
+                             [('pendiente', None)] * 2)
+            # La segunda se vio muerta en 2320 y vence en 2320 + 600 + 9000 + 100.
+            self.passed(12019)
+            self.assertEqual(len(self.book()['expansions']), 1)
+            self.passed(12020)
+        self.assertEqual(self.book()['expansions'], {})
 
     def test_garantia_que_ya_no_esta(self):
         self.arranca()

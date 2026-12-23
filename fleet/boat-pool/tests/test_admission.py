@@ -41,6 +41,13 @@ class Admission(unittest.TestCase):
             if (factor, rate, span) == (0.5, 100000, 1):
                 self.assertEqual((a.seconds, a.micro), (1, 10))
 
+    def test_la_cobertura_comun_no_une_tramos_separados(self):
+        row = dict(inicio=100, fin=200)
+        for creada, hasta, fin in ((80, 250, 250), (50, 90, 200), (201, 300, 200)):
+            item = dict(vm='a', action='renew', state='respondida', creada=creada, ttl=10, hasta=hasta, cola_s=0,
+                        starts=0, factor=2, rate=100000)
+            self.assertEqual(authority.Accounts({}).add(item, row), dict(inicio=100, fin=fin))
+
     def test_ready_sin_evidencia(self):
         self.h.enable_probe()
         self.h.assert_unavailable('puerta', *self.h.args())

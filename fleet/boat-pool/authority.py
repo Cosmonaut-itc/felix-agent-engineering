@@ -265,6 +265,18 @@ def account(item, row):
     return Account(limit, *cost(remaining), starts, *cost(duration))
 
 
+def renewed(item, after, now):
+    """Si una renovación sin fecha pudo dejar ese plazo: cambió, y se aplicó tras reservarse y dentro de su margen."""
+    return (item['action'] == 'renew' and not item['hasta'] and item.get('anterior') not in (None, after)
+            and plausible(item, after, now))
+
+
+def plausible(item, after, now):
+    applied = after - item['ttl']
+    return (item['creada'] <= applied <= math.ceil(now)
+            and ('muerto' not in item or applied <= item['muerto'] + APPLY_MARGIN))
+
+
 @dataclass
 class Accounts:
     limits: dict
@@ -280,7 +292,7 @@ class Accounts:
         self.micro += a.micro
         self.starts += a.starts
         self.limits[item['vm']] = max(self.limits.get(item['vm'], 0), a.limit)
-        if row and item['state'] == 'respondida' and row['inicio'] <= item['creada'] <= row['fin']:
+        if row and item['state'] == 'respondida' and item['creada'] <= row['fin']:
             row = dict(row, fin=max(row['fin'], a.limit + item['cola_s']))
         return row
 
@@ -437,9 +449,22 @@ class Authority:
                             (publishing and book['revision'] == 1 and
                              canonical(marker) == canonical(provisional)),
                             'completar inicialización')
-                yield book
+                try:
+                    yield book
+                except Refresh:
+                    # Pedir otro corte no vuelve a abrir el primer exceso ya observado. Publicar lo asienta o nada.
+                    if not publishing:
+                        self.keep(book)
+                    raise
         except INVALID as exc:
             raise Denied('libro o comprobante no disponible') from exc
+
+    def keep(self, book):
+        """Guarda lo que Boat ya mostró de las expansiones, y nada más, aunque la operación no siga."""
+        stored = self.load()
+        if stored['expansions'] != book['expansions']:
+            stored['expansions'] = book['expansions']
+            self.commit(stored)
 
     def sample(self):
         try:
@@ -469,11 +494,8 @@ class Authority:
             require(book['generation'] == generation, 'conciliación pendiente')
             if book['proof'] != digest(data):
                 raise Moved('corte sin asentar')
-        # Conciliar suelta la expansión de una VM parada: su plazo se anota antes, para acreditar esa parada.
-        answered = {}
-        for item in book['expansions'].values():
-            if item['state'] == 'respondida':
-                answered.setdefault(item['vm'], set()).add(item['hasta'])
+        # Conciliar suelta expansiones de una VM parada: se apuntan antes, para acreditar esa parada.
+        opened = list(book['expansions'].values())
         check_guarantees(data, self.pool.vms)
         accounts = self.settle_expansions(book, data, observed, publish=publish)
         if info and info['id'] in accounts.limits and billing(info['state']):
@@ -495,7 +517,7 @@ class Authority:
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data, accounts.limits)
-            self.extend_late_stops(book, data, observed, answered)
+            self.extend_late_stops(book, data, observed, opened)
             reconcile(book, data, args, live)
             prune(book, data['corte'], observed)
 
@@ -513,13 +535,21 @@ class Authority:
             if ours and (row['fin'] > old['end'] if old else key in covered):
                 require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
 
-    def extend_late_stops(self, book, data, observed, answered):
+    def extend_late_stops(self, book, data, observed, opened):
         """Alarga hasta su parada la sesión de una VM del pool que Boat apagó después de su fin acreditado.
 
         Es gasto ya hecho, no un plazo nuevo. Exige la parada que Boat muestra ahora, la identidad de la sesión
-        y un `archiveAfter` nulo o acreditado: el fin de la sesión menos su cola, o el de una expansión que Boat
-        respondió (`answered`). Una pendiente no acredita nada: conciliar tampoco la reconoce en una VM parada.
+        y un `archiveAfter` nulo o acreditado: el fin de la sesión menos su cola, el de una expansión respondida,
+        o uno que una pendiente explique, con la parada dentro de él y su cola. Su peor caso ya está descontado:
+        eso basta para liquidar, y ni la confirma ni suelta su reserva.
         """
+        def explains(item, after, through):
+            if item['state'] == 'respondida':
+                return item['hasta'] == after
+            return through <= after + item['cola_s'] and (
+                item['hasta'] == after or renewed(item, after, through) or item['action'] == 'resume'
+                and plausible(item, after, through) and after <= account(item, None).limit)
+
         vms = {vm.get('id'): vm for vm in observed}
         for row in data['liquidaciones']:
             session = book['sessions'].get(row['session'])
@@ -531,7 +561,7 @@ class Authority:
             require(name in self.pool.vms, subject + 'no es del pool')
             guarantee = data['garantias'].get(name)
             require(guarantee, subject + 'está sin garantía declarada: falta la cola que acredita su plazo')
-            deadlines = {session['end'] - amount(guarantee['cola_s'])} | answered.get(session['vm'], set())
+            after = boat_deadline(vm)
             try:
                 factor = same_factor(vm.get('billingMultiplier', session['factor']), session['factor'])
             except INVALID:
@@ -543,7 +573,9 @@ class Authority:
                 (vm.get('createdAt') == identity['creada'], 'createdAt'),
                 (vm.get('type', identity['tipo']) == identity['tipo'], 'tipo'),
                 (factor, 'multiplicador'),
-                (vm.get('archiveAfter') is None or boat_deadline(vm) in deadlines, 'archiveAfter'),
+                (vm.get('archiveAfter') is None or after == session['end'] - amount(guarantee['cola_s'])
+                 or after is not None and any(i['vm'] == session['vm'] and explains(i, after, row['through'])
+                                              for i in opened), 'archiveAfter'),
             )
             for ok, field in checks:
                 require(ok, f'{subject}no cuadra: {field}')
@@ -573,15 +605,8 @@ class Authority:
         matches = [i for i in ordered if i['hasta'] == after]
         if any(i['state'] == 'respondida' for i in matches):
             return
-
-        def plausible(i):
-            applied = after - i['ttl']
-            return (i['creada'] <= applied <= math.ceil(now)
-                    and ('muerto' not in i or applied <= i['muerto'] + APPLY_MARGIN))
-
         if not matches:
-            renewals = [i for i in ordered if i['action'] == 'renew' and not i['hasta'] and plausible(i)
-                        and i.get('anterior') is not None and after != i['anterior']]
+            renewals = [i for i in ordered if renewed(i, after, now)]
             # La que Boat ya contestó sin fecha va antes que el crecimiento de un arranque.
             matches = [i for i in renewals if i['respondida'] is not None]
         if not matches:
@@ -591,7 +616,7 @@ class Authority:
             if first and not matches:
                 # Un solo exceso tardío antes de la primera sesión. Una
                 # respuesta inicial no desplaza el límite ordinario.
-                matches = [i for i in ordered if i['action'] == 'resume' and plausible(i)
+                matches = [i for i in ordered if i['action'] == 'resume' and plausible(i, after, now)
                            and ('conteo_s' not in i or (i['hasta'] or 0) <= i['creada'] + i['ttl'] + i['conteo_s'])]
                 if matches:
                     matches[0].setdefault('conteo_s', 0)
@@ -674,8 +699,7 @@ class Authority:
                 # Mientras arranca sin fila ni fecha conserva íntegra la reserva.
                 # La propia VM seguirá necesitando un corte para recibir servicio.
                 if after is None and not row and any(
-                        i['action'] == 'resume' and i.get('conteo_s') != 0
-                        and int(now) <= i['creada'] + RECOUNT for i in items):
+                        i['action'] == 'resume' and int(now) <= i['creada'] + RECOUNT for i in items):
                     continue
                 check_deadline(vm, row, result.limits[identifier])
         return result
@@ -729,9 +753,7 @@ class Authority:
                                             (cap, candidate.micro, 'tope mensual'),
                                             (launches, candidate.starts, 'arranques')):
                 if available < need:
-                    # La denegación tampoco vuelve a abrir el primer exceso ya observado.
-                    if book['expansions'] != self.load()['expansions']:
-                        self.commit(book)
+                    self.keep(book)
                     raise Denied('reserva insuficiente: ' + reason)
             key = uuid4().hex
             book['expansions'][key] = dict(item, seconds=candidate.total_seconds, micro=candidate.total_micro)
