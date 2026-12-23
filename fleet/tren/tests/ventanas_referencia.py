@@ -246,7 +246,7 @@ def main():
     for pr, head, apto in vivas():
         if head in cubierto:
             continue
-        doble = head not in previos and apto_doble(apto, head)
+        doble = head not in previos and apto_doble(apto, head, ahora)
         try:
             motivo = revisar(pr, head, main_ref)
             if motivo is None and not doble:

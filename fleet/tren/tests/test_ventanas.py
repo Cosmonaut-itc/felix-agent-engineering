@@ -361,7 +361,7 @@ class VentanasTests(Base):
         for apto, esperado in ((ajeno, False), ("https://example.test/apto", False), (None, False),
                                ("{no es json", False), (str(self.raiz / "falta.json"), False),
                                (str(archivo), True)):
-            self.assertIs(ventanas.apto_doble(apto, head), esperado, apto)
+            self.assertIs(ventanas.apto_doble(apto, head, AHORA), esperado, apto)
 
     def test_cierre_por_comando_no_sustituye_al_apto_doble(self):
         # SEN-9220: el cierre por comando no es un veredicto de revisor. El
@@ -394,7 +394,7 @@ class VentanasTests(Base):
         )
         for revisores, extra, esperado in casos:
             apto = con(revisores, extra)
-            self.assertIs(ventanas.apto_doble(apto, head), esperado, apto)
+            self.assertIs(ventanas.apto_doble(apto, head, AHORA), esperado, apto)
             self.assertEqual(bool(self.correr([(101, head, apto)], seco=True)[1]["plan"]), esperado, apto)
 
     def test_dos_directorios_en_un_head(self):
@@ -589,7 +589,7 @@ class AsientoSolTests(Base):
         head = head or self.head
         for nombre, apto, esperado in casos:
             with self.subTest(caso=nombre):
-                self.assertIs(ventanas.apto_doble(apto, head), esperado)
+                self.assertIs(ventanas.apto_doble(apto, head, reloj), esperado)
                 plan = self.correr([(pr, head, apto)], seco=True, reloj=reloj)[1]["plan"]
                 self.assertEqual(plan, {head: pr} if esperado else {})
 
@@ -625,6 +625,41 @@ class AsientoSolTests(Base):
         self.etiquetas_por_pr[102] = ["alto-riesgo"]
         self.assertEqual(self.correr([(102, riesgo, None)], seco=True)[1]["plan"], {})
         self.comprobar([("alto-riesgo", self.apto(riesgo, [OPUS_A, OPUS_B]), True)], pr=102, head=riesgo)
+
+    def test_opus_y_fable_autorizan_sobre_el_mismo_head(self):
+        h, fable = self.head, ("fable-5.2", "/r/f.md")
+        self.comprobar([
+            ("opus-fable", self.apto(h, ["opus-5.6", "fable-5.2"]), True),
+            ("fable-opus", self.apto(h, ["fable-5.2", "opus-5.6"]), True),
+            ("con-nota", self.apto(h, ["opus-5.6", "fable-5.2 (sustituye a GPT, sin cuota)"]), True),
+            ("dos-opus-y-fable", self.apto(h, [OPUS_A, OPUS_B, fable]), True),
+            ("fable-solo", self.apto(h, [fable]), False),
+            ("dos-fable", self.apto(h, [fable, ("fable-5.2", "/r/g.md")]), False),
+            ("fable-y-sol", self.apto(h, ["gpt-6.3-astra", "fable-5.2"]), False),
+            ("fable-medium", self.apto(h, [OPUS_A, revisor(fable, h, esfuerzo="medium")]), False),
+            ("opus-medium", self.apto(h, [revisor(OPUS_A, h, esfuerzo="medium"), fable]), False),
+            ("fable-no-apto", self.apto(h, [OPUS_A, revisor(fable, h, veredicto="NO APTO")]), False),
+            ("fable-sobre-previo", self.apto(h, [OPUS_A, revisor(fable, PREVIO)]), False),
+            ("opus-sobre-previo", self.apto(h, [revisor(OPUS_A, PREVIO), fable]), False),
+            ("fable-5.20", self.apto(h, ["opus-5.6", "fable-5.20"]), False),
+            ("fable-5.1", self.apto(h, ["opus-5.6", "fable-5.1"]), False),
+        ])
+
+    def test_fable_deja_de_valer_el_27_de_diciembre_a_las_10_15z(self):
+        h, fin = self.head, calendar.timegm((2026, 12, 27, 10, 15, 0))
+        con_fable = self.apto(h, ["opus-5.6", "fable-5.2"])
+        self.comprobar([("un-segundo-antes", con_fable, True)], reloj=fin - 1)
+        self.comprobar([
+            ("al-vencer", con_fable, False),
+            ("opus-astra", self.apto(h, ["opus-5.6", "gpt-6.3-astra"]), True),
+            ("dos-opus-y-fable", self.apto(h, [OPUS_A, OPUS_B, "fable-5.2"]), True),
+        ], reloj=fin)
+        # Lo autorizado antes de la fecha conserva su permiso.
+        self.correr([(101, h, con_fable)], reloj=fin - 1)
+        antes = self.heads_autorizados()
+        self.assertEqual([e["head"] for e in antes], [h])
+        self.correr([(101, h, con_fable)], reloj=fin + 3600)
+        self.assertEqual(self.heads_autorizados(), antes)
 
     def test_un_solo_opus_no_autoriza(self):
         h = self.head
@@ -710,7 +745,7 @@ class PoliticaAptoDobleTests(unittest.TestCase):
         head = "a" * 40
 
         def par(validar, modelo):
-            return validar(Base.apto(head, [OPUS_A, (modelo, "/r/b.md")]), head)
+            return validar(Base.apto(head, [OPUS_A, (modelo, "/r/b.md")]), head, AHORA)
 
         reales = ventanas.ASIENTO_SOL
         self.assertTrue(reales)
