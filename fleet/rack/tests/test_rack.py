@@ -774,6 +774,15 @@ class ServerTests(unittest.TestCase):
         history = serve.History(self.root)
         self.assertEqual(len(history.rows), 5)
         self.assertEqual(history.estimate('mini', good)['n'], 5)
+        history.add('desk', [self.done(1)], 10)
+        self.assertEqual(len(self.rack.history.path.read_text().splitlines()), 6)
+
+    def test_history_file_stays_private(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        for ident in (1, 2):
+            self.rack.history.add('mini', [self.done(ident)], 10)
+            self.assertEqual(self.rack.history.path.stat().st_mode & 0o777, 0o600)
 
     def test_last_twenty_durations(self):
         rows = [dict(id=i, group='g', name='x', state='Done', start=i, end=i+10+i, result='Success') for i in range(25)]

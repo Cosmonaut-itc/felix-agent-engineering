@@ -130,7 +130,6 @@ class History:
         self.dirty = False
         if self.path.exists():
             text = self.path.read_text()
-            self.dirty = bool(text) and not text.endswith('\n')
             rows = []
             for line in text.splitlines():
                 try:
@@ -140,6 +139,7 @@ class History:
                 except ValueError:
                     continue
             self.rows = tuple(rows)
+            self.dirty = bool(text) and not text.endswith('\n') or len(rows) < len(text.splitlines())
 
     def add(self, host, tasks, now):
         oldest = now - 30 * 86400
@@ -156,7 +156,8 @@ class History:
                 seen.add(key)
         if new or len(kept) < len(self.rows):
             self.rows = kept + tuple(new)
-        rewrite = self.dirty or len(self.expired) >= HISTORY_EXPIRED_ROWS or any(history_key(r) in self.expired for r in new)
+        rewrite = (self.dirty or not self.path.exists() or len(self.expired) >= HISTORY_EXPIRED_ROWS
+                   or any(history_key(r) in self.expired for r in new))
         if not rewrite and not new:
             return
         self.dirty = True  # stays set if the write fails
@@ -164,7 +165,6 @@ class History:
             atomic(self.path, ''.join(json.dumps(r) + '\n' for r in self.rows))
             self.expired.clear()
         else:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open('a') as stream:
                 stream.write(''.join(json.dumps(r) + '\n' for r in new))
         self.dirty = False
