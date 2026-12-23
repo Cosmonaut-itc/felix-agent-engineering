@@ -1,6 +1,7 @@
 """Último candado del pool. Sólo transacciones locales, nunca transporte."""
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
@@ -89,6 +90,63 @@ class Effect:
         return self
 
 
+def check_reading(cut, now):
+    """Los instantes locales (ms) entre los que Boat contestó el saldo del corte. Sin ellos no hay cruce."""
+    reading = cut.get('lectura')
+    begin, end = (reading.get('desde_ms'), reading.get('hasta_ms')) if isinstance(reading, dict) else (None, None)
+    require(type(begin) is int and type(end) is int and isinstance(reading.get('paradas'), dict),
+            'corte sin los instantes de la lectura del saldo')
+    require(0 < begin <= end, f'lectura del saldo invertida: empieza en {begin} ms y termina en {end} ms')
+    # `corte` es el segundo truncado: la lectura puede caer dentro de él.
+    require(end <= (amount(cut['corte']) + 1) * 1000,
+            f'lectura del saldo posterior al corte: termina en {end} ms, corte {cut["corte"]}')
+    require(end <= math.ceil(now * 1000), f'lectura del saldo en el futuro: termina en {end} ms, ahora {now}')
+
+
+def closing(cut, item, session, previous):
+    """Último instante (ms) en que consta que gastaba una sesión que este corte cierra. None: no se sabe.
+
+    `through` redondea la parada hacia arriba para cobrar. Exigir ese redondeo pediría gasto que no existió.
+    """
+    require(item.session in cut['lectura']['paradas'], f'cierre de {item.session[:12]} sin el instante de su parada')
+    stop = cut['lectura']['paradas'][item.session]
+    if stop is None:
+        # Boat ya no lista la VM: el cierre repite lo ya liquidado.
+        require(item.through == (previous['through'] if previous else session.start),
+                f'cierre de {item.session[:12]} sin parada conocida')
+        return None
+    require((item.through - 1) * 1000 < amount(stop) <= item.through * 1000,
+            f'parada de {item.session[:12]} en {stop} ms distinta de su cierre {item.through}')
+    return stop
+
+
+def spent(sessions, known, closed, before, reading):
+    """Segundos ponderados que las sesiones conocidas gastaron con seguridad entre dos lecturas del saldo.
+
+    Va desde que terminó la lectura anterior hasta que empezó la nueva. Lo que cae entre una lectura y su
+    corte queda para el cruce siguiente. `closed` da la parada de cada sesión cerrada en este corte.
+    """
+    total = Fraction(0)
+    for key in known:
+        since = max(before['hasta_ms'], sessions[key].start * 1000, before['nuevas'].get(key, 0))
+        until = reading['desde_ms']
+        if key in closed:
+            stop = closed[key]
+            if stop is None:
+                continue
+            until = min(until, stop)
+        # El factor exacto: el de cobro redondea hacia arriba.
+        total += max(0, until - since) * Fraction(repr(sessions[key].factor))
+    return math.floor(total / 1000)
+
+
+def cross(old, current, demanded, begin, end):
+    fall = old['saldo'] - current['saldo']
+    require(demanded <= fall,
+            f'cruce de saldo incompatible: el saldo bajó {fall} s (de {old["saldo"]} a {current["saldo"]}) y las '
+            f'sesiones conocidas gastaron al menos {demanded} s entre {begin} y {end}; faltan {demanded - fall} s')
+
+
 def reconcile(book, cut, budget_args, live):
     sessions = {k: Session(**v) for k, v in book['sessions'].items()}
     known = set(sessions)
@@ -104,7 +162,14 @@ def reconcile(book, cut, budget_args, live):
     book['sessions'] = {k: asdict(v) for k, v in sessions.items()}
     settlements = {}
     current, = budget_args['cycles']
-    total = incorporated = 0
+    reading = cut['lectura']
+    old = book.get('cycle')
+    before = old.get('lectura') if old else None
+    # Cerradas en el corte anterior: les queda por exigir lo gastado entre aquella lectura y su parada.
+    closed = {key: None for key, row in book['settled'].items() if row['closed']}
+    closed.update(before['paradas'] if before else {})
+    stops = {}
+    total, incorporated = Fraction(0), 0
     for row in cut['liquidaciones']:
         item = Settlement(**row)
         session = sessions[item.session]
@@ -114,9 +179,15 @@ def reconcile(book, cut, budget_args, live):
         if previous:
             require(row == previous or (not previous['closed'] and item.through >= previous['through']))
         # El prefijo es acumulado desde el encendido. Sólo su intersección
-        # con el ciclo figura en el consumo de los límites actuales.
+        # con el ciclo figura en el consumo de los límites actuales, y sólo
+        # hasta la lectura del saldo, que es anterior al corte.
         start = max(session.start, current['desde'])
-        total += weighted(max(0, item.through - start), session.factor)
+        through = item.through * 1000
+        if item.closed and not (previous and previous['closed']):
+            stops[item.session] = closing(cut, item, session, previous)
+            through = stops[item.session] or through
+        total += Fraction(max(0, min(through, reading['desde_ms']) - start * 1000), 1000) * Fraction(
+            repr(session.factor))
         if previous:
             start = max(start, previous['through'])
         # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
@@ -137,13 +208,29 @@ def reconcile(book, cut, budget_args, live):
     pruned = book['pruned']
     if pruned['ciclo'] == current['desde']:
         total += pruned['segundos']
-    require(total <= current['usados'], 'liquidaciones superiores al consumo del ciclo')
-    old = book.get('cycle')
+    counted = math.floor(total)
+    require(counted <= current['usados'],
+            f'liquidaciones superiores al consumo del ciclo: suman {counted} s entre {current["desde"]} y '
+            f'{reading["desde_ms"] / 1000} y Boat informa {current["usados"]} s usados; '
+            f'faltan {counted - current["usados"]} s')
     if old and old['desde'] == current['desde']:
-        require(old['hasta'] == current['hasta']
-                and current['saldo'] + incorporated <= old['saldo'], 'cruce de saldo incompatible')
+        require(old['hasta'] == current['hasta'],
+                f'cruce de saldo incompatible: el ciclo terminaba en {old["hasta"]} y ahora en {current["hasta"]}')
+        if before:
+            begin, end = before['hasta_ms'], reading['desde_ms']
+            require(begin <= end, f'lectura del saldo anterior a la del corte previo: {end} ms y {begin} ms')
+            cross(old, current, spent(sessions, known, {**closed, **stops}, before, reading),
+                  begin / 1000, end / 1000)
+        else:
+            # Libro de una versión sin instantes de lectura: sólo se pueden comparar los cortes.
+            begin = max((row['through'] for row in book['settled'].values()), default=current['desde'])
+            cross(old, current, incorporated, begin, cut['corte'])
     elif old:
         require(old['hasta'] <= current['desde'], 'ciclos solapados')
+    # Dentro de `cycle`, que cada corte reemplaza entero: una versión anterior no deja instantes viejos en el libro.
+    # De una sesión nueva sólo consta que vivía al cortar, y `corte` trunca el segundo.
+    current['lectura'] = dict(desde_ms=reading['desde_ms'], hasta_ms=reading['hasta_ms'], paradas=stops,
+                              nuevas={key: (cut['corte'] + 1) * 1000 for key in live if key not in known})
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}
     for key, session in sessions.items():
@@ -423,6 +510,7 @@ class Authority:
                         f'VM sin plazo {key} ({row["nombre"]}) proyectada hasta {row["fin"]}, antes del horizonte '
                         f'de expansión {need} (vigente_hasta + HORIZON {HORIZON} s + cola_s)')
         if publish:
+            check_reading(data, now)
             self.apply_releases(book)
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)

@@ -191,10 +191,29 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
   hasta el corte o el cierre físico definitivo sin emisor pendiente. Repetir
   la fila conserva la liquidación. Desde el primer corte la suma de los
-  prefijos de todas las sesiones dentro del ciclo debe caber en la cuota
-  menos el saldo restante, en segundos ponderados. Al renovar se cuentan
+  prefijos de todas las sesiones dentro del ciclo, contados hasta la lectura
+  del saldo, debe caber en la cuota menos el saldo restante, en segundos
+  ponderados. Al renovar se cuentan
   sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
+- `lectura` da, en milisegundos enteros del reloj local, los instantes entre los
+  que Boat contestó el saldo (`desde_ms`, `hasta_ms`) y, en `paradas`, el
+  `stoppedAt` sin redondear de cada sesión que cierra este corte (`null` si Boat
+  ya no la lista). Un corte sin esos instantes, o con ellos invertidos,
+  posteriores al corte o futuros, no se concilia.
+
+El saldo se lee antes que el inventario, así que siempre es anterior al `corte`,
+y no siempre por los mismos segundos. Por eso el cruce entre dos cortes no usa
+sus horas: exige que el saldo haya bajado al menos lo que las sesiones conocidas
+gastaron desde que terminó la lectura anterior hasta que empezó la nueva, sin
+margen. Lo gastado entre una lectura y su corte se exige en el corte siguiente,
+también el de una sesión que cerró entre ambos. Una sesión nueva se exige desde
+el corte que la vio por primera vez, y una cerrada hasta su parada. Lo que se
+cobra y se proyecta sigue contando hasta el corte. El libro guarda los instantes
+dentro de `cycle`. El primer corte sobre un libro que no los trae compara los dos
+cortes, como hacían las versiones anteriores, y si se rechaza lo repite la pasada
+siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
+en qué tramo y cuánto faltó.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un
 corte o una respuesta perdida, ni el paso del tiempo ni observar READY

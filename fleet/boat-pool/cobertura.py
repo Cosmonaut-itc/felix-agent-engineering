@@ -7,9 +7,10 @@ Si algo falta, vence o no cuadra, no se publica y el comprobante anterior vence.
 """
 import copy
 import json
+import math
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import budget
 from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
@@ -351,6 +352,29 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
     return rows
 
 
+def closing_instants(rows, book, observed):
+    """Último instante (ms) en que consta que gastaba cada sesión que este corte cierra.
+
+    La parada de Boat va sin redondear hacia arriba, como sí hace el cierre para cobrar. De una VM que
+    Boat ya no lista no se sabe cuándo paró: None.
+    """
+    settled = book['settled'] if book else {}
+    stopped = {f'boat-parada-{vm.get("id")}-': vm.get('stoppedAt') for vm in observed}
+    result = {}
+    for row in rows:
+        if not row['closed'] or settled.get(row['session'], {}).get('closed'):
+            continue
+        origin = str(row['proof']).rpartition('-')[0] + '-'
+        if origin in stopped:
+            instant = (budget.instant(stopped[origin]) - budget.EPOCH) // timedelta(milliseconds=1)
+        elif origin.startswith('boat-ausente-'):
+            instant = None
+        else:
+            instant = row['through'] * 1000
+        result[row['session']] = instant
+    return result
+
+
 def guarantees(pool, operator, cutoff):
     """Garantía de expansión de cada VM del pool declarada: multiplicador y cola, una sola vez."""
     result = {}
@@ -398,7 +422,14 @@ def current_book(auth, initial):
         return auth.load()
 
 
-def assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until, problems=None):
+def read_limits(pool):
+    """Límites de Boat y los instantes locales entre los que contestó, en ms y hacia fuera."""
+    begin = math.floor(pool.now() * 1000)
+    limits = pool.boat.limits()
+    return limits, dict(desde_ms=begin, hasta_ms=math.ceil(pool.now() * 1000))
+
+
+def assemble(pool, book, generation, limits, reading, observed, cutoff, operator, operator_until, problems=None):
     """El candidato del corte. Con `problems`, anota cada rechazo y devuelve None si hubo alguno."""
     auth = pool.authority
     try:
@@ -433,6 +464,7 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
             raise
         problems.append(error.reason)
         return None
+    data['lectura'] = dict(reading, paradas=closing_instants(data['liquidaciones'], book, observed))
     if 'renovacion' in operator:
         data['renovacion'] = operator['renovacion']
     if operator.get('politicas'):
@@ -444,12 +476,12 @@ def build(pool, initial):
     auth = pool.authority
     book = current_book(auth, initial)
     generation = auth.installation()
-    limits = pool.boat.limits()
+    limits, reading = read_limits(pool)
     observed = list(pool.boat.org_inventory(max_pages=10)[0])
     cutoff = int(pool.now())
     need(not book or cutoff > book['cutoff'], 'corte no posterior al asentado; reintenta')
     operator, operator_until = operator_data(auth, cutoff)
-    data = assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until)
+    data = assemble(pool, book, generation, limits, reading, observed, cutoff, operator, operator_until)
     return data, book, (limits, observed)
 
 
@@ -538,7 +570,7 @@ def checked_candidate(pool, problems, notes, generation):
     else:
         notes.append('autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)')
     try:
-        limits = pool.boat.limits()
+        limits, reading = read_limits(pool)
         observed = list(pool.boat.org_inventory(max_pages=10)[0])
     except (BoatError, Unavailable) + INVALID as error:
         problems.append(f'fuente no disponible: {type(error).__name__} {error}')
@@ -559,7 +591,7 @@ def checked_candidate(pool, problems, notes, generation):
     if type(until) is not int or until <= cutoff:
         until = cutoff + int(budget.FRESHNESS.total_seconds())
     known = len(problems)
-    data = assemble(pool, book, generation, limits, observed, cutoff, operator, until, problems)
+    data = assemble(pool, book, generation, limits, reading, observed, cutoff, operator, until, problems)
     if data is None or len(problems) > known:
         return None
     if problems:
