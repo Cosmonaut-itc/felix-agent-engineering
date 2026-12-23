@@ -1,7 +1,8 @@
 # Vigilante externo de Pueue
 
 Libera lugares retenidos por tareas manuales colgadas en la Mini y el desk.
-Sólo evalúa tareas `Running`. No toca tareas con lanzador ni tareas DUDOSAS.
+Sólo corta tareas `Running`. No corta tareas con lanzador ni tareas DUDOSAS.
+En el desk también cierra las corridas de `remote-run` cuyo lanzador murió.
 No toca pausas, cuotas, la guardia de carga, rack ni el daemon `pueued`.
 No cubre procesos que corren fuera de Pueue.
 
@@ -74,6 +75,39 @@ PAO_VIGILANTE_CORTE motivo=tope limite_min=45.0 grupo=jale transcurrido_min=46.0
 
 La marca queda visible con `pueue log ID`. Si no puede escribirla, registra
 el error sin anular el corte. Nunca escribe en un log de una tarea viva.
+
+## Cierre de corridas sin lanzador
+
+Si el desk se reinicia, muere el `runner.sh` de cada corrida de `remote-run`.
+La tarea termina en Pueue, pero nadie publica su `exit` ni suelta la reserva
+de su espejo. `remote-run status` deduce el código; quien lee el archivo
+`exit` no lo encuentra.
+
+Cada pasada ejecuta, en la carpeta de esa corrida y con sus propios
+programas, las dos órdenes que el runner no alcanzó: `pueue.py publish` y,
+si sale con 0, `reserva.py release`. `publish` decide el código y no escribe
+nada mientras no pueda acreditarlo. `release` sólo retira la reserva si sigue
+siendo de esa corrida. El vigilante nunca escribe `exit` por su cuenta.
+
+Actúa sólo si se cumple todo esto:
+
+- La tarea está en `Done` desde hace menos de 3 días.
+- Ninguna otra tarea de la misma corrida sigue pendiente o viva.
+- No existe `exit`.
+- El proceso con el pid y la hora de arranque guardados en `pid` ya no
+  existe. Si ese archivo falta o no se puede leer, no toca la corrida.
+
+Registra `cierre` con el código y, en `release_ok`, si `release` salió con 0.
+También sale con 0 cuando el espejo ya es de otra corrida y lo deja como está.
+Si `publish` aún no puede dar un código, registra `cierre_pendiente` una vez
+y reintenta después.
+En `informe` sólo registra `cerraria`, también una vez por corrida.
+Una pasada empieza por las más recientes y deja de abrir cierres a los 60 s.
+La siguiente continúa después de la última intentada, que guarda en
+`cierres.json`, para que las que agotan su tiempo no frenen a las demás.
+
+La Mini queda fuera: allí el runner reserva y suelta el espejo sin
+`reserva.py`, y su `pid` no lleva hora de arranque.
 
 La bitácora JSONL UTC está en
 `~/.local/state/pao/pueue-vigilante/vigilante.log`. Rota a `.1` al alcanzar
