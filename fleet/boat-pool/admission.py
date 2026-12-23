@@ -340,9 +340,9 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
 
     Al publicar, toda VM que factura está en el corte, en cualquier estado que
     no sea de parada. Entre cortes (`between`), un hecho físico que el corte no
-    explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva o
-    una ajena que cambió. Una VM nueva que reclama una política con plaza se
-    cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
+    explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva,
+    una ajena que cambió o un arranque con más plazo que su expansión. Una VM
+    nueva que reclama una política con plaza se cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
     (`ours`) que no cuadra con el corte, como un alargue sin expansión: sigue
     siendo Denied. `covered` da, por VM, el mayor archiveAfter que explica una
     expansión con reserva abierta.
@@ -362,6 +362,9 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         key = vm['id']
         if key not in data['sesiones']:
             if between and key in covered:
+                after = boat_deadline(vm)
+                if covered[key] < (math.inf if after is None else after):
+                    raise Refresh(f'plazo de {key} ({vm.get("name")}) por encima de su expansión')
                 continue
             require(between, 'falta sesión viva')
             newcomers.append(vm)

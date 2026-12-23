@@ -278,6 +278,24 @@ class Expansiones(Escenario):
                 self.at(210)
                 self.rejected('plazo alargado sin expansión del libro')
 
+    def test_primer_plazo_mayor_que_lo_reservado_no_da_credito_ni_se_publica(self):
+        # Sin corte entre el arranque y la VM lista, un plazo 1 s mayor deja 798 libres y no 800.
+        p, vm = self.corte_durante_el_arranque(raw=211160 + 800, corte=False)
+        self.lista(80 + authority.RECOUNT + 9000)
+        self.at(80 + authority.RECOUNT + 1)
+        with self.assertRaisesRegex(rules.Refresh, 'por encima de su expansión'):
+            p.authority.expansion(vm, 'renew', 300)
+        self.assertFalse(self.book()['blocked'])
+        self.rejected('plazo alargado sin expansión del libro')
+
+    def test_plazo_que_crece_antes_de_quedar_lista_la_vm(self):
+        # Boat puede mostrar el segundo conteo mientras la VM aún arranca: su reserva ya lo cubre.
+        self.corte_durante_el_arranque(corte=False)
+        self.h.api.sandbox(DOS, state='provisioning', archiveAfter=pool.stamp(NOW + 130 + 9000))
+        self.passed(140)
+        item, = self.book()['expansions'].values()
+        self.assertEqual((item['hasta'], item['conteo_s']), (NOW + 130 + 9000, authority.RECOUNT))
+
     def test_respuesta_perdida_con_el_plazo_ya_crecido_reserva_todo_su_gasto(self):
         # 211160 es lo justo para el arranque y 800 para renovar 300 s; el plazo recuperado pasa en 1 s de lo reservado.
         p, vm = self.corte_durante_el_arranque(raw=211160 + 800, perdida=True, corte=False)

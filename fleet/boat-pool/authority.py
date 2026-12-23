@@ -442,13 +442,16 @@ class Authority:
             prune(book, data['corte'], observed)
 
     def check_renewals(self, book, data):
-        """Una VM del pool alarga su sesión sólo con una expansión del libro que lo explique."""
+        """Una VM del pool alarga su sesión sólo con una expansión del libro que lo explique.
+
+        El primer corte de un arranque tampoco acredita más plazo que el de su expansión.
+        """
         pool_vms = {item['id'] for item in data['garantias'].values()}
         covered = self.covered(book)
         for key, row in data['sesiones'].items():
             old = book['sessions'].get(digest([key, row['generacion']]))
             ours = key in pool_vms or row.get('nombre') in self.pool.vms
-            if ours and old and row['fin'] > old['end']:
+            if ours and (row['fin'] > old['end'] if old else key in covered):
                 require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
 
     def extend_late_stops(self, book, data, observed, answered):
@@ -547,7 +550,8 @@ class Authority:
 
         El plazo de un arranque puede crecer al quedar lista la VM, como si Boat
         contara su TTL otra vez. La respuesta sigue ese plazo sólo hasta
-        `latest`; más allá, es un alargue que nadie pidió. Con la VM lista y
+        `latest`, también si la VM aún está en transición; más allá, es un
+        alargue que nadie pidió. Con la VM lista y
         pasado `conteo_s`, el plazo ya no crece y se suelta ese resto.
         """
         vms = {vm.get('id'): vm for vm in observed}
@@ -569,11 +573,11 @@ class Authority:
                     continue
                 item.update(state='respondida', respondida=now)
                 self.note_deadline(item, after if after else now + item['ttl'])
-            if item.get('conteo_s') and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
+            if item.get('conteo_s') and live and vm.get('archiveAfter'):
                 after = boat_end(vm, 'archiveAfter')
                 if item['hasta'] < after <= self.latest(item):
                     self.note_deadline(item, after)
-                if now > item['creada'] + item['conteo_s']:
+                if vm['state'] in READY and now > item['creada'] + item['conteo_s']:
                     item['conteo_s'] = 0
             if vm is None or (not live and vm.get('stoppedAt')
                               and boat_end(vm, 'stoppedAt') >= item['respondida']):
