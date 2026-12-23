@@ -607,6 +607,8 @@ de log. El stderr del agente queda en `launchd.err.log`.
   protege del apagado por inactividad ni renueva el auto-stop.
   Mientras viva la reserva, un turno `suite` u `otra` entra sólo si deja lugar
   para las clases pendientes. Los arriendos vivos del tren cubren sus clases.
+  Si las clases pendientes no caben juntas, la reserva protege entera cada VM que
+  admite alguna, el tren las corre una tras otra y las demás VMs siguen abiertas.
   Un turno `preparar` no queda frenado por la reserva del lote.
   Si la reserva impide la concesión hasta vencer la espera, `pedir` devuelve `sin_lugar`.
 - `reservar --repo R --lote ID --clases C1,C2 --vence EPOCH` usa un instante
@@ -629,6 +631,21 @@ de log. El stderr del agente queda en `launchd.err.log`.
   dejan su stderr en `launchd.err.log`. La causa `lanzamiento` indica que
   falló el inicio del proceso y la reserva sigue vigente.
 - `estado [--json]` muestra VMs, arriendos, lugares, puertas de arranque y reservas vivas.
+- `menos PROYECTO|VM` pone en pausa la VM abierta con menos pruebas, o la que
+  nombres. `pausar PROYECTO|VM` pone en pausa todas las del proyecto. El proyecto
+  es el nombre del repositorio, como `hasito`, o `dueño/proyecto`.
+  Una VM en pausa no recibe pruebas nuevas, `pedir`, `encender` y las reservas
+  del tren no la despiertan. La excepción es la clase `preparar`, que sí la
+  enciende: así vuelve con el runner al día, y `vigilar` la apaga después.
+  Lo que ya corre termina. Si está vacía se apaga enseguida; si no, la apaga `vigilar`.
+  Los pedidos en espera pasan a otra VM o salen con 75 y `sin_vm`.
+- `mas PROYECTO|VM` abre una VM en pausa y `reanudar PROYECTO|VM` las abre todas.
+  No las encienden: lo hace la primera prueba, también si ya esperaba en la fila.
+  Las VMs no aptas o enfermas siguen en pausa. El tope es de 4 VMs abiertas por proyecto. Pasarlo con `--tope N`
+  requiere permiso de Felix. Ambos imprimen el saldo del plan y los días que
+  dura al ritmo de las últimas 24 horas. Todavía no crean VMs nuevas.
+  La pausa vive en `vms/<nombre>/pausa.json`, fuera de `pool.json`, así que no
+  invalida el corte de cobertura ni los pedidos en curso.
 - `encender NOMBRE|--todas` y `apagar NOMBRE|--todas` actúan sobre VMs
   declaradas y registradas. `encender` espera hasta 420 s a que Boat confirme
   la reanudación. Una VM con arriendos vivos se protege del apagado.
@@ -698,6 +715,13 @@ credenciales de su creador, `vigilar` reintenta el apagado pendiente y
 omite la renovación del TTL hasta que Boat confirme el apagado. Si una VM
 lleva 12 días detenida según `stoppedAt`, el vigía avisa que su disco se
 acerca al límite de retención de 14 días.
+
+El lanzador de un repositorio puede dejar en la carpeta de la VM un
+`disco.json` con `ocupado_pct`, el porcentaje ocupado del recurso más escaso
+entre espacio e inodos, y `medido`, los segundos Unix de la medida. `vigilar`
+avisa una vez al pasar de 80 % y vuelve a avisar sólo después de bajar de 75 %.
+Ignora una medida de más de 6 horas, anterior a la última preparación de la VM
+o ilegible, y conserva el aviso como estaba.
 
 Si la llave tiene un alcance que impide listar llaves, `vigilar` registra
 que no pudo comprobar su vencimiento. Los avisos se escriben en `avisos.log`

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -423,30 +424,109 @@ class VentanasTests(Base):
         self.mundo.aterrizar("a")
         self.assertEqual(self.correr([(1, propio, None)], seco=True)[1]["plan"], {propio: 1})
 
-    def test_candado_ocupado_no_escribe_y_el_reintento_si(self):
+    def test_un_tick_en_curso_no_retrasa_la_ventana(self):
         head = self.pr_con_alta("a")
-        antes = self.config.read_bytes()
         with candado_programa(exclusivo=False) as libre:
             self.assertTrue(libre)
             codigo, resultado = self.correr([(101, head, None)], plazo_candado_s=0)
-            self.assertEqual(self.escritor.llamadas, [])
-        self.assertEqual((codigo, resultado["candado"]), (75, "ocupado"))
-        self.assertEqual((self.config.read_bytes(), self.respaldos(), self.eventos()), (antes, [], []))
-        self.assertFalse(ventanas.estado_ruta(REPO).exists())
-        # Un tick que termina entre dos intentos: el segundo intento escribe.
-        pausas = []
+        self.assertEqual((codigo, resultado["hechos"]), (0, [head]))
+        self.assertEqual([e["head"] for e in self.heads_autorizados()], [head])
+
+    def test_candado_ocupado_no_escribe_y_el_reintento_si(self):
+        for nombre, ocupar in (("instalacion", lambda: candado_programa(exclusivo=True)),
+                               ("otro-escritor", ventanas.candado_config)):
+            with self.subTest(ocupado_por=nombre):
+                self.preparar()
+                head = self.pr_con_alta("a")
+                antes, previos = self.config.read_bytes(), (self.respaldos(), self.eventos())
+                estado = ventanas.leer_estado(ventanas.estado_ruta(REPO))
+                with ocupar() as libre:
+                    self.assertTrue(libre)
+                    codigo, resultado = self.correr([(101, head, None)], plazo_candado_s=0)
+                    self.assertEqual(self.escritor.llamadas, [])
+                self.assertEqual((codigo, resultado["candado"]), (75, "ocupado"))
+                self.assertEqual((self.config.read_bytes(), (self.respaldos(), self.eventos())), (antes, previos))
+                self.assertEqual(ventanas.leer_estado(ventanas.estado_ruta(REPO)), estado)
+                # Termina entre dos intentos: el segundo escribe.
+                pausas = []
+                with ExitStack() as pila:
+                    pila.enter_context(ocupar())
+
+                    def dormir(segundos):
+                        pausas.append(segundos)
+                        pila.close()
+                    codigo, resultado = ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA,
+                                                        escritor=self.escritor, etiquetas=self.etiquetas,
+                                                        vivas=lambda repo: [(101, head, None)], dormir=dormir,
+                                                        plazo_candado_s=100)
+                self.assertEqual((codigo, pausas, resultado["hechos"]), (0, [ventanas.REINTENTO_S], [head]))
+                self.assertEqual(len(self.heads_autorizados()), 1)
+
+    def al_soltar_la_config(self, vivas, accion):
+        """Corre una pasada que planea con la config ocupada; `accion` corre antes de que pueda escribir."""
         with ExitStack() as pila:
-            pila.enter_context(candado_programa(exclusivo=False))
+            pila.enter_context(candado_programa(exclusivo=True))
 
             def dormir(segundos):
-                pausas.append(segundos)
                 pila.close()
-            codigo, resultado = ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA,
-                                                escritor=self.escritor, etiquetas=self.etiquetas,
-                                                vivas=lambda repo: [(101, head, None)], dormir=dormir,
-                                                plazo_candado_s=100)
-        self.assertEqual((codigo, pausas, resultado["hechos"]), (0, [ventanas.REINTENTO_S], [head]))
-        self.assertEqual(len(self.heads_autorizados()), 1)
+                accion()
+            return ventanas.pasada(REPO, self.config, seco=False, reloj=lambda: AHORA, escritor=self.escritor,
+                                   etiquetas=self.etiquetas, vivas=lambda repo: vivas, dormir=dormir,
+                                   plazo_candado_s=100)
+
+    def test_dos_pasadas_a_la_vez_conservan_la_procedencia(self):
+        self.mundo.rama("a")
+        self.mundo.archivo("AGENTS.md")
+        head = self.mundo.commit("a")
+        vivas = [(101, head, self.apto(head, [OPUS_A, OPUS_B]))]
+        self.al_soltar_la_config(vivas, lambda: self.correr(vivas, plazo_candado_s=0))
+        self.assertEqual([e["head"] for e in self.heads_autorizados()], [head])
+        self.assertEqual(ventanas.leer_estado(ventanas.estado_ruta(REPO))["apto_doble"][head]["pr"], 101)
+        self.assertEqual([t for t, _ in self.eventos()], ["autorizado-apto-doble"])
+
+    def test_con_el_ledger_ocupado_no_publica_permisos_sin_evento(self):
+        head = self.pr_con_alta("a")
+        antes = self.config.read_bytes()
+        with patch.object(Ledger, "transaccion", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.correr([(101, head, None)])
+        self.assertEqual((self.config.read_bytes(), self.respaldos()), (antes, []))
+        self.correr([(101, head, None)])
+        self.assertEqual([t for t, _ in self.eventos()], ["ventana-dada"])
+
+    def test_un_ok_retirado_despues_de_planear_no_vuelve(self):
+        head = self.pr_con_alta("a", extra=["AGENTS.md"])
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = []
+        sin_ok = json.dumps(config)
+        config["repos"][REPO]["heads_autorizados"] = [head]
+        self.config.write_text(json.dumps(config))
+        codigo, resultado = self.al_soltar_la_config([(101, head, None)], lambda: self.config.write_text(sin_ok))
+        self.assertEqual((codigo, resultado["hechos"], self.heads_autorizados()), (0, [], []))
+
+    def test_una_ventana_mas_larga_dada_despues_de_planear_se_conserva(self):
+        head = self.pr_con_alta("a")
+        larga = {"head": head, "ventana": {"inicio": ventanas.utc(AHORA), "fin": ventanas.utc(AHORA + 7 * 86400)}}
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = [larga]
+        codigo, resultado = self.al_soltar_la_config(
+            [(101, head, None)], lambda: self.config.write_text(json.dumps(config)))
+        self.assertEqual((codigo, resultado["hechos"], self.heads_autorizados()), (0, [], [larga]))
+
+    def test_escribir_nunca_quita_un_permiso_ni_acorta_su_ventana(self):
+        # Un gancho que relee la config a mitad de un tick depende de esto.
+        por_vencer = self.pr_con_alta("a")
+        vigente = {"head": "c" * 40, "ventana": {"inicio": ventanas.utc(AHORA), "fin": ventanas.utc(AHORA + 72 * 3600)}}
+        fin = AHORA + 3600
+        config = json.loads(self.config.read_text())
+        config["repos"][REPO]["heads_autorizados"] = [
+            PREVIO, vigente, {"head": por_vencer, "ventana": {"inicio": ventanas.utc(AHORA - 60), "fin": ventanas.utc(fin)}}]
+        self.config.write_text(json.dumps(config))
+        self.correr([(101, por_vencer, None)])
+        previo, igual, renovada = self.heads_autorizados()
+        self.assertEqual((previo, igual, renovada["head"]), (PREVIO, vigente, por_vencer))
+        self.assertGreater(ventanas.epoch(renovada["ventana"]["fin"]), fin)
+        self.assertEqual(renovada["ventana"]["inicio"], ventanas.utc(AHORA))
 
     def test_fallo_al_comentar_se_reintenta_sin_repetir_el_evento(self):
         propio = self.pr_con_alta("b")
@@ -798,7 +878,7 @@ class CorreccionTests(Base):
         self.mundo.migracion(self.carpetas[0], 4, "bueno2")
         bueno = self.mundo.commit("bueno2")
         vivas = [(1, bueno, None), (2, propio, None)]
-        with candado_programa(exclusivo=False):
+        with candado_programa(exclusivo=True):
             codigo, resultado = self.correr(vivas, escritor=escritor, plazo_candado_s=0)
         self.assertEqual((codigo, resultado["candado"], len(publicados)), (75, "ocupado", 1))
         self.assertEqual((self.heads_autorizados(), self.eventos()), ([], []))
