@@ -37,7 +37,19 @@ un socket del mismo usuario; si la ruta es otra cosa, el corredor falla sin
 borrarla. Ese socket es estado regenerable del propio corredor: Felix autorizó
 el 2026-11-14 quitarlo en la MacBook como excepción a «nada se borra».
 `./instalar.sh --retirar` renombra los dos archivos a `.retirado-<fecha>`; no
-borra estado ni bitácoras. Terminar los corredores antes de retirar.
+borra estado ni bitácoras.
+
+**Terminar los corredores vivos** justo después de instalar o de volver atrás a un
+`.bak-<fecha>`, y antes de retirar. Uno vivo conserva el código con que arrancó y,
+al reconectar, manda al host el archivo que haya en disco. Las dos mitades se
+entienden, pero la versión nueva no rige entera hasta que arranca otro. Para verlos:
+
+    pgrep -fl 'pao-vigia/vigia\.py corredor (desk|mini)$'
+
+Sólo ésos se terminan, con `kill PID` (SIGTERM). Los que dicen `timbre` son esperas
+de otros agentes, y los `remote-run` son corridas: no se tocan. Las esperas
+conectadas reciben `sin-vigia` una vez y hacen su consulta propia; la siguiente
+arranca el corredor nuevo.
 
 Pruebas (en desk): `python3 -m unittest discover -s fleet/vigia/tests -v`.
 Inyección para pruebas: `PAO_VIGIA_SSH` (ejecutable/comando SSH),

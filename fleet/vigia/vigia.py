@@ -121,6 +121,7 @@ def flujo():
                         enviados[task] = valor
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 sano = False
+                enviados.clear()  # Un corredor anterior olvida todo con E: hay que reenviárselo.
                 print("E lectura-pueue", flush=True)
         if sano and now - latido >= tick:
             print("L", flush=True)

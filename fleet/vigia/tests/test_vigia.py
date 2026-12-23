@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,6 +16,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'vigia.py'
+# La versión previa, tal cual: su corredor sigue vivo al instalar la nueva, y al revés al volver atrás.
+ANTERIOR = Path(__file__).with_name('vigia_68e344fa.py')
 spec = importlib.util.spec_from_file_location('vigia', SCRIPT)
 vigia = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vigia)
@@ -83,6 +86,7 @@ class Fixture(unittest.TestCase):
             p.write_text(code)
             p.chmod(0o755)
         self.procs = []
+        self.script = SCRIPT
         self.write(REAL)
         self.addCleanup(self.cleanup)
 
@@ -116,7 +120,7 @@ class Fixture(unittest.TestCase):
         (self.root/'state.json').write_text(str(time.monotonic()))
 
     def launch(self, *args):
-        p = subprocess.Popen([sys.executable, '-I', str(SCRIPT), *args], env=self.env,
+        p = subprocess.Popen([sys.executable, '-I', str(self.script), *args], env=self.env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
         self.procs.append(p)
@@ -198,11 +202,8 @@ class Flujo(Fixture):
                 self.assertNotEqual(self.lines.get(timeout=.1), 'L')
             except queue.Empty:
                 pass
-        cambiada = copy.deepcopy(REAL)
-        cambiada['tasks']['238']['status']['Done']['result'] = 'Success'
-        self.write(cambiada)
         (self.root/'fail').unlink()
-        self.assertNotEqual(self.hasta('T ', timeout=2), first)
+        self.assertEqual(self.hasta('T ', timeout=2), first)
         self.hasta('L', timeout=2)
 
 
@@ -326,6 +327,33 @@ for line in b:
         self.assertEqual(r['VIGIA'], 'cambio')
         self.assertNotEqual(r['VIGIA_TOKEN'], token)
         self.assertLess(time.monotonic()-start, 3)
+
+    def instalar_sobre_un_corredor_vivo(self, corre, instala):
+        self.env.update(PAO_VIGIA_CONTACT='30', PAO_VIGIA_IDLE='60')
+        self.script = self.root/'instalado.py'
+        shutil.copy(corre, self.script)
+        vivo = self.launch('corredor', 'desk')
+        self.esperar(lambda: (self.root/'local/desk.sock').exists())
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        shutil.copy(instala, self.script)
+        # Al reconectar, el corredor manda al host el archivo que hay ahora en disco.
+        pids, lecturas = self.root/'ssh-pids', self.root/'lecturas'
+        os.kill(int(pids.read_text().split()[0]), signal.SIGTERM)
+        self.esperar(lambda: len(pids.read_text().split()) > 1)
+        self.assertEqual(self.resultado(self.timbre(token, '0')).get('VIGIA_TOKEN'), token)
+        self.fallar()
+        (self.root/'fail').unlink()
+        antes = len(lecturas.read_text())
+        self.esperar(lambda: len(lecturas.read_text()) > antes+1)
+        r = self.resultado(self.timbre(token, '1'))
+        self.assertEqual((r['VIGIA'], r.get('VIGIA_TOKEN')), ('plazo', token))
+        self.assertIsNone(vivo.poll(), 'respondió otro corredor')
+
+    def test_instalar_sobre_el_corredor_anterior_no_lo_deja_sin_datos(self):
+        self.instalar_sobre_un_corredor_vivo(ANTERIOR, SCRIPT)
+
+    def test_volver_atras_con_el_corredor_nuevo_vivo_no_lo_deja_sin_datos(self):
+        self.instalar_sobre_un_corredor_vivo(SCRIPT, ANTERIOR)
 
     def test_pasada_la_edad_maxima_la_espera_vuelve_a_preguntar(self):
         self.env['PAO_VIGIA_CONTACT'] = '4'
