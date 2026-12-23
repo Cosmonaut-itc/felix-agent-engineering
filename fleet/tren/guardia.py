@@ -2,7 +2,8 @@
 
 Una pasada por repo inscrito activo, sin candado: lee el ledger en sólo lectura, mide cuánto
 lleva detenido el tren y, pasado el umbral, lanza al agente con el playbook. El agente propone;
-la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`.
+la guardia valida la propuesta y es ella quien ejecuta `pao-tren juicio`. Con `solo_aviso` no lanza
+ni juzga: sólo avisa.
 """
 from contextlib import closing
 from dataclasses import dataclass
@@ -22,6 +23,7 @@ import sys
 import time
 from typing import Optional
 
+import aviso_t3
 from archivo_foto import cambios_archivo, eventos_completos, leer_estado
 from dominio import (Admitido, LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo, Rechazado, Retenido,
                      Terminal, clave, datos, desde_datos)
@@ -66,7 +68,8 @@ RESULTADOS_EN_EXPEDIENTE = 3
 DECISIONES_EN_EXPEDIENTE = 20
 
 AJUSTES = {"minutos": 20, "plazo_agente_s": 900, "max_diario": 8, "modelo": "claude-sonnet-5-5",
-           "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60}
+           "presupuesto_usd": 1.5, "tick_atorado_min": TICK_ATORADO_S // 60, "solo_aviso": False,
+           "hilos_t3": []}
 LIMITES = {"minutos": (1, 1440), "plazo_agente_s": (30, 3600), "max_diario": (1, 100),
            "tick_atorado_min": (60, 1440)}
 PRESUPUESTO_USD = (0.1, 20)
@@ -136,6 +139,16 @@ def ajustes(config):
         if not isinstance(crudo["modelo"], str) or not crudo["modelo"].strip():
             raise ValueError("guardia.modelo debe ser texto")
         resultado["modelo"] = crudo["modelo"]
+    if "solo_aviso" in crudo:
+        if not isinstance(crudo["solo_aviso"], bool):
+            raise ValueError("guardia.solo_aviso debe ser true o false")
+        resultado["solo_aviso"] = crudo["solo_aviso"]
+    if "hilos_t3" in crudo:
+        hilos = crudo["hilos_t3"]
+        if not isinstance(hilos, list) or not all(
+                isinstance(h, str) and h and h == h.strip() and not h.startswith("-") for h in hilos):
+            raise ValueError("guardia.hilos_t3 debe ser una lista de ids de hilo")
+        resultado["hilos_t3"] = hilos
     if "agente" in crudo:
         agente = crudo["agente"]
         if not isinstance(agente, list) or not agente or not all(
@@ -168,6 +181,7 @@ def cargar(ruta):
     estado = estado or {"version": 1, "ultima_pasada": None, "episodios": {}, "dias": {}}
     estado.setdefault("rachas", {})
     estado.setdefault("absoluciones", [])
+    estado.setdefault("t3", {})
     for episodio in estado["episodios"].values():
         episodio.setdefault("seguimiento", "abierto")
         if episodio.get("resultado") == "lanzado":
@@ -190,6 +204,9 @@ def guardar(ruta, estado, ahora):
     estado["dias"] = dict(sorted(estado["dias"].items())[-EPISODIOS_DIAS:])
     estado["absoluciones"] = [a for a in estado["absoluciones"]
                               if ahora - a["instante"] <= 2 * ABSOLUCION_VENTANA_S]
+    # Una entrega vive lo que su episodio: el hilo puede seguir ocupado más días que la retención.
+    estado["t3"] = {k: v for k, v in estado["t3"].items()
+                    if k in estado["episodios"] or v["desde"] >= corte}
     atomico(ruta, json.dumps(estado, sort_keys=True).encode("utf-8"))
 
 
@@ -341,6 +358,26 @@ def estado_tick(repo, ultimo, ahora, reposo=False, atorado_s=TICK_ATORADO_S):
     if candado_tomado(repo):
         return "atorado" if edad > atorado_s else "en-curso"
     return "parado"
+
+
+def clasificar(repo, lectura, ahora, atorado_s, reposo=False):
+    """(tick, omitido, casos): lo que la guardia puede atender con esta lectura."""
+    ultimo = lectura["ultimo_tick"]
+    if ultimo is None:
+        return None, "sin-ticks", []
+    tick = estado_tick(repo, ultimo, ahora, reposo, atorado_s)
+    if tick in ("reposo", "en-curso"):
+        # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
+        return tick, "tras-reposo" if tick == "reposo" else "tick-en-curso", []
+    if tick in ("parado", "atorado"):
+        return tick, None, [{"clave": "tick-parado:%d" % ultimo, "tipo": "tick", "causa": "tick-" + tick,
+                             "desde": ultimo, "con_regla": False, "regla": None, "permitidas": (),
+                             "utiles": (), "tren": None, "pr": None, "candidato": None}]
+    if lectura.get("vigentes") != {c["clave"] for c in lectura["casos"]}:
+        return tick, "lectura-incompleta", []
+    if lectura["decision_pendiente"]:
+        return tick, "decision-pendiente", []
+    return tick, None, lectura["casos"]
 
 
 def leer(repo, ahora, rachas, vigencia_tick=True):
@@ -970,12 +1007,12 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
     # Con un juicio lanzado el agente ya no vuelve: se verifica que el tick lo aplique o se reintenta.
     if resultado in VERIFICANDO:
         return "verificando"
-    if resultado == "juicio-pendiente":
+    if resultado == "juicio-pendiente" and not cfg["solo_aviso"]:
         return "reintentar"
     umbral = cfg["minutos"] * (REGLA_SIN_EFECTO if caso["con_regla"] else 1)
     if minutos_de(caso, ahora) < umbral:
         return "esperar"
-    if caso["con_regla"] or not caso["permitidas"] or not caso["utiles"] or repetido:
+    if cfg["solo_aviso"] or caso["con_regla"] or not caso["permitidas"] or not caso["utiles"] or repetido:
         return "avisar"
     intentos = episodio.get("intentos", 0)
     # El segundo intento es sólo para el error del agente: si ya respondió y el aviso falló,
@@ -985,6 +1022,10 @@ def decidir(caso, episodio, dia, cfg, ahora, repetido):
     if dia.get("lanzamientos", 0) >= cfg["max_diario"]:
         return "tope"
     return "lanzar"
+
+
+def detalle_tick(causa):
+    return "El tick conserva el candado sin terminar." if causa == "tick-atorado" else "El tick no corre."
 
 
 def motivo_de_aviso(caso, episodio, repetido):
@@ -1001,9 +1042,7 @@ def motivo_de_aviso(caso, episodio, repetido):
     if episodio.get("detalle") and episodio.get("resultado"):
         return "revisa el resultado de la actuación en el registro local"
     if caso["tipo"] == "tick":
-        if caso["causa"] == "tick-atorado":
-            return "El tick conserva el candado sin terminar."
-        return "El tick no corre."
+        return detalle_tick(caso["causa"])
     if caso["con_regla"]:
         return "La regla automática no resolvió la pausa."
     if not caso["permitidas"]:
@@ -1012,6 +1051,8 @@ def motivo_de_aviso(caso, episodio, repetido):
         return "Ninguna decisión permitida está admitida ahora."
     if repetido:
         return "Este candidato ya se absolvió en las últimas 24 h; un segundo absolver lo decide Felix."
+    if not episodio.get("intentos") or episodio.get("resultado") == "juicio-pendiente":
+        return "La guardia sólo avisa."
     return "Intentos del agente agotados: " + str(episodio.get("resultado", "sin resultado")) + "."
 
 
@@ -1196,6 +1237,10 @@ def enviar(repo, destino, texto, registro, estado_g, ruta_g, efectos):
     if destino.get("aviso") in AVISO_TERMINAL or llave in efectos.intentos_aviso:
         return
     efectos.intentos_aviso.add(llave)
+    # Una entrega por episodio, sin importar cuántos avisos de macOS produzca.
+    entrega = estado_g["t3"].setdefault(registro["clave"], {
+        "estado": "pendiente", "desde": ahora, "marca": clave("aviso-t3", repo, registro["clave"])[:12]})
+    entrega["detalle"] = registro.get("detalle", texto)
     destino.update(aviso="reservado", reservado_en=ahora, registro_aviso=registro)
     guardar(ruta_g, estado_g, ahora)
     estado = efectos.avisar(texto)
@@ -1232,6 +1277,52 @@ def avisar_episodio(repo, episodio, caso, minutos, detalle, registro, efectos, e
     texto = (f"{repo}: {detalle}" if registro["resultado"].startswith("juicio-")
              else mensaje(repo, caso, minutos, detalle))
     enviar(repo, episodio, texto, registro, estado_g, ruta_g, efectos)
+
+
+def lote_vigente(repo):
+    """El último tren sin terminar del repo; un tick detenido no trae el suyo en el caso."""
+    with lectura_medicion() as db:
+        ledger = Ledger.__new__(Ledger)
+        ledger.db = db
+        trenes = ledger.estado(repo, operativo=True).trenes
+    return next((t.id for t in reversed(trenes) if not isinstance(t.fase, Terminal)), None)
+
+
+def texto_t3(repo, caso, entrega, ahora):
+    lote = caso.get("tren") or (lote_vigente(repo) if caso["tipo"] == "tick" else None)
+    lineas = [aviso_t3.ENCABEZADO, "", f"Repositorio: {repo}", f"Causa: {caso['causa']}",
+              f"Detenido: {minutos_de(caso, ahora)} min", "Lote: " + (lote[:8] if lote else "ninguno en curso")]
+    if caso.get("pr"):
+        lineas.append(f"PR: #{caso['pr']}")
+    # `tick-atorado` y `tick-parado` son el mismo episodio: la causa pudo cambiar desde que se guardó.
+    detalle = detalle_tick(caso["causa"]) if caso["tipo"] == "tick" else entrega["detalle"]
+    return "\n".join(lineas + [f"Detalle: {detalle}", f"Referencia: {entrega['marca']}"])
+
+
+def sigue_detenido(repo, caso, estado_g, ahora, atorado_s):
+    """Una lectura nueva daría el mismo caso: el agente, el juicio o macOS pudieron tardar más que él."""
+    lectura = leer(repo, ahora, estado_g["rachas"])
+    _, _, casos = clasificar(repo, lectura, ahora, atorado_s)
+    return (caso["clave"], caso["causa"]) in {(c["clave"], c["causa"]) for c in casos}
+
+
+def avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj):
+    """Lleva a T3 los avisos ya decididos cuyo caso sigue detenido. No toca el aviso de macOS."""
+    for caso in casos:
+        entrega = estado_g["t3"].get(caso["clave"])
+        if not entrega or entrega["estado"] == "entregado":
+            continue
+        ahora = reloj()
+        if not sigue_detenido(repo, caso, estado_g, ahora, cfg["tick_atorado_min"] * 60):
+            continue
+        anterior = entrega["estado"]
+        texto = texto_t3(repo, caso, entrega, ahora)
+        aviso_t3.entregar(entrega, cfg["hilos_t3"], texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
+        if entrega["estado"] != anterior:
+            registrar(repo, "guardia-t3", {"clave": caso["clave"], "estado": entrega["estado"],
+                                           "hilo": entrega.get("hilo"), "marca": entrega["marca"],
+                                           "contesto": entrega.get("contesto", False)}, ahora)
+        guardar(ruta_g, estado_g, ahora)
 
 
 def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
@@ -1297,7 +1388,10 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
         return reporte
     duracion = episodio.get("duracion_s", 0.0)
     if accion == "avisar":
-        resultado = episodio.get("resultado") or "aviso-directo"
+        resultado = episodio.get("resultado")
+        if resultado in (None, "juicio-pendiente"):
+            # Con `solo_aviso`, un juicio que esperaba el candado ya no se ejecuta: se avisa.
+            resultado = "aviso-directo"
         detalle = motivo_de_aviso(caso, episodio, repetido)
     elif accion == "reintentar":
         resultado, detalle = aplicar_juicio(repo, cfg, caso, episodio, estado_g, ruta_g, ahora, efectos)
@@ -1310,6 +1404,10 @@ def atender(repo, config, cfg, caso, estado_g, ruta_g, ahora, efectos, seco):
                 "modelo": cfg["modelo"] if accion == "lanzar" else episodio.get("modelo"),
                 "duracion_s": round(duracion, 1), "resultado": resultado, "detalle": detalle[:500]}
     registro.update(episodio.get("agente", {}))
+    if cfg["solo_aviso"]:
+        # Sirve para medir qué habría intentado el agente antes de decidir si se enciende.
+        registro.update(utiles=list(caso["utiles"]), habria_lanzado="lanzar" == decidir(
+            caso, episodio, dia, dict(cfg, solo_aviso=False), ahora, repetido))
     if resultado == "juicio-ejecutado":
         registrar(repo, "guardia-actuo", registro, ahora)
     elif resultado == "juicio-pendiente":
@@ -1675,34 +1773,20 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
             recuperar_v1(repo, estado_g, ahora)
         verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo)
     lectura = leer(repo, ahora, estado_g["rachas"])
-    ultimo = lectura["ultimo_tick"]
     resultado = {"repo": repo, "casos": []}
-    casos = lectura["casos"]
-    if ultimo is None:
-        resultado["omitido"], casos = "sin-ticks", []
-    else:
-        tick = estado_tick(repo, ultimo, ahora, reposo, cfg["tick_atorado_min"] * 60)
-        # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
-        # están suspendidos, y al levantarla vuelven con la misma clave.
-        if tick == "vivo" and lectura.get("vigentes") != {c["clave"] for c in casos}:
-            resultado["omitido"], casos = "lectura-incompleta", []
-        elif tick == "vivo" and not seco and not lectura["de_felix"]:
-            if not reposo and not lectura["decision_pendiente"]:
-                reconciliar(repo, estado_g, lectura, ahora)
-            for caso in casos:
-                caso["ultimo_tick"] = ultimo
-                observar(estado_g, caso, lectura, ahora)
-        if tick in ("reposo", "en-curso"):
-            # Tras un reposo el tick tampoco corrió; un tick largo con el candado tomado sigue vivo.
-            resultado["omitido"], casos = "tras-reposo" if tick == "reposo" else "tick-en-curso", []
-        elif tick in ("parado", "atorado"):
-            casos = [{"clave": "tick-parado:%d" % ultimo, "tipo": "tick", "causa": "tick-" + tick,
-                      "desde": ultimo, "con_regla": False, "regla": None, "permitidas": (),
-                      "utiles": (), "tren": None, "pr": None, "candidato": None}]
-            if not seco:
-                observar(estado_g, casos[0], lectura, ahora)
-        elif lectura["decision_pendiente"] and "vigentes" in lectura:
-            resultado["omitido"], casos = "decision-pendiente", []
+    tick, omitido, casos = clasificar(repo, lectura, ahora, cfg["tick_atorado_min"] * 60, reposo)
+    if omitido:
+        resultado["omitido"] = omitido
+    # Con una pausa de Felix la lectura no trae casos a propósito: los episodios no desaparecieron,
+    # están suspendidos, y al levantarla vuelven con la misma clave.
+    if tick == "vivo" and omitido != "lectura-incompleta" and not seco and not lectura["de_felix"]:
+        if not reposo and not lectura["decision_pendiente"]:
+            reconciliar(repo, estado_g, lectura, ahora)
+        for caso in lectura["casos"]:
+            caso["ultimo_tick"] = lectura["ultimo_tick"]
+            observar(estado_g, caso, lectura, ahora)
+    elif tick in ("parado", "atorado") and not seco:
+        observar(estado_g, casos[0], lectura, ahora)
     esperando = False
     for caso in casos:
         if esperando:
@@ -1725,6 +1809,8 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                 elif episodio.get("carril") == "libre":
                     episodio.pop("registro_aviso")
                     episodio.update(aviso="omitido", cerrado=True)
+        if cfg["hilos_t3"]:
+            avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj)
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())
