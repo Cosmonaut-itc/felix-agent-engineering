@@ -75,12 +75,13 @@ def sello() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f") + "-" + uuid.uuid4().hex
 
 
-def atomico(ruta: Path, contenido: bytes) -> None:
+def atomico(ruta: Path, contenido: bytes, modo: int = 0o600) -> None:
     ruta.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporal = tempfile.mkstemp(prefix=ruta.name + ".", suffix=".tmp",
                                            dir=str(ruta.parent))
     # Si falla la escritura se conserva el temporal para inspección; no se borra nada.
     with os.fdopen(descriptor, "wb") as salida:
+        os.fchmod(salida.fileno(), modo)
         salida.write(contenido)
         salida.flush()
         os.fsync(salida.fileno())
@@ -296,8 +297,7 @@ def instalar_gancho(retirar: bool = False) -> None:
         return
     if not origen.is_file():
         raise ValueError("el checkout instalado no trae el gancho: " + str(origen))
-    atomico(ruta, origen.read_bytes())
-    ruta.chmod(0o755)
+    atomico(ruta, origen.read_bytes(), 0o755)
     print("gancho: " + str(ruta))
 
 

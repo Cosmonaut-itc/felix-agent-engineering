@@ -249,6 +249,19 @@ class GanchoTests(unittest.TestCase):
         self.assertEqual(self.instalar("--retirar")[0], 0)
         self.git("merge", "-q", "--ff-only", self.nuevo)
 
+    def test_reinstalar_no_deja_un_instante_sin_gancho(self):
+        self.assertEqual(self.instalar()[0], 0)
+        publicar, intentos = os.replace, []
+
+        def y_actualizar(*rutas):
+            publicar(*rutas)
+            intentos.append(self.git("pull", "--ff-only", comprobar=False))
+
+        with patch("os.replace", y_actualizar):
+            self.assertEqual(self.instalar()[0], 0)
+        self.assertEqual(len(intentos), 1)
+        self.rechazado(intentos[0], "nadie tiene el candado")
+
     def test_un_gancho_ajeno_no_se_toca(self):
         ruta = self.motor / ".git/hooks/reference-transaction"
         for ajeno in ("archivo", "enlace roto"):
