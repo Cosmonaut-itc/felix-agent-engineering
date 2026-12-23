@@ -1175,6 +1175,8 @@ def pausar_lanzador(estado, resultado):
         pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     elif resultado.detalle == "cobertura-parcial-boat":
         pausa = Pausa("infraestructura", detalle="cobertura-parcial-boat", archivos=archivos)
+    elif resultado.detalle == "suite-cancelada":
+        pausa = Pausa("infraestructura", detalle="suite-cancelada", archivos=archivos)
     elif resultado.detalle == "recibo-malformado":
         pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     else:

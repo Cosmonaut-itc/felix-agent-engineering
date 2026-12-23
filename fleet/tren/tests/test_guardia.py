@@ -502,6 +502,7 @@ class PropuestasTests(GuardiaBase):
         for pausa in (Pausa("necesita-juicio", detalle="verde-incoherente"),
                       Pausa("infraestructura", detalle="pre-aterrizaje:gancho-pausar"),
                       Pausa("infraestructura", detalle="recibo-malformado"),
+                      Pausa("infraestructura", detalle="suite-cancelada", relegable=False),
                       Pausa("conflicto-en-cadena", pr=5),
                       Pausa("candidato-no-corresponde"), Pausa("escritor-externo"),
                       Pausa("certificado-sin-base")):
