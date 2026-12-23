@@ -132,7 +132,9 @@ class DeskGenerationTests(GenerationFixture):
             self.engine.guard(dict(low, cpu=40))
             self.assertEqual(self.p.groups['jale']['status'], 'Paused')
             self.ps = 'Sat Nov 14 08:44:12 2026 pueued'
-            self.engine.guard(low)
+            for turn in range(len(control.GROUP_LIMITS)):  # one heavy group per pass
+                self.engine.boot_clock = lambda ns=(turn+1)*control.OPENING_GAP_NS:(BOOT, ns)
+                self.engine.guard(low)
         self.assertEqual(self.p.groups['jale']['status'], 'Running')
         self.assertNotIn('ambiguous', self.state()['reasons']['jale'])
 

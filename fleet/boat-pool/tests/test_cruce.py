@@ -314,11 +314,13 @@ class Demoras(esc.Escenario):
         self.assertEqual((row['through'], row['closed']), (NOW + 460, True))
 
     def test_lo_gastado_entre_la_lectura_y_el_corte_no_es_credito(self):
-        """El saldo leído deja 18,200 libres, lo justo para un arranque, y 6 s × 2 ya se gastaron al cortar."""
-        for spare, free in ((0, 18188), (12, 18200)):
+        """El saldo leído deja libre lo justo para un arranque, y 6 s × 2 ya se gastaron al cortar."""
+        need = 2 * (9000 + 100 + authority.RECOUNT)
+        for spare, free in ((0, need - 12), (12, need)):
             with self.subTest(free=free):
                 self.setUp()
-                self.raw = 209848 + 2 * 170 + spare
+                self.roomy()
+                self.raw = 191648 + need + 2 * 170 + spare
                 self.publish(0, 0, '--inicio')
                 self.publish(100, 5)
                 self.publish(170, 6)
@@ -326,12 +328,12 @@ class Demoras(esc.Escenario):
                 self.delay = 0
                 p, _ = self.authority_pool()
                 dos, = (vm for vm in p.candidates() if vm.id == esc.DOS)
-                if free < 18200:
+                if free < need:
                     with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
                         p.authority.expansion(dos, 'resume', 9000)
                 else:
                     p.authority.expansion(dos, 'resume', 9000)
-                self.assertEqual(len(self.book()['expansions']), int(free == 18200))
+                self.assertEqual(len(self.book()['expansions']), int(free == need))
 
     def test_el_saldo_no_baja_lo_que_gasta_la_vm(self):
         self.publish(0, 5, '--inicio')

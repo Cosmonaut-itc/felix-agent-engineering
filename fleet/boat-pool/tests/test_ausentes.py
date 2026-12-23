@@ -82,9 +82,10 @@ class EntreCortes(Base):
 
     def test_ajena_que_paro_despues_de_su_fin_pide_otro_corte(self):
         """Con el crédito justo para un arranque: gastó más de lo que se le contó al máximo."""
-        need, raw = 2 * (9000 + 100), 600000
+        need, raw = 2 * (9000 + 100 + authority.RECOUNT), 600000
         for _ in range(2):
             self.setUp()
+            self.roomy()
             self.with_aliens(raw, archiveAfter=pool.stamp(NOW + 300))
             raw -= min(self.book()['projection']['cycles'].values()) - need
         self.assertEqual(min(self.book()['projection']['cycles'].values()), need)
@@ -111,7 +112,7 @@ class EntreCortes(Base):
     def test_lo_ausente_sigue_comprometido(self):
         """Un arranque que sólo cabría descontando las ajenas que terminaron se niega."""
         self.with_aliens()
-        need = 2 * (9000 + 100)
+        need = 2 * (9000 + 100 + authority.RECOUNT)
         self.raw -= min(self.book()['projection']['cycles'].values()) - need + 5000
         self.passed(360)
         free = min(self.book()['projection']['cycles'].values())
