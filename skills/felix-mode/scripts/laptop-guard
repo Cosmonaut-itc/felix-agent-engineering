@@ -1,6 +1,7 @@
 #!/bin/bash
 # Avisa del trabajo pesado y detiene tipos o lint sin `pao-ligero`, para que
-# corran de uno en uno. Si le falta una dependencia, deja continuar.
+# corran de uno en uno, también cuando los corre un guion. Si le falta una
+# dependencia, deja continuar.
 set -uo pipefail
 
 case "${LAPTOP_GUARD_LAPTOP:-}" in
@@ -22,11 +23,7 @@ import shlex
 import shutil
 import sys
 
-try:
-    payload = json.load(sys.stdin)
-    command = payload["tool_input"]["command"]
-    if not isinstance(command, str):
-        sys.exit(0)
+def review(command, folder, follow=True):
     # El cuerpo de un heredoc es texto, y una cadena de varias líneas es un argumento.
     heredoc = r"<<-?[ \t]*[\x27\x22\\]?(\w+)\b[\x27\x22]?([^\n]*)\n(?:.*?\n)?\t*\1$"
     command = re.sub(heredoc, r"\2", command.replace("\\\n", " "), flags=re.S | re.M)
@@ -37,6 +34,7 @@ try:
     lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
     tokens = list(lexer)
     heavy = light = False
+    shells = {"bash", "sh", "zsh", "source", "."}
 
     def boundary(token):
         return token and not token.strip(";&|()\n")
@@ -59,6 +57,23 @@ try:
                 args = args[1:]
         return args[0].split(":", 1)[0] if args else ""
 
+    def path(words, folder):
+        return os.path.join(folder, os.path.expanduser(os.path.expandvars(words[0]))) if words else ""
+
+    def script(name):
+        # Un guion de shell se revisa como si se tecleara; lo que él llame ya no.
+        if not os.path.isfile(name) or os.path.getsize(name) > 200000:
+            return False
+        with open(name, encoding="utf-8", errors="replace") as file:
+            text = file.read()
+        first = text.split("\n", 1)[0]
+        if not name.endswith((".sh", ".bash", ".zsh")) and not re.match(r"#!.*\b(ba|z)?sh\b", first):
+            return False
+        try:
+            return review(text, os.path.dirname(name), False)[1]
+        except ValueError:
+            return False
+
     # Un segmento que corre en otra máquina se salta entero; el resto se revisa.
     # Estas palabras, sus opciones y su duración van delante del comando.
     prefix = {"time", "timeout", "gtimeout", "nohup", "env", "exec", "command", "nice", "caffeinate", "if", "elif", "while", "until", "do", "then", "else", "{", "!"}
@@ -72,6 +87,8 @@ try:
             if token in prefix or re.match(r"[A-Za-z_][A-Za-z0-9_]*=|-|\d+[smhd]?$", token):
                 continue
             segment_start = False
+            if name == "cd":
+                folder = path(arguments(index)[:1], folder) or folder
         remote |= name in {"ssh", "scp", "remote-run"}
         wrapped |= name in {"pao-ligero", "lockf"}
         if remote:
@@ -82,6 +99,8 @@ try:
                 light |= previous in {"", "bunx", "npx", "pnpx", "x", "exec", "dlx"}
             elif name in {"bun", "pnpm", "npm", "yarn"} and not previous:
                 light |= action(args) in {"typecheck", "check-types", "lint"}
+            if follow and not previous:
+                light |= script(path([token] if "/" in token else arguments(index)[:1] if name in shells else [], folder))
         if not token.startswith("-"):
             previous = name
         if name in {"orb", "orbctl", "vite", "vitest", "jest", "xcodebuild", "gradlew", "postgres"}:
@@ -102,8 +121,16 @@ try:
             heavy = True
         elif name == "expo" and args and args[0].startswith("run:"):
             heavy = True
+    return heavy, light
+
+try:
+    payload = json.load(sys.stdin)
+    command = payload["tool_input"]["command"]
+    if not isinstance(command, str):
+        sys.exit(0)
+    heavy, light = review(command, str(payload.get("cwd") or os.getcwd()))
     if light and (shutil.which("pao-ligero") or os.access(os.path.expanduser("~/.local/bin/pao-ligero"), os.X_OK)):
-        reason = "En la MacBook, tipos y lint corren de uno en uno para no saturarla. Repite el comando con `pao-ligero` delante de cada uno, por ejemplo `pao-ligero pnpm run typecheck`. Si hay fila espera su turno, así que dale un límite de tiempo amplio o córrelo en segundo plano."
+        reason = "En la MacBook, tipos y lint corren de uno en uno para no saturarla. Repite el comando con `pao-ligero` delante de cada uno, por ejemplo `pao-ligero pnpm run typecheck`, o delante del guion que los corre. Si hay fila espera su turno, así que dale un límite de tiempo amplio o córrelo en segundo plano."
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}}, ensure_ascii=False))
     elif heavy:
         context = "Estás en la MacBook de Felix, que edita, sirve Metro y comprueba tipos y lint con `pao-ligero COMANDO`. Corre gates completos, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."

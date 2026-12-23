@@ -1175,6 +1175,44 @@ assert "pao-ligero pnpm run typecheck" in value["permissionDecisionReason"]
         assert test -z "$(PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")")"
     done
     assert test -z "$(HOME=$TEST_TMP/sin-ligero PATH=/usr/bin:/bin hook '{"tool_input":{"command":"tsc"}}')"
+    laptop_lock_scripts "$bin"
+}
+
+# Un guion que corre tipos o lint se detiene como si se tecleara.
+laptop_lock_scripts() {
+    local command verdict dir="$TEST_TMP/con guiones"
+    mkdir -p "$dir/scripts"
+    printf '#!/bin/bash\ntipos() { cd web && bun run typecheck; }\ntipos\n' > "$dir/scripts/tipos.sh"
+    printf '#!/usr/bin/env bash\npnpm lint\n' > "$dir/scripts/sin-extension"
+    printf '#!/bin/bash\npao-ligero pnpm lint\nssh mini pnpm typecheck\nremote-run start -- pnpm lint\necho "pnpm lint"\n' > "$dir/scripts/bien.sh"
+    printf '#!/usr/bin/env python3\nprint(1) ; tsc\n' > "$dir/scripts/otro.py"
+    printf '#!/bin/bash\nbash scripts/tipos.sh\necho "sin cerrar\n' > "$dir/scripts/roto.sh"
+    while IFS='|' read -r verdict command; do
+        python3 -c 'import json,sys; print(json.dumps({"cwd":sys.argv[2],"tool_input":{"command":sys.argv[1]}}))' "$command" "$dir" > "$TEST_TMP/guion.json"
+        if [ "$verdict" = no ]; then
+            assert grep -q '"permissionDecision": "deny"' <<< "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+        else
+            assert test -z "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+        fi
+    done <<'CASOS'
+no|bash scripts/tipos.sh a b
+no|scripts/tipos.sh
+no|scripts/sin-extension
+no|cd scripts && bash tipos.sh
+no|source scripts/tipos.sh
+no|timeout 60 bash scripts/tipos.sh > t.log 2>&1 &
+no|pao-ligero true; bash scripts/tipos.sh
+si|pao-ligero bash scripts/tipos.sh
+si|PAO_LIGERO_ESPERA=60 pao-ligero scripts/tipos.sh
+si|ssh mini bash scripts/tipos.sh
+si|remote-run start -- bash scripts/tipos.sh
+si|cat scripts/tipos.sh
+si|bash scripts/bien.sh
+si|scripts/otro.py
+si|bash scripts/roto.sh
+si|bash scripts/no-existe.sh
+si|bash scripts
+CASOS
 }
 
 laptop_detection() {

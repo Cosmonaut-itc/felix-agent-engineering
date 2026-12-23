@@ -16,8 +16,10 @@ En la MacBook, tipos y lint van con `pao-ligero COMANDO`, por ejemplo
 devuelve el código del comando. El 75 dice que no hubo turno en
 `PAO_LIGERO_ESPERA` segundos (600) y que el comando no corrió. En Claude Code,
 `laptop-guard` detiene `tsc`, `eslint`, `oxlint` y los scripts `lint` y
-`typecheck` que no lo lleven delante. Como toda corrida, sólo acredita un head
-con el árbol limpio.
+`typecheck` que no lo lleven delante, también si los corre un guion de shell.
+En ese caso, pon `pao-ligero` delante del guion. Dentro de otro `pao-ligero`, el
+comando usa el turno que ya tiene. Como toda corrida, sólo acredita un head con
+el árbol limpio.
 
 `auto`, en `remote-run` y en los lanzadores de Hasito, manda la corrida al
 desk y desborda a la Mini sólo con el desk atorado (no responde, su grupo está

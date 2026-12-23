@@ -46,6 +46,19 @@ class PaoLigero(unittest.TestCase):
         for (_, fin), (inicio, _) in zip(tramos, tramos[1:]):
             self.assertGreaterEqual(inicio, fin)
 
+    def test_dentro_de_otro_usa_el_mismo_turno(self):
+        dentro = [sys.executable, str(TOOL)]
+        self.assertEqual(self.correr(*dentro, "sh", "-c", "echo hola; exit 3", PAO_LIGERO_ESPERA="1"), (3, "hola\n", ""))
+        self.assertEqual(self.correr(*dentro, "no-existe-este-comando")[0], 127)
+
+    def test_un_turno_ya_terminado_no_sirve(self):
+        viejo = self.correr("sh", "-c", 'echo "$PAO_LIGERO_TURNO"')[1].strip()
+        listo = os.path.join(self.tmp, "listo")
+        otro = self.lanzar("sh", "-c", f"touch '{listo}'; sleep 2")
+        self.esperar(listo)
+        self.assertEqual(self.correr("true", PAO_LIGERO_TURNO=viejo, PAO_LIGERO_ESPERA="0.2")[0], 75)
+        otro.communicate(timeout=30)
+
     def test_entran_por_orden_de_llegada(self):
         listo, orden = os.path.join(self.tmp, "listo"), os.path.join(self.tmp, "orden")
         procesos = [self.lanzar("sh", "-c", f"touch '{listo}'; sleep 2")]
