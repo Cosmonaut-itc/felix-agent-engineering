@@ -1301,6 +1301,40 @@ class Harness(PoolFixture):
         self.assert_reservation_blocked(*self.args('ajena-primera', 'contract', '--prioridad', 'suite',
                                                   '--candidatas', NAME))
 
+    def reservation_that_never_fits(self):
+        """`contract` y `e2e` sólo van en la segunda VM, y ahí no caben juntas."""
+        other = self.reservation_vms()
+        self.config['vms'][0]['limite_clase'] = {'contract': 0, 'e2e': 0}
+        self.config['vms'][1].update(lugares=2, limite_clase={}, peso_clase={'contract': 2})
+        self.reserve()
+        return other
+
+    def test_reserva_imposible_deja_pasar_donde_no_puede_usar_nada(self):
+        self.reservation_that_never_fits()
+        self.assertEqual(self.get_grant('ajena', 'lint', '--prioridad', 'otra')['vm'], NAME)
+
+    def test_reserva_imposible_protege_la_vm_que_el_tren_puede_usar(self):
+        other = self.reservation_that_never_fits()
+        foreign = self.args('ajena', 'lint', '--prioridad', 'suite', '--candidatas', other)
+        self.assert_reservation_blocked(*foreign)
+        for first in ('e2e', 'contract'):
+            with self.subTest(first=first):
+                token = self.get_lease(f'tren-{first}', first, '--prioridad', 'tren')
+                self.assertNotEqual(self.run_cli(*foreign)[0], 0)
+                self.assertEqual(self.run_cli('soltar', token)[0], 0)
+
+    def test_reserva_imposible_corre_las_clases_del_tren_una_tras_otra(self):
+        other = self.reservation_that_never_fits()
+        for first, second in (('contract', 'e2e'), ('e2e', 'contract')):
+            with self.subTest(first=first):
+                grant = self.get_grant(f'primera-{first}', first, '--prioridad', 'tren')
+                self.assertEqual(grant['vm'], other)
+                self.assert_unavailable('sin_lugar', *self.args(f'segunda-{second}', second, '--prioridad', 'tren'))
+                self.assertEqual(self.run_cli('soltar', grant['arriendo'])[0], 0)
+                grant = self.get_grant(f'segunda-{second}', second, '--prioridad', 'tren')
+                self.assertEqual(grant['vm'], other)
+                self.assertEqual(self.run_cli('soltar', grant['arriendo'])[0], 0)
+
     def test_reserva_deja_preparar_la_vm_entera_y_se_conserva(self):
         self.reservation_vms()
         self.reserve()
@@ -2875,6 +2909,60 @@ class Harness(PoolFixture):
         self.assertEqual(self.run_cli('vigilar')[0], 0)
         self.assertEqual(self.notices, ['Retención de disco cerca del límite para ' + NAME])
         self.assertFalse(self.writes())
+
+    def measure_disk(self, occupied, *, age=0):
+        pool.atomic_json(self.state / 'vms' / NAME / 'disco.json',
+                         {'ocupado_pct': occupied, 'medido': self.api.now - age})
+        self.assertEqual(self.run_cli('vigilar')[0], 0)
+
+    def test_aviso_de_disco_al_pasar_de_80_y_resuelto_al_bajar_de_75(self):
+        notice = 'Disco de ' + NAME + ' por encima de 80 % en espacio o en inodos'
+        self.api.now += 60
+        for occupied, delivered in ((80, 0), (81, 1), (93, 1), (76, 1), (75, 1), (81, 1), (74, 1), (80, 1), (81, 2)):
+            with self.subTest(occupied=occupied, delivered=delivered):
+                self.measure_disk(occupied)
+                self.assertEqual(self.notices, [notice] * delivered)
+
+    def test_aviso_de_disco_se_mantiene_con_la_vm_ocupada(self):
+        self.api.now += 60
+        self.measure_disk(90)
+        with pool.lock(self.state / 'vms' / NAME / 'lock'):
+            self.measure_disk(90)
+        self.measure_disk(90)
+        self.assertEqual(len(self.notices), 1)
+
+    def test_aviso_de_disco_ignora_una_medida_vieja_o_anterior_a_preparar(self):
+        self.measure_disk(90, age=1)
+        self.api.now += 86400
+        self.measure_disk(90, age=pool.DISK_FRESH + 1)
+        self.assertFalse(self.notices)
+        self.measure_disk(90, age=pool.DISK_FRESH)
+        self.assertEqual(len(self.notices), 1)
+
+    def test_aviso_de_disco_no_se_repite_tras_una_medida_que_no_cuenta(self):
+        path = self.state / 'vms' / NAME / 'disco.json'
+        def expire():
+            self.api.now += pool.DISK_FRESH + 1
+        for name, lose in (('vencida', expire), ('ilegible', lambda: path.write_text('[]')), ('ausente', path.unlink)):
+            with self.subTest(name):
+                self.api.now += 60
+                self.measure_disk(74)
+                self.notices.clear()
+                self.measure_disk(90)
+                lose()
+                self.assertEqual(self.run_cli('vigilar')[0], 0)
+                self.measure_disk(90)
+                self.assertEqual(len([notice for notice in self.notices if 'Disco' in notice]), 1)
+
+    def test_medida_de_disco_danada_no_detiene_la_vigilancia(self):
+        self.api.limits['wallet']['balanceDollars'] = 9
+        path = self.state / 'vms' / NAME / 'disco.json'
+        for damaged in ('', '[]', '{}', '{"ocupado_pct": "90", "medido": 1}', '{"ocupado_pct": 90, "medido": NaN}'):
+            with self.subTest(damaged=damaged):
+                path.write_text(damaged)
+                self.assertEqual(self.run_cli('vigilar')[0], 0)
+                self.assertEqual(len(self.notices), 1)
+                self.assertIn('monedero_usd', self.notices[0])
 
     def test_ronda10_auto_stop_acotado_al_conceder_y_reanudar(self):
         self.api.sandbox(FAKE_ID, archiveAfter=pool.stamp(NOW + 3600))

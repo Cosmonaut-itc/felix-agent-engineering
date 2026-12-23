@@ -607,6 +607,8 @@ de log. El stderr del agente queda en `launchd.err.log`.
   protege del apagado por inactividad ni renueva el auto-stop.
   Mientras viva la reserva, un turno `suite` u `otra` entra sólo si deja lugar
   para las clases pendientes. Los arriendos vivos del tren cubren sus clases.
+  Si las clases pendientes no caben juntas, la reserva protege entera cada VM que
+  admite alguna, el tren las corre una tras otra y las demás VMs siguen abiertas.
   Un turno `preparar` no queda frenado por la reserva del lote.
   Si la reserva impide la concesión hasta vencer la espera, `pedir` devuelve `sin_lugar`.
 - `reservar --repo R --lote ID --clases C1,C2 --vence EPOCH` usa un instante
@@ -713,6 +715,13 @@ credenciales de su creador, `vigilar` reintenta el apagado pendiente y
 omite la renovación del TTL hasta que Boat confirme el apagado. Si una VM
 lleva 12 días detenida según `stoppedAt`, el vigía avisa que su disco se
 acerca al límite de retención de 14 días.
+
+El lanzador de un repositorio puede dejar en la carpeta de la VM un
+`disco.json` con `ocupado_pct`, el porcentaje ocupado del recurso más escaso
+entre espacio e inodos, y `medido`, los segundos Unix de la medida. `vigilar`
+avisa una vez al pasar de 80 % y vuelve a avisar sólo después de bajar de 75 %.
+Ignora una medida de más de 6 horas, anterior a la última preparación de la VM
+o ilegible, y conserva el aviso como estaba.
 
 Si la llave tiene un alcance que impide listar llaves, `vigilar` registra
 que no pudo comprobar su vencimiento. Los avisos se escriben en `avisos.log`
