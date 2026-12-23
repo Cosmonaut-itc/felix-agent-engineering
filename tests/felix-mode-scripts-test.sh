@@ -1132,14 +1132,14 @@ PY_LAUNCHER
 
 laptop_warnings() {
     local command payload output
-    for command in 'docker run alpine' 'docker compose up' 'docker start app' 'docker build .' orb orbctl 'open -a OrbStack' 'colima start' 'bun dev' 'pnpm run dev' 'npm run dev' 'yarn dev' 'next dev' vite 'bun test' 'pnpm test' 'npm run build' 'yarn e2e' 'pnpm gate' vitest jest 'playwright test' 'turbo run build' xcodebuild ./gradlew 'expo run:ios' postgres 'pg_ctl start' 'pnpm --filter web dev' 'scp file host:/tmp; npm test' 'ssh mini true; bun test' 'scp a mini:/tmp && npm run build' 'printf "ssh x"; docker compose up' $'ssh mini true\nbun test' $'ssh mini true &&\nbun test' $'ssh mini true;\n\nbun test' $'# Comprobar cambios\nbun test' $'echo "a\nb"\nbun test' $'npm run \\\nbuild'; do
+    for command in 'docker run alpine' 'docker compose up' 'docker start app' 'docker build .' orb orbctl 'open -a OrbStack' 'colima start' 'bun dev' 'pnpm run dev' 'npm run dev' 'yarn dev' 'next dev' vite 'bun test' 'pnpm test' 'npm run build' 'yarn e2e' 'pnpm gate' vitest jest 'playwright test' 'turbo run build' xcodebuild ./gradlew 'expo run:ios' postgres 'pg_ctl start' 'pnpm --filter web dev' 'scp file host:/tmp; npm test' 'ssh mini true; bun test' 'scp a mini:/tmp && npm run build' 'printf "ssh x"; docker compose up' $'ssh mini true\nbun test' $'ssh mini true &&\nbun test' $'ssh mini true;\n\nbun test' $'# Comprobar cambios\nbun test' $'echo "a\nb"\nbun test' $'npm run \\\nbuild' $'# don\'t\nbun test'; do
         payload=$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")
         output=$(hook "$payload")
         printf '%s' "$output" | python3 -c '
 import json, sys
 value = json.load(sys.stdin)
 assert "permissionDecision" not in value["hookSpecificOutput"]
-assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
+assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que edita, sirve Metro y comprueba tipos y lint con `pao-ligero COMANDO`. Corre gates completos, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
 assert value["systemMessage"] == "laptop-guard: trabajo pesado en la MacBook"
 '
     done
@@ -1155,6 +1155,96 @@ laptop_silent() {
     assert test -z "$(hook 'invalid json')"
     assert test -z "$(hook '{}')"
     assert test -z "$(hook '{"tool_input":{"command":null}}')"
+}
+
+laptop_lock() {
+    local command bin=$TEST_TMP/con-ligero
+    # El candado sólo existe donde hay flock; Windows no encuentra un programa sin extensión.
+    case "$(uname)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
+    mkdir -p "$bin"
+    ln -sf "$REPO/bin/pao-ligero" "$bin/pao-ligero"
+    for command in tsc 'bunx tsc --noEmit' 'bunx --no-install tsc' 'bun x tsc -p .' 'pnpm exec eslint src' 'pnpm --filter web exec tsc' './node_modules/.bin/oxlint .' 'bun run typecheck' 'pnpm lint:web' 'npm run check-types' 'cd web && pnpm --filter web lint 2>&1 | tail' 'time bun run lint' 'FOO=1 tsc' 'for d in a b; do (cd $d && bun run lint); done' 'pao-ligero pnpm lint && pnpm typecheck' 'bun test; tsc' $'cd web\npnpm lint' $'cat > a <<E && pnpm lint\ntexto\nE' $'cat > a <<\'E\'\ndon\'t\nE\npnpm lint' 'timeout 120 npx tsc' 'timeout -k 5 300 pnpm lint' 'nohup bun run typecheck &' 'if pnpm lint; then echo ok; fi' $'cd web # el doc no menciona; nada\npnpm lint' 'pao-ligero true; timeout 9 bunx tsc' $'# don\'t\npnpm lint' "echo '# tipos' && pnpm typecheck"; do
+        PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")" | python3 -c '
+import json, sys
+value = json.load(sys.stdin)["hookSpecificOutput"]
+assert value["permissionDecision"] == "deny", sys.argv[1]
+assert "pao-ligero pnpm run typecheck" in value["permissionDecisionReason"]
+' "$command"
+    done
+    for command in 'pao-ligero tsc' 'pao-ligero bun run lint' 'cd web && PAO_LIGERO_ESPERA=60 pao-ligero bunx tsc' 'lockf -k turno bun x tsc' 'ssh mini tsc' 'remote-run start -- pnpm lint' 'tsc --version' 'npx --yes tsc -v' 'timeout 120 pao-ligero npx --no-install tsc' 'nohup pao-ligero bun x tsc > t.log 2>&1 &' 'if pao-ligero bunx tsc; then echo ok; fi' 'env A=1 pao-ligero npx tsc' 'sudo pao-ligero npx tsc' 'timeout 60 ssh mini bunx tsc' $'git status # y luego\n# pnpm lint; tsc' 'grep -rn tsc .' 'git log -- eslint' 'cat eslint.config.js' 'bun install' 'bun run lint-staged' $'cat > g.sh <<\'E\'\npnpm lint\nE' $'git commit -F - <<\'E\'\nfix: x\n\ntsc ya no falla\nE\ngit push' $'ssh mini \'cd repo\npnpm typecheck\ngit status\'' $'scripts/pruebas.sh dirigida x -- bash -c \'set -u\npnpm typecheck\nexit 0\'' $'CMD=\'set -u\npnpm typecheck\'\nscripts/pruebas.sh x -- bash -c "$CMD"'; do
+        assert test -z "$(PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")")"
+    done
+    assert test -z "$(HOME=$TEST_TMP/sin-ligero PATH=/usr/bin:/bin hook '{"tool_input":{"command":"tsc"}}')"
+    laptop_lock_scripts "$bin"
+}
+
+# Un guion que corre tipos o lint se detiene como si se tecleara.
+laptop_lock_scripts() {
+    local command verdict dir="$TEST_TMP/con guiones"
+    mkdir -p "$dir/scripts" "$dir/web"
+    printf '#!/bin/bash\ntipos() { cd web && bun run typecheck; }\ntipos\n' > "$dir/scripts/tipos.sh"
+    printf '#!/usr/bin/env bash\npnpm lint\n' > "$dir/scripts/sin-extension"
+    printf '#!/bin/bash\npao-ligero pnpm lint\nssh mini pnpm typecheck\nremote-run start -- pnpm lint\necho "pnpm lint"\n' > "$dir/scripts/bien.sh"
+    printf '#!/bin/bash\npaso() { # nombre, comando\n  echo "$1"; shift\n  ( cd web && pao-ligero "$@" )\n}\npaso tipos bun x tsc --noEmit\n' > "$dir/scripts/paso.sh"
+    printf '#!/usr/bin/env python3\nprint(1) ; tsc\n' > "$dir/scripts/otro.py"
+    printf '#!/bin/bash\nbash scripts/tipos.sh\necho "sin cerrar\n' > "$dir/scripts/roto.sh"
+    while IFS='|' read -r verdict command; do
+        python3 -c 'import json,sys; print(json.dumps({"cwd":sys.argv[2],"tool_input":{"command":sys.argv[1]}}))' "$command" "$dir" > "$TEST_TMP/guion.json"
+        if [ "$verdict" = no ]; then
+            assert grep -q '"permissionDecision": "deny"' <<< "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+        else
+            assert test -z "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+        fi
+    done <<'CASOS'
+no|bash scripts/tipos.sh a b
+no|scripts/tipos.sh
+no|bash -x scripts/tipos.sh
+no|bash -eu -o pipefail scripts/tipos.sh
+no|(cd web && ls); bash scripts/tipos.sh
+no|bash -c 'cd web && pnpm lint'
+no|/bin/zsh -lc "bash scripts/tipos.sh"
+si|bash -c 'cd web && pao-ligero pnpm lint'
+si|bash -c 'echo scripts/tipos.sh pnpm lint'
+si|ssh mini "bash -c 'pnpm lint'"
+no|scripts/sin-extension
+no|cd scripts && bash tipos.sh
+no|source scripts/tipos.sh
+no|timeout 60 bash scripts/tipos.sh > t.log 2>&1 &
+no|pao-ligero true; bash scripts/tipos.sh
+no|SALIDA=$(bash scripts/tipos.sh)
+no|(cd scripts; ./tipos.sh)
+no|V=$(date) bash scripts/tipos.sh
+no|echo $(date); bash scripts/tipos.sh
+no|case $1 in a) bash scripts/tipos.sh;; esac
+no|D=scripts; bash $D/tipos.sh
+no|export R=$PWD D=scripts && cd "${D}" && ./tipos.sh
+no|D=scripts E=$D/tipos.sh; "$E"
+no|cd "$(git rev-parse --show-toplevel)" && bash scripts/tipos.sh
+si|pao-ligero bash scripts/tipos.sh
+si|PAO_LIGERO_ESPERA=60 pao-ligero scripts/tipos.sh
+si|ssh mini bash scripts/tipos.sh
+si|remote-run start -- bash scripts/tipos.sh
+si|cat scripts/tipos.sh
+si|sed -i '' 's/a/b/' scripts/tipos.sh
+si|grep -rn hola web/ scripts/tipos.sh
+si|grep -n x $(which remote-run) scripts/tipos.sh | head
+si|diff <(git show HEAD:scripts/tipos.sh) scripts/tipos.sh
+si|wc -l $(git ls-files $(date)) scripts/tipos.sh
+si|guiones=(scripts/tipos.sh scripts/bien.sh)
+si|pao-ligero env V=$(date) bash scripts/tipos.sh
+si|bash scripts/bien.sh
+si|bash scripts/paso.sh
+si|scripts/otro.py
+si|bash scripts/roto.sh
+si|bash -n scripts/tipos.sh
+si|bash scripts/no-existe.sh
+si|bash scripts
+CASOS
+    # Una palabra muy larga, como un archivo en base64, no hace esperar al comando.
+    python3 -c 'import json; print(json.dumps({"tool_input":{"command":"echo "+"a1"*50000+"; pnpm lint"}}))' > "$TEST_TMP/guion.json"
+    SECONDS=0
+    assert grep -q '"permissionDecision": "deny"' <<< "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+    assert test "$SECONDS" -lt 5
 }
 
 laptop_detection() {
@@ -3071,7 +3161,7 @@ case "$(uname)" in
         ;;
     *) TEST_CASES+=(lifecycle write_options resume_run resume_rejections stop_and_wait_timeout stop_without_supervisor done_after_leftover_child resume_while_resuming execution_timeout stop_tool timeout_tool normal_exit_tool killed_supervisor_tool concurrent_stop impossible_confirmation post_launch_exception popen_failure codex_without_snapshot state_during_launch foreign_group launch_window foreign_supervisor_pid concurrent_resume lost_and_nonzero default_out_and_home store_warnings store_silent launcher_guard merge_train_regressions) ;;
 esac
-TEST_CASES+=(friccion_registrar rerun_guard git_grep_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
+TEST_CASES+=(friccion_registrar rerun_guard git_grep_guard merge_train merge_unenrolled apto_vigente_scratch risk_classify risk_classify_moves_and_errors risk_classify_sources risk_classify_target risk_classify_edges apto_vigente apto_vigente_interactions apto_vigente_catalogs apto_vigente_conflict apto_vigente_config apto_vigente_local_state apto_vigente_object_store laptop_warnings laptop_silent laptop_lock laptop_detection merge_deny merge_silent merge_ask merge_scope merge_arguments merge_manifest merge_unknown_flags merge_wrappers merge_deadline merge_differential merge_invalid_utf8)
 TEST_CASES+=(apto_vigente_cierre)
 # Permite repetir sólo las regresiones contra una copia temporal de otra versión.
 if [ -n "${CODEX_RUN_TEST_CASES:-}" ]; then

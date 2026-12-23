@@ -5,12 +5,12 @@ import json
 
 OPS = ('host_capabilities', 'slots', 'mode', 'undo', 'reorder')
 GROUPS = {'suites', 'default', 'rapidas'}
-# Group sets of control.py DESK_TABLES; every table sums DESK_CAPS, so the
+# Group sets and per-mode sums of every control.py DESK_TABLES entry, so the
 # rack is deployed before a table change and survives its reversal.
 DESK_TABLES = (frozenset({'caja', 'hasito', 'jale', 'jale-verify', 'otros', 'pesadas', 'rapidas'}),
                frozenset({'caja', 'hasito', 'jale', 'jale-verify', 'otros', 'pesadas', 'rapidas', 'mitote-tren'}))
 DESK_GROUPS = frozenset().union(*DESK_TABLES)
-DESK_CAPS = (('dia', 15), ('noche', 20))
+DESK_CAPS = (('dia', 15), ('noche', 20), ('noche', 16))
 PRE_CAJA_DESK_GROUPS = DESK_TABLES[0] - {'caja'}
 PRE_CAJA_DESK_CAPS = (('dia', 14), ('noche', 18))
 ACTION = re.compile(r'[A-Za-z0-9-]{8,64}')
@@ -222,8 +222,9 @@ def control(value, host='mini', *, pre_caja=False):
         tables = value.get('tables')
         if tables is not None or caps['mode']:
             if (type(tables) is not dict or set(tables) != {'dia', 'noche'}
-                    or any(not vector(tables[m], 'desk', like=value['slots']) or sum(tables[m].values()) != cap
-                           for m, cap in desk_caps)):
+                    or any(not vector(t, 'desk', like=value['slots']) or (m, sum(t.values())) not in desk_caps
+                           for m, t in tables.items())
+                    or sum(tables[value['mode']].values()) != value['cap']):
                 raise ValueError('Tablas inválidas')
             result['tables'] = tables
     if host == 'mini' and 'slots_note' in value:

@@ -161,7 +161,8 @@ cargar_servicio() {
         <key>ACTIONS_RUNNER_SVC</key><string>1</string>
         <key>PATH</key><string>$ruta</string>
     </dict>
-    <key>ProcessType</key><string>Standard</string>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>Nice</key><integer>5</integer>
     <key>SessionCreate</key><true/>
 </dict>
 </plist>

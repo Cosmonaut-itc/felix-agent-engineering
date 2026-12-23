@@ -1,0 +1,180 @@
+"""A waiting merge-train part takes the next heavy turn; every other group keeps getting turns."""
+import copy
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from unittest.mock import patch
+import unittest
+import test_desk_slots
+from test_desk_slots import BOOT, CONTROL_SOURCE, DeskFixture, load_source
+
+with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+    control = load_source(Path(folder)/'control.py', 'shipped_control_train', CONTROL_SOURCE)  # active table, not pinned
+SECOND = 1_000_000_000
+HEAVY = [g for g in control.GROUP_LIMITS if g != 'rapidas']
+SHA = '0af444a76ae905527a2e07e5898db96fa7732497'
+SUFFIX = f' repo={SHA} sha={SHA[:7]}'
+LOT = 'run=suite-'+'9'*64+'-desk'+SUFFIX
+PART = 'run=suite-'+'3'*54+'-'+'a'*24+'-candidato'+SUFFIX
+SESSION = 'run=suite-'+'9'*64+'-desk repo=Hasito sha='+SHA[:7]
+
+
+class TrainFirstTests(DeskFixture):
+    def setUp(self):
+        shipped = patch.object(test_desk_slots, 'control', control)
+        shipped.start(); self.addCleanup(shipped.stop)
+        super().setUp()
+        self.now -= 3600  # leave schedule boundaries out
+        self.engine.reconcile()
+        self.boot = BOOT
+        self.sample, self.lost = self.low, False
+        self.mid, self.high = dict(self.low, cpu=22), dict(self.low, cpu=90)
+        self.tasks = {}
+        real_status, real_call = self.p.status, self.p.call
+        self.p.status = lambda:dict(real_status(), tasks=copy.deepcopy(self.tasks))
+        def call(*args):
+            if args[0] == 'start' and len(args) == 2:
+                self.p.calls.append(args)
+                task = self.tasks[str(args[1])]
+                if not self.lost:
+                    task['status'] = {'Running':dict(enqueued_at=task['status']['Queued']['enqueued_at'],start=control.utc_at(self.now))}
+                else:raise subprocess.CalledProcessError(1, ['double'])
+            else:real_call(*args)
+        self.p.call = call
+        sensor = patch.object(control, 'pressure', side_effect=lambda p:self.sample)
+        sensor.start(); self.addCleanup(sensor.stop)
+        self.tick(self.high)
+
+    def queue(self, ident, group, label=None):
+        stamp = control.utc_at(self.now-1000+ident)
+        self.tasks[str(ident)] = dict(id=ident, group=group, created_at=stamp, dependencies=[], label=label,
+                                      status={'Queued':{'enqueued_at':stamp}})
+
+    def done(self, ident):
+        self.tasks[str(ident)]['status'] = {'Done':dict(result='Success')}
+
+    def tick(self, readings=None, after=0):
+        """One guard process. Returns the ids and groups it started."""
+        self.uptime += after; self.now += after/SECOND
+        self.sample = readings or self.low
+        self.engine = control.MiniControl(self.p, self.engine.directory, clock=lambda:self.now,
+                                          generation=lambda:self.gen, host='desk')
+        self.engine.boot_clock = lambda:(self.boot, self.uptime)
+        before = len(self.p.calls)
+        with control.locked(self.engine.directory):
+            try:self.engine.guard(None)
+            except control.ADMISSION_ERRORS:pass
+        return [c[-1] for c in self.p.calls[before:] if c[0] == 'start']
+
+    def last(self):return json.loads((self.engine.directory/'guardia.log').read_text().splitlines()[-1])
+
+    def test_middle_pressure_admits_the_train_before_older_work(self):
+        self.queue(1,'jale'); self.queue(2,'otros'); self.queue(3,'mitote-tren',PART)
+        self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
+
+    def test_low_pressure_starts_the_train_by_id_and_opens_no_group(self):
+        self.queue(1,'jale'); self.queue(2,'hasito',SESSION); self.queue(3,'hasito',LOT)
+        self.assertEqual(self.tick(after=120*SECOND), [3])
+        self.assertEqual({self.p.groups[g]['status'] for g in HEAVY}, {'Paused'})
+        self.assertEqual(self.last()['evento'], 'admision_una')
+        self.assertEqual(self.tick(after=60*SECOND), [min(('hasito','jale'),key=HEAVY.index)])
+
+    def test_every_train_name_the_engine_writes_is_recognised(self):
+        tail = '-'+'a'*24
+        for name in ('suite-'+'9'*64+'-desk','suite-'+'9'*64+'-desk-2','suite-'+'9'*64+'-boat-2','diag-'+'9'*64+'-desk','repro-'+'9'*64+'-desk',
+                     'suite-'+'3'*54+tail+'-candidato-r2','suite-'+'3'*54+tail+'-base-1','diag-'+'3'*55+tail+'-intento-1','repro-'+'3'*54+tail+'-intento-3'):
+            for group in ('hasito','mitote-tren'):
+                with self.subTest(name=name,group=group):
+                    self.assertTrue(control.is_train(dict(group=group,label='run='+name+SUFFIX)))
+
+    def test_anything_else_keeps_todays_order(self):
+        other = 'run=suite-'+'9'*64+'-desk'
+        labels = [None, '', 7, SESSION, other, other+f' repo={SHA} sha=1111111', other+f' repo={SHA} sha={SHA[:7]}+', other+f' repo={SHA[:39]} sha={SHA[:7]}',
+                  LOT+' x', 'x '+LOT, LOT.replace('suite-','dirigida-'), 'run=suite-'+'9'*53+'-desk'+SUFFIX, LOT.replace('9'*64,'9'*65)]
+        for label in labels:
+            with self.subTest(label=label):
+                self.assertFalse(control.is_train(dict(group='hasito',label=label)))
+        self.assertFalse(control.is_train(dict(group='hasito')))
+        self.assertFalse(control.is_train(dict(group='otros',label=LOT)))
+        self.queue(1,'jale'); self.queue(2,'hasito',SESSION); self.queue(3,'otros',LOT)
+        self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[1],[2],[3]])
+
+    def test_full_train_group_leaves_the_turn_to_the_others(self):
+        self.queue(1,'jale'); self.queue(2,'mitote-tren',PART); self.queue(3,'mitote-tren',PART)
+        self.assertEqual(self.tick(self.mid, after=60*SECOND), [2])
+        self.assertEqual(self.tick(self.mid, after=60*SECOND), [1])
+        self.assertEqual(self.tick(after=120*SECOND), [self.first_queued_group()])
+
+    def first_queued_group(self):
+        queued = {t['group'] for t in self.tasks.values() if 'Queued' in t['status']}
+        return next(g for g in HEAVY if g in queued)
+
+    def test_endless_train_queue_never_starves_another_group(self):
+        for readings, gap in ((self.mid, 60*SECOND), (self.low, 120*SECOND)):
+            with self.subTest(cpu=readings['cpu']):
+                self.tasks.clear(); self.tick(self.high, after=SECOND)
+                others = [g for g in HEAVY if g not in control.TRAIN_GROUPS]
+                for ident, group in enumerate(others):self.queue(ident, group)
+                for ident in range(100,140):self.queue(ident, 'mitote-tren' if ident%2 else 'hasito', PART if ident%2 else LOT)
+                places = sum(self.p.groups[g]['parallel_tasks'] for g in control.TRAIN_GROUPS)
+                served, train = set(), 0
+                for _ in range(len(HEAVY)+places):
+                    for item in self.tick(readings, after=gap):
+                        served.add(item if type(item) is str else self.tasks[str(item)]['group'])
+                        train += type(item) is int and item >= 100
+                self.assertLessEqual(set(others), served)
+                self.assertTrue(0 < train <= places)
+
+    def test_train_waits_for_the_last_opening(self):
+        self.queue(1,'jale')
+        self.assertEqual(self.tick(after=120*SECOND), ['jale'])
+        self.queue(2,'mitote-tren',PART)
+        self.assertEqual(self.tick(after=120*SECOND-1), [])
+        self.assertEqual(self.tick(after=1), [2])
+
+    def test_train_that_cannot_start_yet_does_not_hold_the_groups(self):
+        self.queue(1,'jale'); self.queue(2,'hasito',LOT); self.queue(3,'hasito',LOT)
+        self.assertEqual(self.tick(self.mid, after=60*SECOND), [2])
+        self.assertEqual(self.tick(after=30*SECOND), [self.first_queued_group()])  # inside the 60 s between admissions
+        self.assertIn(dict(grupo=None,operacion='one',causa='cooldown'), self.last()['bloqueos'])
+        self.assertNotEqual(self.last()['evento'], 'tope_alcanzado')
+
+    def test_lost_reply_opens_nothing_in_that_pass_and_groups_follow_later(self):
+        self.queue(1,'jale'); self.queue(2,'mitote-tren',PART)
+        self.lost = True
+        self.assertEqual(self.tick(after=120*SECOND), [2])
+        self.assertEqual(self.tick(after=60*SECOND), [self.first_queued_group()])  # the uncertain permit only holds admissions by id
+        self.assertIn('admission_unknown', [b['causa'] for b in self.last()['bloqueos']])
+
+    def test_errors_while_choosing_the_train_leave_todays_opening(self):
+        self.queue(1,'jale'); self.queue(2,'mitote-tren',PART)
+        for name in ('_candidate','_one'):
+            with self.subTest(name=name), patch.object(control.MiniControl, name, side_effect=ValueError('unreadable')):
+                self.assertIn(self.tick(after=120*SECOND), (['jale'],['mitote-tren']))
+                self.tick(self.high, after=SECOND)
+
+    def test_session_work_alone_never_starts_by_id_with_low_pressure(self):
+        self.queue(1,'jale'); self.queue(2,'hasito',SESSION)
+        with patch.object(control.MiniControl, '_one') as one:
+            self.assertEqual(self.tick(after=120*SECOND), [self.first_queued_group()])
+            one.assert_not_called()
+
+    def test_train_replaced_by_session_work_before_the_start_is_not_admitted(self):
+        self.queue(1,'jale'); self.queue(2,'mitote-tren',PART)
+        real = control.MiniControl._one
+        def withdrawn(engine, *args):
+            del self.tasks['2']
+            return real(engine, *args)
+        with patch.object(control.MiniControl, '_one', withdrawn):
+            self.assertEqual(self.tick(after=120*SECOND), ['jale'])
+
+    def test_manual_pause_and_high_pressure_hold_the_train(self):
+        self.queue(1,'mitote-tren',PART)
+        self.assertEqual(self.tick(self.high, after=120*SECOND), [])
+        self.engine.manual('mitote-tren')
+        self.assertNotIn(1, self.tick(self.mid, after=60*SECOND)+self.tick(after=120*SECOND))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -654,37 +654,79 @@ class PanelTests(Aislado):
 import json
 import sys
 import time
+import zlib
 
 sys.path.insert(0, sys.argv[1])
 from panel import publicar
 
-inicio_cpu = time.process_time()
-inicio_pared = time.monotonic()
+comprimido = zlib.compress(sys.stdin.buffer.read())
+cargar = json.loads
+crear_inflador = zlib.decompressobj
+trabajo = dict(inflados=0, decodificados=0)
+
+
+def inflar():
+    trabajo["inflados"] += 1
+    return crear_inflador()
+
+
+def decodificar(texto, *args, **kwargs):
+    trabajo["decodificados"] += len(texto)
+    return cargar(texto, *args, **kwargs)
+
+
+def referencia():
+    # Inflar y decodificar 5000 eventos con la biblioteca estándar: lo que
+    # cuesta ese trabajo en esta máquina y en este momento.
+    inicio = time.process_time()
+    for _ in range(5000):
+        cargar(zlib.decompress(comprimido).decode())
+    return time.process_time() - inicio
+
+
+zlib.decompressobj = inflar
+json.loads = decodificar
+antes = referencia()
+inicio = time.process_time()
 doc = publicar(sys.argv[2], float(sys.argv[3]))
-print(json.dumps([time.process_time() - inicio_cpu, time.monotonic() - inicio_pared, doc]))
+cpu = time.process_time() - inicio
+trabajo.update(cpu=cpu, razon=2 * cpu / (antes + referencia()))
+print(json.dumps([trabajo, doc]))
 """
 
         def medir():
             # El proceso nuevo evita reutilizar cachés de Python o SQLite. El
-            # tope de pared detecta cuelgues y deja margen al planificador.
+            # tope de pared sólo detecta cuelgues.
             salida = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", lectura, str(Path(panel.__file__).parent),
-                 REPO, str(self.ahora)], capture_output=True, text=True, timeout=60)
+                 REPO, str(self.ahora)], input=evento, capture_output=True, text=True, timeout=120)
             self.assertEqual(salida.returncode, 0, salida.stderr)
-            cpu, pared, doc = json.loads(salida.stdout)
-            return cpu, pared, self.validar(doc)
+            trabajo, doc = json.loads(salida.stdout)
+            return trabajo, self.validar(doc)
 
         cursor = self.dir / "panel-cursor.json"
         frias = []
         for _ in range(3):
             cursor.unlink(missing_ok=True)
-            cpu, pared, doc = medir()
-            frias.append((cpu, pared))
+            trabajo, doc = medir()
+            frias.append(trabajo)
             self.assertEqual(doc["repos"][0]["lote"]["cierre"], self.ahora - 5001)
-        cpu_caliente, pared_caliente, caliente = medir()
-        self.assertEqual(doc, caliente)
-        muestras = ", ".join(f"{cpu:.3f} s CPU / {pared:.3f} s pared" for cpu, pared in frias)
-        print(f"panel: 5000 × 50 KiB sin cursor: {muestras}; "
-              f"con cursor: {cpu_caliente:.3f} s CPU / {pared_caliente:.3f} s pared", flush=True)
-        self.assertLess(min(cpu for cpu, _ in frias), 1)
-        self.assertLess(cpu_caliente, 1)
+        caliente, doc_caliente = medir()
+        self.assertEqual(doc, doc_caliente)
+        muestras = ", ".join(f"{t['cpu']:.3f} s CPU = {t['razon']:.2f} veces" for t in frias)
+        print(f"panel: 5000 × 50 KiB sin cursor: {muestras} la referencia; con cursor: "
+              f"{caliente['cpu']:.3f} s CPU, {caliente['inflados']} payloads inflados", flush=True)
+
+        # El trabajo se cuenta, así que no varía entre máquinas. Sin cursor,
+        # cada evento se infla y se decodifica una vez; con cursor, sólo la
+        # foto vigente. El piso delata un contador que dejó de ver la lectura.
+        for trabajo in frias:
+            for dato, por_evento in (("inflados", 1), ("decodificados", len(evento))):
+                self.assertGreaterEqual(trabajo[dato], 5000 * por_evento, f"sin cursor: {dato}")
+                self.assertLessEqual(trabajo[dato], 5010 * por_evento, f"sin cursor: {dato}")
+        for dato, por_evento in (("inflados", 1), ("decodificados", len(evento))):
+            self.assertLessEqual(caliente[dato], 10 * por_evento, f"con cursor: {dato}")
+        # Los contadores no ven un panel que gaste más CPU en cada evento. La
+        # razón contra la referencia sí: hoy ronda 1.
+        self.assertLess(min(t["razon"] for t in frias), 2, "sin cursor: CPU frente a la referencia")
+        self.assertLess(caliente["razon"], 2, "con cursor: CPU frente a la referencia")
