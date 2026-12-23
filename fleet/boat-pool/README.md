@@ -35,14 +35,19 @@ renovación es una **expansión acotada**:
   sesión. El resto se redondea primero a segundos ponderados y después a
   microUSD. Un plazo mayor de la misma sesión no consume otro arranque.
   Hasta que el corte incorpore una parada o desaparición, la reserva sigue
-  abierta. Una renovación posterior tampoco libera el tramo aún sin proyectar.
+  abierta. Una renovación posterior tampoco libera el tramo aún sin proyectar,
+  incluido lo que el arranque todavía puede crecer. Con la sesión ya en el
+  corte, el tramo común a varias expansiones respondidas se paga una vez.
+  Una fecha por debajo del TTL pedido no abarata la reserva hasta que el
+  corte la proyecte.
 - Una petición que todavía puede aplicarse mantiene como mínimo su reserva
   independiente. Si murió el emisor local y no se ve el efecto, se conserva
   hasta `muerto + APPLY_MARGIN + TTL + cola_s`. El margen de aplicación es
   de 600 s desde que se detectó la muerte. Para recuperar una renovación
   se exige un cambio respecto del plazo anterior al PATCH, compatible con
   el instante de aplicación. Si la respuesta llegó sin fecha, la siguiente
-  lectura legible puede completar la confirmación aunque el emisor viva.
+  lectura legible puede completar la confirmación aunque el emisor viva, y
+  va antes que atribuir ese plazo al crecimiento de un arranque.
 - Boat puede volver a contar el TTL al quedar lista la VM. Los 480 s de
   `RECOUNT` se miden desde la reserva del arranque e incluyen los 60 s de
   envío y los 420 s de `RESUME_TIMEOUT`. El margen sobrante se libera con
@@ -53,7 +58,8 @@ renovación es una **expansión acotada**:
   respuesta inicial. No abre otro margen. Un alargue posterior sin explicación
   pide otro corte y se rechaza al publicar.
 - Mientras arranca una VM sin fila ni fecha legible, su reserva íntegra
-  permite atender a las demás dentro de esa ventana. Para financiarla a
+  permite atender a las demás dentro de esa ventana, también si la escribió
+  una versión anterior sin ese margen, que no lo gana por ello. Para financiarla a
   ella, publicar el corte o conceder más crédito pasada la ventana hace
   falta un plazo legible.
 

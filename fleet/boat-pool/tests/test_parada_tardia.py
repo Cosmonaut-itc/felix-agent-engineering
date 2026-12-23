@@ -79,7 +79,7 @@ class ParadaTardia(esc.Escenario):
                 self.assertEqual(self.closed(), (plazo + tarde, FACTOR * (plazo + tarde), True))
                 self.assertEqual(self.book()['expansions'], {})
 
-    def test_la_parada_pide_corte_sin_perder_la_renovacion(self):
+    def test_un_pedido_tras_la_parada_publica_su_corte(self):
         self.arranca()
         self.passed(PLAZO - 50)
         self.at(PLAZO - 40)
@@ -94,7 +94,10 @@ class ParadaTardia(esc.Escenario):
             p.authority.reserve(dos, self.vm(DOS), 'vigilar')
         self.assertFalse(p.authority.load()['blocked'])
         self.assertEqual([row['hasta'] - NOW for row in self.book()['expansions'].values()], [plazo])
-        self.passed(parada + 60)
+        # El pedido completo publica por su cuenta el corte que cierra la parada.
+        code, _, err = self.pedir('otro-proyecto', repo='ejemplo/dos')
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(VM, [item['vm'] for item in self.book()['expansions'].values()])
         self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
         self.assertFalse(self.book()['blocked'])
 

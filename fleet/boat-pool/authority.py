@@ -246,14 +246,16 @@ def account(item, row):
     if recount or (pending and item['action'] == 'resume'):
         limit = max(limit, created + ttl + recount)
     end = limit + tail
-    duration = max(0, end - created)
-    if pending:
-        # Un PATCH sin efecto atribuible reserva su TTL pero no autoriza un plazo nuevo.
-        duration = max(duration, ttl + tail + recount)
+    span, reserved = max(0, end - created), ttl + tail + recount
+    # Una fecha por debajo del TTL pedido no abarata lo reservado hasta que el corte la proyecte.
+    duration = max(span, reserved)
     projected = 0 if row is None else max(0, min(end, row['fin']) - max(created, row['inicio']))
     remaining = duration - projected
     if pending:
-        remaining = max(remaining, ttl + tail + recount)
+        # Aún puede aplicarse, aunque no autorice un plazo nuevo.
+        remaining = max(remaining, reserved)
+    elif projected == span:
+        remaining = 0
 
     def cost(span):
         seconds = weighted(span, item['factor'])
@@ -271,12 +273,16 @@ class Accounts:
     starts: int = 0
 
     def add(self, item, row):
+        """Suma lo que falta por pagar y devuelve la fila alargada hasta donde esta expansión ya paga."""
         a = account(item, row)
         item.update(seconds=a.total_seconds, micro=a.total_micro)
         self.seconds += a.seconds
         self.micro += a.micro
         self.starts += a.starts
         self.limits[item['vm']] = max(self.limits.get(item['vm'], 0), a.limit)
+        if row and item['state'] == 'respondida' and row['inicio'] <= item['creada'] <= row['fin']:
+            row = dict(row, fin=max(row['fin'], a.limit + item['cola_s']))
+        return row
 
 
 @dataclass(frozen=True)
@@ -545,15 +551,16 @@ class Authority:
 
     @staticmethod
     def terms(item, data):
-        """Completa en memoria los términos ausentes en los libros v2 anteriores."""
+        """Completa los términos ausentes en los libros v2 anteriores, sólo si explican su importe."""
         guarantee = data['garantias'].get(item['name'])
         require(guarantee and guarantee['id'] == item['vm']
                 and guarantee['cola_s'] == item.get('cola_s'), 'garantía de expansión incompatible')
         if 'factor' not in item or 'rate' not in item:
-            item.update(factor=guarantee['factor'], rate=amount(data['limites']['creditSecondsPerDollar']))
-            a = account(item, None)
+            terms = dict(factor=guarantee['factor'], rate=amount(data['limites']['creditSecondsPerDollar']))
+            a = account(dict(item, **terms), None)
             require(a.total_seconds >= item['seconds'] and a.total_micro >= item['micro'],
                     'importe de expansión sin acreditar')
+            item.update(terms)
         require(same_factor(guarantee['factor'], item['factor']), 'factor de expansión incompatible')
         return guarantee
 
@@ -566,16 +573,21 @@ class Authority:
         matches = [i for i in ordered if i['hasta'] == after]
         if any(i['state'] == 'respondida' for i in matches):
             return
+
+        def plausible(i):
+            applied = after - i['ttl']
+            return (i['creada'] <= applied <= math.ceil(now)
+                    and ('muerto' not in i or applied <= i['muerto'] + APPLY_MARGIN))
+
+        if not matches:
+            renewals = [i for i in ordered if i['action'] == 'renew' and not i['hasta'] and plausible(i)
+                        and i.get('anterior') is not None and after != i['anterior']]
+            # La que Boat ya contestó sin fecha va antes que el crecimiento de un arranque.
+            matches = [i for i in renewals if i['respondida'] is not None]
         if not matches:
             matches = [i for i in ordered if i['action'] == 'resume' and after <= account(i, None).limit]
         if not matches:
-            def plausible(i):
-                applied = after - i['ttl']
-                return (i['creada'] <= applied <= math.ceil(now)
-                        and ('muerto' not in i or applied <= i['muerto'] + APPLY_MARGIN))
-
-            matches = [i for i in ordered if i['action'] == 'renew' and not i['hasta'] and plausible(i)
-                       and i.get('anterior') is not None and after != i['anterior']]
+            matches = renewals
             if first and not matches:
                 # Un solo exceso tardío antes de la primera sesión. Una
                 # respuesta inicial no desplaza el límite ordinario.
@@ -644,23 +656,25 @@ class Authority:
             after = boat_deadline(vm) if live else None
             if after is not None:
                 self.observe(items, after, not old, now)
-            for key, item in group.items():
+            # Las respondidas de una sesión comparten plazo: cada una paga sólo lo que excede a las anteriores.
+            paid = row
+            for key, item in sorted(group.items(), key=lambda pair: pair[1]['creada']):
                 if after is not None and vm['state'] in READY and item['state'] == 'respondida':
                     if item.get('conteo_s') and int(now) > item['creada'] + item['conteo_s']:
                         item['conteo_s'] = 0
-                    # Un PATCH posterior no paga el prefijo ni el arranque de esta expansión.
-                    if (row and row['inicio'] <= item['creada'] and row['fin'] >= item['hasta'] + item['cola_s']
+                    # Un PATCH posterior no paga el prefijo, el arranque ni el margen de esta expansión.
+                    if (row and account(item, row).seconds == 0
                             and any(other['state'] == 'respondida' and other['creada'] > item['creada']
                                     and other['creada'] >= item['respondida'] and other['hasta'] == after
                                     for other in items)):
                         del expansions[key]
                         continue
-                result.add(item, row)
+                paid = result.add(item, paid)
             if live and not publish:
                 # Mientras arranca sin fila ni fecha conserva íntegra la reserva.
                 # La propia VM seguirá necesitando un corte para recibir servicio.
                 if after is None and not row and any(
-                        i['action'] == 'resume' and i.get('conteo_s') == RECOUNT
+                        i['action'] == 'resume' and i.get('conteo_s') != 0
                         and int(now) <= i['creada'] + RECOUNT for i in items):
                     continue
                 check_deadline(vm, row, result.limits[identifier])
