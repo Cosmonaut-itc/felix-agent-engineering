@@ -212,6 +212,39 @@ class Expansiones(Escenario):
         self.at(200)
         self.rejected('plazo alargado sin expansión del libro')
 
+    def corte_durante_el_arranque(self):
+        """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista."""
+        self.rate = 4
+        self.roomy()
+        self.inaugurate(raw=600000)
+        self.at(80)
+        p, _ = self.authority_pool()
+        vm = p.vms['vm-dos']
+        vm.id, vm.prepared, vm.apt = vm.registration(self.h.api.now)
+        p.authority.expansion(vm, 'resume', 9000).send(lambda: p.boat.power(vm, 'resume', ttl=9000))
+        self.passed(100)
+
+    def test_plazo_que_boat_cuenta_otra_vez_al_quedar_lista(self):
+        for lista in (130, 80 + pool.RESUME_TIMEOUT):
+            with self.subTest(lista=lista):
+                self.setUp()
+                self.corte_durante_el_arranque()
+                self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + lista + 9000))
+                self.at(lista + 1)
+                code, out, err = self.pedir('tras-arranque', repo='ejemplo/dos')
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)['id'], DOS)
+                self.assertFalse(self.book()['blocked'])
+                self.passed(lista + 60)
+                session, = (row for row in self.book()['sessions'].values() if row['vm'] == DOS)
+                self.assertEqual(session['end'], NOW + lista + 9000 + 100)
+
+    def test_plazo_alargado_despues_del_arranque_no_pasa(self):
+        self.corte_durante_el_arranque()
+        self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + 81 + pool.RESUME_TIMEOUT + 9000))
+        self.at(90 + pool.RESUME_TIMEOUT)
+        self.rejected('plazo alargado sin expansión del libro')
+
 
 class Limites(Escenario):
     """Relajación 2: límites monótonos en el sentido del consumo."""

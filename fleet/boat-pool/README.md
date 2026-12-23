@@ -41,6 +41,11 @@ renovación es una **expansión acotada**:
   el plazo que se da a Boat para aplicar una petición ya enviada. Si en ese
   tiempo Boat muestra el plazo nuevo, la reserva pasa a respondida y sigue
   hasta la parada.
+- Boat cuenta el TTL de un arranque otra vez cuando la VM queda lista, así que
+  el plazo de la respuesta puede crecer unos segundos después de un corte. La
+  reserva sigue ese plazo si el conteo empezó dentro de `RESUME_TIMEOUT`
+  (420 s) desde la respuesta. Un plazo mayor se rechaza como alargue sin
+  expansión.
 - Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
   por petición pendiente, contado en el libro.
 

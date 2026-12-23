@@ -12,8 +12,8 @@ import budget
 from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
 from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
 from admission import separate_external, utc, weighted
-from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
-from pool import remove
+from pool import READY, RESUME_TIMEOUT, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive
+from pool import private_dir, remove
 
 FILES = ('boat-pool', 'boat_api.py', 'budget.py', 'pool.py', 'admission.py', 'authority.py', 'cobertura.py')
 INVALID = budget.INVALID + (AttributeError, IndexError)
@@ -470,6 +470,10 @@ class Authority:
         muerto el proceso (`muerto`): APPLY_MARGIN para que Boat la aplique, su
         TTL y la cola de su garantía. Un emisor vivo, o de otro host, la
         mantiene abierta. Una VM que Boat ya no lista no puede recibirla.
+
+        Boat cuenta el TTL de un arranque otra vez al dejar la VM lista. La
+        respuesta sigue ese plazo sólo si el conteo empezó dentro de
+        RESUME_TIMEOUT; más allá, es un alargue que nadie pidió.
         """
         vms = {vm.get('id'): vm for vm in observed}
         now = int(self.pool.now())
@@ -489,6 +493,10 @@ class Authority:
                         del expansions[key]
                     continue
                 item.update(state='respondida', respondida=now, hasta=after if after else now + item['ttl'])
+            if item['action'] == 'resume' and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
+                after = boat_end(vm, 'archiveAfter')
+                if item['hasta'] < after <= item['respondida'] + RESUME_TIMEOUT + item['ttl']:
+                    item['hasta'] = after
             if vm is None or (not live and vm.get('stoppedAt')
                               and boat_end(vm, 'stoppedAt') >= item['respondida']):
                 del expansions[key]
