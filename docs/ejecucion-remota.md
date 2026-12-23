@@ -97,10 +97,11 @@ plazo la corta con TERM o HUP, la espera sale con 79 y la corrida conserva su
 lugar, esté en fila o corriendo. No la relances: retómala con el comando que
 imprime la espera al cortarse, que conserva el host
 (`REMOTE_RUN_HOST=desk remote-run wait ID` en el desk, `remote-run wait ID` en
-la Mini). Si ya no te sirve, quítala con `remote-run stop ID`, porque nada la
-retira sola. Ctrl-C sí la cancela. Los guiones de un repositorio que traen su
-propia copia de `remote-run` siguen la versión de tu rama: con una anterior,
-cortar la espera de una corrida en fila todavía la cancela.
+la Mini). Si ya no te sirve, quítala con `stop` en ese mismo host
+(`REMOTE_RUN_HOST=desk remote-run stop ID` en el desk), porque nada la retira
+sola. Ctrl-C sí la cancela. Los guiones de un repositorio que traen su propia
+copia de `remote-run` siguen la versión de tu rama: con una anterior, cortar la
+espera de una corrida en fila todavía la cancela.
 
 Una sesión que corre en Felix DESKTOP llega a la Mini con `ssh mini`, desde
 Windows y desde WSL. Lanza `remote-run` desde un clon en WSL: el checkout de
