@@ -128,7 +128,9 @@ que demuestra:
 - **Prueba dirigida.** Mientras implementas, en cada ronda de corrección y
   en cada candidato de `arena`, corre sólo lo que toca el cambio: los tests
   de los archivos y paquetes modificados, el typecheck y el lint de esos
-  paquetes, y la reproducción de cada hallazgo. Lánzala en el carril rápido.
+  paquetes, y la reproducción de cada hallazgo. En la MacBook, el typecheck y
+  el lint corren ahí mismo con `pao-ligero COMANDO`. Lo demás va al carril
+  rápido.
 - **Suite completa en repo inscrito.** La inscripción se consulta en
   `${XDG_CONFIG_HOME:-$HOME/.config}/pao-tren/inscritos`, una línea
   `owner/repo` (activo) o `owner/repo sombra`, sin distinguir mayúsculas y
