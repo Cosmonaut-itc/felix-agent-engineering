@@ -57,6 +57,22 @@ def review(command, folder, follow=True):
                 args = args[1:]
         return args[0].split(":", 1)[0] if args else ""
 
+    def shell(args, folder):
+        # `bash -eu -o pipefail X` corre el guion X, `bash -c TEXTO` corre el texto y
+        # `bash -n X` sólo mira la sintaxis.
+        text = False
+        while args and re.match(r"[-+]\w", args[0]):
+            if "n" in args[0]:
+                return False
+            text |= "c" in args[0]
+            args = args[2:] if args[0].endswith("o") else args[1:]
+        if not text:
+            return script(path(args[:1], folder))
+        try:
+            return bool(args) and review(args[0], folder, follow)[1]
+        except ValueError:
+            return False
+
     variables = dict(os.environ)
 
     def expand(word):
@@ -81,7 +97,7 @@ def review(command, folder, follow=True):
             return False
 
     # Una función que pasa sus argumentos a `pao-ligero` cuenta como él.
-    passes = r"([\w-]+)\s*\(\)\s*\{(?:(?!\n\}|\(\)\s*\{).)*?pao-ligero[\x27\x22]?\s+\x22?\$@"
+    passes = r"(?<![\w-])([\w-]+)\s*\(\)\s*\{(?:(?!\n\}|\(\)\s*\{).)*?pao-ligero[\x27\x22]?\s+\x22?\$@"
     wrappers = {"pao-ligero", "lockf", *re.findall(passes, command, re.S)}
     # Un segmento que corre en otra máquina se salta entero; el resto se revisa.
     # Estas palabras, sus opciones y su duración van delante del comando.
@@ -100,9 +116,10 @@ def review(command, folder, follow=True):
                 elif char == "(" and before.endswith("="):
                     state = False, remote, wrapped, before
                 elif char == ")" and outer:
-                    state = outer.pop() or fresh
+                    back, folder = outer.pop()
+                    state = back or fresh
                 if char == "(":
-                    outer.append(back)
+                    outer.append((back, folder))
                 segment_start, remote, wrapped, previous = state
                 before = char
             continue
@@ -127,8 +144,10 @@ def review(command, folder, follow=True):
                 light |= previous in {"", "bunx", "npx", "pnpx", "x", "exec", "dlx"}
             elif name in {"bun", "pnpm", "npm", "yarn"} and not previous:
                 light |= action(args) in {"typecheck", "check-types", "lint"}
-            if follow and first:
-                light |= script(path([token] if "/" in expand(token) else args[:1] if name in shells else [], folder))
+            if follow and first and "/" in expand(token):
+                light |= script(path([token], folder))
+            if follow and first and name in shells:
+                light |= shell(args, folder)
         if not token.startswith("-"):
             previous = name
         if name in {"orb", "orbctl", "vite", "vitest", "jest", "xcodebuild", "gradlew", "postgres"}:

@@ -1181,7 +1181,7 @@ assert "pao-ligero pnpm run typecheck" in value["permissionDecisionReason"]
 # Un guion que corre tipos o lint se detiene como si se tecleara.
 laptop_lock_scripts() {
     local command verdict dir="$TEST_TMP/con guiones"
-    mkdir -p "$dir/scripts"
+    mkdir -p "$dir/scripts" "$dir/web"
     printf '#!/bin/bash\ntipos() { cd web && bun run typecheck; }\ntipos\n' > "$dir/scripts/tipos.sh"
     printf '#!/usr/bin/env bash\npnpm lint\n' > "$dir/scripts/sin-extension"
     printf '#!/bin/bash\npao-ligero pnpm lint\nssh mini pnpm typecheck\nremote-run start -- pnpm lint\necho "pnpm lint"\n' > "$dir/scripts/bien.sh"
@@ -1198,6 +1198,14 @@ laptop_lock_scripts() {
     done <<'CASOS'
 no|bash scripts/tipos.sh a b
 no|scripts/tipos.sh
+no|bash -x scripts/tipos.sh
+no|bash -eu -o pipefail scripts/tipos.sh
+no|(cd web && ls); bash scripts/tipos.sh
+no|bash -c 'cd web && pnpm lint'
+no|/bin/zsh -lc "bash scripts/tipos.sh"
+si|bash -c 'cd web && pao-ligero pnpm lint'
+si|bash -c 'echo scripts/tipos.sh pnpm lint'
+si|ssh mini "bash -c 'pnpm lint'"
 no|scripts/sin-extension
 no|cd scripts && bash tipos.sh
 no|source scripts/tipos.sh
@@ -1228,9 +1236,15 @@ si|bash scripts/bien.sh
 si|bash scripts/paso.sh
 si|scripts/otro.py
 si|bash scripts/roto.sh
+si|bash -n scripts/tipos.sh
 si|bash scripts/no-existe.sh
 si|bash scripts
 CASOS
+    # Una palabra muy larga, como un archivo en base64, no hace esperar al comando.
+    python3 -c 'import json; print(json.dumps({"tool_input":{"command":"echo "+"a1"*50000+"; pnpm lint"}}))' > "$TEST_TMP/guion.json"
+    SECONDS=0
+    assert grep -q '"permissionDecision": "deny"' <<< "$(PATH="$1:$PATH" hook "$(cat "$TEST_TMP/guion.json")")"
+    assert test "$SECONDS" -lt 5
 }
 
 laptop_detection() {
