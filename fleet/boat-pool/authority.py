@@ -773,8 +773,10 @@ class Authority:
                 raise
             except (Denied,) + INVALID:
                 # Sobre el libro guardado: validar ya concilió esta copia, y perdería la expansión que acredita
-                # una parada que ningún corte ha cerrado todavía.
+                # una parada que ningún corte ha cerrado todavía. Lo que Boat ya mostró de las demás se conserva.
                 stored = self.load()
+                stored['expansions'].update({key: item for key, item in book['expansions'].items()
+                                             if key in stored['expansions']})
                 if stored['generation'] == self.installation() and not stored.get('blocked'):
                     stored['blocked'] = True
                     self.commit(stored)

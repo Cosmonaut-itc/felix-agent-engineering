@@ -5,9 +5,13 @@ inicio: la de `NAME` vence en NOW + 9000 y la otra sigue con plazo.
 """
 import json
 import unittest
+from unittest.mock import patch
 
 import test_escenarios as esc
 import test_pool as fixture
+import admission as rules
+import authority
+import boat_api
 
 pool = fixture.pool
 NAME, VM, NOW, DOS = fixture.NAME, fixture.FAKE_ID, int(fixture.NOW), esc.DOS
@@ -20,8 +24,8 @@ class ParadaTardia(esc.Escenario):
     # Las dos VM vivas, con multiplicador 2 cada una.
     rate = 4
 
-    def arranca(self):
-        self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + 30000))
+    def arranca(self, plazo_dos=30000):
+        self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + plazo_dos))
         self.inaugurate(raw=400000)
         self.passed(100)
 
@@ -91,6 +95,32 @@ class ParadaTardia(esc.Escenario):
         self.passed(parada + 60)
         self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
         self.assertFalse(self.book()['blocked'])
+
+    def test_un_pedido_negado_conserva_la_renovacion_que_boat_mostro(self):
+        self.arranca(PLAZO)
+        self.passed(PLAZO - 50)
+        self.at(PLAZO - 40)
+        p, vm = self.authority_pool()
+
+        def sin_respuesta():
+            p.boat.renew_lifetime(vm, PLAZO)
+            raise boat_api.BoatError('petición a Boat no confirmada')
+        with self.assertRaises(boat_api.BoatError):
+            p.authority.expansion(vm, 'renew', PLAZO).send(sin_respuesta)
+        self.at(PLAZO + COLA + 100)
+        with patch.object(authority, 'pid_alive', return_value=False):
+            info = p.sandbox_info(vm)
+            with self.assertRaises(rules.Denied):
+                p.authority.reserve(vm, info, 'vigilar')
+        item, = self.book()['expansions'].values()
+        self.assertEqual((item['state'], item['hasta'] - NOW), ('respondida', 2 * PLAZO - 40))
+        self.assertTrue(self.book()['blocked'])
+        paradas = {VM: PLAZO + COLA + 120, DOS: PLAZO + COLA + 110}
+        for identifier, parada in paradas.items():
+            self.h.api.sandbox(identifier, state='archived', stoppedAt=pool.stamp(NOW + parada))
+        self.passed(PLAZO + COLA + 180)
+        for identifier, parada in paradas.items():
+            self.assertEqual(self.closed(identifier), (parada, FACTOR * parada, True))
 
     def test_plazo_nulo_al_archivar(self):
         self.arranca()
