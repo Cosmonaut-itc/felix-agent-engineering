@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import tarfile
 import tempfile
@@ -92,13 +93,20 @@ class Instalador(unittest.TestCase):
         self.assertNotIn(TOKEN, resultado.stdout + resultado.stderr)
         # La actualización del runner localiza el servicio por <raíz>/runsvc.sh.
         self.assertIn(f'<string>{self.dir}/runsvc.sh</string>', self.plist.read_text())
-        # Misma clase de launchd que pueued: un trabajo de Jale no adelanta a las tareas de Pueue.
-        self.assertIn('<key>ProcessType</key><string>Standard</string>', self.plist.read_text())
-        self.assertNotIn('Interactive', self.plist.read_text())
         self.assertEqual((self.dir / 'runsvc.sh').read_text(), '#!/bin/bash\n# runsvc de prueba\n')
         self.assertTrue(os.access(self.dir / 'runsvc.sh', os.X_OK))
         self.assertIn(f'bootstrap gui/{os.getuid()} {self.plist}', self.leer('launchctl.log'))
         self.assertEqual(list(self.dir.glob('*.tar.gz')), [])
+
+    def test_solo_los_runners_de_jale_adelantan_a_pueue(self):
+        clases = {'jale-guard': 'Interactive', 'jale-guard-2': 'Interactive', 'jale-tren': 'Interactive',
+                  'jale-datos': 'Interactive', 'hasito-noche': 'Standard', 'hasito-ci': 'Standard'}
+        for nombre, clase in clases.items():
+            with self.subTest(runner=nombre):
+                resultado = self.correr(token=TOKEN, papel=nombre.removeprefix('jale-'))
+                self.assertEqual(resultado.returncode, 0, resultado.stderr)
+                plist = self.plist.with_name(f'local.pao.gha-runner-{nombre}.plist')
+                self.assertEqual(plistlib.loads(plist.read_bytes())['ProcessType'], clase)
 
     def test_reinstalar_no_descarga_ni_registra_otra_vez(self):
         self.assertEqual(self.correr(token=TOKEN).returncode, 0)
