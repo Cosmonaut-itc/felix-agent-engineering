@@ -534,8 +534,15 @@ sin `--seco`. El tick activo sale con 2 mientras la inscripción no esté en
 activo, así que primero se cambia `inscritos` y después se carga el plist.
 Volver a instalar sin `--activo` restaura el tick en sombra; el plist activo
 queda en `.bak-*`.
-CI prueba la suite en Ubuntu y macOS, también con `/usr/bin/python3` en macOS;
-Windows queda fuera por flock POSIX.
+CI prueba la suite en Ubuntu en cada PR. En `main` la prueba además en macOS,
+con `python3` y `/usr/bin/python3`. Windows queda fuera por flock POSIX. Antes
+de entregar un PR que toque `fleet/tren`, corre la suite en una Mac y anota el
+resultado en el PR:
+
+```sh
+python3 -I fleet/tren/probar_ci.py --parte 1 --partes 1 --procesos 3
+/usr/bin/python3 -I fleet/tren/probar_ci.py --parte 1 --partes 1 --procesos 3
+```
 
 ### Ticks encadenados
 
