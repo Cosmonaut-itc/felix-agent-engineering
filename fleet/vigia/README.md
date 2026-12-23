@@ -44,12 +44,14 @@ borra estado ni bitácoras.
 al reconectar, manda al host el archivo que haya en disco. Las dos mitades se
 entienden, pero la versión nueva no rige entera hasta que arranca otro. Para verlos:
 
-    pgrep -fl 'pao-vigia/vigia\.py corredor (desk|mini)$'
+    LC_ALL=C pgrep -fl 'pao-vigia/vigia\.py corredor (desk|mini)$'
 
-Sólo ésos se terminan, con `kill PID` (SIGTERM). Los que dicen `timbre` son esperas
-de otros agentes, y los `remote-run` son corridas: no se tocan. Las esperas
-conectadas reciben `sin-vigia` una vez y hacen su consulta propia; la siguiente
-arranca el corredor nuevo.
+Sin `LC_ALL=C`, en macOS falla si algún proceso tiene en sus argumentos bytes que no
+son UTF-8. Antes de cerrar uno, comprueba que su línea es un Python que ejecuta
+`~/.local/lib/pao-vigia/vigia.py`, la ruta instalada. Sólo ésos se terminan, con
+`kill PID` (SIGTERM). Los que dicen `timbre` son esperas de otros agentes, y los
+`remote-run` son corridas: no se tocan. Las esperas conectadas reciben `sin-vigia`
+una vez y hacen su consulta propia; la siguiente arranca el corredor nuevo.
 
 Pruebas (en desk): `python3 -m unittest discover -s fleet/vigia/tests -v`.
 Inyección para pruebas: `PAO_VIGIA_SSH` (ejecutable/comando SSH),
