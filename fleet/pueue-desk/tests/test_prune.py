@@ -88,6 +88,31 @@ class PruneTests(unittest.TestCase):
         (run/'exit').write_text('1')
         self.assertEqual(ids(14400), ['1'])
 
+    def test_I2_other_groups_keep_six_hours_only_once_the_launcher_has_its_result(self):
+        run = self.root/'remote-run/runs/20261116-000000-abcdef'
+        job = self.root/'.local/state/jale/pueue/job-Ab12Cd34'
+        shapes = [(run, 'exit', dict(group='hasito', path=str(run), command='exec bash runner.sh')),
+                  (job, 'result.json', dict(group='jale', path='/elsewhere', command=f'exec bash {job}/task.sh'))]
+        for folder, receipt, fields in shapes:
+            folder.mkdir(parents=True)
+            def ids(age, result='Success', **changes):
+                return self.select({'1': dict(done(age, result), **dict(fields, **changes))})[0]
+            with self.subTest(receipt=receipt, published=False):
+                self.assertEqual(ids(21601), [])
+                self.assertEqual(ids(86401), ['1'])
+            (folder/receipt).mkdir()
+            with self.subTest(receipt=receipt, published='directory'):
+                self.assertEqual(ids(21601), [])
+            (folder/receipt).rmdir()
+            (folder/receipt).write_text('{}')
+            with self.subTest(receipt=receipt, published=True):
+                self.assertEqual(ids(21600), [])
+                self.assertEqual(ids(21601), ['1'])
+                self.assertEqual(ids(21601, {'Failed': 1}), ['1'])
+                self.assertEqual(ids(21601, 'Killed'), [])
+                self.assertEqual(ids(21601, path=None, command=None), [])
+                self.assertEqual(ids(21601, path=str(self.root), command=f'exec bash {folder}/task.sh; true'), [])
+
     def test_I2_nanoseconds_and_timezone_never_shorten_retention(self):
         for end, now, expected in [
             ('2026-11-14T23:59:59.999999999Z', NOW, ['1']),
