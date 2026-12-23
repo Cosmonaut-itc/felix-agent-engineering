@@ -2966,12 +2966,16 @@ class MiniControl:
             return None
         boot, ns = moment
         mark = state['heavy_opening']
-        if (type(mark) is not dict or set(mark) != {'boot_id','ns','turns'} or type(mark['boot_id']) is not str
-                or type(mark['ns']) is not int or type(mark['turns']) is not list
-                or any(type(g) is not str for g in mark['turns'])
-                or not 0 <= mark['ns'] or boot == mark['boot_id'] and ns < mark['ns']):
-            # Unreadable proves no past wait: start a full one now instead of opening.
-            state['heavy_opening'] = dict(boot_id=boot,ns=ns,turns=[])
+        readable = (type(mark) is dict and set(mark) == {'boot_id','ns','turns'}
+                    and type(mark['boot_id']) is str
+                    and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',mark['boot_id'])
+                    and type(mark['turns']) is list and all(type(g) is str for g in mark['turns'])
+                    and (mark['ns'] is None or type(mark['ns']) is int and mark['ns'] >= 0
+                         and (boot != mark['boot_id'] or ns >= mark['ns'])))
+        if not readable or mark['ns'] is None:
+            # Neither an unreadable mark nor an opening without a confirmed end
+            # dates the last effect: start a full wait now instead of opening.
+            state['heavy_opening'] = dict(boot_id=boot,ns=ns,turns=mark['turns'] if readable else [])
             with self.connect(write=True) as db:self.store(db,state)
             return 'cooldown'
         elapsed = ns-mark['ns'] if boot == mark['boot_id'] else ns
@@ -2983,10 +2987,11 @@ class MiniControl:
         queued = {t['group'] for t in tasks.values() if 'Queued' in t['status']}
         return sorted(self.profile, key=lambda g:(g not in queued, turns.index(g) if g in turns else -1))
 
-    def _mark_opening(self, state, group):
+    def _mark_opening(self, state, group, finished):
         boot, ns = self._boot_sample()
         turns = state.get('heavy_opening',{}).get('turns',[])
-        state['heavy_opening'] = dict(boot_id=boot,ns=ns,turns=[g for g in turns if g != group]+[group])
+        state['heavy_opening'] = dict(boot_id=boot,ns=ns if finished else None,
+                                      turns=[g for g in turns if g != group]+[group])
         with self.connect(write=True) as db:self.store(db,state)
 
     def guard(self, readings, proc=Path('/proc'), _collected=False):
@@ -3110,9 +3115,9 @@ class MiniControl:
                     except ADMISSION_ERRORS:
                         block('log',group,'resume');continue
                     if group != 'rapidas':
-                        # Durable before the effect: a crash or a lost reply still waits.
+                        # Durable before the effect: a crash or a lost reply leaves it unfinished.
                         try:
-                            self._mark_opening(state,group)
+                            self._mark_opening(state,group,finished=False)
                         except ADMISSION_ERRORS as error:
                             can_open=False;failure=failure or error;block('authority');continue
                     if time.monotonic()-started > GATE_SECONDS:
@@ -3127,7 +3132,7 @@ class MiniControl:
                     state['reasons'][group] = sorted(reasons-{'pressure','startup'})
                     state.get('startup',{}).get('holds',{}).pop(group,None)
                     with self.connect(write=True) as db:self.store(db,state)
-                    if group != 'rapidas':self._mark_opening(state,group)  # the wait starts when the RPC ends
+                    if group != 'rapidas':self._mark_opening(state,group,finished=True)  # the wait starts when the RPC ends
                 elif can_open and status == 'Paused' and not reasons:
                     state['reasons'][group]=['manual']
                     with self.connect(write=True) as db:self.store(db,state)

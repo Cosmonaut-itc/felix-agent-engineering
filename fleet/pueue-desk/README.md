@@ -1266,8 +1266,10 @@ el plazo. Reabrir los siete grupos pesados tarda unos 12 minutos o más, tambié
 tras reiniciar el desk; `control.py reanudar GRUPO` no usa turnos ni los gasta.
 
 La marca es `heavy_opening` en la fila `policy`: `boot_id`, `ns` de
-CLOCK_BOOTTIME y `turns`, del abierto hace más tiempo al más reciente. Se guarda antes del RPC,
-así que una caída o una respuesta perdida también esperan. Con otro boot se piden
+CLOCK_BOOTTIME y `turns`, del abierto hace más tiempo al más reciente. Se guarda
+antes del RPC con `ns: null` y se completa cuando el RPC termina bien. Si quedó en
+`null` por una caída o una respuesta perdida, no se sabe cuándo abrió: los 120 s
+empiezan en la pasada siguiente y el orden se conserva. Con otro boot se piden
 120 s de uptime. Una marca ilegible no abre nada: se reemplaza por una espera
 completa desde ese momento y el orden empieza de nuevo. Con el reloj ilegible, los
 grupos pesados siguen cerrados. La espera aparece como `cooldown` en `bloqueos`.

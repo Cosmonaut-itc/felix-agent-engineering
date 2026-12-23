@@ -146,7 +146,8 @@ class OpeningTurnsTests(DeskFixture):
     def test_unreadable_mark_retains_and_waits_for_another_reading(self):
         good = dict(boot_id=BOOT, ns=0, turns=[])
         for mark in (None, 'x', {}, dict(good, ns=True), dict(good, ns=-1), dict(good, ns=1.5), dict(good, turns='jale'),
-                     dict(good, turns=[[]]), dict(good, boot_id=1), dict(good, extra=1), dict(good, ns=self.uptime*2)):
+                     dict(good, turns=[[]]), dict(good, boot_id=1), dict(good, boot_id=''),
+                     dict(good, boot_id=BOOT+'0'), dict(good, boot_id='', ns=None), dict(good, extra=1), dict(good, ns=self.uptime*2)):
             with self.subTest(mark=mark):
                 self.write_mark(mark)
                 self.assertEqual(self.tick(), [])
@@ -163,12 +164,37 @@ class OpeningTurnsTests(DeskFixture):
             self.assertEqual(self.tick(), ['rapidas'])
         self.assertEqual(self.last()['bloqueos'], [dict(grupo=None,operacion='resume',causa='clock')])
 
-    def test_lost_reply_still_waits_and_passes_the_turn(self):
+    def test_opening_without_a_confirmed_end_waits_from_the_next_pass(self):
+        real = self.p.call
+        def slow_and_lost(*args):
+            self.uptime += 5*SECOND
+            real(*args)
+            raise subprocess.CalledProcessError(1, ['double'])
+        def never_sent(*args):raise subprocess.CalledProcessError(1, ['double'])
+        def killed(*args):
+            real(*args)
+            raise KeyboardInterrupt
+        for call, paused in ((slow_and_lost, HEAVY[1:]), (never_sent, HEAVY), (killed, HEAVY[1:])):
+            with self.subTest(call=call.__name__):
+                with patch.object(self.p, 'call', side_effect=call):
+                    try:self.tick()
+                    except KeyboardInterrupt:pass
+                self.assertEqual(self.paused(), paused)
+                self.assertEqual(self.tick(after=55*SECOND), [])
+                self.assertEqual(self.tick(after=120*SECOND-1), [])
+                self.assertEqual(self.tick(after=1), HEAVY[1:2])
+                self.tick(self.high, after=1)
+                self.write_mark(dict(boot_id=BOOT, ns=0, turns=[]))
+
+    def test_single_admission_waits_after_a_lost_reply(self):
         def lost(*args):raise subprocess.CalledProcessError(1, ['double'])
         with patch.object(self.p, 'call', side_effect=lost):self.tick()
-        self.assertEqual(self.paused(), HEAVY)
-        self.assertEqual(self.tick(after=60*SECOND), [])
-        self.assertEqual(self.tick(after=60*SECOND), HEAVY[1:2])
+        with patch.object(control.MiniControl, '_one') as one:
+            self.tick(self.mid, after=60*SECOND)
+            self.tick(self.mid, after=120*SECOND-1)
+            one.assert_not_called()
+            self.tick(self.mid, after=1)
+            one.assert_called_once()
 
     def test_mark_that_cannot_be_saved_opens_nothing(self):
         with patch.object(control.MiniControl, '_mark_opening', side_effect=OSError('disk')):
