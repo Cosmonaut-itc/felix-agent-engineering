@@ -138,12 +138,14 @@ soltar_servicio() {
 }
 
 cargar_servicio() {
-  local dir_xml log_xml unidad_dir unidad_log ejecutable descripcion prioridad
+  local dir_xml log_xml clase unidad_dir unidad_log ejecutable descripcion prioridad
   carga_iniciada=1
   case "$sistema" in
     'Darwin arm64')
       dir_xml=$(printf '%s' "$dir" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
       log_xml=$(printf '%s' "$log" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+      # Los gates cortos de Jale adelantan a Pueue; el gate nocturno de Hasito compite con él.
+      case "$repo" in */Jale) clase=Interactive ;; *) clase=Standard ;; esac
       cat > "$servicio.tmp" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -160,7 +162,7 @@ cargar_servicio() {
         <key>ACTIONS_RUNNER_SVC</key><string>1</string>
         <key>PATH</key><string>$ruta</string>
     </dict>
-    <key>ProcessType</key><string>Standard</string>
+    <key>ProcessType</key><string>$clase</string>
     <key>SessionCreate</key><true/>
 </dict>
 </plist>
