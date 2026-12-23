@@ -772,9 +772,12 @@ class Authority:
             except Refresh:
                 raise
             except (Denied,) + INVALID:
-                if book['generation'] == self.installation() and not book.get('blocked'):
-                    book['blocked'] = True
-                    self.commit(book)
+                # Sobre el libro guardado: validar ya concilió esta copia, y perdería la expansión que acredita
+                # una parada que ningún corte ha cerrado todavía.
+                stored = self.load()
+                if stored['generation'] == self.installation() and not stored.get('blocked'):
+                    stored['blocked'] = True
+                    self.commit(stored)
                 raise
             if self.pool.now() + duration >= deadline:
                 if after > deadline:

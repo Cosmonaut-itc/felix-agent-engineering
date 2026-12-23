@@ -75,6 +75,23 @@ class ParadaTardia(esc.Escenario):
                 self.assertEqual(self.closed(), (plazo + tarde, FACTOR * (plazo + tarde), True))
                 self.assertEqual(self.book()['expansions'], {})
 
+    def test_un_pedido_negado_antes_del_corte_conserva_la_renovacion(self):
+        self.arranca()
+        self.passed(PLAZO - 50)
+        self.at(PLAZO - 40)
+        _, _, plazo = self.renueva()
+        parada = PLAZO + 680
+        self.para(parada)
+        self.at(parada)
+        code, _, _ = self.pedir('otro-proyecto', repo='ejemplo/dos')
+        self.assertNotEqual(code, 0)
+        # El rechazo bloquea hasta el corte siguiente, sin perder el plazo que Boat respondió.
+        self.assertTrue(self.book()['blocked'])
+        self.assertEqual([row['hasta'] - NOW for row in self.book()['expansions'].values()], [plazo])
+        self.passed(parada + 60)
+        self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
+        self.assertFalse(self.book()['blocked'])
+
     def test_plazo_nulo_al_archivar(self):
         self.arranca()
         self.para(TARDE, archiveAfter=None)
