@@ -102,12 +102,23 @@ def normalize(name):
     return re.sub(r'(?:-(?:sol|opus|r\d+))+$', '', name or '')
 
 
+# Expired rows the file may hold before it is rewritten without them.
+HISTORY_EXPIRED_ROWS = 1000
+
+
 class History:
     def __init__(self, directory):
         self.path = directory / 'history.jsonl'
         self.rows = []
+        self.expired = 0
+        self.torn = False
+        # Successful rows by (host, group, normalized name), valid while `indexed` is `rows`.
+        self.index = {}
+        self.indexed = None
         if self.path.exists():
-            for line in self.path.read_text().splitlines():
+            text = self.path.read_text()
+            self.torn = bool(text) and not text.endswith('\n')
+            for line in text.splitlines():
                 try:
                     row = json.loads(line)
                     if (isinstance(row, dict) and all(k in row for k in ('host', 'id', 'group', 'name', 'result'))
@@ -117,19 +128,37 @@ class History:
                     continue
 
     def add(self, host, tasks, now):
-        self.rows = [r for r in self.rows if r['end'] >= now - 30 * 86400]
-        seen = {(r['host'], r['id'], r['start']) for r in self.rows}
+        kept = [r for r in self.rows if r['end'] >= now - 30 * 86400]
+        seen = {(r['host'], r['id'], r['start']) for r in kept}
+        new = []
         for task in tasks:
             key = host, task['id'], task.get('start')
             if (task['state'] == 'Done' and task.get('start') is not None and task.get('end') is not None
                     and task['end'] >= max(task['start'], now - 30 * 86400) and key not in seen):
-                self.rows.append(dict(host=host, **{k: task.get(k) for k in ('id', 'start', 'end', 'group', 'name', 'result')}))
+                new.append(dict(host=host, **{k: task.get(k) for k in ('id', 'start', 'end', 'group', 'name', 'result')}))
                 seen.add(key)
-        atomic(self.path, ''.join(json.dumps(r) + '\n' for r in self.rows))
+        expired = len(self.rows) - len(kept)
+        if not new and not expired and not self.torn:
+            return
+        self.rows = kept + new
+        self.expired += expired
+        if self.torn or self.expired >= HISTORY_EXPIRED_ROWS:
+            atomic(self.path, ''.join(json.dumps(r) + '\n' for r in self.rows))
+            self.torn, self.expired = False, 0
+        elif new:
+            self.torn = True  # stays set if the append fails halfway, so the next add rewrites the file
+            with self.path.open('a') as file:
+                file.write(''.join(json.dumps(r) + '\n' for r in new))
+            self.torn = False
 
     def estimate(self, host, task):
-        matches = sorted((r for r in self.rows if r['host'] == host and r['group'] == task['group']
-                          and normalize(r['name']) == normalize(task['name']) and r['result'] == 'Success'), key=lambda r: r['end'])[-20:]
+        if self.indexed is not self.rows:
+            self.index = {}
+            for row in self.rows:
+                if row['result'] == 'Success':
+                    self.index.setdefault((row['host'], row['group'], normalize(row['name'])), []).append(row)
+            self.indexed = self.rows
+        matches = sorted(self.index.get((host, task['group'], normalize(task['name'])), ()), key=lambda r: r['end'])[-20:]
         if len(matches) < 5:
             return None
         durations = sorted(r['end'] - r['start'] for r in matches)

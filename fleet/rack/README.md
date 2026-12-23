@@ -272,8 +272,10 @@ corridas exitosas con igual host, grupo y nombre sin sufijos `-sol`, `-opus`
 o `-rN`; necesita cinco muestras. Devuelve mediana (típico), p10 y p90, con
 interpolación lineal entre las duraciones ordenadas. La barra sólo se pone
 amarilla al superar p90. No se muestran tareas Done en la API.
-`tickets.json` cachea Linear por seis horas, con máximo diez consultas por
-ciclo. Ambos archivos se reemplazan atómicamente. `--state-dir` y `--hosts`
+Las corridas nuevas se agregan al final del archivo. Las vencidas dejan de
+contar en cuanto cumplen 30 días y salen del archivo por lotes de 1,000, en un
+reemplazo atómico. `tickets.json` cachea Linear por seis horas, con máximo diez
+consultas por ciclo, y se reemplaza atómicamente en cada cambio. `--state-dir` y `--hosts`
 permiten usar ubicaciones independientes.
 
 La guardia desk publica `action` (`pausar`, `mantener`, `reanudar` o null) y
