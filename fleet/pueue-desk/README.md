@@ -129,7 +129,8 @@ ShellCheck: `shellcheck --severity=warning fleet/pueue-desk/*-desk.sh`.
 
 Después de una guardia exitosa, en desk y Mini, `control.py` suelta
 `control.lock` y ejecuta una pasada independiente de poda. Sólo selecciona
-`Done` con `end` válido y anterior a 24 h, o a 3 h en el grupo `rapidas`;
+`Done` con `end` válido y anterior a 24 h, a 3 h en el grupo `rapidas`, o a 6 h
+en los demás grupos cuando el lanzador ya guardó su resultado en disco;
 `Killed` se conserva 7 días en cualquier grupo,
 incluidos los avisos de interrupción por reinicio del panel. Retiene cualquier
 dependencia de una tarea que aún no terminó. Si no puede leer las dependencias
@@ -143,10 +144,18 @@ leer el permiso en `control.sqlite3`, la pasada no poda nada y registra
 `error: true`.
 
 `rapidas` tiene plazo propio porque aporta la mayor parte del historial y cada
-consulta a Pueue lo devuelve completo. Los demás grupos conservan 24 h porque el
-tren consulta en Pueue el resultado de tareas suyas ya terminadas. También las
-conserva una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
+consulta a Pueue lo devuelve completo. Los demás grupos conservan 6 h si la
+carpeta de la corrida tiene su resultado (`exit` en `remote-run`, `result.json`
+en Jale) y 24 h si no lo tiene. La carpeta sale del comando de la tarea, que debe
+ser el del lanzador: una tarea ajena encolada desde ahí conserva 24 h.
+`remote-run` lee ese resultado sin Pueue. Jale no: si alguien reanuda una
+corrida cuya tarea ya se podó, su lanzador sale con 75 y «la tarea desapareció
+de Pueue», y no la vuelve a encolar. También conserva 24 h una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
 encuentra esa corrida huérfana por su tarea en Pueue.
+
+El `remote-run` propio de Bodega da la corrida por desaparecida si falta su
+tarea, aunque exista `exit`. Por eso las tareas con su etiqueta exacta,
+`apotheca-remote-run`, conservan 24 h en cualquier grupo, también en `rapidas`.
 
 La política está en `PRUNE_*` dentro del controlador único. `poda.json` limita
 la lectura adicional a una por hora; si se seleccionaron 500 tareas, el próximo

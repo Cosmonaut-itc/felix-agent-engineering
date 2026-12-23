@@ -173,7 +173,9 @@ los 2 s, la sonda publica su medición sin escribir.
 El forense queda en el log local del desk.
 
 El desk añade `orphans` y `orphans_total`: procesos que siguen en el cgroup v2
-del MainPID de `pueued.service` sin ser el daemon ni descendientes suyos. Se
+del MainPID de `pueued.service`, o en un subgrupo suyo, sin ser el daemon ni
+descendientes suyos. Un subgrupo que desaparece durante la lectura cuenta como
+vacío; uno que no se puede leer es un fallo de la etapa. Se
 comprueba `pid` + `starttime` entre lecturas y se descartan procesos que
 desaparecen, cambian de identidad o abandonan el cgroup. No actúa sobre ellos,
 la cola ni la guardia. La lista incluye como máximo 64, ordenados por
