@@ -75,6 +75,18 @@ class Refresh(Denied):
     """El corte sigue íntegro, pero vencido o anterior a un efecto acotado. Pide otro corte, no bloquea."""
 
 
+class Missing(Refresh):
+    """Faltan en Boat sesiones que el corte da por vivas. `rows` dice cuáles, para el evento."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        ours = sum(row['pool'] is True for row in rows)
+        unknown = sum(row['pool'] is None for row in rows)
+        names = ', '.join(f'{row["nombre"]} ({row["id"]})' for row in rows)
+        super().__init__(f'sesiones sin correspondencia física: faltan {len(rows)}, {ours} del pool y '
+                         f'{unknown} de dueño desconocido: {names}')
+
+
 class Moved(Refresh):
     """Otro corte entró o se está asentando a mitad de la operación. Repetirla con él basta."""
 
@@ -382,10 +394,28 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         sessions[s.key] = s
     if newcomers:
         claim(data, newcomers, observed)
-    if len(sessions) != len(data['sesiones']):
-        # Una VM del corte que ya no está viva sólo reduce gasto.
-        raise Refresh('sesiones sin correspondencia física')
+    missing = absent(data, {s.vm for s in sessions.values()}, ours)
+    # Entre cortes, una VM ajena que ya no está viva sólo reduce gasto: el libro la sigue
+    # contando al máximo hasta el corte siguiente. Una del pool, o de dueño dudoso, pide otro corte.
+    if missing and not (between and all(row['pool'] is False for row in missing)):
+        raise Missing(missing)
     return sessions
+
+
+def absent(data, present, ours):
+    """Las sesiones del corte sin VM viva en Boat. `pool`: si es nuestra, o None si la fila no deja saberlo."""
+    rows = []
+    for key, row in data['sesiones'].items():
+        if key in present:
+            continue
+        try:
+            owned = key in ours
+            budget.identifier(row['nombre'])
+            budget.identifier(row['repo'])
+        except budget.INVALID:
+            owned = owned or None
+        rows.append(dict(id=key, nombre=row.get('nombre'), repo=row.get('repo'), pool=owned))
+    return rows
 
 
 def boat_deadline(vm):

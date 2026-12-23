@@ -517,6 +517,7 @@ class Authority:
             self.check_renewals(book, data)
             reconcile(book, data, args, live)
             prune(book, data['corte'], observed)
+        return data['sesiones'].keys() - {s.vm for s in live.values()}
 
     def check_renewals(self, book, data):
         """Una VM del pool alarga su sesión sólo con una expansión del libro que lo explique."""
@@ -782,7 +783,7 @@ class Authority:
         with self.transaction() as book:
             try:
                 require(not book.get('blocked'), 'conciliación pendiente')
-                self.validate(book, sample)
+                gone = self.validate(book, sample)
                 data = sample[0]
                 covered = self.covered(book)
                 if action == 'vigilar' and info['state'] in STOPPED:
@@ -808,6 +809,8 @@ class Authority:
                 proof = budget.identifier(bound['prueba'])
                 overdue = {raw['vm'] for key, raw in book['sessions'].items()
                            if raw['end'] <= self.pool.now() and not book['settled'].get(key, {}).get('closed')}
+                # Una ajena que terminó dentro de su plazo ya está contada entera; la cierra el corte siguiente.
+                overdue -= gone
                 if overdue and overdue <= covered.keys():
                     raise Refresh('sesión renovada después del corte')
                 require(not overdue, 'cierre pendiente')

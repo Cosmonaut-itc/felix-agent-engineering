@@ -16,7 +16,7 @@ import budget
 from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
 from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
-from pool import Unavailable, atomic_json, lock, stamp
+from pool import Unavailable, atomic_json, lock, missing_sessions, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -636,7 +636,7 @@ def publish(pool, data, initial):
         raise
 
 
-def record(pool, result, reason, retry, data=None, attempts=0):
+def record(pool, result, reason, retry, data=None, attempts=0, **missing):
     path = pool.state / STATUS
     try:
         before = read(path)
@@ -644,7 +644,9 @@ def record(pool, result, reason, retry, data=None, attempts=0):
         before = {}
     status = dict(en=stamp(pool.now()), resultado=result, motivo=reason, reintento=retry, intentos=attempts,
                   corte=data and data['corte'], vigente_hasta=data and data['vigente_hasta'],
-                  revision=data and data['revision'])
+                  revision=data and data['revision'], **missing)
+    if missing:
+        pool.reject(reason, **missing)
     message = None if result == 'publicado' else f'Cobertura de Boat sin renovar: {reason}. {retry}'
     if message and before.get('aviso') != message:
         pool.deliver_notice(message)
@@ -672,7 +674,7 @@ def attempt(pool, initial):
             if number < ATTEMPTS:
                 continue
             return 75, record(pool, 'rechazado', 'la conciliación rechazó el corte: ' + str(error),
-                              'la siguiente pasada reintenta sola', data, number)
+                              'la siguiente pasada reintenta sola', data, number, **missing_sessions(error))
         if deficit is not None:
             return 75, record(pool, 'deficit', str(deficit), 'revisa la proyección', data, number)
         status = record(pool, 'publicado', None, None, data, number)

@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import unittest
+from unittest.mock import patch
 
 import test_escenarios as esc
 import test_pool as fixture
@@ -249,18 +250,33 @@ class Real(esc.Escenario):
         self.assertIn('siempre-encendida sin archiveAfter', status['motivo'])
 
     def test_siempre_encendida_que_recibe_plazo_espera_otro_corte(self):
+        # Holgura bajo el tope mensual: aquí no se prueba cuánto reserva un arranque.
+        for row in self.operator['movimientos']:
+            if row['id'] == 'b':
+                row['usd'] = '36.80'
         self.start()
         self.passed(180)
         self.h.api.sandbox(IDLE, archiveAfter=pool.stamp(NOW + 3000), ttlSeconds=2800)
         self.at(240)
-        code, _, err = self.pedir('plazo-nuevo', repo='ejemplo/dos')
-        # Como cualquier VM ajena que cambia entre cortes: no concede y no bloquea.
-        self.assertEqual(code, 75, err)
+        args = ('pedir', '--repo', 'ejemplo/dos', '--corrida', 'plazo-nuevo', '--clase', 'contract')
+        refresh, sent = pool.Pool.refresh_coverage, []
+
+        def refreshing(control, real=True):
+            sent.append(len(self.h.writes()))
+            self.at(self.h.api.now - NOW + 1)
+            if real:
+                refresh(control)
+        # Como cualquier VM ajena que cambia entre cortes: sin otro corte no concede, y no bloquea.
+        with patch.object(pool.Pool, 'refresh_coverage', lambda control: refreshing(control, False)):
+            code, _, err = self.inside(*args)
+        self.assertEqual((code, sent, self.h.writes()), (75, [0], []), err)
         self.assertIn('VM ajena cambió desde el corte', err)
-        self.assertNotIn('POST /sandboxes/' + DOS + '/resume', self.calls())
         self.assertFalse(self.book()['blocked'])
-        # El corte siguiente la acredita con su plazo de Boat.
-        self.passed(300)
+        # Un corte la acredita con su plazo de Boat, y sólo entonces el arranque sale.
+        with patch.object(pool.Pool, 'refresh_coverage', refreshing):
+            code, _, err = self.inside(*args)
+        self.assertEqual((code, sent), (0, [0, 0, 1]), err)
+        self.assertEqual([call[1] for call in self.h.writes()], ['/sandboxes/' + DOS + '/resume'])
         row = self.published()['sesiones'][IDLE]
         self.assertNotIn('sin_plazo', row)
         self.assertEqual(row['servicio_hasta'], NOW + 3000)

@@ -347,6 +347,9 @@ La declaración del operador contiene:
   otro corte. Si no cabe o no casa, la autoridad pide otro corte (Refresh):
   `pedir` hace una pasada síncrona y reintenta una vez, y `vigilar` mantiene
   la VM cubierta. Nunca bloquea el libro.
+  Una VM ajena del corte que ya no está viva no pide otro corte: sigue contada
+  al máximo hasta el siguiente. Si la que falta es del pool, o su fila no deja
+  saber de quién es, sí lo pide. Al publicar, el inventario debe ser exacto.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política
   que Boat deja de listar se cierra sola con lo ya liquidado. Una sesión viva
@@ -378,7 +381,10 @@ rechaza el corte ya publicado, el generador restituye el anterior mientras
 siga asentado y reintenta hasta tres veces. Cada pasada deja el resultado,
 el motivo y la condición de reintento en
 `~/.local/state/boat-pool/cobertura-estado.json`. Cada motivo nuevo se avisa
-una vez en `avisos.log` y por notificación.
+una vez en `avisos.log` y por notificación. Cuando el rechazo es porque faltan
+sesiones en Boat, el motivo las cuenta y las nombra, y el estado y el evento
+`rechazo` llevan `faltantes`: `id`, `nombre`, `repo` y `pool` (`true`, `false` o
+`null` si no se sabe).
 
 El LaunchAgent `local.pao.boat-cobertura` ejecuta `boat-pool cobertura` al
 cargar y cada 180 s. El comprobante vale hasta 900 s y nunca pasa del fin del
@@ -395,7 +401,9 @@ bloquea el libro: espera a que se asiente y repite el paso sobre la misma VM,
 sin soltarla ni encender otra. Lo repite hasta tres veces y, si no basta, hace
 una pasada propia. Si aun así cambia, sale con 75. Encender una VM y renovar un
 arriendo siguen la misma regla, y `despertar` vuelve a comprobar su lote en cada
-intento. Repetir una corrida ya concedida también espera, y devuelve el mismo
+intento. Un arranque que encuentra un corte que ya no sirve hace también una sola
+pasada propia y un solo reintento, tras confirmar de nuevo la demanda y las
+reservas. Repetir una corrida ya concedida también espera, y devuelve el mismo
 arriendo. Justo antes de cada arranque y de cada concesión, `pedir` vuelve a
 mirar la fila y las reservas de lote, haya o no corte nuevo. Un latido que
 espera un corte no detiene la fila. El LaunchAgent nunca usa `--inicio`.
