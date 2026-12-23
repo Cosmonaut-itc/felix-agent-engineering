@@ -692,47 +692,88 @@ class ServerTests(unittest.TestCase):
         reloaded = serve.History(self.root)
         self.assertEqual(len(reloaded.rows), 6)
         reloaded.add('mini', [], 40 * 86400)
-        self.assertEqual(reloaded.rows, [])
+        self.assertEqual(reloaded.rows, ())
+
+    def done(self, ident, start=1, end=2, **fields):
+        return dict(dict(id=ident, group='g', name='x', state='Done', start=start, end=end, result='Success'), **fields)
+
+    def stored(self):
+        return [r['id'] for r in serve.History(self.root).rows]
 
     def test_estimates_scan_the_history_once_until_it_changes(self):
-        rows = [dict(id=i, group='g', name='x', state='Done', start=i, end=i + 10, result='Success') for i in range(200)]
         history = self.rack.history
-        history.add('mini', rows, 300)
-        with patch.object(serve, 'normalize', wraps=serve.normalize) as normalize:
+        history.add('mini', [self.done(i, i, i + 10) for i in range(200)], 300)
+        with patch.object(serve, 'normalize', wraps=serve.normalize) as normalize, \
+                patch.object(serve, 'sorted', wraps=sorted, create=True) as ordered:
             for _ in range(50):
                 self.assertEqual(history.estimate('mini', dict(group='g', name='x-r2'))['typical'], 10)
             self.assertLessEqual(normalize.call_count, 200 + 50)
-        history.add('mini', [dict(rows[0], id=900 + i, start=300, end=400) for i in range(20)], 400)
+            self.assertEqual(sum(len(call.args[0]) for call in ordered.call_args_list if isinstance(call.args[0], list)), 200)
+        history.add('mini', [self.done(900 + i, 300, 400) for i in range(20)], 400)
         self.assertEqual(history.estimate('mini', dict(group='g', name='x'))['typical'], 100)
         history.add('mini', [], 30 * 86400 + 399)
         self.assertEqual(history.estimate('mini', dict(group='g', name='x'))['n'], 20)
         history.add('mini', [], 30 * 86400 + 401)
         self.assertIsNone(history.estimate('mini', dict(group='g', name='x')))
 
-    def test_history_file_only_grows_by_new_rows_and_drops_expired_ones_in_batches(self):
-        done = dict(id=1, group='g', name='x', state='Done', start=1, end=2, result='Success')
+    def test_history_rows_cannot_be_edited_behind_the_index(self):
+        self.rack.history.add('mini', [self.done(1)], 10)
+        self.assertFalse(hasattr(self.rack.history.rows, 'append'))
+        self.assertFalse(hasattr(serve.History(self.root).rows, 'append'))
+
+    def test_history_file_grows_by_new_rows_and_drops_expired_ones_in_batches(self):
+        month = 30 * 86400
         history = self.rack.history
-        with patch.object(serve, 'atomic', wraps=serve.atomic) as atomic:
-            history.add('mini', [done], 10)
-            before = history.path.stat()
-            history.add('mini', [done], 11)
-            self.assertEqual(history.path.stat().st_mtime_ns, before.st_mtime_ns)
-            history.add('mini', [done, dict(done, id=2)], 12)
-            atomic.assert_not_called()
-            self.assertEqual([r['id'] for r in serve.History(self.root).rows], [1, 2])
-            with patch.object(serve, 'HISTORY_EXPIRED_ROWS', 2):
-                history.add('mini', [], 40 * 86400)
-            atomic.assert_called_once()
-        self.assertEqual(history.path.read_text(), '')
+        history.add('mini', [self.done(1), self.done(2, 5, 6)], 10)
+        first = history.path.read_text()
+        with patch.object(serve, 'HISTORY_EXPIRED_ROWS', 2):
+            history.add('mini', [self.done(3, month, month + 1)], month + 4)
+            self.assertEqual([r['id'] for r in history.rows], [2, 3])
+            grown = history.path.read_text()
+            self.assertTrue(grown.startswith(first))
+            self.assertEqual(self.stored(), [1, 2, 3])
+            stamp = history.path.stat().st_mtime_ns
+            history.add('mini', [self.done(3, month, month + 1)], month + 5)
+            self.assertEqual(history.path.stat().st_mtime_ns, stamp)
+            history.add('mini', [], month + 8)
+            self.assertEqual(self.stored(), [3])
 
     def test_history_append_after_a_torn_line_keeps_the_new_row(self):
-        done = dict(id=1, group='g', name='x', state='Done', start=1, end=2, result='Success')
-        self.rack.history.add('mini', [done], 10)
+        self.rack.history.add('mini', [self.done(1)], 10)
         with self.rack.history.path.open('a') as file:
             file.write('{"host": "mini", "id"')
-        torn = serve.History(self.root)
-        torn.add('mini', [dict(done, id=2)], 11)
-        self.assertEqual([r['id'] for r in serve.History(self.root).rows], [1, 2])
+        serve.History(self.root).add('mini', [self.done(2)], 11)
+        self.assertEqual(self.stored(), [1, 2])
+
+    def test_history_recovers_the_file_after_a_failed_write(self):
+        month = 30 * 86400
+        full = OSError(28, 'ENOSPC')
+        for name, target, expired in (('append', patch.object(Path, 'open', side_effect=full), 1000),
+                                      ('rewrite', patch.object(serve.os, 'replace', side_effect=full), 1)):
+            with self.subTest(name), patch.object(serve, 'HISTORY_EXPIRED_ROWS', expired):
+                self.rack.history.path.unlink(missing_ok=True)
+                history = serve.History(self.root)
+                history.add('mini', [self.done(1)], 10)
+                late = self.done(2, month + 5, month + 6)
+                with target, self.assertRaises(OSError):
+                    history.add('mini', [late], month + 10)
+                history.add('mini', [late], month + 25)
+                self.assertEqual(self.stored(), [2])
+
+    def test_history_keeps_one_copy_of_an_expired_row_that_returns(self):
+        history = self.rack.history
+        history.add('mini', [self.done(1)], 10)
+        history.add('mini', [], 30 * 86400 + 3)
+        history.add('mini', [self.done(1)], 30 * 86400 + 1)
+        self.assertEqual(self.stored(), [1])
+
+    def test_malformed_history_rows_are_ignored(self):
+        good = dict(self.done(1), host='mini')
+        rows = [dict(good, id=i) for i in range(5)] + [dict(good, host='desk', name=42), dict(good, group=[]), dict(good, id={})]
+        self.rack.history.path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        history = serve.History(self.root)
+        self.assertEqual(len(history.rows), 5)
+        self.assertEqual(history.estimate('mini', good)['n'], 5)
 
     def test_last_twenty_durations(self):
         rows = [dict(id=i, group='g', name='x', state='Done', start=i, end=i+10+i, result='Success') for i in range(25)]

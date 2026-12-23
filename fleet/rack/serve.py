@@ -106,59 +106,78 @@ def normalize(name):
 HISTORY_EXPIRED_ROWS = 1000
 
 
+def history_key(row):
+    return row['host'], row['id'], row['start']
+
+
+def valid_history_row(row):
+    return (isinstance(row, dict) and all(k in row for k in ('host', 'id', 'group', 'name', 'result'))
+            and all(isinstance(row[k], (str, type(None))) for k in ('host', 'group', 'name', 'result'))
+            and isinstance(row['id'], (int, str))
+            and all(isinstance(row.get(k), (int, float)) for k in ('start', 'end')))
+
+
 class History:
     def __init__(self, directory):
         self.path = directory / 'history.jsonl'
-        self.rows = []
-        self.expired = 0
-        self.torn = False
-        # Successful rows by (host, group, normalized name), valid while `indexed` is `rows`.
+        # Replaced whole, never edited in place: the index is valid while `indexed` is `rows`.
+        self.rows = ()
         self.index = {}
         self.indexed = None
+        # Keys of expired rows that are still in the file.
+        self.expired = set()
+        # The file may not match `rows`: the next add rewrites it.
+        self.dirty = False
         if self.path.exists():
             text = self.path.read_text()
-            self.torn = bool(text) and not text.endswith('\n')
+            self.dirty = bool(text) and not text.endswith('\n')
+            rows = []
             for line in text.splitlines():
                 try:
                     row = json.loads(line)
-                    if (isinstance(row, dict) and all(k in row for k in ('host', 'id', 'group', 'name', 'result'))
-                            and all(isinstance(row.get(k), (int, float)) for k in ('start', 'end'))):
-                        self.rows.append(row)
+                    if valid_history_row(row):
+                        rows.append(row)
                 except ValueError:
                     continue
+            self.rows = tuple(rows)
 
     def add(self, host, tasks, now):
-        kept = [r for r in self.rows if r['end'] >= now - 30 * 86400]
-        seen = {(r['host'], r['id'], r['start']) for r in kept}
+        oldest = now - 30 * 86400
+        kept = tuple(r for r in self.rows if r['end'] >= oldest)
+        if len(kept) < len(self.rows):
+            self.expired.update(history_key(r) for r in self.rows if r['end'] < oldest)
+        seen = {history_key(r) for r in kept}
         new = []
         for task in tasks:
             key = host, task['id'], task.get('start')
             if (task['state'] == 'Done' and task.get('start') is not None and task.get('end') is not None
-                    and task['end'] >= max(task['start'], now - 30 * 86400) and key not in seen):
+                    and task['end'] >= max(task['start'], oldest) and key not in seen):
                 new.append(dict(host=host, **{k: task.get(k) for k in ('id', 'start', 'end', 'group', 'name', 'result')}))
                 seen.add(key)
-        expired = len(self.rows) - len(kept)
-        if not new and not expired and not self.torn:
+        if new or len(kept) < len(self.rows):
+            self.rows = kept + tuple(new)
+        rewrite = self.dirty or len(self.expired) >= HISTORY_EXPIRED_ROWS or any(history_key(r) in self.expired for r in new)
+        if not rewrite and not new:
             return
-        self.rows = kept + new
-        self.expired += expired
-        if self.torn or self.expired >= HISTORY_EXPIRED_ROWS:
+        self.dirty = True  # stays set if the write fails
+        if rewrite:
             atomic(self.path, ''.join(json.dumps(r) + '\n' for r in self.rows))
-            self.torn, self.expired = False, 0
-        elif new:
-            self.torn = True  # stays set if the append fails halfway, so the next add rewrites the file
-            with self.path.open('a') as file:
-                file.write(''.join(json.dumps(r) + '\n' for r in new))
-            self.torn = False
+            self.expired.clear()
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open('a') as stream:
+                stream.write(''.join(json.dumps(r) + '\n' for r in new))
+        self.dirty = False
 
     def estimate(self, host, task):
         if self.indexed is not self.rows:
-            self.index = {}
+            groups = {}
             for row in self.rows:
                 if row['result'] == 'Success':
-                    self.index.setdefault((row['host'], row['group'], normalize(row['name'])), []).append(row)
+                    groups.setdefault((row['host'], row['group'], normalize(row['name'])), []).append(row)
+            self.index = {key: sorted(rows, key=lambda r: r['end'])[-20:] for key, rows in groups.items()}
             self.indexed = self.rows
-        matches = sorted(self.index.get((host, task['group'], normalize(task['name'])), ()), key=lambda r: r['end'])[-20:]
+        matches = self.index.get((host, task['group'], normalize(task['name'])), ())
         if len(matches) < 5:
             return None
         durations = sorted(r['end'] - r['start'] for r in matches)
