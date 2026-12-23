@@ -76,7 +76,11 @@ jobs:
           tests/felix-mode-scripts-test.sh
           tests/duplicate-session-guard-test.sh
   tren:
-    name: tren (ubuntu-latest, python3, 1/1)
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [1, 2]
+    name: tren (ubuntu-latest, python3, ${{ matrix.parte }}/2)
     runs-on: ubuntu-latest
     # Un archivo colgado no tiene plazo propio: el job corta aquí y el log dice cuál arrancó sin terminar.
     timeout-minutes: 40
@@ -85,7 +89,7 @@ jobs:
       - name: Test tren
         run: |
           git version
-          python3 -I fleet/tren/probar_ci.py --parte 1 --partes 1 --procesos 1
+          python3 -I fleet/tren/probar_ci.py --parte ${{ matrix.parte }} --partes 2 --procesos 1
   tren-macos:
     if: github.event_name == 'push'
     strategy:
