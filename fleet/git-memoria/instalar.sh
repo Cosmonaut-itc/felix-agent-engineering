@@ -28,6 +28,13 @@ descargar() {
     return 1
 }
 
+# launchd puede rechazar la carga justo después de soltar la etiqueta.
+cargar() {
+    launchctl bootstrap "$dominio" "$plist" && return
+    sleep 1
+    launchctl bootstrap "$dominio" "$plist"
+}
+
 [ "$(uname)" = Darwin ] || { echo 'Sólo macOS' >&2; exit 1; }
 
 if [ "${1:-}" = --desinstalar ]; then
@@ -49,7 +56,7 @@ mkdir -p "$(dirname "$programa")" "$(dirname "$plist")" "$registro"
 # El registro lleva argumentos de comandos.
 chmod 700 "$registro"
 nuevo=$(mktemp "$plist.XXXXXX")
-trap 'rm -f "$nuevo" "$programa.nuevo"' EXIT
+trap 'rm -f "$nuevo" "$programa.nuevo" "$programa.anterior" "$plist.anterior"' EXIT
 /usr/bin/python3 -I - "$nuevo" "$etiqueta" "$registro" /usr/bin/python3 -I "$programa" "$@" <<'PY'
 import plistlib
 import sys
@@ -73,9 +80,27 @@ if cmp -s "$origen" "$programa" && cmp -s "$nuevo" "$plist" && cargado; then
     echo 'Sin cambios: ya estaba instalado y cargado'
     exit
 fi
-descargar
+# Las copias van antes de descargar: si fallan, el servicio actual sigue en marcha.
 cp "$origen" "$programa.nuevo"
+anterior=
+if [ -f "$programa" ] && [ -f "$plist" ]; then
+    cp -p "$programa" "$programa.anterior"
+    cp -p "$plist" "$plist.anterior"
+    anterior=1
+fi
+descargar
 mv "$programa.nuevo" "$programa"
 mv "$nuevo" "$plist"
-launchctl bootstrap "$dominio" "$plist"
+if ! cargar; then
+    if [ -n "$anterior" ]; then
+        mv "$programa.anterior" "$programa"
+        mv "$plist.anterior" "$plist"
+        if cargar; then
+            echo 'launchd no cargó la versión nueva: sigue la versión anterior' >&2
+            exit 1
+        fi
+    fi
+    echo 'launchd no cargó el servicio: el equipo queda sin vigilante. Repite la instalación' >&2
+    exit 1
+fi
 echo "Instalado. Registro: $registro/cierres.log"

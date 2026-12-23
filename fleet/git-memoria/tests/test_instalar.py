@@ -15,7 +15,10 @@ echo "$1" >> "$FALSO/llamadas"
 case "$1" in
   print) [ -e "$FALSO/cargado" ] ;;
   bootout) rm "$FALSO/cargado" ;;
-  bootstrap) [ -f "$3" ] && [ ! -e "$FALSO/cargado" ] && touch "$FALSO/cargado" ;;
+  bootstrap)
+    n=$(cat "$FALSO/fallos" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FALSO/fallos"; exit 5; fi
+    [ -f "$3" ] && [ ! -e "$FALSO/cargado" ] && touch "$FALSO/cargado" ;;
 esac
 '''
 
@@ -81,6 +84,42 @@ class InstalarTests(unittest.TestCase):
         self.acciones()
         self.assertEqual(self.correr().returncode, 0)
         self.assertEqual(self.acciones(), ['bootstrap'])
+
+    def test_reintenta_si_launchd_falla_una_vez(self):
+        self.correr('--seco')
+        self.acciones()
+        (self.falso / 'fallos').write_text('1')
+        r = self.correr('--seco', '--intervalo', '4')
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.acciones(), ['bootout', 'bootstrap', 'bootstrap'])
+        self.assertTrue((self.falso / 'cargado').exists())
+        self.assertEqual(plistlib.loads(self.plist.read_bytes())['ProgramArguments'][3:],
+                         ['--seco', '--intervalo', '4'])
+
+    def test_si_no_carga_vuelve_la_version_anterior(self):
+        self.correr('--seco')
+        self.programa.write_text('# version anterior\n')
+        anterior = self.plist.read_bytes()
+        (self.falso / 'fallos').write_text('2')
+        r = self.correr('--intervalo', '4')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('sigue la versión anterior', r.stdout)
+        self.assertTrue((self.falso / 'cargado').exists())
+        self.assertEqual(self.plist.read_bytes(), anterior)
+        self.assertEqual(self.programa.read_text(), '# version anterior\n')
+        self.assertEqual([x.name for x in self.programa.parent.iterdir()], ['vigilante.py'])
+        self.assertEqual([x.name for x in self.plist.parent.iterdir()], [self.plist.name])
+
+    def test_avisa_si_no_queda_nada_cargado(self):
+        for previa, fallos in ((False, '2'), (True, '4')):
+            (self.falso / 'fallos').write_text('0')
+            if previa:
+                self.assertEqual(self.correr('--seco').returncode, 0)
+            (self.falso / 'fallos').write_text(fallos)
+            r = self.correr('--intervalo', '4')
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('sin vigilante', r.stdout)
+            self.assertFalse((self.falso / 'cargado').exists())
 
     def test_opcion_invalida_no_instala(self):
         for args in (['--umbral-gb', '0'], ['--otra'], ['--una-vez'], ['--desinstalar', '--seco']):
