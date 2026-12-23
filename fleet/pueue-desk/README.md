@@ -1224,8 +1224,11 @@ quien tenga corridas o esperas en la Mini.
              print(numero, tarea["group"], estado)'
      ```
 
-   - El árbitro no tiene filas en `reserved`, `claimed`, `running`, `draining` ni
-     `unknown`. Las que esperan en `waiting` se conservan.
+   - El árbitro no tiene filas en `claimed`, `running`, `draining` ni `unknown`. Las
+     filas en `waiting` y en `reserved` se conservan. El árbitro no mira la pausa: al
+     terminar la última corrida puede reservar la siguiente, que se queda en `Queued`
+     sin arrancar hasta el paso 6. No esperes a que esa fila desaparezca. Su límite de
+     espera (6 horas si nadie fijó otro) sigue contando durante la pausa.
    - No existe `~/.local/state/pao/pueue-mini/table-migration.json`. Con él, la
      recuperación de esa migración vuelve a escribir los plists anteriores.
 3. Guarda una copia de los cuatro plists y cambia la clase:
