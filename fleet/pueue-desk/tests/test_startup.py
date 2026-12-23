@@ -184,7 +184,7 @@ class StartupTests(DeskFixture):
             self.engine.guard(self.low)
         self.assertEqual(self.p.groups['jale']['parallel_tasks'],6)
         self.assertFalse(any(c[0]=='start' for c in self.p.calls))
-        with patch.object(control,'pressure',return_value=self.low):self.engine.guard(self.low)
+        with patch.object(control,'pressure',return_value=self.low):self.reopen_all()
         for g in control.GROUP_LIMITS:
             self.assertEqual(self.p.groups[g]['status'],'Paused' if g=='otros' else 'Running')
         for g in ('default','ajeno'):self.assertEqual(self.p.groups[g]['status'],'Paused')
@@ -229,7 +229,7 @@ class StartupTests(DeskFixture):
         self.queue['groups']['suites']=dict(status='Running',parallel_tasks=3);self.write()
         self.prepare();self.boot()
         for _ in range(3):
-            with patch.object(control,'pressure',return_value=self.low):self.engine.guard(self.low)
+            with patch.object(control,'pressure',return_value=self.low):self.reopen_all()
         self.assertIn('suites',self.p.groups)
         self.assertIn('suites',self.state()['reasons'])
         self.assertEqual(self.p.groups['jale']['status'],'Running')
@@ -311,7 +311,7 @@ class StartupTests(DeskFixture):
             self.engine.guard(self.low)
         self.assertFalse(any(c[0]=='start' for c in self.p.calls))
         current[0]=self.low
-        with patch.object(control,'pressure',return_value=self.low):self.engine.guard(self.low)
+        with patch.object(control,'pressure',return_value=self.low):self.reopen_all()
         self.assertEqual(self.p.groups['jale']['status'],'Running')
 
     def test_pending_quota_intent_expires_before_startup_admission(self):
@@ -337,7 +337,7 @@ class StartupTests(DeskFixture):
             self.engine.guard(dict(self.low,memory=1024**3))
         self.assertIn('pressure',self.state()['reasons']['jale'])
         self.assertEqual(self.p.groups['jale']['status'],'Paused')
-        with patch.object(control,'pressure',return_value=self.low):self.engine.guard(self.low)
+        with patch.object(control,'pressure',return_value=self.low):self.reopen_all()
         self.assertEqual(self.p.groups['jale']['status'],'Running')
 
 
