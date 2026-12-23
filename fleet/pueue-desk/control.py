@@ -1313,6 +1313,17 @@ def prepare_start(engine, queue_path=None, configuration=None, dry_run=False, bo
 ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)
 ADMISSION_GAP_NS = 60_000_000_000
 OPENING_GAP_NS = 120_000_000_000  # avg60 needs this long to show what the last opening cost
+# The merge train clones without `origin` into a folder named after the commit, so
+# its runs carry repo=<full sha>; a session's run carries the repository name.
+TRAIN_GROUPS = ('mitote-tren','hasito')
+TRAIN_LABEL = re.compile(r'run=(?:suite|diag|repro)-[0-9a-f]{54,64}-\S+ repo=([0-9a-f]{40}) sha=([0-9a-f]{7,40})')
+
+
+def is_train(task):
+    label = task.get('label')
+    match = TRAIN_LABEL.fullmatch(label) if task['group'] in TRAIN_GROUPS and type(label) is str else None
+    return match is not None and match[1].startswith(match[2])
+
 GATE_SECONDS = 10
 ADMISSION_CAUSES = {'fresh_sample', 'docker', 'generation', 'desired', 'event', 'admission',
                     'startup', 'authority', 'maintenance', 'reason', 'pressure_high', 'dependency',
@@ -2845,10 +2856,10 @@ class MiniControl:
                     if any(tasks.get(str(d),{}).get('status',{}).get('Done',{}).get('result') != 'Success' for d in dependencies):
                         block('dependency',group)
                         continue
-                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks']))
+                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],is_train(task)))
                 except ADMISSION_ERRORS:
                     block('task_changed',group)
-        return min(candidates) if candidates else None
+        return min(candidates,key=lambda c:(not c[-1],c)) if candidates else None
 
     def _execution_confirmed(self, attempt, state):
         if self.generation(state) != attempt['generation']:
@@ -2915,13 +2926,14 @@ class MiniControl:
         log(self.directory,'admision_resuelta',grupo=attempt['grupo'],id=attempt['id'],resultado=outcome)
         return outcome
 
-    def _one(self, state, proc, block, tick, result):
-        cause,snapshot,sample,_ = self._admission_gate(state,proc=proc,operation='one')
+    def _one(self, state, proc, block, tick, result, operation='one'):
+        """Start one task by id. With `resume`, only a train part. True once the RPC was sent."""
+        cause,snapshot,sample,_ = self._admission_gate(state,proc=proc,operation=operation)
         if cause:
             block(cause)
             return
         candidate = self._candidate(snapshot,state,block)
-        if candidate is None:
+        if candidate is None or operation == 'resume' and not candidate[-1]:
             return
         with self.connect() as db:
             value = admission_state(db)
@@ -2954,13 +2966,13 @@ class MiniControl:
                 block('clock' if elapsed < 0 else 'cooldown')
                 result['evento'] = 'tope_alcanzado'
                 return
-        _,ident,group,created,enqueue,occupied,quota = candidate
+        _,ident,group,created,enqueue,occupied,quota,_ = candidate
         attempt = dict(boot_id=boot,reserved_ns=ns,completed_ns=None,at=utc_at(self.clock()),
                        generation=state['generation'],grupo=group,id=ident,created_at=created,
                        enqueued_at=enqueue,outcome='reserved')
         value['last_attempt'] = attempt
         self._save_admission(value)  # FULL commit, no transaction held across RPC
-        cause,final,sample,started = self._admission_gate(state,group,proc,operation='one')
+        cause,final,sample,started = self._admission_gate(state,group,proc,operation=operation)
         if not cause:
             try:
                 final_candidate = self._candidate(final,state,lambda *args:None)
@@ -2999,6 +3011,23 @@ class MiniControl:
                           presion=sample,cuota=quota,ocupados_antes=occupied)
         else:
             block('admission_unknown',group)
+        return True
+
+    def _train_first(self, snapshot, state, proc, block, tick, result):
+        """With low pressure, a waiting train part starts by id before any group opens.
+
+        True once sent. Any other outcome leaves this pass to open a group as usual,
+        so a train part that cannot start never holds the other groups.
+        """
+        def note(cause, group=None):block(cause,group,'one')
+        try:
+            candidate = self._candidate(snapshot,state,lambda *args:None)
+            if candidate and candidate[-1] and self._one(state,proc,note,tick,result,'resume'):
+                return True
+        except ADMISSION_ERRORS:
+            note('authority')
+        result['evento'] = 'guard_fin'
+        return False
 
     def _opening_wait(self, state, moment):
         """Cause that retains every heavy group in this pass, or None.
@@ -3087,7 +3116,9 @@ class MiniControl:
             if can_open and normal != 'pausar':
                 try:
                     wait = self._opening_wait(state,moment)
-                    if normal == 'reanudar' and not wait:order = self._opening_order(state,snapshot['tasks'])
+                    if normal == 'reanudar' and not wait:
+                        order = self._opening_order(state,snapshot['tasks'])
+                        if self._train_first(snapshot,state,proc,block,tick,result):wait = 'cooldown'
                 except ADMISSION_ERRORS as error:
                     can_open=False;failure=error;block('authority')
             for group in order:
