@@ -24,6 +24,8 @@ PLAZO_S = 30
 # `boat-pool pausar` espera a que Boat confirme el apagado de una VM ociosa.
 PLAZO_POOL_S = 180
 OSASCRIPT = '/usr/bin/osascript'
+# Los demás avisos son de un episodio de corte y se olvidan al rearmar.
+AVISOS_GENERALES = ('arranque', 'lectura', 'previo')
 NOMBRE = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
 TOPE = re.compile(r'("tope"\s*:\s*)\d+')
 # Ejecuta un gestor (fuente y configuración propuesta por stdin). No lee la llave ni llama a nadie.
@@ -198,9 +200,11 @@ class Pool:
             return None
 
     def encendido(self):
-        # Sin registro el pool no la usa. Si la registran durante el corte, la siguiente pasada la pausa.
-        registrada = (self.carpeta / 'registro.json').exists()
-        return {'pausa': False} if registrada and self.marca() is None else None
+        # Sin registro el pool no la usa, y no cuenta como apagada: si la registran, la siguiente pasada la pausa.
+        if not (self.carpeta / 'registro.json').exists():
+            return {}
+        # Igual que el pool, no abre la marca: una ilegible también es una pausa.
+        return None if (self.carpeta / 'pausa.json').exists() else {'pausa': False}
 
     def enferma(self):
         return (self.carpeta / 'enferma.json').exists()
@@ -374,7 +378,8 @@ class Freno:
         try:
             diario = json.loads(leer_privado(ruta))
             if type(diario['soltado']) is not bool or any(
-                    registro['estado'] not in ('cortando', 'cortada', 'suelta') or not registro['valor']
+                    registro['estado'] not in ('cortando', 'cortada', 'suelta', 'ajena')
+                    or registro['estado'] != 'ajena' and not registro['valor']
                     or nombre.split(':', 1)[0] not in CLASES for nombre, registro in diario['piezas'].items()):
                 raise ValueError
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -397,10 +402,10 @@ class Freno:
         self.guardar('diario.json', self.diario)
 
     def avisar(self, clave, mensaje):
-        """Una notificación por hecho. Si macOS no la entrega, la siguiente pasada la reintenta."""
+        """Una notificación por hecho; devuelve si se entregó. Si no, la siguiente pasada la reintenta."""
         print(f'{datetime.now(timezone.utc):%FT%TZ} boat-freno: {mensaje}', file=sys.stderr)
         if self.seco or self.estado['avisos'].get(clave) == [mensaje, True]:
-            return
+            return True
         guion = 'on run argv\ndisplay notification (item 1 of argv) with title "Boat freno"\nend run'
         try:
             orden([OSASCRIPT, '-e', guion, mensaje], 10)
@@ -409,20 +414,29 @@ class Freno:
             entregado = False
         self.estado['avisos'][clave] = [mensaje, entregado]
         self.guardar_estado()
+        return entregado
 
     def olvidar(self, clave):
         if self.estado['avisos'].pop(clave, None):
             self.guardar_estado()
 
     def cortar(self, nombre, pieza):
-        """Primero el diario, después la acción. `cortando` es un corte que quizá no terminó."""
+        """Primero el diario, después la acción. `cortando` es un corte sin terminar; `ajena`, lo que ya estaba
+        apagado. Lo que alguien enciende durante el episodio se respeta y se avisa, salvo lo que soltó el freno."""
         registro = self.diario['piezas'].get(nombre)
-        if registro and registro['estado'] != 'cortando':
-            return registro['estado']
+        if registro and registro['estado'] == 'suelta':
+            return 'suelta'
         valor = pieza.encendido()
-        if valor is None and registro is None:
+        if registro and registro['estado'] != 'cortando':
+            for cosa in valor or ():
+                detalle = f' ({cosa})' if isinstance(pieza, Gestor) else ''
+                self.avisar(f'encendida:{nombre}:{cosa}', f'Sigue encendido y no se corta: {nombre}{detalle}')
+            return registro['estado']
+        if not valor and registro is None:
+            if valor is None and not self.seco:
+                self.anotar(nombre, estado='ajena')
             return 'ya estaba apagada'
-        if valor is not None:
+        if valor:
             pieza.probar()
             if self.seco:
                 return f'se cortaría; hoy vale {json.dumps(valor)}'
@@ -437,9 +451,10 @@ class Freno:
         minutos, y un pedido recibiría `sin_lugar` en vez de irse a otro host. `cortar` confirma cada VM."""
         grupo = {nombre: pieza for nombre, pieza in piezas.items()
                  if isinstance(pieza, Pool) and pieza.repo == repo}
-        if self.seco or any(nombre in self.diario['piezas'] for nombre in grupo):
+        abiertas = {nombre: valor for nombre, pieza in grupo.items() if (valor := pieza.encendido())}
+        # Una abierta que ya está en el diario se respeta o se reintenta sola.
+        if self.seco or any(nombre in self.diario['piezas'] for nombre in abiertas):
             return
-        abiertas = {nombre: pieza.encendido() for nombre, pieza in grupo.items() if pieza.encendido()}
         for nombre, valor in abiertas.items():
             self.anotar(nombre, estado='cortando', valor=valor)
         if abiertas:
@@ -453,9 +468,9 @@ class Freno:
             if isinstance(pieza, Pool):
                 proyectos.setdefault(pieza.repo, {})[nombre] = pieza
         for repo, grupo in proyectos.items():
-            # Una VM que alguien soltó a mano se respeta, y deja abierto el proyecto.
+            # Una VM que alguien abrió a mano se respeta, y deja abierto el proyecto.
             abiertas = [nombre for nombre, pieza in grupo.items() if pieza.encendido()
-                        and self.diario['piezas'].get(nombre, {}).get('estado') in ('cortada', 'suelta')]
+                        and self.diario['piezas'].get(nombre, {}).get('estado') in ('cortada', 'suelta', 'ajena')]
             if abiertas:
                 causa = 'un lugar o sin_lugar: sigue abierta ' + ', '.join(abiertas)
             else:
@@ -471,21 +486,40 @@ class Freno:
         elif saldo > piso:
             self.avisar('previo', f'Quedan menos de {config.previo / HORA:g} h de Boat. A las {piso / HORA:g} h se corta '
                                   'lo que enciende VM')
-        rearmable = self.diario['soltado'] or any(
-            registro['estado'] == 'suelta' for registro in self.diario['piezas'].values())
-        if saldo <= piso or rearmable:
+        episodio = self.diario['piezas'] or any(clave not in AVISOS_GENERALES for clave in self.estado['avisos'])
+        if saldo <= piso or episodio:
             time.sleep(PAUSA_S)
             if (leer_saldo(config.org) <= piso) != (saldo <= piso):
                 return 0
         return -1 if saldo <= piso else 1
 
     def rearmar(self):
-        """Con saldo otra vez sobre el piso, lo soltado a mano vuelve a poder cortarse. Lo cortado sigue cortado."""
-        piezas = {nombre: registro for nombre, registro in self.diario['piezas'].items()
-                  if registro['estado'] != 'suelta'}
-        if not self.seco and (self.diario['soltado'] or piezas != self.diario['piezas']):
+        """Con saldo otra vez sobre el piso termina el episodio: todo lo encendido vuelve a poder cortarse, y del
+        diario sólo queda lo que el freno mantiene apagado."""
+        if self.seco:
+            return
+        piezas = {}
+        for nombre, registro in self.diario['piezas'].items():
+            if registro['estado'] in ('suelta', 'ajena'):
+                continue
+            clase, destino = nombre.split(':', 1)
+            try:
+                encendido = CLASES[clase](destino).encendido()
+            except Exception as error:  # Sin saberlo se conserva; la siguiente pasada lo vuelve a mirar.
+                print(f'boat-freno: no se pudo comprobar {nombre}: {error}', file=sys.stderr)
+                encendido = None
+            if encendido:
+                # Encendida en parte: el próximo corte suma lo encendido a lo que sigue apagado.
+                registro = {'estado': 'cortando', 'valor': {
+                    cosa: valor for cosa, valor in registro['valor'].items() if cosa not in encendido}}
+            if registro['valor']:
+                piezas[nombre] = registro
+        if self.diario['soltado'] or piezas != self.diario['piezas']:
             self.diario = {'soltado': False, 'piezas': piezas}
             self.guardar('diario.json', self.diario)
+        self.estado['avisos'] = {clave: aviso for clave, aviso in self.estado['avisos'].items()
+                                 if clave in AVISOS_GENERALES}
+        self.guardar_estado()
 
     def revisar(self):
         try:
@@ -524,22 +558,25 @@ class Freno:
             except Exception as error:  # Una pieza rota no frena a las demás.
                 codigo = 1
                 detalle = error if isinstance(error, Fallo) else type(error).__name__
-                self.avisar(nombre, f'No se pudo cortar {nombre}: {detalle}')
+                cortada = self.diario['piezas'].get(nombre, {}).get('estado') in ('cortada', 'ajena')
+                self.avisar(nombre, f"No se pudo {'comprobar' if cortada else 'cortar'} {nombre}: {detalle}")
         if self.seco:
             self.respuesta_del_pool(piezas)
             return codigo
         nuevas = [nombre for nombre, registro in self.diario['piezas'].items()
                   if registro['estado'] == 'cortada' and not registro.get('avisada')]
-        if nuevas:
-            self.avisar('corte', 'Saldo en el piso. Cortado: ' + ', '.join(nuevas))
+        if nuevas and self.avisar('corte', 'Saldo en el piso. Cortado: ' + ', '.join(nuevas)):
             for nombre in nuevas:
                 self.anotar(nombre, avisada=True)
         return codigo
 
     def soltar(self, objetivo):
         self.leer_diario()
+        if self.diario['piezas'].get(objetivo, {}).get('estado') == 'ajena':
+            print(f'{objetivo} ya estaba apagada antes del corte; no se toca')
+            return 0
         cortadas = [nombre for nombre, registro in self.diario['piezas'].items()
-                    if registro['estado'] != 'suelta' and objetivo in (None, nombre)]
+                    if registro['estado'] not in ('suelta', 'ajena') and objetivo in (None, nombre)]
         if objetivo is None and self.diario['piezas'] and not self.diario['soltado']:
             self.diario['soltado'] = True
             self.guardar('diario.json', self.diario)
@@ -574,7 +611,7 @@ class Freno:
         except Fallo as error:
             codigo = 1
             print(f'sin comprobar\t{error}')
-        cortadas = sum(registro['estado'] == 'cortada' for registro in registros.values())
+        cortadas = sum(registro['estado'] in ('cortando', 'cortada') for registro in registros.values())
         print(f"cortado\t{'sí' if cortadas else 'no'}, {cortadas} piezas"
               + ('; soltado a mano hasta que el saldo supere el piso' if self.diario['soltado'] else ''))
         for nombre in dict.fromkeys([*piezas, *registros]):
@@ -584,7 +621,7 @@ class Freno:
                 actual = 'encendida' if (piezas.get(nombre) or CLASES[clase](destino)).encendido() else 'apagada'
             except Exception as error:
                 codigo, actual = 1, f'sin comprobar ({error})'
-            antes = f"\tantes {json.dumps(registro['valor'])}" if registro else ''
+            antes = f"\tantes {json.dumps(registro['valor'])}" if 'valor' in registro else ''
             print(f"{nombre}\t{registro.get('estado', 'sin cortar')}\tahora {actual}{antes}")
         for mensaje, _ in self.estado['avisos'].values():
             print(f'aviso\t{mensaje}')

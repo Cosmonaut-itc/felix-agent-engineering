@@ -36,10 +36,16 @@ vez de quedar en cola. Para cortar los demás repos, pon ese en un archivo apart
 - `aviso_horas` es un umbral previo: avisa una vez y no corta.
 - Guarda el valor anterior antes de cambiar cada pieza. Si se interrumpe, la
   siguiente pasada termina el corte.
-- No vuelve a cortar una pieza que ya cortó, aunque alguien la encienda. Lo que ya
-  estaba apagado no se anota ni se reabre.
-- Nunca se suelta solo. Lo que soltaste a mano sigue suelto mientras el saldo no
-  vuelva a superar el piso; después puede cortarse otra vez.
+- Un episodio empieza cuando el saldo llega al piso y termina cuando dos lecturas
+  seguidas lo confirman otra vez encima. Dentro de un episodio no corta dos veces la
+  misma pieza: respeta lo que alguien encienda, lo haya cortado el freno o ya
+  estuviera apagado (`ajena` en `estado`). Lo que ya estaba apagado no se reabre.
+- Avisa una vez por episodio de cada pieza que respeta y sigue encendida, con su
+  nombre, y de cada repo nuevo en el archivo del gestor. Lo que soltaste con
+  `boat-freno soltar` no avisa.
+- Nunca se suelta solo. Al terminar el episodio, todo lo que esté encendido, con
+  `soltar` o por fuera, puede cortarse en el siguiente. Lo que siga apagado conserva
+  su valor anterior, también si es sólo un repo del gestor.
 - Al soltar, no pisa lo que alguien cambió después del corte, y lo dice.
 - Si una pieza falla, corta las demás, avisa y reintenta en la siguiente pasada.
 
@@ -50,8 +56,9 @@ El freno corta la demanda automática. `boat-pool encender` y `pedir --clase pre
 siguen funcionando sobre una VM en pausa: son órdenes explícitas de una persona o
 de un alta.
 
-Los avisos son notificaciones de macOS, una por hecho. Los vigentes salen en
-`estado`. `--seco` sale distinto de 0 si algo impediría cortar.
+Los avisos son notificaciones de macOS, una por hecho; cada episodio avisa de nuevo.
+Si macOS no entrega una, la siguiente pasada la reintenta. Salen en `estado` hasta
+que termina el episodio. `--seco` sale distinto de 0 si algo impediría cortar.
 
 ## Instalar
 
@@ -63,6 +70,9 @@ tus valores. Ese archivo es privado.
 boat-freno revisar --seco
 ./instalar.sh --activar     # exige un --seco limpio y carga el LaunchAgent
 ```
+
+Con el LaunchAgent ya cargado, `./instalar.sh` corre `revisar --seco` con el código
+nuevo y no cambia el enlace si falla.
 
 ## Volver atrás
 

@@ -5,9 +5,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -17,6 +19,7 @@ freno = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(freno)
 
 HORA = 3600
+PAUSA_REAL = freno.PAUSA_S
 PISO = 10
 REPO = 'org-ejemplo/proyecto'
 AVISO = 20
@@ -50,6 +53,8 @@ if (base / ('cuelga-' + nombre)).exists():
     time.sleep(8)
 if (base / ('falla-' + nombre)).exists():
     sys.exit('fallo del doble')
+if (base / ('miente-' + nombre)).exists():
+    sys.exit()
 if nombre == 'boat':
     lecturas = (base / 'saldos').read_text().split('\n')
     if len(lecturas) > 1:
@@ -176,6 +181,23 @@ class Base(unittest.TestCase):
     def workflow(self):
         return (self.dobles / 'workflow').read_text()
 
+    def avisos(self, texto):
+        return len([linea for linea in self.llamadas('osascript') if texto in linea])
+
+    def abrir(self):
+        """Alguien enciende todo sin `boat-freno soltar`."""
+        self.privado(self.gestor, CONFIG_GESTOR)
+        for vm in self.pausadas():
+            (self.vms / vm / 'pausa.json').unlink()
+        for nombre in ('workflow', 'workflow-2'):
+            (self.dobles / nombre).write_text('active')
+
+    def recargar(self):
+        """El saldo sube y una pasada lo confirma. La siguiente vuelve a encontrarlo en el piso."""
+        self.saldo(AVISO + 1)
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.saldo(PISO - 1)
+
     def arbol(self):
         return {str(ruta.relative_to(self.base)): (ruta.lstat().st_mode, ruta.lstat().st_mtime_ns,
                                                   ruta.read_bytes() if ruta.is_file() else None)
@@ -229,6 +251,7 @@ class Saldo(Base):
             self.correr('revisar')
         # `subprocess` también duerme mientras espera a sus hijos.
         self.assertEqual(dormir.call_args_list.count(mock.call(7)), 1)
+        self.assertGreaterEqual(PAUSA_REAL, 1)
 
     def test_un_dato_malo_no_corta_y_sale_distinto_de_cero(self):
         for texto in ('', 'x', '[]', 'null', '{}', *('{"creditBalanceSeconds": %s}' % valor for valor in
@@ -248,6 +271,13 @@ class Saldo(Base):
             self.assertEqual(self.correr('revisar'), 1)
         self.assertIn('no terminó en 1 s', self.errores.getvalue())
         self.assert_abierto()
+
+    def test_al_vencer_el_plazo_terminan_tambien_los_hijos(self):
+        huella = self.base / 'huella'
+        with self.assertRaises(freno.Fallo):
+            freno.orden(['/bin/sh', '-c', '(sleep 2; touch "$0") & wait', str(huella)], 0.5)
+        time.sleep(2)
+        self.assertFalse(huella.exists())
 
     def test_avisa_una_vez_a_los_30_min_sin_lectura(self):
         self.lecturas('x')
@@ -339,13 +369,17 @@ class Corte(Base):
         self.correr('soltar')
         self.assertEqual(resto(), antes)
 
-    def test_lo_ya_apagado_no_se_anota_ni_se_reabre(self):
+    def test_lo_ya_apagado_se_anota_sin_valor_y_no_se_reabre(self):
         self.privado(self.gestor, CONFIG_GESTOR.replace('"tope":4', '"tope":0'))
         (self.vms / 'vm-1/pausa.json').write_text('{"desde": "ajena"}')
         (self.dobles / 'workflow').write_text('disabled_inactivity')
         self.assertEqual(self.correr('revisar'), 0)
-        self.assertEqual(set(self.piezas()), {self.g, 'pool:vm-2', FLUJO_2})
-        self.assertEqual(self.piezas()[self.g]['valor'], {'org-ejemplo/dos': 2})
+        self.assertEqual({nombre: registro.get('valor') for nombre, registro in self.piezas().items()},
+                         {self.g: {'org-ejemplo/dos': 2}, 'pool:vm-1': None, 'pool:vm-2': {'pausa': False},
+                          FLUJO: None, FLUJO_2: {'state': 'active'}})
+        self.assertEqual(self.correr('estado'), 0)
+        self.assertIn('pool:vm-1\tajena\tahora apagada\n', self.salida.getvalue())
+        self.assertIn('sí, 3 piezas', self.salida.getvalue())
         self.assertEqual(self.correr('soltar'), 0)
         self.assertEqual(self.topes(), {'org-ejemplo/uno': 0, 'org-ejemplo/dos': 2})
         self.assertEqual((self.pausadas(), self.workflow()), (['vm-1'], 'disabled_inactivity'))
@@ -379,6 +413,34 @@ class Corte(Base):
         self.declarar('vm-1', 'vm-2', 'vm-3')
         self.assertEqual(self.correr('revisar'), 0)
         self.assertEqual(self.pausadas(), ['vm-2', 'vm-3'])
+
+    def test_una_vm_sin_registro_no_se_toca_hasta_que_la_registran(self):
+        (self.vms / 'vm-1/registro.json').unlink()
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.assertNotIn('pool:vm-1', self.piezas())
+        self.declarar('vm-1', 'vm-2')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+
+    def test_una_pausa_ilegible_no_impide_pausar_las_demas(self):
+        # Para el pool basta con que el archivo exista.
+        (self.vms / 'vm-1/pausa.json').write_text('{')
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.assert_cortado()
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.pausadas(), ['vm-1'])
+
+    def test_una_vm_que_no_quedo_en_pausa_no_cuenta_como_cortada(self):
+        (self.dobles / 'miente-boat-pool').touch()
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.piezas()['pool:vm-1']['estado'], 'cortando')
+        self.assertEqual(self.avisos('no dejó la VM en pausa'), 2)
+
+    def test_un_gestor_que_lee_otro_tope_no_vale(self):
+        programa = self.base / 'gestor/programa.py'
+        programa.write_text(programa.read_text().replace("tope=repo['tope']", "tope=max(1, repo['tope'])"))
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
 
     def test_cambio_del_gestor_durante_el_corte_no_se_pisa(self):
         ajena = CONFIG_GESTOR.replace('"tope":4', '"tope":9')
@@ -438,6 +500,172 @@ class Corte(Base):
         self.correr('revisar')
         self.correr('revisar')
         self.assertEqual(len(self.llamadas('osascript')), 2)
+
+
+class Episodios(Base):
+    def test_lo_abierto_por_fuera_se_corta_otra_vez_y_se_avisa(self):
+        self.correr('revisar')
+        self.abrir()
+        self.privado(self.gestor, CONFIG_GESTOR.replace('"tope":4', '"tope":9'))
+        self.recargar()
+        self.assertEqual((self.pausadas(), self.workflow()), ([], 'active'))
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.assert_cortado()
+        self.assertEqual(self.avisos('Saldo en el piso'), 2)
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.topes(), {**TOPES, 'org-ejemplo/uno': 9})
+        self.assertEqual((self.pausadas(), self.workflow()), ([], 'active'))
+
+    def test_lo_soltado_se_corta_otra_vez_y_se_avisa(self):
+        self.correr('revisar')
+        self.correr('soltar')
+        self.recargar()
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+        self.assertEqual(self.avisos('Saldo en el piso'), 2)
+
+    def test_un_gestor_encendido_en_parte_se_corta_y_restaura_entero(self):
+        self.correr('revisar')
+        self.privado(self.gestor, CONFIG_GESTOR.replace('"tope":4', '"tope":9').replace('"tope" : 2', '"tope" : 0'))
+        self.recargar()
+        self.recargar()
+        self.assertEqual(self.topes(), {'org-ejemplo/uno': 9, 'org-ejemplo/dos': 0})
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.topes(), dict.fromkeys(TOPES, 0))
+        self.assertEqual(self.piezas()[self.g]['valor'], {'org-ejemplo/uno': 9, 'org-ejemplo/dos': 2})
+        self.assertEqual(self.avisos('Saldo en el piso'), 2)
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.topes(), {'org-ejemplo/uno': 9, 'org-ejemplo/dos': 2})
+
+    def test_un_repo_que_alguien_abrio_y_volvio_a_cerrar_no_se_reabre(self):
+        self.correr('revisar')
+        cerrado = self.gestor.read_text(encoding='utf-8')
+        self.privado(self.gestor, cerrado.replace('"tope":0', '"tope":4'))
+        self.recargar()
+        self.privado(self.gestor, cerrado)
+        self.correr('revisar')
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.topes(), {'org-ejemplo/uno': 0, 'org-ejemplo/dos': 2})
+
+    def test_lo_que_sigue_apagado_conserva_su_registro(self):
+        self.correr('revisar')
+        antes = self.piezas()
+        self.recargar()
+        self.assertEqual(self.piezas(), antes)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.piezas(), antes)
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
+
+    def test_una_sola_lectura_alta_no_empieza_otro_episodio(self):
+        self.correr('revisar')
+        self.abrir()
+        self.saldo(PISO + 1, PISO - 1)
+        lecturas = len(self.llamadas('boat '))
+        self.correr('revisar')
+        self.assertEqual(len(self.llamadas('boat ')) - lecturas, 2)
+        self.correr('revisar')
+        self.assert_abierto()
+
+    def test_lo_que_no_se_pudo_leer_al_recargar_conserva_su_registro(self):
+        self.correr('revisar')
+        antes = self.piezas()
+        self.abrir()
+        (self.dobles / 'falla-gh').touch()
+        self.recargar()
+        self.assertEqual(self.piezas(), {flujo: antes[flujo] for flujo in (FLUJO, FLUJO_2)})
+        (self.dobles / 'falla-gh').unlink()
+        self.recargar()
+        self.assertEqual(self.piezas(), {})
+
+    def test_el_segundo_corte_pausa_el_proyecto_con_una_sola_orden(self):
+        self.declarar('vm-1', 'vm-2', 'vm-3')
+        self.correr('revisar')
+        for vm in ('vm-1', 'vm-3'):
+            (self.vms / vm / 'pausa.json').unlink()
+        self.recargar()
+        self.correr('revisar')
+        self.assertEqual(self.pausadas(), ['vm-1', 'vm-2', 'vm-3'])
+        self.assertEqual(self.llamadas('boat-pool pausar'), [f'boat-pool pausar {REPO}'] * 2)
+
+    def test_el_aviso_de_corte_sin_entregar_se_reintenta(self):
+        (self.dobles / 'falla-osascript').touch()
+        self.correr('revisar')
+        (self.dobles / 'falla-osascript').unlink()
+        for _ in range(2):
+            self.assertEqual(self.correr('revisar'), 0)
+            self.assertEqual(self.avisos('Saldo en el piso'), 2)
+
+    def test_una_pieza_que_no_se_puede_cortar_avisa_en_cada_episodio(self):
+        # Sin nada en el diario, sólo los avisos dicen que hubo un episodio.
+        self.programa(minimo=1)
+        self.declarar()
+        self.privado(self.config, json.dumps({**self.ajustes, 'workflows': []}))
+        self.correr('revisar')
+        self.saldo(PISO + 1, PISO - 1)
+        self.correr('revisar')
+        self.correr('revisar')
+        self.assertEqual(self.avisos('no acepta tope 0'), 1)
+        self.recargar()
+        self.correr('revisar')
+        self.assertEqual(self.avisos('no acepta tope 0'), 2)
+
+    def test_respeta_lo_que_ya_estaba_apagado_y_alguien_abre(self):
+        (self.vms / 'vm-1/pausa.json').write_text('{"desde": "ajena"}')
+        (self.dobles / 'workflow').write_text('disabled_manually')
+        self.correr('revisar')
+        (self.vms / 'vm-1/pausa.json').unlink()
+        (self.dobles / 'workflow').write_text('active')
+        for _ in range(2):
+            self.assertEqual(self.correr('revisar'), 0)
+            self.assertEqual((self.pausadas(), self.workflow()), (['vm-2'], 'active'))
+            for nombre in ('pool:vm-1', FLUJO):
+                self.assertEqual(self.avisos(f'Sigue encendido y no se corta: {nombre}'), 1)
+        self.correr('revisar', '--seco')
+        self.assertIn('sin_lugar: sigue abierta pool:vm-1', self.salida.getvalue())
+        self.assertEqual(self.correr('soltar', 'pool:vm-1'), 0)
+        self.assertEqual(self.pausadas(), ['vm-2'])
+        self.assertEqual(self.correr('soltar'), 0, self.errores.getvalue())
+        self.assert_abierto()
+        self.recargar()
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+
+    def test_avisa_una_vez_por_episodio_de_lo_que_sigue_encendido(self):
+        nuevo = '"repos": [{"repo": "org-ejemplo/tres", "tope": 3},'
+        self.correr('revisar')
+        self.privado(self.gestor, self.gestor.read_text(encoding='utf-8').replace('"repos": [', nuevo))
+        (self.vms / 'vm-1/pausa.json').unlink()
+        self.correr('soltar', 'pool:vm-2')
+        for _ in range(2):
+            self.assertEqual(self.correr('revisar'), 0)
+            self.assertEqual(self.avisos('Sigue encendido'), 2)
+        for nombre in (f'{self.g} (org-ejemplo/tres)', 'pool:vm-1'):
+            self.assertEqual(self.avisos(f'Sigue encendido y no se corta: {nombre}'), 1)
+        self.assertEqual((self.topes()['org-ejemplo/tres'], self.pausadas()), (3, []))
+        self.recargar()
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.piezas()[self.g]['valor'], {**TOPES, 'org-ejemplo/tres': 3})
+        self.assertEqual((set(self.topes().values()), self.pausadas()), ({0}, ['vm-1', 'vm-2']))
+        (self.vms / 'vm-1/pausa.json').unlink()
+        self.correr('revisar')
+        self.assertEqual(self.avisos('Sigue encendido y no se corta: pool:vm-1'), 2)
+
+    def test_avisa_si_no_puede_comprobar_lo_cortado(self):
+        self.correr('revisar')
+        self.gestor.chmod(0o644)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.avisos('No se pudo comprobar gestor:'), 1)
+
+    def test_lee_un_diario_del_formato_anterior(self):
+        self.correr('revisar')
+        ruta = self.estado / 'diario.json'
+        self.privado(ruta, json.dumps({'soltado': False, 'piezas': {
+            nombre: {'estado': 'cortada', 'valor': registro['valor'], 'marca': registro['marca'], 'avisada': True}
+            for nombre, registro in self.piezas().items()}}))
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
 
 
 class Interrupciones(Base):
@@ -608,6 +836,8 @@ class Consulta(Base):
                 ('bajo', lambda: None, PISO - 1, 0, 'ahora cortaría'),
                 ('alto', lambda: None, PISO + 1, 0, 'ahora no cortaría'),
                 ('cortado', cortar, PISO - 1, 0, 'cortada'),
+                ('ya apagada', lambda: (self.vms / 'vm-1/pausa.json').write_text('{}'), PISO - 1, 0, 'ya estaba apagada'),
+                ('recargado', lambda: (cortar(), self.correr('soltar', 'pool:vm-1')), AVISO + 1, 0, 'ahora no cortaría'),
                 ('gestor viejo', lambda: self.programa(minimo=1), PISO - 1, 1, ''),
                 ('main atrasado', lambda: self.exigir_main(minimo=1), PISO + 1, 1, ''),
                 ('aviso', lambda: None, AVISO - 5, 0, 'faltan 0.0 h para el aviso (20 h) y 5.0 h para el corte (10 h)'),
@@ -626,6 +856,12 @@ class Consulta(Base):
         self.lecturas('x')
         self.assertEqual(self.correr('revisar', '--seco'), 1)
         self.assertIn('se cortaría', self.salida.getvalue())
+
+    def test_seco_falla_si_no_puede_escribir_junto_al_gestor(self):
+        self.gestor.parent.chmod(0o500)
+        self.addCleanup(self.gestor.parent.chmod, 0o700)
+        self.assertEqual(self.correr('revisar', '--seco'), 1)
+        self.assertIn('sin permiso para escribir', self.errores.getvalue())
 
     def test_seco_dice_que_contestaria_el_pool(self):
         self.correr('revisar', '--seco')
@@ -679,7 +915,25 @@ class Instalador(Base):
         self.assertTrue(all(ruta.exists() for ruta in versiones))
         self.assertIn(str(versiones[0]), proceso.stdout)
         self.assertFalse(self.agente.exists())
-        self.assertFalse(self.llamadas('launchctl'))
+        self.assertEqual(self.llamadas('launchctl'), self.llamadas('launchctl print '), 'sólo consulta')
+
+    def test_con_el_agente_cargado_revisa_el_codigo_nuevo_antes_de_enlazarlo(self):
+        origen = self.base / 'origen'
+        shutil.copytree(RAIZ, origen)
+        (origen / 'boat_freno.py').write_text('#!/bin/sh\necho "freno $*" >> "$DOBLES/llamadas"\nexit "${SECO:-0}"\n')
+
+        def instalar(seco):
+            with mock.patch.dict(os.environ, SECO=seco):
+                return subprocess.run([str(origen / 'instalar.sh')], capture_output=True, text=True).returncode
+        self.assertEqual(instalar('1'), 0)
+        self.assertFalse(self.llamadas('freno '), 'sin agente cargado no hace falta')
+        anterior = self.enlace.resolve()
+        (self.base / 'bin/launchctl').write_text('#!/bin/sh\n')
+        self.assertNotEqual(instalar('1'), 0)
+        self.assertEqual(self.enlace.resolve(), anterior)
+        self.assertEqual(self.llamadas('freno '), ['freno revisar --seco'])
+        self.assertEqual(instalar('0'), 0)
+        self.assertNotEqual(self.enlace.resolve(), anterior)
 
     def test_activar_exige_una_revision_en_seco_limpia(self):
         self.instalar()

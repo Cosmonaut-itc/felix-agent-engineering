@@ -28,6 +28,10 @@ case "$modo" in
     mkdir -p "$version" "${bin%/*}"
     cp "$origen/boat_freno.py" "$origen/$etiqueta.plist" "$version/"
     chmod 700 "$version/boat_freno.py"
+    if launchctl print "$dominio/$etiqueta" >/dev/null 2>&1 && ! "$version/boat_freno.py" revisar --seco; then
+      echo 'boat-freno: el LaunchAgent está cargado y el código nuevo no pasa --seco; no cambió el enlace' >&2
+      exit 1
+    fi
     if [ -L "$bin" ]; then
       printf 'Anterior: %s\n' "$(readlink "$bin")"
     elif [ -e "$bin" ]; then
