@@ -1132,7 +1132,7 @@ PY_LAUNCHER
 
 laptop_warnings() {
     local command payload output
-    for command in 'docker run alpine' 'docker compose up' 'docker start app' 'docker build .' orb orbctl 'open -a OrbStack' 'colima start' 'bun dev' 'pnpm run dev' 'npm run dev' 'yarn dev' 'next dev' vite 'bun test' 'pnpm test' 'npm run build' 'yarn e2e' 'pnpm gate' vitest jest 'playwright test' 'turbo run build' xcodebuild ./gradlew 'expo run:ios' postgres 'pg_ctl start' 'pnpm --filter web dev' 'scp file host:/tmp; npm test' 'ssh mini true; bun test' 'scp a mini:/tmp && npm run build' 'printf "ssh x"; docker compose up' $'ssh mini true\nbun test' $'ssh mini true &&\nbun test' $'ssh mini true;\n\nbun test' $'# Comprobar cambios\nbun test' $'echo "a\nb"\nbun test' $'npm run \\\nbuild'; do
+    for command in 'docker run alpine' 'docker compose up' 'docker start app' 'docker build .' orb orbctl 'open -a OrbStack' 'colima start' 'bun dev' 'pnpm run dev' 'npm run dev' 'yarn dev' 'next dev' vite 'bun test' 'pnpm test' 'npm run build' 'yarn e2e' 'pnpm gate' vitest jest 'playwright test' 'turbo run build' xcodebuild ./gradlew 'expo run:ios' postgres 'pg_ctl start' 'pnpm --filter web dev' 'scp file host:/tmp; npm test' 'ssh mini true; bun test' 'scp a mini:/tmp && npm run build' 'printf "ssh x"; docker compose up' $'ssh mini true\nbun test' $'ssh mini true &&\nbun test' $'ssh mini true;\n\nbun test' $'# Comprobar cambios\nbun test' $'echo "a\nb"\nbun test' $'npm run \\\nbuild' $'# don\'t\nbun test'; do
         payload=$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")
         output=$(hook "$payload")
         printf '%s' "$output" | python3 -c '
@@ -1163,7 +1163,7 @@ laptop_lock() {
     case "$(uname)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
     mkdir -p "$bin"
     ln -sf "$REPO/bin/pao-ligero" "$bin/pao-ligero"
-    for command in tsc 'bunx tsc --noEmit' 'bunx --no-install tsc' 'bun x tsc -p .' 'pnpm exec eslint src' 'pnpm --filter web exec tsc' './node_modules/.bin/oxlint .' 'bun run typecheck' 'pnpm lint:web' 'npm run check-types' 'cd web && pnpm --filter web lint 2>&1 | tail' 'time bun run lint' 'FOO=1 tsc' 'for d in a b; do (cd $d && bun run lint); done' 'pao-ligero pnpm lint && pnpm typecheck' 'bun test; tsc' $'cd web\npnpm lint' $'cat > a <<E && pnpm lint\ntexto\nE' $'cat > a <<\'E\'\ndon\'t\nE\npnpm lint' 'timeout 120 npx tsc' 'timeout -k 5 300 pnpm lint' 'nohup bun run typecheck &' 'if pnpm lint; then echo ok; fi' $'cd web # el doc no menciona; nada\npnpm lint' 'pao-ligero true; timeout 9 bunx tsc'; do
+    for command in tsc 'bunx tsc --noEmit' 'bunx --no-install tsc' 'bun x tsc -p .' 'pnpm exec eslint src' 'pnpm --filter web exec tsc' './node_modules/.bin/oxlint .' 'bun run typecheck' 'pnpm lint:web' 'npm run check-types' 'cd web && pnpm --filter web lint 2>&1 | tail' 'time bun run lint' 'FOO=1 tsc' 'for d in a b; do (cd $d && bun run lint); done' 'pao-ligero pnpm lint && pnpm typecheck' 'bun test; tsc' $'cd web\npnpm lint' $'cat > a <<E && pnpm lint\ntexto\nE' $'cat > a <<\'E\'\ndon\'t\nE\npnpm lint' 'timeout 120 npx tsc' 'timeout -k 5 300 pnpm lint' 'nohup bun run typecheck &' 'if pnpm lint; then echo ok; fi' $'cd web # el doc no menciona; nada\npnpm lint' 'pao-ligero true; timeout 9 bunx tsc' $'# don\'t\npnpm lint' "echo '# tipos' && pnpm typecheck"; do
         PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")" | python3 -c '
 import json, sys
 value = json.load(sys.stdin)["hookSpecificOutput"]

@@ -30,13 +30,12 @@ try:
     # El cuerpo de un heredoc es texto, y una cadena de varias líneas es un argumento.
     heredoc = r"<<-?[ \t]*[\x27\x22\\]?(\w+)\b[\x27\x22]?([^\n]*)\n(?:.*?\n)?\t*\1$"
     command = re.sub(heredoc, r"\2", command.replace("\\\n", " "), flags=re.S | re.M)
+    # Los comentarios se quitan antes de separar palabras: un apóstrofo ahí no abre una cadena.
+    comment = r"(\x27[^\x27]*\x27|\x22(?:\\.|[^\x22\\])*\x22|\\.)|(?<![^\s;&|()])#[^\n]*"
+    command = re.sub(comment, r"\1", command, flags=re.S)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()\n")
     lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
-    tokens, comment = [], False
-    for token in lexer:
-        comment = "\n" not in token if comment else token.startswith("#")
-        if not comment:
-            tokens.append(token)
+    tokens = list(lexer)
     heavy = light = False
 
     def boundary(token):
