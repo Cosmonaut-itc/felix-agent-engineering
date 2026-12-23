@@ -212,24 +212,30 @@ class Expansiones(Escenario):
         self.at(200)
         self.rejected('plazo alargado sin expansión del libro')
 
-    def corte_durante_el_arranque(self):
+    def corte_durante_el_arranque(self, raw=600000):
         """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista."""
         self.rate = 4
         self.roomy()
-        self.inaugurate(raw=600000)
+        self.inaugurate(raw=raw)
         self.at(80)
-        p, _ = self.authority_pool()
-        vm = p.vms['vm-dos']
-        vm.id, vm.prepared, vm.apt = vm.registration(self.h.api.now)
-        p.authority.expansion(vm, 'resume', 9000).send(lambda: p.boat.power(vm, 'resume', ttl=9000))
+        p, vm = self.authority_pool()
+        dos = p.vms['vm-dos']
+        dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
+        p.authority.expansion(dos, 'resume', 9000).send(lambda: p.boat.power(dos, 'resume', ttl=9000))
         self.passed(100)
+        return p, vm
 
-    def test_plazo_que_boat_cuenta_otra_vez_al_quedar_lista(self):
+    def lista(self, plazo):
+        """La VM dos queda lista con un plazo que Boat da con milisegundos."""
+        self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + plazo).replace('Z', '.100Z'))
+
+    def test_plazo_que_crece_al_quedar_lista_la_vm(self):
+        # Respondida en 80: el conteo nuevo empieza en 130.1 o en 500.1, éste a 420 s de una respuesta en 80.1.
         for lista in (130, 80 + pool.RESUME_TIMEOUT):
             with self.subTest(lista=lista):
                 self.setUp()
                 self.corte_durante_el_arranque()
-                self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + lista + 9000))
+                self.lista(lista + 9000)
                 self.at(lista + 1)
                 code, out, err = self.pedir('tras-arranque', repo='ejemplo/dos')
                 self.assertEqual(code, 0, err)
@@ -237,13 +243,37 @@ class Expansiones(Escenario):
                 self.assertFalse(self.book()['blocked'])
                 self.passed(lista + 60)
                 session, = (row for row in self.book()['sessions'].values() if row['vm'] == DOS)
-                self.assertEqual(session['end'], NOW + lista + 9000 + 100)
+                self.assertEqual(session['end'], NOW + lista + 9001 + 100)
 
     def test_plazo_alargado_despues_del_arranque_no_pasa(self):
         self.corte_durante_el_arranque()
-        self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + 81 + pool.RESUME_TIMEOUT + 9000))
+        self.lista(80 + authority.RECOUNT + 9000)
         self.at(90 + pool.RESUME_TIMEOUT)
         self.rejected('plazo alargado sin expansión del libro')
+
+    def test_arranque_sin_credito_para_el_segundo_conteo_no_sale(self):
+        # Alcanza para 2 × (9000 + 100) y no para los 421 s que puede crecer el plazo.
+        with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
+            self.corte_durante_el_arranque(raw=211041)
+        self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
+
+    def test_el_corte_del_arranque_guarda_credito_para_el_segundo_conteo(self):
+        # 211042 es lo justo; 160 más por lo que el doble gasta de sobra antes de que arranque la VM dos.
+        p, vm = self.corte_durante_el_arranque(raw=211042 + 160)
+        with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
+            p.authority.expansion(vm, 'renew', 300)
+        self.lista(80 + pool.RESUME_TIMEOUT + 9000)
+        self.passed(80 + pool.RESUME_TIMEOUT + 60)
+        self.assertFalse(self.book()['blocked'])
+
+    def test_el_resto_se_suelta_con_la_vm_lista(self):
+        self.corte_durante_el_arranque()
+        self.lista(130 + 9000)
+        pendiente = lambda: authority.Authority.unabsorbed(self.book(), self.published())
+        self.passed(80 + authority.RECOUNT)
+        self.assertEqual([row[0] for row in pendiente()], [2 * (authority.RECOUNT - 51)])
+        self.passed(80 + authority.RECOUNT + 1)
+        self.assertEqual(pendiente(), [])
 
 
 class Limites(Escenario):

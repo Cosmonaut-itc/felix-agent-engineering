@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import budget
 from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
-from admission import separate_external, utc, weighted
+from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
+from admission import same_factor, separate_external, utc, weighted
 from pool import READY, RESUME_TIMEOUT, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive
 from pool import private_dir, remove
 
@@ -23,17 +23,21 @@ EXPANSION_WINDOW = 60
 # Lo liquidado, cerrado o soltado hace más de esto se resume en `pruned`.
 RETENTION = 6 * 3600
 # Cotas de la garantía de expansión. El peor caso de una petición es
-# FACTOR_MAX × (TTL_MAX + COLA_MAX) segundos ponderados.
+# FACTOR_MAX × (RECOUNT + TTL_MAX + COLA_MAX) segundos ponderados.
 COLA_MAX = 600
 FACTOR_MAX = 4
 # Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
 # pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
 APPLY_MARGIN = 600
+# Lo más tarde, desde la respuesta de un arranque, que Boat vuelve a contar su
+# TTL al dejar la VM lista. La respuesta se guarda truncada: un segundo más.
+RECOUNT = RESUME_TIMEOUT + 1
 # Lo más lejos que llega, desde el fin de un corte, el gasto de una expansión
-# concedida bajo ese corte: plazo local de envío, margen de aplicación, TTL y
-# cola. Una VM sin plazo se proyecta al menos hasta vigente_hasta + HORIZON,
-# para que ninguna expansión cuente con crédito que esa VM ya gasta.
-HORIZON = EXPANSION_WINDOW + APPLY_MARGIN + TTL_MAX + COLA_MAX
+# concedida bajo ese corte: plazo local de envío, margen de aplicación, segundo
+# conteo de un arranque, TTL y cola. Una VM sin plazo se proyecta al menos hasta
+# vigente_hasta + HORIZON, para que ninguna expansión cuente con crédito que esa
+# VM ya gasta.
+HORIZON = EXPANSION_WINDOW + APPLY_MARGIN + RECOUNT + TTL_MAX + COLA_MAX
 
 
 def roots():
@@ -407,8 +411,13 @@ class Authority:
             require(book['generation'] == generation, 'conciliación pendiente')
             if book['proof'] != digest(data):
                 raise Moved('corte sin asentar')
+        # Conciliar suelta la expansión de una VM parada: su plazo se anota antes, para acreditar esa parada.
+        answered = {}
+        for item in book['expansions'].values():
+            if item['state'] == 'respondida':
+                answered.setdefault(item['vm'], set()).add(item['hasta'])
         self.settle_expansions(book, observed)
-        reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
+        reserved = sum(seconds for seconds, _, _ in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
         check_guarantees(data, self.pool.vms)
         ours = {row['id'] for row in data['garantias'].values()}
@@ -427,6 +436,7 @@ class Authority:
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data)
+            self.extend_late_stops(book, data, observed, answered)
             reconcile(book, data, args, live)
             prune(book, data['corte'], observed)
 
@@ -440,17 +450,67 @@ class Authority:
             if ours and old and row['fin'] > old['end']:
                 require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
 
+    def extend_late_stops(self, book, data, observed, answered):
+        """Alarga hasta su parada la sesión de una VM del pool que Boat apagó después de su fin acreditado.
+
+        Es gasto ya hecho, no un plazo nuevo. Exige la parada que Boat muestra ahora, la identidad de la sesión
+        y un `archiveAfter` nulo o acreditado: el fin de la sesión menos su cola, o el de una expansión que Boat
+        respondió (`answered`). Una pendiente no acredita nada: conciliar tampoco la reconoce en una VM parada.
+        """
+        vms = {vm.get('id'): vm for vm in observed}
+        for row in data['liquidaciones']:
+            session = book['sessions'].get(row['session'])
+            if not session or row['closed'] is not True or amount(row['through']) <= session['end']:
+                continue
+            identity, vm = book['inventory'][row['session']], vms.get(session['vm'], {})
+            name = identity['nombre']
+            subject = f'{name} ({session["vm"]}) paró después de su fin acreditado y '
+            require(name in self.pool.vms, subject + 'no es del pool')
+            guarantee = data['garantias'].get(name)
+            require(guarantee, subject + 'está sin garantía declarada: falta la cola que acredita su plazo')
+            deadlines = {session['end'] - amount(guarantee['cola_s'])} | answered.get(session['vm'], set())
+            try:
+                factor = same_factor(vm.get('billingMultiplier', session['factor']), session['factor'])
+            except INVALID:
+                factor = False
+            checks = (
+                (not billing(vm.get('state')), 'estado'),
+                (vm.get('stoppedAt') and boat_end(vm, 'stoppedAt') == row['through'], 'stoppedAt'),
+                (vm.get('name') == name, 'nombre'),
+                (vm.get('createdAt') == identity['creada'], 'createdAt'),
+                (vm.get('type', identity['tipo']) == identity['tipo'], 'tipo'),
+                (factor, 'multiplicador'),
+                (vm.get('archiveAfter') is None or boat_deadline(vm) in deadlines, 'archiveAfter'),
+            )
+            for ok, field in checks:
+                require(ok, f'{subject}no cuadra: {field}')
+            session['end'] = row['through']
+
     @staticmethod
-    def unabsorbed(book, data):
-        """Reservas abiertas cuyo efecto el corte todavía no proyecta.
+    def latest(item):
+        """El mayor archiveAfter que explica una respondida, con el segundo conteo que Boat aún puede hacer."""
+        if item['action'] != 'resume' or item.get('fijado'):
+            return item['hasta']
+        return max(item['hasta'], item['respondida'] + RECOUNT + item['ttl'])
+
+    @classmethod
+    def unabsorbed(cls, book, data):
+        """(segundos, micro, arranques) de cada reserva abierta que el corte todavía no proyecta.
 
         Una respondida cuyo plazo ya está dentro de la sesión del corte sigue
         abierta en el libro, pero su coste ya cuenta en la proyección: restarla
-        otra vez sería cobrar dos veces el mismo tramo.
+        otra vez sería cobrar dos veces el mismo tramo. De un arranque queda
+        contada la parte de su reserva hasta donde aún puede crecer el plazo.
         """
-        return [item for item in book['expansions'].values()
-                if item['state'] == 'pendiente' or item['vm'] not in data['sesiones']
-                or data['sesiones'][item['vm']]['servicio_hasta'] < item['hasta']]
+        rows = []
+        for item in book['expansions'].values():
+            projected = data['sesiones'].get(item['vm'], {}).get('servicio_hasta')
+            if item['state'] == 'pendiente' or projected is None or projected < item['hasta']:
+                rows.append((item['seconds'], item['micro'], item['starts']))
+            elif (rest := cls.latest(item) - projected) > 0:
+                span = item['ttl'] + item.get('cola_s', 0) + item.get('conteo_s', 0)
+                rows.append((-(-item['seconds'] * rest // span), -(-item['micro'] * rest // span), 0))
+        return rows
 
     @staticmethod
     def covered(book):
@@ -471,9 +531,10 @@ class Authority:
         TTL y la cola de su garantía. Un emisor vivo, o de otro host, la
         mantiene abierta. Una VM que Boat ya no lista no puede recibirla.
 
-        Boat cuenta el TTL de un arranque otra vez al dejar la VM lista. La
-        respuesta sigue ese plazo sólo si el conteo empezó dentro de
-        RESUME_TIMEOUT; más allá, es un alargue que nadie pidió.
+        El plazo de un arranque puede crecer al quedar lista la VM, como si Boat
+        contara su TTL otra vez. La respuesta sigue ese plazo sólo hasta
+        `latest`; más allá, es un alargue que nadie pidió. Con la VM lista y
+        pasado RECOUNT, el plazo queda fijado.
         """
         vms = {vm.get('id'): vm for vm in observed}
         now = int(self.pool.now())
@@ -495,8 +556,10 @@ class Authority:
                 item.update(state='respondida', respondida=now, hasta=after if after else now + item['ttl'])
             if item['action'] == 'resume' and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
                 after = boat_end(vm, 'archiveAfter')
-                if item['hasta'] < after <= item['respondida'] + RESUME_TIMEOUT + item['ttl']:
+                if item['hasta'] < after <= self.latest(item):
                     item['hasta'] = after
+                if now > item['respondida'] + RECOUNT:
+                    item['fijado'] = True
             if vm is None or (not live and vm.get('stoppedAt')
                               and boat_end(vm, 'stoppedAt') >= item['respondida']):
                 del expansions[key]
@@ -529,7 +592,8 @@ class Authority:
             require(info.get('state') in (READY if action == 'renew' else STOPPED), 'estado sin expansión')
             self.require_no_stop(book, vm.id)
             tail = amount(guarantee['cola_s'])
-            seconds = weighted(ttl + tail, guarantee['factor'])
+            recount = RECOUNT if action == 'resume' else 0
+            seconds = weighted(ttl + tail + recount, guarantee['factor'])
             rate = budget.seconds(limits['creditSecondsPerDollar'])
             micro = (seconds * MICRO + rate - 1) // rate
             starts = int(action == 'resume')
@@ -539,7 +603,7 @@ class Authority:
             now = int(self.pool.now())
             # Ninguna expansión pasa del fin acreditado de una VM sin plazo: después
             # de él, el gasto de esa VM no está en la proyección (defensa del horizonte).
-            reach = now + EXPANSION_WINDOW + APPLY_MARGIN + ttl + tail
+            reach = now + EXPANSION_WINDOW + APPLY_MARGIN + recount + ttl + tail
             for key, row in data['sesiones'].items():
                 if row.get('sin_plazo') is True:
                     require(reach <= row['fin'],
@@ -547,17 +611,17 @@ class Authority:
                             f'de la VM sin plazo {key} ({row["nombre"]})')
             open_ = self.unabsorbed(book, data)
             projection = book['projection']
-            free = min(int(v) for v in projection['cycles'].values()) - sum(e['seconds'] for e in open_)
-            cap = min(projection['months'].values()) - sum(e['micro'] for e in open_)
+            free = min(int(v) for v in projection['cycles'].values()) - sum(e[0] for e in open_)
+            cap = min(projection['months'].values()) - sum(e[1] for e in open_)
             live_starts = amount(limits['starts']['day']['remaining']) - amount(self.pool.thresholds['reserva_arranques'])
-            launches = min(projection['starts'], live_starts) - sum(e['starts'] for e in open_)
+            launches = min(projection['starts'], live_starts) - sum(e[2] for e in open_)
             require(free >= seconds, 'reserva insuficiente: crédito incluido')
             require(cap >= micro, 'reserva insuficiente: tope mensual')
             require(launches >= starts, 'reserva insuficiente: arranques')
             key = uuid4().hex
             book['expansions'][key] = dict(
                 vm=vm.id, name=vm.name, action=action, ttl=ttl, cola_s=tail, seconds=seconds, micro=micro,
-                starts=starts,
+                starts=starts, conteo_s=recount,
                 creada=now, plazo=now + EXPANSION_WINDOW, host=self.pool.host, pid=os.getpid(),
                 state='pendiente', respondida=None, hasta=None)
             self.commit(book)
@@ -738,9 +802,14 @@ class Authority:
             except Refresh:
                 raise
             except (Denied,) + INVALID:
-                if book['generation'] == self.installation() and not book.get('blocked'):
-                    book['blocked'] = True
-                    self.commit(book)
+                # Sobre el libro guardado: validar ya concilió esta copia, y perdería la expansión que acredita
+                # una parada que ningún corte ha cerrado todavía. Lo que Boat ya mostró de las demás se conserva.
+                stored = self.load()
+                stored['expansions'].update({key: item for key, item in book['expansions'].items()
+                                             if key in stored['expansions']})
+                if stored['generation'] == self.installation() and not stored.get('blocked'):
+                    stored['blocked'] = True
+                    self.commit(stored)
                 raise
             if self.pool.now() + duration >= deadline:
                 if after > deadline:

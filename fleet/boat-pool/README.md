@@ -26,7 +26,8 @@ renovación es una **expansión acotada**:
 - Antes de enviar, el libro reserva el peor caso
   `factor × (TTL + cola_s)` segundos ponderados contra el crédito incluido
   libre de la proyección, y su equivalente en microUSD contra el margen del
-  tope mensual. Un arranque reserva además un arranque diario.
+  tope mensual. Un arranque reserva además un arranque diario y
+  `RECOUNT` = 421 s más de VM, por lo que puede crecer su plazo.
 - La petición lleva un plazo local de 60 s que se comprueba justo antes de
   enviar. Vencido, no se envía y la reserva se suelta.
 - La reserva se libera sólo con hechos de Boat: la VM parada o archivada con
@@ -41,29 +42,33 @@ renovación es una **expansión acotada**:
   el plazo que se da a Boat para aplicar una petición ya enviada. Si en ese
   tiempo Boat muestra el plazo nuevo, la reserva pasa a respondida y sigue
   hasta la parada.
-- Boat cuenta el TTL de un arranque otra vez cuando la VM queda lista, así que
-  el plazo de la respuesta puede crecer unos segundos después de un corte. La
-  reserva sigue ese plazo si el conteo empezó dentro de `RESUME_TIMEOUT`
-  (420 s) desde la respuesta. Un plazo mayor se rechaza como alargue sin
-  expansión.
+- El plazo de un arranque puede crecer cuando la VM queda lista, después de un
+  corte que ya lo anotó. Se observó una vez, con 50 s, y es compatible con que
+  Boat cuente el TTL de nuevo en ese momento; su documentación no lo dice. La
+  reserva sigue el plazo nuevo si cabe en `RECOUNT` desde la respuesta: los
+  420 s de `RESUME_TIMEOUT` y uno por el truncado. Dentro de ese margen no se
+  distingue de un alargue ajeno, pero su coste ya está reservado. Un plazo
+  mayor se rechaza como alargue sin expansión.
+- El corte que ya proyecta el primer plazo deja contado sólo lo que aún puede
+  crecer. Ese resto se suelta con la VM lista y `RECOUNT` vencido.
 - Un emisor suspendido conserva su reserva: en el peor caso, un TTL de VM
   por petición pendiente, contado en el libro.
 
 **Riesgo residual.** Una VM ajena sin plazo (`sin_plazo`) se proyecta en
 cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
-60 + 600 + 10 800 + 600 = 12 060 s es lo más lejos que llega el gasto de una
-expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
-`TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
+60 + 600 + 421 + 10 800 + 600 = 12 481 s es lo más lejos que llega el gasto de
+una expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
+`RECOUNT`, `TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
 acaba antes y niega una expansión que pase de ese fin, así que ninguna
 expansión cuenta con crédito que la VM sin plazo ya gasta. Lo único que
 puede escapar a la proyección es una
 petición de un emisor muerto que Boat aplica más de `APPLY_MARGIN` (600 s)
 después de que una pasada viera muerto al emisor. Por petición cuesta como
-mucho `FACTOR_MAX × (TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
+mucho `FACTOR_MAX × (RECOUNT + TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
 tarifa que Boat informa en `limites`. La autoridad y el generador rechazan una
 garantía con `factor` por encima de `FACTOR_MAX` = 4 o `cola_s` por encima de
-`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 400 = 45 600 s, USD 0.456
-por petición (USD 0.228 con multiplicador 2). Sólo las VMs del pool envían
+`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 821 = 47 284 s, USD 0.473
+por petición (USD 0.236 con multiplicador 2). Sólo las VMs del pool envían
 expansiones, así que `FACTOR_MAX` acota sus garantías y no las de VMs ajenas
 (una xlarge informa 5.555555555555555). Además, el plazo que esa petición
 alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad
@@ -277,7 +282,14 @@ publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
   nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
   (`servicio_hasta`). Una VM en transición (arrancando o parando) entra
   como viva. Un `stoppedAt` de una VM detenida o archivada fija el
-  cierre de su generación.
+  cierre de su generación. `archiveAfter` no garantiza el apagado: una VM del
+  pool puede parar después de su fin acreditado (`archiveAfter + cola_s`). El
+  corte la cobra hasta su `stoppedAt` si nombre, `createdAt`, tipo y
+  multiplicador son los de la sesión, su garantía sigue declarada con la misma
+  `cola_s` y `archiveAfter` es nulo, el del último corte o el que Boat respondió
+  a una expansión del libro. Si no, no publica y el motivo nombra el dato. Mientras
+  siga encendida fuera de plazo el corte tampoco se publica. Una VM ajena con
+  parada tardía sigue sin publicar.
 - **Estado local**: `revision` y sesiones del libro, `instalacion` de
   `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
   liquidaciones cerradas se repiten tal cual. Cada sesión viva iniciada antes
