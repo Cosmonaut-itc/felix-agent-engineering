@@ -314,15 +314,19 @@ class Reserva(Base):
     """A-07: la reserva de un emisor muerto sigue contada mientras Boat puede aplicar su petición."""
 
     def test_a07_reserva_sigue_y_patch_tardio_no_pasa_el_tope(self):
-        # Mes con USD 249.80 cargados: quedan USD 0.19 tras la cota externa.
+        # Mes con USD 249.70 cargados: quedan USD 0.29 tras la cota externa. Cada petición cabe sola; las dos, no.
         self.rate = 10
+        for row in self.operator['movimientos']:
+            if row['id'] == 'b':
+                row['usd'] = '136.70'
+        self.declare()
         # Con crédito para ambas peticiones se aísla la negativa por tope mensual.
         self.inaugurate(raw=240000)
         self.passed(180)
         p, vm = self.authority_pool()
         first = p.authority.expansion(vm, 'renew', 9000)
         item, = self.book()['expansions'].values()
-        self.assertEqual(min(self.book()['projection']['months'].values()), 190000)
+        self.assertEqual(min(self.book()['projection']['months'].values()), 290000)
         self.assertEqual(item['micro'], 182000)
         self.at(200)
         code, _, err = self.pedir('encender-control', repo='ejemplo/dos')
