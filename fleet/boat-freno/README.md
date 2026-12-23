@@ -47,6 +47,7 @@ vez de quedar en cola. Para cortar los demás repos, pon ese en un archivo apart
   `soltar` o por fuera, puede cortarse en el siguiente. Lo que siga apagado conserva
   su valor anterior, también si es sólo un repo del gestor.
 - Al soltar, no pisa lo que alguien cambió después del corte, y lo dice.
+- Un repo que se abre y se vuelve a cerrar durante el episodio se reabre con `soltar`.
 - Si una pieza falla, corta las demás, avisa y reintenta en la siguiente pasada.
 
 `boat-pool reanudar` admite cuatro VM abiertas por proyecto. Si había más, `soltar`

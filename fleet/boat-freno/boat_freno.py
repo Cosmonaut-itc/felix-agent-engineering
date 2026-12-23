@@ -401,17 +401,20 @@ class Freno:
         self.diario['piezas'].setdefault(nombre, {}).update(campos)
         self.guardar('diario.json', self.diario)
 
-    def avisar(self, clave, mensaje):
-        """Una notificación por hecho; devuelve si se entregó. Si no, la siguiente pasada la reintenta."""
+    def avisar(self, clave, mensaje, por_clave=False):
+        """Una notificación por hecho; devuelve si se entregó. Si no, la siguiente pasada la reintenta.
+        Un texto nuevo es otro hecho, salvo `por_clave`: el detalle de un error puede variar en cada intento."""
         print(f'{datetime.now(timezone.utc):%FT%TZ} boat-freno: {mensaje}', file=sys.stderr)
-        if self.seco or self.estado['avisos'].get(clave) == [mensaje, True]:
+        if self.seco:
             return True
-        guion = 'on run argv\ndisplay notification (item 1 of argv) with title "Boat freno"\nend run'
-        try:
-            orden([OSASCRIPT, '-e', guion, mensaje], 10)
-            entregado = True
-        except Fallo:
-            entregado = False
+        anterior, entregado = self.estado['avisos'].get(clave, (None, False))
+        if not entregado or anterior != mensaje and not por_clave:
+            guion = 'on run argv\ndisplay notification (item 1 of argv) with title "Boat freno"\nend run'
+            try:
+                orden([OSASCRIPT, '-e', guion, mensaje], 10)
+                entregado = True
+            except Fallo:
+                entregado = False
         self.estado['avisos'][clave] = [mensaje, entregado]
         self.guardar_estado()
         return entregado
@@ -514,12 +517,13 @@ class Freno:
                     cosa: valor for cosa, valor in registro['valor'].items() if cosa not in encendido}}
             if registro['valor']:
                 piezas[nombre] = registro
-        if self.diario['soltado'] or piezas != self.diario['piezas']:
-            self.diario = {'soltado': False, 'piezas': piezas}
-            self.guardar('diario.json', self.diario)
+        # Antes que el diario: si esto se interrumpe entre los dos, el corte siguiente no debe quedar sin aviso.
         self.estado['avisos'] = {clave: aviso for clave, aviso in self.estado['avisos'].items()
                                  if clave in AVISOS_GENERALES}
         self.guardar_estado()
+        if self.diario['soltado'] or piezas != self.diario['piezas']:
+            self.diario = {'soltado': False, 'piezas': piezas}
+            self.guardar('diario.json', self.diario)
 
     def revisar(self):
         try:
@@ -554,12 +558,14 @@ class Freno:
                 if isinstance(pieza, Pool):
                     self.pausar_proyecto(pieza.repo, piezas)
                 print(f'{nombre}\t{self.cortar(nombre, pieza)}')
-                self.olvidar(nombre)
+                for accion in ('cortar', 'comprobar'):
+                    self.olvidar(f'{accion}:{nombre}')
             except Exception as error:  # Una pieza rota no frena a las demás.
                 codigo = 1
                 detalle = error if isinstance(error, Fallo) else type(error).__name__
                 cortada = self.diario['piezas'].get(nombre, {}).get('estado') in ('cortada', 'ajena')
-                self.avisar(nombre, f"No se pudo {'comprobar' if cortada else 'cortar'} {nombre}: {detalle}")
+                accion = 'comprobar' if cortada else 'cortar'
+                self.avisar(f'{accion}:{nombre}', f'No se pudo {accion} {nombre}: {detalle}', por_clave=True)
         if self.seco:
             self.respuesta_del_pool(piezas)
             return codigo
@@ -577,7 +583,7 @@ class Freno:
             return 0
         cortadas = [nombre for nombre, registro in self.diario['piezas'].items()
                     if registro['estado'] not in ('suelta', 'ajena') and objetivo in (None, nombre)]
-        if objetivo is None and self.diario['piezas'] and not self.diario['soltado']:
+        if objetivo is None and cortadas and not self.diario['soltado']:
             self.diario['soltado'] = True
             self.guardar('diario.json', self.diario)
         if not cortadas:

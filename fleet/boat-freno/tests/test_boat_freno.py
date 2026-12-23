@@ -52,7 +52,7 @@ with (base / 'llamadas').open('a') as registro:
 if (base / ('cuelga-' + nombre)).exists():
     time.sleep(8)
 if (base / ('falla-' + nombre)).exists():
-    sys.exit('fallo del doble')
+    sys.exit(f'fallo del doble {time.time_ns()}')
 if (base / ('miente-' + nombre)).exists():
     sys.exit()
 if nombre == 'boat':
@@ -413,6 +413,7 @@ class Corte(Base):
         self.declarar('vm-1', 'vm-2', 'vm-3')
         self.assertEqual(self.correr('revisar'), 0)
         self.assertEqual(self.pausadas(), ['vm-2', 'vm-3'])
+        self.assertEqual(self.avisos('Cortado: pool:vm-3'), 1)
 
     def test_una_vm_sin_registro_no_se_toca_hasta_que_la_registran(self):
         (self.vms / 'vm-1/registro.json').unlink()
@@ -488,9 +489,11 @@ class Corte(Base):
 
     def test_diario_danado_no_corta(self):
         self.estado.mkdir(parents=True)
-        self.privado(self.estado / 'diario.json', '{"soltado": false, "piezas": {"x": {}}}')
-        self.assertEqual(self.correr('revisar'), 2)
-        self.assert_abierto()
+        for pieza in ('"x": {}', '"pool:vm-1": {"estado": "cortada"}'):
+            with self.subTest(pieza):
+                self.privado(self.estado / 'diario.json', '{"soltado": false, "piezas": {%s}}' % pieza)
+                self.assertEqual(self.correr('revisar'), 2)
+                self.assert_abierto()
 
     def test_aviso_sin_entregar_se_reintenta(self):
         self.privado(self.config, '{')
@@ -651,6 +654,77 @@ class Episodios(Base):
         self.correr('revisar')
         self.assertEqual(self.avisos('Sigue encendido y no se corta: pool:vm-1'), 2)
 
+    def test_avisa_de_cada_repo_abierto_en_un_mismo_gestor(self):
+        self.correr('revisar')
+        self.privado(self.gestor, CONFIG_GESTOR)
+        for _ in range(2):
+            self.assertEqual(self.correr('revisar'), 0)
+            self.assertEqual(self.avisos('Sigue encendido'), 2)
+
+    def test_un_error_de_texto_variable_avisa_una_vez_por_pieza(self):
+        self.correr('revisar')
+        (self.dobles / 'falla-gh').touch()
+        for _ in range(3):
+            self.assertEqual(self.correr('revisar'), 1)
+            self.assertEqual(self.avisos('No se pudo comprobar'), 2)
+        ultimo = self.errores.getvalue().strip().rsplit('fallo del doble ', 1)[1]
+        self.correr('estado')
+        self.assertIn(f'fallo del doble {ultimo}\n', self.salida.getvalue())
+
+    def test_un_fallo_que_vuelve_tras_recuperarse_la_pieza_avisa_otra_vez(self):
+        self.correr('revisar')
+        for avisos in (2, 4):
+            (self.dobles / 'falla-gh').touch()
+            self.correr('revisar')
+            self.assertEqual(self.avisos('No se pudo comprobar'), avisos)
+            (self.dobles / 'falla-gh').unlink()
+            self.assertEqual(self.correr('revisar'), 0)
+
+    def test_no_poder_cortar_y_no_poder_comprobar_son_avisos_distintos(self):
+        self.programa(minimo=1)
+        self.correr('revisar')
+        self.programa(minimo=0)
+        olvidar = freno.Freno.olvidar
+
+        def interrumpir(objeto, clave):
+            if self.g in clave:
+                raise Interrupcion
+            olvidar(objeto, clave)
+        with mock.patch.object(freno.Freno, 'olvidar', interrumpir), self.assertRaises(Interrupcion):
+            self.correr('revisar')
+        self.gestor.chmod(0o644)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual((self.avisos('No se pudo cortar'), self.avisos('No se pudo comprobar')), (1, 1))
+
+    def test_un_rearme_interrumpido_tras_el_diario_no_calla_el_corte_siguiente(self):
+        self.correr('revisar')
+        self.abrir()
+        self.saldo(AVISO + 1)
+        guardar = freno.Freno.guardar
+
+        def interrumpir(objeto, nombre, valor):
+            guardar(objeto, nombre, valor)
+            if nombre == 'diario.json':
+                raise Interrupcion
+        with mock.patch.object(freno.Freno, 'guardar', interrumpir), self.assertRaises(Interrupcion):
+            self.correr('revisar')
+        self.saldo(PISO - 1)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+        self.assertEqual(self.avisos('Saldo en el piso'), 2)
+
+    def test_un_soltar_que_fallo_entero_no_sigue_vigente_tras_la_recarga(self):
+        self.ajustes['gestor']['configuraciones'], self.ajustes['workflows'] = [], []
+        self.privado(self.config, json.dumps(self.ajustes))
+        self.correr('revisar')
+        (self.dobles / 'falla-boat-pool').touch()
+        self.assertEqual(self.correr('soltar'), 1)
+        (self.dobles / 'falla-boat-pool').unlink()
+        self.recargar()
+        self.declarar('vm-1', 'vm-2', 'vm-3')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.pausadas(), ['vm-1', 'vm-2', 'vm-3'])
+
     def test_avisa_si_no_puede_comprobar_lo_cortado(self):
         self.correr('revisar')
         self.gestor.chmod(0o644)
@@ -768,6 +842,20 @@ class Soltar(Base):
         self.declarar('vm-1', 'vm-2', 'vm-3')
         self.assertEqual(self.correr('revisar'), 0)
         self.assertEqual(self.pausadas(), [])
+
+    def test_soltar_sin_nada_cortado_no_desarma_el_freno(self):
+        for vm in ('vm-1', 'vm-2'):
+            (self.vms / vm / 'pausa.json').write_text('{"desde": "ajena"}')
+        for nombre in ('workflow', 'workflow-2'):
+            (self.dobles / nombre).write_text('disabled_manually')
+        self.programa(minimo=1)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual({registro['estado'] for registro in self.piezas().values()}, {'ajena'})
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertIn('nada que soltar', self.salida.getvalue())
+        self.programa(minimo=0)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
 
     def test_soltar_una_deja_las_demas_cortadas(self):
         self.correr('revisar')
@@ -932,7 +1020,10 @@ class Instalador(Base):
         self.assertNotEqual(instalar('1'), 0)
         self.assertEqual(self.enlace.resolve(), anterior)
         self.assertEqual(self.llamadas('freno '), ['freno revisar --seco'])
+        guion = origen / 'boat_freno.py'
+        guion.write_text(guion.read_text().replace('freno', 'nuevo'))
         self.assertEqual(instalar('0'), 0)
+        self.assertEqual(self.llamadas('nuevo '), ['nuevo revisar --seco'], 'no el que estaba enlazado')
         self.assertNotEqual(self.enlace.resolve(), anterior)
 
     def test_activar_exige_una_revision_en_seco_limpia(self):
