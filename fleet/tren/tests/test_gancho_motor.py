@@ -17,8 +17,10 @@ spec = importlib.util.spec_from_file_location("instalar_tren_gancho", RAIZ / "in
 instalador = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(instalador)
 GANCHO = "fleet/tren/ganchos/reference-transaction"
+GIT_VIEJO = instalador.version_git() < instalador.GIT_MINIMO
 
 
+@unittest.skipIf(GIT_VIEJO, "el gancho no se instala con este Git")
 class GanchoTests(unittest.TestCase):
     def setUp(self):
         self.raiz = Path(tempfile.mkdtemp(prefix="pao-tren-gancho-")).resolve()
@@ -261,6 +263,23 @@ class GanchoTests(unittest.TestCase):
             self.assertEqual(self.instalar()[0], 0)
         self.assertEqual(len(intentos), 1)
         self.rechazado(intentos[0], "nadie tiene el candado")
+
+    def test_con_un_git_viejo_no_se_instala_y_si_se_retira(self):
+        ruta = self.motor / ".git/hooks/reference-transaction"
+        falsos = self.raiz / "falsos"
+        falsos.mkdir()
+        (falsos / "git").write_text('#!/bin/sh\n[ "$1" = version ] && { echo git version 2.43.0; exit; }\n'
+                                    'exec "%s" "$@"\n' % shutil.which("git"))
+        (falsos / "git").chmod(0o755)
+        with patch.dict(os.environ, PATH=str(falsos) + os.pathsep + os.environ["PATH"]):
+            codigo, texto = self.instalar()
+            self.assertEqual(codigo, 2)
+            self.assertIn("necesita Git 2.51 o posterior", texto)
+            self.assertFalse(os.path.lexists(ruta))
+        self.assertEqual(self.instalar()[0], 0)
+        with patch.dict(os.environ, PATH=str(falsos) + os.pathsep + os.environ["PATH"]):
+            self.assertEqual(self.instalar("--retirar")[0], 0)
+        self.assertFalse(os.path.lexists(ruta))
 
     def test_un_gancho_ajeno_no_se_toca(self):
         ruta = self.motor / ".git/hooks/reference-transaction"

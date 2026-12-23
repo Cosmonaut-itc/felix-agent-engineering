@@ -274,6 +274,12 @@ def instalar_ventanas(retirar: bool = False, cargar: bool = False) -> None:
 
 
 MARCA_GANCHO = "# pao-tren: gancho del candado del programa".encode()
+# Con 2.43, un `pull --rebase` divergente llama al gancho cuando ya cambió los archivos. 2.51 llama antes.
+GIT_MINIMO = (2, 51)
+
+
+def version_git() -> tuple:
+    return tuple(int(n) for n in ejecutar(["git", "version"]).stdout.split()[2].split(".")[:2])
 
 
 def instalar_gancho(retirar: bool = False) -> None:
@@ -295,6 +301,8 @@ def instalar_gancho(retirar: bool = False) -> None:
             ruta.unlink()
         print("gancho retirado: " + str(ruta))
         return
+    if version_git() < GIT_MINIMO:
+        raise ValueError("el gancho necesita Git %d.%d o posterior" % GIT_MINIMO)
     if not origen.is_file():
         raise ValueError("el checkout instalado no trae el gancho: " + str(origen))
     atomico(ruta, origen.read_bytes(), 0o755)

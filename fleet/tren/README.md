@@ -1234,8 +1234,10 @@ python3 -I fleet/tren/instalar.py --gancho
 `--gancho --retirar` lo quita. El instalador deja una copia en `.git/hooks`, así
 que el gancho sigue activo si vuelves a una versión que no lo trae. Si una
 versión nueva lo cambia, repite el comando. Se detiene con 2 y no toca nada si ya
-hay otro gancho `reference-transaction` o si `core.hooksPath` manda los ganchos a
-otro directorio.
+hay otro gancho `reference-transaction`, si `core.hooksPath` manda los ganchos a
+otro directorio o si Git es anterior a 2.51. Con Git 2.43, un `git pull --rebase`
+con divergencia se rechaza cuando ya cambió archivos. Si el equipo tiene varios
+Git, todos los que actualicen el checkout deben cumplir ese mínimo.
 
 - El rechazo llega antes de que Git cambie archivos o ramas, y su mensaje trae
   el comando correcto. `git pull` se rechaza aunque no haya nada que traer. Si
