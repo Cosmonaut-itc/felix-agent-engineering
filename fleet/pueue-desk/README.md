@@ -48,12 +48,16 @@ linger. Esto no acredita que Windows inicie WSL sin intervención tras Update.
 La entrega no promete reinicio desatendido de Windows.
 
 `control.py` guarda las tablas de cuotas en `DESK_TABLES` y `DESK_TABLE` nombra
-la activa. Hoy es `mitote-tren@1` (SEN-9774, día/noche): caja 1/2, hasito 3/2,
-jale 2/6, jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
+la activa. Hoy es `mitote-tren@2` (día/noche): caja 1/2, hasito 3/2, jale 2/2,
+jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
+`mitote-tren@1` (SEN-9774) sigue conocida para revertir y sólo difiere en `jale`,
+2/6. Con ese tope entraron cinco corridas de noche y agotaron la memoria del desk.
+Para pasar de una a otra, en los dos sentidos, despliega primero un rack que
+conozca ambas y migra después el controlador.
 `caja@1` sigue conocida para revertir: caja 1/2, hasito 3/3, jale 3/6,
 jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
 Se cambia como indica «Cambiar GROUP_LIMITS después de adoptar».
-Noche: [05:00Z, 14:00Z). La suma es 15/20; Pueue no impone un máximo global.
+Noche: [05:00Z, 14:00Z). La suma es 15/16; Pueue no impone un máximo global.
 `rapidas` es el carril rápido que comparten Hasito, Jale y Bodega para la
 prueba dirigida; cada lanzador corta sus tareas a los 600 s. `pesadas` recibe
 las suites de horas (`contract` y `e2e` completas de Jale) para que no ocupen
@@ -86,7 +90,7 @@ El reparto inicial salió de la medición del 2026-11-13 sobre el historial de P
 
 El 2026-12-02 Felix ordenó dejar `hasito` y `jale` en 3 lugares cada uno de
 día para que las partes del tren de Hasito puedan correr en paralelo cuando
-caigan al desk. De noche, `hasito` queda en 3 y `jale` en 6. En la Mini,
+caigan al desk. De noche quedaron `hasito` en 3 y `jale` en 6; hoy manda la tabla activa. En la Mini,
 `suites` queda en 3 y `rapidas` en 3; ahí la tabla desk no aplica. Después
 de adoptar U3.1, los ajustes pasan exclusivamente por el panel/controlador
 durable descrito abajo; una llamada directa a `parallel` se considera deriva.
@@ -423,7 +427,7 @@ persistencia tras una operación guardadora y reconciliación en ambos casos.
 El desk usa el mismo `rack-host-control@1`, recibos SQLite, undo y `control.lock`
 que la Mini. Su tabla vigente tiene **siete** grupos con las cuotas indicadas
 al inicio de este README.
-Suman **15/20**. `pg5434` fue retirado; `default` queda fuera del reparto y sin ±.
+Suman **15/16**. `pg5434` fue retirado; `default` queda fuera del reparto y sin ±.
 No se absorben grupos ajenos en el perfil; su propiedad de pausa se conserva
 por separado, incluso cuando el grupo ya no existe.
 Si aparece trabajo no terminal fuera del reparto (incluido `default`), se publica
@@ -685,7 +689,7 @@ cualquier instalación que contenga `mini_handoff`.
 
 La cabecera del desk permite elegir Día o Noche por el mismo canal
 `rack-host-control@1` (`op: "mode"`, `change: {"mode": "dia"|"noche"}`).
-Aplica la tabla completa del destino (15/20), retira los ajustes de lugares y
+Aplica la tabla completa del destino (15/16), retira los ajustes de lugares y
 verifica reducciones antes de aumentos. Reducir `parallel` deja seguir las tareas
 vivas. Pedir el modo vigente es `same_mode`, sin restablecer cuotas.
 La Mini conserva `fijo`, perfil 3/1/3, y rechaza `mode` sin mutar Pueue.

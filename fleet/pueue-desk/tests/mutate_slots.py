@@ -284,11 +284,11 @@ DESK_CASES += [
  ('pueue-desk','control.py',
   'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)', 'ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, subprocess.SubprocessError)',
   'DeskSlotsTests.test_authority_with_overflowing_number_still_closes_under_pressure'),
- # SEN-9774: mitote-tren@1 es la tabla activa y mitote-tren sólo se retira fuera de ella.
- ('pueue-desk','control.py','DESK_TABLE = "mitote-tren@1"','DESK_TABLE = "caja@1"',
-  'DeskInstallTests.test_tabla_activa_es_mitote_tren_y_caja_sigue_conocida'),
+ # mitote-tren@2 es la tabla activa y mitote-tren sólo se retira fuera de ella.
+ ('pueue-desk','control.py','DESK_TABLE = "mitote-tren@2"','DESK_TABLE = "mitote-tren@1"',
+  'DeskInstallTests.test_tabla_activa_baja_jale_de_noche_y_las_anteriores_siguen_conocidas'),
  ('pueue-desk','control.py','frozenset(t) for t in DESK_TABLES.values()','frozenset(t) - {"mitote-tren"} for t in DESK_TABLES.values()',
-  'DeskInstallTests.test_tabla_activa_es_mitote_tren_y_caja_sigue_conocida'),
+  'DeskInstallTests.test_tabla_activa_baja_jale_de_noche_y_las_anteriores_siguen_conocidas'),
  ('pueue-desk','control.py','.union(*DESK_TABLES.values()) - GROUP_LIMITS.keys()','.union(*DESK_TABLES.values())',
   'DeskRetireTests.test_retirar_mitote_tren_solo_fuera_de_tabla'),
  ('pueue-desk','remote.py',"engine.state(db, policy_migration=True)['pid_file']","engine.state(db)['pid_file']",
