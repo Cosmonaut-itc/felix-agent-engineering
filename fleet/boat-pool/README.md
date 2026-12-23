@@ -49,12 +49,12 @@ renovación es una **expansión acotada**:
   lectura legible puede completar la confirmación aunque el emisor viva, y
   va antes que atribuir ese plazo al crecimiento de un arranque.
 - Si dos renovaciones de una VM quedan sin respuesta y el plazo nuevo pudo
-  ser de cualquiera, ninguna se confirma. Mientras la VM siga encendida no
-  se publica ningún corte y, vencido el último, no se financia ninguna VM.
-  Sale sola cuando Boat para la VM, como tarde al cumplirse ese plazo. El
-  corte siguiente liquida la parada si una pendiente explica el plazo y la
-  parada no pasa de él más su cola. Las dos reservas siguen hasta que ya
-  no puedan aplicarse.
+  ser de cualquiera, ninguna se confirma. Desde que Boat muestra ese plazo
+  y mientras la VM siga encendida, no se publica ningún corte ni se financia
+  ninguna VM. Cuando Boat la para, el corte siguiente liquida la parada si
+  una pendiente explica el plazo y la parada no pasa de él más su cola. Si
+  pasa, el corte se sigue rechazando y hace falta una persona. Las dos
+  reservas siguen hasta que ya no puedan aplicarse.
 - Boat puede volver a contar el TTL al quedar lista la VM. Los 480 s de
   `RECOUNT` se miden desde la reserva del arranque e incluyen los 60 s de
   envío y los 420 s de `RESUME_TIMEOUT`. El margen sobrante se libera con
@@ -302,8 +302,9 @@ publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
   pool puede parar después de su fin acreditado (`archiveAfter + cola_s`). El
   corte la cobra hasta su `stoppedAt` si nombre, `createdAt`, tipo y
   multiplicador son los de la sesión, su garantía sigue declarada con la misma
-  `cola_s` y `archiveAfter` es nulo, el del último corte o el que Boat respondió
-  a una expansión del libro. Si no, no publica y el motivo nombra el dato. Mientras
+  `cola_s` y `archiveAfter` es nulo, el del último corte, el que Boat respondió
+  a una expansión del libro o el que explica una pendiente, si la parada no
+  pasa de él más la cola. Si no, no publica y el motivo nombra el dato. Mientras
   siga encendida fuera de plazo el corte tampoco se publica. Una VM ajena con
   parada tardía sigue sin publicar.
 - **Estado local**: `revision` y sesiones del libro, `instalacion` de

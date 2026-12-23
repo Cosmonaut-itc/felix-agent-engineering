@@ -1,5 +1,6 @@
 """Último candado del pool. Sólo transacciones locales, nunca transporte."""
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
@@ -449,21 +450,28 @@ class Authority:
                             (publishing and book['revision'] == 1 and
                              canonical(marker) == canonical(provisional)),
                             'completar inicialización')
+                before, revision, denied = deepcopy(book['expansions']), book['revision'], None
                 try:
                     yield book
-                except Refresh:
-                    # Pedir otro corte no vuelve a abrir el primer exceso ya observado. Publicar lo asienta o nada.
-                    if not publishing:
-                        self.keep(book)
-                    raise
+                except Denied as exc:
+                    denied = exc
+                # Salir sin asentar no vuelve a abrir el primer exceso ya observado. Publicar lo asienta o nada.
+                if not publishing and book['revision'] == revision and book['expansions'] != before:
+                    self.keep(book)
+                if denied:
+                    raise denied
         except INVALID as exc:
             raise Denied('libro o comprobante no disponible') from exc
 
-    def keep(self, book):
-        """Guarda lo que Boat ya mostró de las expansiones, y nada más, aunque la operación no siga."""
+    def keep(self, book, block=False):
+        """Guarda lo que Boat mostró de las expansiones ya asentadas: ni añade, ni borra, ni toca lo demás."""
         stored = self.load()
-        if stored['expansions'] != book['expansions']:
-            stored['expansions'] = book['expansions']
+        seen = {key: book['expansions'].get(key, item) for key, item in stored['expansions'].items()}
+        block = block and not stored.get('blocked')
+        if block or seen != stored['expansions']:
+            stored['expansions'] = seen
+            if block:
+                stored['blocked'] = True
             self.commit(stored)
 
     def sample(self):
@@ -540,8 +548,9 @@ class Authority:
 
         Es gasto ya hecho, no un plazo nuevo. Exige la parada que Boat muestra ahora, la identidad de la sesión
         y un `archiveAfter` nulo o acreditado: el fin de la sesión menos su cola, el de una expansión respondida,
-        o uno que una pendiente explique, con la parada dentro de él y su cola. Su peor caso ya está descontado:
-        eso basta para liquidar, y ni la confirma ni suelta su reserva.
+        o uno que una pendiente explique, con la parada dentro de él y su cola. Una renovación aplicada tarde puede
+        haber gastado más que su reserva, pero Boat ya lo cobró: el corte lo asienta entero, y rechazarlo dejaría
+        el pool sin cortes. Ni confirma la pendiente ni suelta su reserva.
         """
         def explains(item, after, through):
             if item['state'] == 'respondida':
@@ -753,7 +762,6 @@ class Authority:
                                             (cap, candidate.micro, 'tope mensual'),
                                             (launches, candidate.starts, 'arranques')):
                 if available < need:
-                    self.keep(book)
                     raise Denied('reserva insuficiente: ' + reason)
             key = uuid4().hex
             book['expansions'][key] = dict(item, seconds=candidate.total_seconds, micro=candidate.total_micro)
@@ -936,14 +944,7 @@ class Authority:
             except Refresh:
                 raise
             except (Denied,) + INVALID:
-                # Sobre el libro guardado: validar ya concilió esta copia, y perdería la expansión que acredita
-                # una parada que ningún corte ha cerrado todavía. Lo que Boat ya mostró de las demás se conserva.
-                stored = self.load()
-                stored['expansions'].update({key: item for key, item in book['expansions'].items()
-                                             if key in stored['expansions']})
-                if stored['generation'] == self.installation() and not stored.get('blocked'):
-                    stored['blocked'] = True
-                    self.commit(stored)
+                self.keep(book, block=book['generation'] == self.installation())
                 raise
             if self.pool.now() + duration >= deadline:
                 if after > deadline:

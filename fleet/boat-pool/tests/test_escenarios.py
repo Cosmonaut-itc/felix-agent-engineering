@@ -771,6 +771,66 @@ class Expansiones(Escenario):
                 self.assertEqual((item['hasta'], item['seconds']), (NOW + 9561, 19162))
                 self.assertEqual((book['blocked'], book['cutoff']), (False, NOW))
 
+    def test_toda_salida_sin_publicar_fija_el_primer_exceso(self):
+        for salida in ('vigilar', 'denegada'):
+            with self.subTest(salida=salida):
+                self.setUp()
+                self.ledger.data['limites']['starts']['day'].update(remaining=102, used=138)
+                self.roomy()
+                self.h.api.sandbox(VM, state='archived')
+                self.inaugurate(raw=212124)
+                self.clock(NOW + 80)
+                p, vm = self.authority_pool()
+                auth, dos = p.authority, p.vms['vm-dos']
+                dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
+                auth.expansion(dos, 'resume', 9000).send(lambda: p.boat.power(dos, 'resume', ttl=9000))
+
+                def mira():
+                    if salida == 'vigilar':
+                        self.assertFalse(auth.reserve(vm, self.vm(), 'vigilar'))
+                    else:
+                        with self.assertRaisesRegex(rules.Denied, 'estado sin expansión'):
+                            auth.expansion(vm, 'renew', 300)
+                self.lista(9560)
+                self.clock(NOW + 561, consumed=2 * 481)
+                mira()
+                book = auth.load()
+                item, = book['expansions'].values()
+                self.assertEqual((item['hasta'], item['seconds']), (NOW + 9561, 19162))
+                self.assertFalse(book['blocked'])
+                # Sin nada nuevo que guardar, el libro se lee una vez y no cambia.
+                with patch.object(auth, 'load', wraps=auth.load) as load:
+                    mira()
+                load.assert_called_once()
+                self.assertEqual(auth.load(), book)
+                # Con 9562 como primer exceso quedarían los 19160 justos de este arranque.
+                self.lista(9561)
+                self.clock(NOW + 562, consumed=2 * 482)
+                with self.assertRaises(rules.Refresh):
+                    auth.expansion(vm, 'resume', 9000)
+                self.assertEqual(auth.load(), book)
+
+    def test_un_arranque_pendiente_liquida_hasta_su_limite_reservado(self):
+        # Reservado en 80: 9000 de TTL y 480 de margen pagan hasta 9560.
+        for plazo in (9560, 9561):
+            with self.subTest(plazo=plazo):
+                self.setUp()
+                self.corte_durante_el_arranque(perdida=True, corte=False)
+                self.passed(100)
+                self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 9000))
+                self.h.api.sandbox(DOS, state='archived', stoppedAt=pool.stamp(NOW + 9600),
+                                   archiveAfter=pool.stamp(NOW + plazo))
+                if plazo == 9560:
+                    self.passed(9660)
+                    book = self.book()
+                    row, = (r for k, r in book['settled'].items() if book['sessions'][k]['vm'] == DOS)
+                    self.assertEqual((row['through'], row['seconds'], row['closed']), (NOW + 9600, 19040, True))
+                else:
+                    self.at(9660)
+                    self.rejected('no cuadra: archiveAfter')
+                item, = self.book()['expansions'].values()
+                self.assertEqual((item['state'], item['hasta'], item['seconds']), ('pendiente', NOW + 9080, 19160))
+
     def test_renovacion_no_se_atribuye_despues_del_margen_de_aplicacion(self):
         self.inaugurate(raw=231400)
         self.at(200)

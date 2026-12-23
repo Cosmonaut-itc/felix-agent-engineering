@@ -174,6 +174,32 @@ class ParadaTardia(esc.Escenario):
                 item, = self.book()['expansions'].values()
                 self.assertEqual((item['state'], item['hasta'], item['seconds']), ('pendiente', None, 18200))
 
+    def test_renovacion_aplicada_tras_el_fin_acreditado(self):
+        # Aplicada en 9200, con la sesión pagada hasta 9100: encendida se paga entera, y parada también.
+        for parada in (None, 18300):
+            with self.subTest(parada=parada):
+                self.setUp()
+                self.roomy()
+                self.arranca()
+                self.passed(8950)
+                self.at(8960)
+                p, vm = self.authority_pool()
+                p.authority.expansion(vm, 'renew', PLAZO)
+                with patch.object(authority, 'pid_alive', return_value=False):
+                    self.at(8970)
+                    p.authority.reserve(vm, self.vm(), 'vigilar')
+                    self.h.api.sandbox(VM, archiveAfter=pool.stamp(NOW + 18200))
+                    if parada:
+                        self.para(parada)
+                        self.passed(parada + 60)
+                        self.assertEqual(self.closed(), (parada, FACTOR * parada, True))
+                    else:
+                        self.passed(9210)
+                        self.assertEqual(self.published()['sesiones'][VM]['fin'], NOW + 18300)
+                item, = self.book()['expansions'].values()
+                self.assertEqual((item['state'], item['hasta']),
+                                 ('pendiente', None) if parada else ('respondida', NOW + 18200))
+
     def test_dos_renovaciones_sin_respuesta_hasta_el_cierre(self):
         self.roomy()
         self.arranca()
