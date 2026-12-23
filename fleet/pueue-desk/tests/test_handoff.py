@@ -805,6 +805,10 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(daemon['ProgramArguments'],['/usr/bin/python3','-I','@HOME@/.local/lib/pao-pueue-mini/mini.py','arrancar'])
         self.assertTrue(daemon['KeepAlive']);self.assertTrue(daemon['RunAtLoad'])
         self.assertEqual(daemon['ThrottleInterval'],10)
+        # Sin él, launchd frena la CPU y el disco del daemon y de todas sus tareas.
+        # La guardia lo lleva también: no puede quedar por debajo de lo que vigila.
+        for agent in (daemon,guard):self.assertEqual(agent['ProcessType'],'Interactive')
+        self.assertEqual((daemon['Nice'],guard.get('Nice')),(5,None))
         self.assertEqual(guard['StartInterval'],60);self.assertTrue(guard['RunAtLoad'])
         self.assertNotIn('KeepAlive',guard)
         h=self.h;h.m.change('install');h.boot()

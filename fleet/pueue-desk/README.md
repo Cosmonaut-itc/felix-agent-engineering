@@ -1023,6 +1023,13 @@ es el arranque fijo del LaunchAgent `local.pao.pueue-mini.daemon`: toma el canda
 llama al mismo `prepare_start` de `control.py preparar --host mini` y hace `exec`
 del **pueued estándar 4.0.4 de Homebrew**. Tiene RunAtLoad, KeepAlive incondicional
 y ThrottleInterval=10; una salida correcta también vuelve a pasar por preparar.
+Declara `ProcessType` `Interactive`: sin él, launchd frena la CPU y el disco del
+daemon y de todas sus tareas (`ps -o pri` da 20 en lugar de 31). `Nice` 5 las deja
+por detrás de lo que alguien usa en la Mini. La guardia declara la misma clase, sin
+`Nice`, para no quedar por debajo de lo que vigila. launchd lee esas claves sólo al
+cargar el agente y `instalar --relevo` no reinicia un relevo ya terminado, así que en
+una Mini instalada se cambian con mantenimiento, como dice
+[Cambiar la clase de launchd](#cambiar-la-clase-de-launchd).
 Las rutas de entorno XDG/PUEUE de la consola no se propagan al cliente/daemon:
 ambos usan HOME, cwd HOME y configuración estándar previamente validada.
 
@@ -1191,6 +1198,64 @@ se puede repetir mantenimiento; continuar repara por el mismo diario.
 Tras un relevo abortado, mantenimiento/continuar conserva el gestor que retuvo
 el aborto; no completa el destino rechazado. Cambiar de gestor requiere de nuevo
 la petición explícita `instalar/desinstalar --relevo`.
+
+#### Cambiar la clase de launchd
+
+Cambia sólo `ProcessType` y `Nice` en los plists instalados. Conserva el `mini.py` y
+el `control.py` de la Mini. Mantenimiento detiene el daemon, así que avisa antes a
+quien tenga corridas o esperas en la Mini.
+
+1. Pausa `suites`, `rapidas` y `default` con `control.py pausar GRUPO --host mini`. Es
+   una pausa manual: la guardia no la levanta.
+2. Espera a que se cumpla todo esto:
+   - Pueue no tiene tareas en `Running` ni en `Paused`, tampoco las que alguien metió
+     sin `remote-run`. Ésas no tienen fila en el árbitro, y reiniciar `pueued` las
+     cortaría o dejaría su proceso suelto (SEN-10085). Este comando las lista y no
+     debe imprimir nada. No imprimas el JSON completo, porque trae el entorno de cada
+     tarea:
+
+     ```sh
+     pueue status --json | /usr/bin/python3 -I -c '
+     import json, sys
+     for numero, tarea in json.load(sys.stdin)["tasks"].items():
+         estado = tarea["status"]
+         estado = estado if isinstance(estado, str) else next(iter(estado))
+         if estado in ("Running", "Paused"):
+             print(numero, tarea["group"], estado)'
+     ```
+
+   - El árbitro no tiene filas en `claimed`, `running`, `draining` ni `unknown`. Las
+     filas en `waiting` y en `reserved` se conservan. El árbitro no mira la pausa: al
+     terminar la última corrida puede reservar la siguiente, que se queda en `Queued`
+     sin arrancar hasta el paso 6. No esperes a que esa fila desaparezca. Su límite de
+     espera (6 horas si nadie fijó otro) sigue contando durante la pausa.
+   - No existe `~/.local/state/pao/pueue-mini/table-migration.json`. Con él, la
+     recuperación de esa migración vuelve a escribir los plists anteriores.
+3. Guarda una copia de los cuatro plists y cambia la clase:
+
+   ```sh
+   /usr/bin/python3 -I ~/.local/lib/pao-pueue-mini/mini.py mantenimiento
+   for carpeta in ~/Library/LaunchAgents ~/.local/lib/pao-pueue-mini/launchagents; do
+     for etiqueta in local.pao.pueue-mini.daemon local.pao.pueue-mini.guard; do
+       plutil -replace ProcessType -string Interactive "$carpeta/$etiqueta.plist"
+     done
+     plutil -replace Nice -integer 5 "$carpeta/local.pao.pueue-mini.daemon.plist"
+   done
+   /usr/bin/python3 -I ~/.local/lib/pao-pueue-mini/mini.py continuar
+   ```
+
+4. Comprueba, con los grupos aún en pausa:
+   - `launchctl print gui/$(id -u)/local.pao.pueue-mini.daemon` dice
+     `spawn type = interactive`, y la guardia sigue cargada con la misma clase.
+   - La cola conserva ids, estados, grupos y dependencias.
+   - El árbitro publicó su estado hace menos de 30 segundos y conserva sus filas.
+5. Si `pueued` murió de golpe durante el cambio, confirma que no quedan procesos de sus
+   tareas antes de seguir.
+6. Reanuda cada grupo con `control.py reanudar GRUPO --host mini`. Se niega si hay
+   presión de CPU, memoria o disco: repítelo hasta que los tres queden reanudados.
+7. Comprueba que una tarea corre con prioridad 31 y `Nice` 5 (`ps -o pri,nice`).
+
+Para volver atrás, repite los pasos con los plists guardados.
 
 Para revertir el **gestor** desde la instalación sana:
 
