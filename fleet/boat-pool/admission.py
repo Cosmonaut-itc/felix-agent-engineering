@@ -399,7 +399,20 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
     # contando al máximo hasta el corte siguiente. Una del pool, o de dueño dudoso, pide otro corte.
     if missing and not (between and all(row['pool'] is False for row in missing)):
         raise Missing(missing)
+    stopped = {vm.get('id'): vm.get('stoppedAt') for vm in observed if condition(vm['state']) == 'detenido'}
+    for row in missing:
+        key = row['id']
+        if key in stopped and not stopped_within(stopped[key], data['sesiones'][key]['fin']):
+            raise Refresh(f'VM ajena sin parada dentro de su fin acreditado: {key} ({row["nombre"]}), '
+                          f'stoppedAt {stopped[key]!r}')
     return sessions
+
+
+def stopped_within(stop, end):
+    try:
+        return budget.boat_second(stop, True) <= amount(end)
+    except budget.INVALID:
+        return False
 
 
 def absent(data, present, ours):

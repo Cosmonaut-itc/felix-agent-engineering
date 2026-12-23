@@ -200,8 +200,8 @@ class Ledger(unittest.TestCase):
 
     def save(self):
         cutoff = self.data['corte'] * 1000
-        self.data['lectura'] = dict(desde_ms=cutoff, hasta_ms=cutoff, paradas={
-            row['session']: row['through'] * 1000 for row in self.data['liquidaciones'] if row['closed']})
+        self.data['lectura'] = dict(desde_ms=cutoff, hasta_ms=cutoff, vivas={
+            rules.digest([key, row.get('generacion')]): cutoff for key, row in self.data['sesiones'].items()})
         self.h.api.now = self.data['corte']
         self.h.api.limits = self.data['limites']
         (self.home / 'clock').write_text(str(self.h.api.now))
@@ -1197,7 +1197,7 @@ class Pricing(unittest.TestCase):
         row = dict(id='uso', session=session.key, through=cutoff, seconds=2000, closed=False, proof='uso')
         cut = dict(corte=cutoff, sesiones={VM: dict(nombre=NAME, repo=fixture.REPO, tipo='large',
                    creada=pool.stamp(start), servicio_hasta=start+1700)}, liquidaciones=[row], externos={},
-                   lectura=dict(desde_ms=cutoff*1000, hasta_ms=cutoff*1000, paradas={}))
+                   lectura=dict(desde_ms=cutoff*1000, hasta_ms=cutoff*1000, vivas={}))
         actual = sum(2 for t in range(start, cutoff) if t >= renewal)
         for used in (actual-1, actual, actual+100):
             book = dict(sessions={}, inventory={}, settled={}, receipts={}, cycle=dict(desde=start, hasta=renewal),

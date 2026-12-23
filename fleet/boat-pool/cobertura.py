@@ -10,7 +10,7 @@ import json
 import math
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import budget
 from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
@@ -352,27 +352,16 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
     return rows
 
 
-def closing_instants(rows, book, observed):
-    """Último instante (ms) en que consta que gastaba cada sesión que este corte cierra.
+def alive_since(book, live, observed, reading, cutoff):
+    """Desde qué instante (ms) exigir gasto, en el corte siguiente, a cada sesión con la VM viva en éste.
 
-    La parada de Boat va sin redondear hacia arriba, como sí hace el cierre para cobrar. De una VM que
-    Boat ya no lista no se sabe cuándo paró: None.
+    Una VM en tránsito no entra: Boat puede listarla sin descontarla. De la que no venía viva del corte
+    anterior sólo consta que lo está al cortar, y `corte` trunca el segundo.
     """
-    settled = book['settled'] if book else {}
-    stopped = {f'boat-parada-{vm.get("id")}-': vm.get('stoppedAt') for vm in observed}
-    result = {}
-    for row in rows:
-        if not row['closed'] or settled.get(row['session'], {}).get('closed'):
-            continue
-        origin = str(row['proof']).rpartition('-')[0] + '-'
-        if origin in stopped:
-            instant = (budget.instant(stopped[origin]) - budget.EPOCH) // timedelta(milliseconds=1)
-        elif origin.startswith('boat-ausente-'):
-            instant = None
-        else:
-            instant = row['through'] * 1000
-        result[row['session']] = instant
-    return result
+    alive = {vm.get('id') for vm in observed if condition(vm.get('state')) == 'vivo'}
+    before = ((book or {}).get('cycle') or {}).get('lectura', {}).get('vivas', {})
+    return {key: reading['hasta_ms'] if key in before else (cutoff + 1) * 1000
+            for key, (identifier, _) in live.items() if identifier in alive}
 
 
 def guarantees(pool, operator, cutoff):
@@ -464,7 +453,7 @@ def assemble(pool, book, generation, limits, reading, observed, cutoff, operator
             raise
         problems.append(error.reason)
         return None
-    data['lectura'] = dict(reading, paradas=closing_instants(data['liquidaciones'], book, observed))
+    data['lectura'] = dict(reading, vivas=alive_since(book, live, observed, reading, cutoff))
     if 'renovacion' in operator:
         data['renovacion'] = operator['renovacion']
     if operator.get('politicas'):

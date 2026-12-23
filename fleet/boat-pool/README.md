@@ -197,20 +197,21 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
 - `lectura` da, en milisegundos enteros del reloj local, los instantes entre los
-  que Boat contestó el saldo (`desde_ms`, `hasta_ms`) y, en `paradas`, el
-  `stoppedAt` sin redondear de cada sesión que cierra este corte (`null` si Boat
-  ya no la lista). Un corte sin esos instantes, o con ellos invertidos,
+  que Boat contestó el saldo (`desde_ms`, `hasta_ms`) y, en `vivas`, desde
+  cuándo exigir gasto en el corte siguiente a cada sesión cuya VM está `ready`,
+  `idle` o `running`. Un corte sin esos datos, o con instantes invertidos,
   posteriores al corte o futuros, no se concilia.
 
 El saldo se lee antes que el inventario, así que siempre es anterior al `corte`,
 y no siempre por los mismos segundos. Por eso el cruce entre dos cortes no usa
-sus horas: exige que el saldo haya bajado al menos lo que las sesiones conocidas
-gastaron desde que terminó la lectura anterior hasta que empezó la nueva, sin
-margen. Lo gastado entre una lectura y su corte se exige en el corte siguiente,
-también el de una sesión que cerró entre ambos. Una sesión nueva se exige desde
-el corte que la vio por primera vez, y una cerrada hasta su parada. Lo que se
-cobra y se proyecta sigue contando hasta el corte. El libro guarda los instantes
-dentro de `cycle`. El primer corte sobre un libro que no los trae compara los dos
+sus horas: exige que el saldo haya bajado al menos lo que gastaron, desde que
+terminó la lectura anterior hasta que empezó la nueva, las sesiones vivas en los
+dos inventarios, sin margen. A una VM que se enciende, se apaga, cierra o falta no
+se le exige nada en ese cruce: Boat puede listarla sin descontarla. Una sesión
+recién vista viva se exige desde ese corte. Lo que se cobra sigue contando hasta
+el corte o la parada, y lo gastado entre la lectura y el corte, que el saldo leído
+aún no refleja, se resta del crédito disponible. El libro guarda `lectura`
+dentro de `cycle`. El primer corte sobre un libro que no trae `vivas` compara los dos
 cortes, como hacían las versiones anteriores, y si se rechaza lo repite la pasada
 siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
 en qué tramo y cuánto faltó.
@@ -348,7 +349,8 @@ La declaración del operador contiene:
   `pedir` hace una pasada síncrona y reintenta una vez, y `vigilar` mantiene
   la VM cubierta. Nunca bloquea el libro.
   Una VM ajena del corte que ya no está viva no pide otro corte: sigue contada
-  al máximo hasta el siguiente. Si la que falta es del pool, o su fila no deja
+  al máximo hasta el siguiente. Si Boat la muestra parada sin un `stoppedAt`
+  dentro de su fin acreditado, sí lo pide. Si la que falta es del pool, o su fila no deja
   saber de quién es, sí lo pide. Al publicar, el inventario debe ser exacto.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política

@@ -94,50 +94,27 @@ def check_reading(cut, now):
     """Los instantes locales (ms) entre los que Boat contestó el saldo del corte. Sin ellos no hay cruce."""
     reading = cut.get('lectura')
     begin, end = (reading.get('desde_ms'), reading.get('hasta_ms')) if isinstance(reading, dict) else (None, None)
-    require(type(begin) is int and type(end) is int and isinstance(reading.get('paradas'), dict),
+    require(type(begin) is int and type(end) is int and isinstance(reading.get('vivas'), dict),
             'corte sin los instantes de la lectura del saldo')
     require(0 < begin <= end, f'lectura del saldo invertida: empieza en {begin} ms y termina en {end} ms')
     # `corte` es el segundo truncado: la lectura puede caer dentro de él.
     require(end <= (amount(cut['corte']) + 1) * 1000,
             f'lectura del saldo posterior al corte: termina en {end} ms, corte {cut["corte"]}')
     require(end <= math.ceil(now * 1000), f'lectura del saldo en el futuro: termina en {end} ms, ahora {now}')
+    require(all(end <= amount(since) <= (cut['corte'] + 1) * 1000 for since in reading['vivas'].values()),
+            'sesión viva desde un instante ajeno a la lectura y al corte')
 
 
-def closing(cut, item, session, previous):
-    """Último instante (ms) en que consta que gastaba una sesión que este corte cierra. None: no se sabe.
+def spent(sessions, before, reading):
+    """Segundos ponderados que gastaron con seguridad, entre dos lecturas del saldo, las sesiones conocidas.
 
-    `through` redondea la parada hacia arriba para cobrar. Exigir ese redondeo pediría gasto que no existió.
+    Sólo cuentan las que estaban vivas en los dos inventarios: Boat sigue listando una VM que se apaga
+    cuando ya no la descuenta, y su `stoppedAt` puede ser posterior al último descuento.
     """
-    require(item.session in cut['lectura']['paradas'], f'cierre de {item.session[:12]} sin el instante de su parada')
-    stop = cut['lectura']['paradas'][item.session]
-    if stop is None:
-        # Boat ya no lista la VM: el cierre repite lo ya liquidado.
-        require(item.through == (previous['through'] if previous else session.start),
-                f'cierre de {item.session[:12]} sin parada conocida')
-        return None
-    require((item.through - 1) * 1000 < amount(stop) <= item.through * 1000,
-            f'parada de {item.session[:12]} en {stop} ms distinta de su cierre {item.through}')
-    return stop
-
-
-def spent(sessions, known, closed, before, reading):
-    """Segundos ponderados que las sesiones conocidas gastaron con seguridad entre dos lecturas del saldo.
-
-    Va desde que terminó la lectura anterior hasta que empezó la nueva. Lo que cae entre una lectura y su
-    corte queda para el cruce siguiente. `closed` da la parada de cada sesión cerrada en este corte.
-    """
-    total = Fraction(0)
-    for key in known:
-        since = max(before['hasta_ms'], sessions[key].start * 1000, before['nuevas'].get(key, 0))
-        until = reading['desde_ms']
-        if key in closed:
-            stop = closed[key]
-            if stop is None:
-                continue
-            until = min(until, stop)
-        # El factor exacto: el de cobro redondea hacia arriba.
-        total += max(0, until - since) * Fraction(repr(sessions[key].factor))
-    return math.floor(total / 1000)
+    # El factor exacto: el de cobro redondea hacia arriba.
+    return math.floor(sum((max(0, reading['desde_ms'] - since) * Fraction(repr(sessions[key].factor))
+                           for key, since in before['vivas'].items() if key in reading['vivas']),
+                          Fraction(0)) / 1000)
 
 
 def cross(old, current, demanded, begin, end):
@@ -163,13 +140,8 @@ def reconcile(book, cut, budget_args, live):
     settlements = {}
     current, = budget_args['cycles']
     reading = cut['lectura']
-    old = book.get('cycle')
-    before = old.get('lectura') if old else None
-    # Cerradas en el corte anterior: les queda por exigir lo gastado entre aquella lectura y su parada.
-    closed = {key: None for key, row in book['settled'].items() if row['closed']}
-    closed.update(before['paradas'] if before else {})
-    stops = {}
-    total, incorporated = Fraction(0), 0
+    require(reading['vivas'].keys() <= live.keys(), 'sesión viva que no está en el corte')
+    total, unread, incorporated = Fraction(0), Fraction(0), 0
     for row in cut['liquidaciones']:
         item = Settlement(**row)
         session = sessions[item.session]
@@ -182,12 +154,10 @@ def reconcile(book, cut, budget_args, live):
         # con el ciclo figura en el consumo de los límites actuales, y sólo
         # hasta la lectura del saldo, que es anterior al corte.
         start = max(session.start, current['desde'])
-        through = item.through * 1000
-        if item.closed and not (previous and previous['closed']):
-            stops[item.session] = closing(cut, item, session, previous)
-            through = stops[item.session] or through
-        total += Fraction(max(0, min(through, reading['desde_ms']) - start * 1000), 1000) * Fraction(
-            repr(session.factor))
+        begin, through = start * 1000, item.through * 1000
+        total += max(0, min(through, reading['desde_ms']) - begin) * Fraction(repr(session.factor)) / 1000
+        # Lo gastado después de esa lectura no está en el saldo.
+        unread += max(0, through - max(begin, reading['desde_ms'])) * multiplier(session.factor) / 1000
         if previous:
             start = max(start, previous['through'])
         # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
@@ -213,24 +183,23 @@ def reconcile(book, cut, budget_args, live):
             f'liquidaciones superiores al consumo del ciclo: suman {counted} s entre {current["desde"]} y '
             f'{reading["desde_ms"] / 1000} y Boat informa {current["usados"]} s usados; '
             f'faltan {counted - current["usados"]} s')
+    old = book.get('cycle')
     if old and old['desde'] == current['desde']:
         require(old['hasta'] == current['hasta'],
                 f'cruce de saldo incompatible: el ciclo terminaba en {old["hasta"]} y ahora en {current["hasta"]}')
-        if before:
+        before = old.get('lectura', {})
+        if 'vivas' in before:
             begin, end = before['hasta_ms'], reading['desde_ms']
             require(begin <= end, f'lectura del saldo anterior a la del corte previo: {end} ms y {begin} ms')
-            cross(old, current, spent(sessions, known, {**closed, **stops}, before, reading),
-                  begin / 1000, end / 1000)
+            cross(old, current, spent(sessions, before, reading), begin / 1000, end / 1000)
         else:
-            # Libro de una versión sin instantes de lectura: sólo se pueden comparar los cortes.
+            # Libro de una versión que no anotaba las vivas: sólo se pueden comparar los cortes.
             begin = max((row['through'] for row in book['settled'].values()), default=current['desde'])
             cross(old, current, incorporated, begin, cut['corte'])
     elif old:
         require(old['hasta'] <= current['desde'], 'ciclos solapados')
     # Dentro de `cycle`, que cada corte reemplaza entero: una versión anterior no deja instantes viejos en el libro.
-    # De una sesión nueva sólo consta que vivía al cortar, y `corte` trunca el segundo.
-    current['lectura'] = dict(desde_ms=reading['desde_ms'], hasta_ms=reading['hasta_ms'], paradas=stops,
-                              nuevas={key: (cut['corte'] + 1) * 1000 for key in live if key not in known})
+    current['lectura'] = reading
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}
     for key, session in sessions.items():
@@ -245,6 +214,7 @@ def reconcile(book, cut, budget_args, live):
     require(all(new.start >= pruned['cerradas'].get(new.vm, new.start) for new in live.values()),
             'generaciones solapadas')
     book['external'] = separate_external(cut, live, current)
+    current['externo'] += math.ceil(unread)
     book['projection'] = project(**budget_args, sessions=sessions, settled=settlements)
 
 

@@ -80,6 +80,34 @@ class EntreCortes(Base):
         code, _, err = self.pedir('tras-vencer')
         self.assertEqual((code, self.book()['cutoff'], self.book()['blocked']), (0, NOW + 180, False), err)
 
+    def test_ajena_que_paro_despues_de_su_fin_pide_otro_corte(self):
+        """Con el crédito justo para un arranque: gastó más de lo que se le contó al máximo."""
+        need, raw = 2 * (9000 + 100), 600000
+        for _ in range(2):
+            self.setUp()
+            self.with_aliens(raw, archiveAfter=pool.stamp(NOW + 300))
+            raw -= min(self.book()['projection']['cycles'].values()) - need
+        self.assertEqual(min(self.book()['projection']['cycles'].values()), need)
+        self.assertEqual(self.published()['sesiones'][AJENA]['fin'], NOW + 400)
+        self.gone(CI_1, CI_2, t=290)
+        self.gone(AJENA, t=450)
+        self.at(500)
+        code, _, err = self.pedir('tardia', repo='ejemplo/dos')
+        self.assertEqual(code, 75, err)
+        self.assertEqual([line for line in self.calls() if line.startswith('POST')], [])
+        p, _ = self.authority_pool()
+        dos, = (vm for vm in p.candidates() if vm.id == DOS)
+        for stop in (pool.stamp(NOW + 450), pool.stamp(NOW + 401), None):
+            with self.subTest(stop=stop):
+                self.h.api.sandbox(AJENA, state='archived', stoppedAt=stop)
+                with self.assertRaisesRegex(rules.Refresh, 'sin parada dentro de su fin acreditado'):
+                    p.authority.expansion(dos, 'resume', 9000)
+        book = self.book()
+        self.assertEqual((book['cutoff'], book['blocked'], book['expansions']), (NOW + 180, False, {}))
+        self.gone(AJENA, t=400)
+        p.authority.expansion(dos, 'resume', 9000)
+        self.assertEqual(len(self.book()['expansions']), 1)
+
     def test_lo_ausente_sigue_comprometido(self):
         """Un arranque que sólo cabría descontando las ajenas que terminaron se niega."""
         self.with_aliens()
