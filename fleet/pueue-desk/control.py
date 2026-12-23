@@ -87,6 +87,7 @@ PERMIT_GROUPS = frozenset().union(*DESK_TABLES.values()) - {"rapidas"}
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
 REMOTE_RUN_DIR = re.compile(r'/.+/remote-run/runs/\d{8}-\d{6}-[0-9a-f]{6}')
+BODEGA_LABEL = 'apotheca-remote-run'
 JALE_JOB_COMMAND = re.compile(r'exec bash (/.+/\.local/state/jale/pueue/job-[A-Za-z0-9]{8})/task\.sh')
 LOG_MAX_BYTES = 1024 * 1024
 STATE_DIR = Path.home() / ".local/state/pao/pueue-desk"
@@ -148,6 +149,8 @@ def has_receipt(task):
 def prune_retention(task, result):
     if result == 'Killed':
         return 'killed_retention'
+    if task.get('label') == BODEGA_LABEL:  # Its launcher reports the run as lost once the task is gone.
+        return 'retention'
     if task.get('group') == 'rapidas':
         return 'rapidas_retention' if run_closed(task) else 'retention'
     return 'receipt_retention' if has_receipt(task) else 'retention'

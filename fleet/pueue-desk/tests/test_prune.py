@@ -113,6 +113,19 @@ class PruneTests(unittest.TestCase):
                 self.assertEqual(ids(21601, path=None, command=None), [])
                 self.assertEqual(ids(21601, path=str(self.root), command=f'exec bash {folder}/task.sh; true'), [])
 
+    def test_I2_bodega_keeps_a_day_because_its_launcher_still_needs_the_task(self):
+        run = self.root/'remote-run/runs/20261116-000000-abcdef'
+        run.mkdir(parents=True)
+        (run/'exit').write_text('0')
+        def ids(age, group, label='apotheca-remote-run', result='Success'):
+            return self.select({'1': dict(done(age, result), group=group, path=str(run), label=label)})[0]
+        for group in ('otros', 'rapidas'):
+            with self.subTest(group=group):
+                self.assertEqual(ids(86399, group), [])
+                self.assertEqual(ids(86401, group), ['1'])
+                self.assertEqual(ids(86401, group, result='Killed'), [])
+                self.assertEqual(ids(21601, group, label='run=suite-x repo=Bodega sha=abcdef1'), ['1'])
+
     def test_I2_nanoseconds_and_timezone_never_shorten_retention(self):
         for end, now, expected in [
             ('2026-11-14T23:59:59.999999999Z', NOW, ['1']),

@@ -148,6 +148,10 @@ no: si alguien reanuda una corrida cuya tarea ya se podó, su lanzador sale con
 24 h una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
 encuentra esa corrida huérfana por su tarea en Pueue.
 
+El `remote-run` propio de Bodega da la corrida por desaparecida si falta su
+tarea, aunque exista `exit`. Por eso las tareas con su etiqueta exacta,
+`apotheca-remote-run`, conservan 24 h en cualquier grupo, también en `rapidas`.
+
 La política está en `PRUNE_*` dentro del controlador único. `poda.json` limita
 la lectura adicional a una por hora; si se seleccionaron 500 tareas, el próximo
 tick vuelve a podar sin esperar esa hora. Quita como máximo 500 por pasada,
