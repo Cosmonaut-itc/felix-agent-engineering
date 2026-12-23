@@ -154,6 +154,7 @@ class SinPlazo(real.Real):
         self.assertEqual(self.published()['sesiones'][IDLE]['inicio'], NOW - 3600)
 
     def test_p2_horizonte_de_expansion(self):
+        self.roomy()  # El margen de 0.19 del doble no cubre un arranque de 0.1916.
         self.start()
         self.passed(180)
         self.at(200)
