@@ -5,7 +5,8 @@
 #
 # Modo emergencia: si al empezar quedan menos de 15 GB libres, los umbrales de
 # antigüedad se acortan (entre paréntesis, el valor en emergencia).
-# Sólo work tiene otra emergencia: <40 GB, ventana de 6 h y freno en 60 GB.
+# Sólo work tiene otra emergencia: <40 GB, ventana de 1 h (regla temporal hasta
+# SEN-7602; antes 6 h) y freno en 60 GB.
 # meta identifica la copia de una preparación durante 1 h. Un git-cache instalar
 # vivo del dueño de remote-run protege la copia de su corrida a cualquier edad.
 # Sin identidad, la preparación veta work durante 1 h (15 min en su emergencia).
@@ -607,22 +608,91 @@ estado_lock=$?
 [ "$estado_lock" = 0 ] || exit "$estado_lock"
 trap soltar_lock EXIT
 
+# Regla temporal hasta SEN-7602. Imprime las copias de work/ que nombran las
+# tareas no terminales de Pueue. Sale con 2 si no puede leer la fila y con 3 si
+# alguna tarea no se puede comprobar, pero imprime las que sí identificó. Otro
+# código, incluido el 1 de una excepción, deja la lista incompleta.
+PY_EXCLUIR_PUEUE=$(cat <<'PY'
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unicodedata import normalize
+
+
+def clave_copia(copia):
+    return normalize('NFD', copia).casefold()
+
+
+espejo = runpy.run_path(sys.argv[1])['espejo']
+try:
+    tareas = json.load(sys.stdin.buffer)['tasks'].items()
+except (AttributeError, KeyError, TypeError, ValueError):
+    sys.exit(2)
+protegidas = set()
+completa = True
+for numero, tarea in tareas:
+    try:
+        estado = tarea['status']
+        if (next(iter(estado)) if isinstance(estado, dict) else estado) == 'Done':
+            continue
+        ruta = tarea.get('path')
+        if not isinstance(ruta, str) or not os.path.isabs(ruta):
+            raise ValueError('sin ruta verificable')
+        if '/remote-run/runs/' not in ruta + '/':
+            continue
+        copia = espejo(Path(ruta) / 'meta')
+        if copia is None:
+            raise ValueError('corrida sin meta')
+        protegidas.add(clave_copia(copia))
+    except (AttributeError, KeyError, OSError, StopIteration, TypeError, ValueError) as exc:
+        completa = False
+        print('tarea ' + numero + ' de Pueue no verificable: ' + str(exc), file=sys.stderr)
+# El disco no distingue mayúsculas: se imprime el nombre real del directorio.
+for nombre in os.listdir(sys.argv[2]):
+    if clave_copia(nombre) in protegidas:
+        sys.stdout.buffer.write(os.fsencode(nombre) + b'\n')
+sys.exit(0 if completa else 3)
+PY
+)
+# Instalado junto a este script; desde un temporal permite una pasada en seco previa.
+inventario_dir=$(cd -P -- "$(dirname "$0")" && pwd -P) || inventario_dir=
+INVENTARIO="$inventario_dir/pao-inventario.py"
 antes=$(libre_gb)
 [[ "$antes" =~ ^[0-9]+$ ]] || { log "sin borrar: espacio libre no verificable"; exit 1; }
-WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
+WORK_EMERG=0 FILA_CONSULTADA=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
 PREPARACION_NORMAL_SEGUNDOS=3600 PREPARACION_VENTANA="1 h"
 PREPARACION_SEGUNDOS=$PREPARACION_NORMAL_SEGUNDOS
 COPIA_FIND=(-maxdepth 2 -mtime -7)
 INV_ARGS=(--copia-minutos "$COPIA_MIN")
 if [ "$antes" -lt 40 ]; then
-  WORK_EMERG=1 COPIA_MIN=360 COPIA_VENTANA="360 minutos"
+  WORK_EMERG=1 COPIA_MIN=60 COPIA_VENTANA="60 minutos"
   PREPARACION_SEGUNDOS=900 PREPARACION_VENTANA="15 min"
   # git status puede refrescar index mediante rename y con ello el mtime de
   # .git. No son uso. Sí recorremos sus otros hijos y todo el árbol de trabajo.
   # Los patrones relativos no excluyen archivos homónimos fuera de .git.
-  COPIA_FIND=(-mmin -360)
+  COPIA_FIND=(-mmin -60)
   INV_ARGS=(--copia-minutos "$COPIA_MIN")
-  log "EMERGENCIA work: libre ${antes} GB, sin cambios 6 h, objetivo 60 GB$([ "$DRY" = 1 ] && echo ', dry-run')"
+  log "EMERGENCIA work: libre ${antes} GB, sin cambios 1 h (regla temporal hasta SEN-7602), objetivo 60 GB$([ "$DRY" = 1 ] && echo ', dry-run')"
+  # Regla temporal: las copias de tareas Pueue no terminales no se borran.
+  # Si la fila no se puede comprobar completa, vuelve a la regla de 7 días y
+  # conserva la protección de las copias que sí identificó.
+  EXCLUIR_PUEUE="$STATE/excluir-pueue.txt" FILA_CONSULTADA=1
+  rm -f -- "$EXCLUIR_PUEUE"
+  pueue status --json 2>/dev/null \
+    | /usr/bin/python3 -I -B -c "$PY_EXCLUIR_PUEUE" "$INVENTARIO" "$RR/work" > "$EXCLUIR_PUEUE"
+  estados_fila=("${PIPESTATUS[@]}")
+  case "${estados_fila[1]}" in 0|2|3) ;; *) FILA_CONSULTADA=incompleta ;; esac
+  if [ "${estados_fila[*]}" != "0 0" ]; then
+    log "EMERGENCIA work sin ventana de 1 h: no pude comprobar toda la fila de Pueue (estados ${estados_fila[*]}); sigo con la regla de 7 días"
+    WORK_EMERG=0 COPIA_MIN=10080 COPIA_VENTANA="7 días"
+    PREPARACION_SEGUNDOS=$PREPARACION_NORMAL_SEGUNDOS PREPARACION_VENTANA="1 h"
+    # Recorre el árbol completo, como la emergencia que sustituye.
+    COPIA_FIND=(-mmin -"$COPIA_MIN")
+    INV_ARGS=(--copia-minutos "$COPIA_MIN")
+  fi
+  [ "$FILA_CONSULTADA" = incompleta ] || log "EMERGENCIA work: $(wc -l < "$EXCLUIR_PUEUE" | tr -d ' ') copias de tareas no terminales excluidas"
 fi
 
 # Umbrales en minutos: normales y en emergencia (<15 GB libres).
@@ -634,7 +704,6 @@ fi
 log "inicio (libre: ${antes} GB$([ "$EMERG" = 1 ] && echo ", EMERGENCIA")$([ "$DRY" = 1 ] && echo ", dry-run"))"
 
 # Reglas 1 y 3: el inventario decide qué es borrable en ~/remote-run.
-# Instalado junto a este script; desde un temporal permite una pasada en seco previa.
 MARCA= INV_JSON= INV_LISTA= INV_ERR= EN_USO= USO_CWD= USO_ABIERTOS= USO_PS= USO_BASETEMP= RUNS_NUEVAS= CWD_WORK= AUX_LOG=
 INV_OK=1 USO_OK=1 INV_MOTIVO=
 sin_uso() {
@@ -670,16 +739,15 @@ fi
 # MARCA precede al inventario: perderla impide descartar corridas nuevas.
 if [ "$INV_OK" != 1 ]; then
   :
-elif ! inventario_dir=$(cd -P -- "$(dirname "$0")" && pwd -P); then
+elif [ -z "$inventario_dir" ]; then
   INV_MOTIVO="falló cd -P o pwd -P al localizar el inventario"
 elif [ ! -f "$MARCA" ] || [ -L "$MARCA" ]; then
   INV_MOTIVO="MARCA no existe o no es regular"
 elif [ ! -d "$RR" ]; then
   INV_MOTIVO="no existe $RR"
-elif ! acotado "reglas 1 y 3: inventario" "$RR" /usr/bin/python3 -B "$inventario_dir/pao-inventario.py" --raiz "$RR" "${INV_ARGS[@]}" > "$INV_JSON" 2> "$INV_ERR"; then
+elif ! acotado "reglas 1 y 3: inventario" "$RR" /usr/bin/python3 -B "$INVENTARIO" --raiz "$RR" "${INV_ARGS[@]}" > "$INV_JSON" 2> "$INV_ERR"; then
   INV_MOTIVO="el inventario falló: $(tr '\n' ' ' < "$INV_ERR" | cut -c1-300)"
 fi
-INVENTARIO="${inventario_dir:-}/pao-inventario.py"
 
 validar_inventario() {
   /usr/bin/python3 -B - "$INV_JSON" "$RR" "$WORK_EMERG" "$COPIA_MIN" \
@@ -903,20 +971,26 @@ def consultar(args):
 
 
 def pids_propios(uid):
-    salida = consultar(['ps', '-U', str(uid), '-o', 'pid=,stat='])
+    # Por uid efectivo: ps -U/-u también listan procesos de root con uid real
+    # propio (login -pf de Terminal.app), cuyo cwd lsof no puede leer, y la
+    # cobertura quedaba incompleta mientras hubiera una pestaña abierta.
+    salida = consultar(['ps', '-ax', '-o', 'pid=,uid=,stat='])
     pids = set()
     vistos = set()
     for linea in salida.splitlines():
         campos = linea.split()
-        if (len(campos) != 2 or not re.fullmatch(r'[1-9][0-9]*', campos[0])
-                or not re.fullmatch(r'[A-Z?][A-Za-z0-9+<>-]*', campos[1])):
+        if (len(campos) != 3 or not re.fullmatch(r'[1-9][0-9]*', campos[0])
+                or not re.fullmatch(r'-?[0-9]+', campos[1])
+                or not re.fullmatch(r'[A-Z?][A-Za-z0-9+<>-]*', campos[2])):
             raise ValueError('captura ps no verificable')
+        if int(campos[1]) != uid:
+            continue
         pid = int(campos[0])
         if pid in vistos:
             raise ValueError('pid repetido en captura ps')
         vistos.add(pid)
         # Un zombie ya no tiene cwd; no es un proceso vivo que use una copia.
-        if not campos[1].startswith('Z'):
+        if not campos[2].startswith('Z'):
             pids.add(pid)
     if not vistos:
         raise ValueError('captura ps vacía')
@@ -1038,10 +1112,18 @@ if [ "$INV_OK" = 1 ]; then
     log "regla 1 sin borrar: preparación con procesos vivos en runs/$preparacion_viva (copia desconocida)"
   elif [ -n "$preparacion_git" ]; then
     log "regla 1 sin borrar: preparación con artefactos de git en runs/$preparacion_git (copia desconocida)"
+  elif [ "$FILA_CONSULTADA" = incompleta ]; then
+    log "regla 1 sin borrar: la lista de copias de la fila quedó incompleta"
   else
     while IFS=$'\t' read -r tipo n ultimo; do
       case "$tipo" in work|work-abandonada) ;; *) continue ;; esac
       case "$n" in ""|.*|*/*) continue ;; esac
+      if [ "$FILA_CONSULTADA" = 1 ]; then
+        grep -qxF -- "$n" "$EXCLUIR_PUEUE"; estado_fila=$?
+        [ "$estado_fila" != 0 ] || { log "no borro $RR/work/$n: copia de una tarea no terminal (regla temporal)"; continue; }
+        # Sólo el estado 1 acredita que la copia no está en la lista.
+        [ "$estado_fila" = 1 ] || { log "regla 1 sin borrar: falló lectura de las copias de la fila (estado $estado_fila)"; break; }
+      fi
       motivo="inventario: inactiva y borrable"
       [ "$tipo" = work-abandonada ] && motivo="inventario: lock-huerfano (reserva abandonada) y borrable"
       if [ "$WORK_EMERG" = 1 ]; then
