@@ -27,9 +27,12 @@ case "$1" in
   bootout) rm "$FAKE_ROOT/cargado-${2##*/}" ;;
   bootstrap)
     case "$3" in
-      *hasito-noche.plist)
-        hook="$HOME/.local/lib/pao-gha-runner/solo-main.sh"
-        [ -x "$hook" ] && grep -Fx "ACTIONS_RUNNER_HOOK_JOB_STARTED=$hook" "$HOME/actions-runner-hasito-noche/.env" >/dev/null || exit 1 ;;
+      *hasito-noche.plist|*cuenta-salud.plist)
+        case "$3" in
+          *hasito-noche.plist) hook="$HOME/.local/lib/pao-gha-runner/solo-main.sh" carpeta=actions-runner-hasito-noche ;;
+          *) hook="$HOME/.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh" carpeta=actions-runner-cuenta-salud ;;
+        esac
+        [ -x "$hook" ] && grep -Fx "ACTIONS_RUNNER_HOOK_JOB_STARTED=$hook" "$HOME/$carpeta/.env" >/dev/null || exit 1 ;;
     esac
     label=$(campo Label "$3")
     [ ! -e "$FAKE_ROOT/cargado-$label" ] || exit 5
@@ -359,6 +362,53 @@ class Instalador(unittest.TestCase):
         self.assertEqual(len(list((self.home / 'Library/LaunchAgents').glob(
             'local.pao.gha-runner-hasito-noche.plist.retirado-*'))), 1)
         self.assertFalse(self.cargado('hasito-noche'))
+
+    def test_cuenta_salud_seco_anuncia_su_registro_y_su_hook(self):
+        resultado = self.correr('--seco', papel='cuenta-salud')
+        self.assertEqual(resultado.returncode, 0, resultado.stderr)
+        carpeta = f'{self.home}/actions-runner-cuenta-salud'
+        hook = f'{self.home}/.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh'
+        self.assertEqual(resultado.stdout,
+            f'Descargar actions-runner-osx-arm64-2.338.2.tar.gz, comprobar su sha256 y extraerlo en {carpeta}\n'
+            'Registrar mini-cuenta-salud en https://github.com/SEN-HASO/sen-plataforma con la etiqueta cuenta-salud\n'
+            f'Copiar solo-main.sh con modo 0755 en {hook} de forma atómica\n'
+            f'Conservar {carpeta}/.env y escribir ACTIONS_RUNNER_HOOK_JOB_STARTED={hook} sin duplicados\n'
+            f'Escribir {self.home}/Library/LaunchAgents/local.pao.gha-runner-cuenta-salud.plist y cargarlo en gui/{os.getuid()}\n')
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_cuenta_salud_instala_con_su_propio_hook(self):
+        resultado = self.correr(token=TOKEN, papel='cuenta-salud')
+        self.assertEqual(resultado.returncode, 0, resultado.stderr)
+        registro = self.leer('config.log')
+        self.assertIn('--url https://github.com/SEN-HASO/sen-plataforma', registro)
+        self.assertIn('--name mini-cuenta-salud --labels cuenta-salud --work', registro)
+        self.assertNotIn(TOKEN, registro.splitlines()[0])
+        hook = self.home / '.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh'
+        self.assertEqual(hook.read_bytes(), SCRIPT.with_name('solo-main.sh').read_bytes())
+        self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
+        self.assertFalse(hook.with_name('solo-main.sh').exists())
+        self.assertIn(f'ACTIONS_RUNNER_HOOK_JOB_STARTED={hook}\n',
+                      (self.home / 'actions-runner-cuenta-salud/.env').read_text())
+        plist = self.home / 'Library/LaunchAgents/local.pao.gha-runner-cuenta-salud.plist'
+        self.assertIn(f'{self.home}/actions-runner-cuenta-salud/runsvc.sh', plist.read_text())
+        self.assertIn(f'{self.home}/Library/Logs/pao-gha-runner-cuenta-salud.log', plist.read_text())
+        self.assertTrue(self.cargado('cuenta-salud'))
+
+    def test_retirar_un_runner_con_hook_deja_intacto_el_del_otro(self):
+        hooks = {'hasito-noche': self.home / '.local/lib/pao-gha-runner/solo-main.sh',
+                 'cuenta-salud': self.home / '.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh'}
+        for retirado, otro in (('cuenta-salud', 'hasito-noche'), ('hasito-noche', 'cuenta-salud')):
+            with self.subTest(retirado=retirado):
+                for papel in hooks:
+                    self.assertEqual(self.correr(token=TOKEN, papel=papel).returncode, 0)
+                contenido = hooks[otro].read_bytes()
+                resultado = self.correr('--retirar', token=TOKEN, papel=retirado)
+                self.assertEqual(resultado.returncode, 0, resultado.stderr)
+                self.assertFalse(hooks[retirado].exists())
+                self.assertEqual(hooks[otro].read_bytes(), contenido)
+                self.assertTrue(self.cargado(otro))
+                self.assertIn(f'ACTIONS_RUNNER_HOOK_JOB_STARTED={hooks[otro]}\n',
+                              (self.home / f'actions-runner-{otro}/.env').read_text())
 
     def test_argumentos_invalidos(self):
         for args in (['--otro', 'guard'], ['--seco', '--retirar', 'guard'], ['guard', 'datos'], ['otro'], []):
