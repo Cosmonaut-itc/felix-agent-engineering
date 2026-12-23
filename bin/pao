@@ -596,6 +596,11 @@ advance_checkout() {
     export -f merge_under_lock tren_convive tren_gap
     "$tren" candado --version "$target" -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
     rc=$?
+    if [ "$rc" != 75 ] && [ ! -f "$STATE/merge.rc" ] && [ ! -f "$STATE/merge.defer" ]; then
+        # It could not classify the version: ask for the exclusive lock before giving up on locks.
+        "$tren" candado -- "$BASH" -c merge_under_lock > "$STATE/candado.out" 2>&1
+        rc=$?
+    fi
     export -nf merge_under_lock tren_convive tren_gap
     if [ -f "$STATE/merge.rc" ]; then
         output=$(cat "$STATE/merge.out" 2>/dev/null)

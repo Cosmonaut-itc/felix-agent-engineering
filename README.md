@@ -230,10 +230,10 @@ Hace `git fetch` y sólo avanza `main` con un fast-forward de `origin/main`.
 Un conflicto local o una rama divergente queda registrado como error.
 El checkout es también la instalación del tren (`pao-tren` enlaza a él), así
 que el fast-forward corre bajo `pao-tren candado --version`. Si la versión
-nueva puede convivir con ticks vivos, sólo espera a que terminen de cargar. Si
-es exclusiva, pide que no haya ningún tick, ni un coordinador de Jale, ni una
-espera del pool de Boat abiertos (las mismas comprobaciones de
-`instalar-paquete.sh`). Si algo lo ocupa, no espera: deja el checkout como
+nueva puede convivir con ticks vivos, basta con que ninguno esté cargando. Si
+es exclusiva, o si no se pudo clasificar, pide que no haya ningún tick, ni un
+coordinador de Jale, ni una espera del pool de Boat abiertos (las mismas
+comprobaciones de `instalar-paquete.sh`). Si algo lo ocupa, no espera: deja el checkout como
 está, anota `aplazado: <motivo>` en `update.log` y en `status` (`warn git`) y
 lo reintenta en la pasada siguiente, a las 4 h. Sin nada que avanzar no toma
 el candado. Sin `pao-tren` en el checkout, sin `python3` o sin ledger del tren
