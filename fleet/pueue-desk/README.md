@@ -142,10 +142,11 @@ leer el permiso en `control.sqlite3`, la pasada no poda nada y registra
 `rapidas` tiene plazo propio porque aporta la mayor parte del historial y cada
 consulta a Pueue lo devuelve completo. Los demás grupos conservan 6 h si la
 carpeta de la corrida tiene su resultado (`exit` en `remote-run`, `result.json`
-en Jale) y 24 h si no lo tiene. `remote-run` lee ese resultado sin Pueue. Jale
-no: si alguien reanuda una corrida cuya tarea ya se podó, su lanzador sale con
-75 y «la tarea desapareció de Pueue», y no la vuelve a encolar. También conserva
-24 h una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
+en Jale) y 24 h si no lo tiene. La carpeta sale del comando de la tarea, que debe
+ser el del lanzador: una tarea ajena encolada desde ahí conserva 24 h.
+`remote-run` lee ese resultado sin Pueue. Jale no: si alguien reanuda una
+corrida cuya tarea ya se podó, su lanzador sale con 75 y «la tarea desapareció
+de Pueue», y no la vuelve a encolar. También conserva 24 h una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
 encuentra esa corrida huérfana por su tarea en Pueue.
 
 El `remote-run` propio de Bodega da la corrida por desaparecida si falta su

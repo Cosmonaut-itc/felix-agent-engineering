@@ -86,7 +86,7 @@ RETIRABLE_DESK_GROUPS = frozenset({"suites", "pg5434"}).union(*DESK_TABLES.value
 PERMIT_GROUPS = frozenset().union(*DESK_TABLES.values()) - {"rapidas"}
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
-REMOTE_RUN_DIR = re.compile(r'/.+/remote-run/runs/\d{8}-\d{6}-[0-9a-f]{6}')
+REMOTE_RUN_COMMAND = re.compile(r'/\S+ (/\S+/remote-run/runs/\d{8}-\d{6}-[0-9a-f]{6})/pueue\.py exec')
 BODEGA_LABEL = 'apotheca-remote-run'
 JALE_JOB_COMMAND = re.compile(r'exec bash (/.+/\.local/state/jale/pueue/job-[A-Za-z0-9]{8})/task\.sh')
 LOG_MAX_BYTES = 1024 * 1024
@@ -139,11 +139,12 @@ def run_closed(task):
 
 def has_receipt(task):
     """True once the launcher's own folder holds the result: remote-run's exit or Jale's result.json."""
-    path, command = task.get('path'), task.get('command')
-    if isinstance(path, str) and REMOTE_RUN_DIR.fullmatch(path):
-        return os.path.isfile(os.path.join(path, 'exit'))
-    job = JALE_JOB_COMMAND.fullmatch(command) if isinstance(command, str) else None
-    return job is not None and os.path.isfile(os.path.join(job[1], 'result.json'))
+    command = task.get('command')
+    for pattern, receipt in ((REMOTE_RUN_COMMAND, 'exit'), (JALE_JOB_COMMAND, 'result.json')):
+        folder = pattern.fullmatch(command) if isinstance(command, str) else None
+        if folder:
+            return os.path.isfile(os.path.join(folder[1], receipt))
+    return False
 
 
 def prune_retention(task, result):

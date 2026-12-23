@@ -91,7 +91,7 @@ class PruneTests(unittest.TestCase):
     def test_I2_other_groups_keep_six_hours_only_once_the_launcher_has_its_result(self):
         run = self.root/'remote-run/runs/20261116-000000-abcdef'
         job = self.root/'.local/state/jale/pueue/job-Ab12Cd34'
-        shapes = [(run, 'exit', dict(group='hasito', path=str(run), command='exec bash runner.sh')),
+        shapes = [(run, 'exit', dict(group='hasito', path=str(run), command=f'/usr/bin/python3 {run}/pueue.py exec')),
                   (job, 'result.json', dict(group='jale', path='/elsewhere', command=f'exec bash {job}/task.sh'))]
         for folder, receipt, fields in shapes:
             folder.mkdir(parents=True)
@@ -110,15 +110,16 @@ class PruneTests(unittest.TestCase):
                 self.assertEqual(ids(21601), ['1'])
                 self.assertEqual(ids(21601, {'Failed': 1}), ['1'])
                 self.assertEqual(ids(21601, 'Killed'), [])
-                self.assertEqual(ids(21601, path=None, command=None), [])
-                self.assertEqual(ids(21601, path=str(self.root), command=f'exec bash {folder}/task.sh; true'), [])
+                for foreign in (None, 'bash restaurar.sh', fields['command']+'; true', 'true; '+fields['command']):
+                    self.assertEqual(ids(21601, path=str(folder), command=foreign), [])
 
     def test_I2_bodega_keeps_a_day_because_its_launcher_still_needs_the_task(self):
         run = self.root/'remote-run/runs/20261116-000000-abcdef'
         run.mkdir(parents=True)
         (run/'exit').write_text('0')
         def ids(age, group, label='apotheca-remote-run', result='Success'):
-            return self.select({'1': dict(done(age, result), group=group, path=str(run), label=label)})[0]
+            return self.select({'1': dict(done(age, result), group=group, path=str(run), label=label,
+                                           command=f'/usr/bin/python3 {run}/pueue.py exec')})[0]
         for group in ('otros', 'rapidas'):
             with self.subTest(group=group):
                 self.assertEqual(ids(86399, group), [])
