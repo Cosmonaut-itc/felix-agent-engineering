@@ -222,6 +222,15 @@ class Flujos(Lanzador, unittest.TestCase):
         self.assertIsInstance(self.estado().trenes[0].fase, Terminal)
         self.confirmar_cancelacion(argv)
 
+    def test_la_cancelacion_no_lee_el_checkout(self):
+        self.pedir_ci()
+        self.esperar(lambda: bool(self.leer("despachos")))
+        argv, = self.leer("invocaciones")
+        self.ci = "rojo"
+        with patch("adaptadores.hasito.__file__", "/no/existe/hasito.py"):
+            self.tick()
+        self.confirmar_cancelacion(argv)
+
     def test_ci_rojo_cierra_aunque_cancelacion_siga_trabajando_y_75_se_reintenta(self):
         self.pedir_ci()
         self.esperar(lambda: bool(self.leer("despachos")))

@@ -14,13 +14,15 @@ import sys
 
 from dominio import (Completo, Fallo, Incompleto, Intento, Repeticion,
                      UnidadRepetida, RechazoLanzador, clave)
-from adaptadores.ejecucion_jale import guardar
+from adaptadores.ejecucion_jale import escribir, guardar
 from git_ops import FalloGit, sha
 from ledger import directorio_estado
 from operador import FalloSnapshot
 
 
 ESPERA_BOAT_S = 180
+# Leído al cargar: el tick lanza su versión aunque el checkout cambie mientras corre.
+COORDINADOR = {n: Path(__file__).with_name(n).read_bytes() for n in ("ejecucion_hasito.py", "ejecucion_jale.py")}
 
 
 @dataclass(frozen=True)
@@ -385,9 +387,10 @@ class Hasito:
             if self.operador is not None:
                 self.operador.validar_guardado(argv[1])
             opciones = self.opciones_lanzador(pila, argv, registro)
-            codigo = Path(__file__).with_name("ejecucion_hasito.py")
+            for nombre, texto in COORDINADOR.items():
+                escribir(registro / nombre, texto)
             descriptores = (*opciones.get("pass_fds", ()), vivo.fileno())
-            cancelar = (sys.executable, str(codigo), str(registro),
+            cancelar = (sys.executable, "-B", str(registro / "ejecucion_hasito.py"), str(registro),
                         ",".join(map(str, descriptores)),
                         *argv[:2], "--cancelar-suite", *argv[3:])
             self.proceso_duradero(pila, cancelar, opciones, vivo, registro / "cancelar.log")

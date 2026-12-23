@@ -1,6 +1,6 @@
 """Ledger local, transacciones atómicas y simulación de sombra separada."""
 from collections import Counter
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 import fcntl
 from functools import lru_cache
@@ -100,18 +100,25 @@ def codificar(valor):
 
 
 @contextmanager
-def candado_programa(exclusivo, solo_lectura=False):
+def candado_programa(exclusivo, solo_lectura=False, archivos=("ticks.lock", "programa.lock")):
     """Candado entre instalar (exclusivo) y los ticks (compartido).
 
-    Nunca espera: rinde falso, sin tomar nada, si el candado está ocupado.
+    ticks.lock dura lo que un tick; programa.lock, lo que tarda en cargar o en instalarse.
+    Nunca espera: rinde falso si alguno está ocupado.
     """
+    with ExitStack() as pila:
+        yield all(pila.enter_context(candado_archivo(a, exclusivo, solo_lectura)) for a in archivos)
+
+
+@contextmanager
+def candado_archivo(nombre, exclusivo, solo_lectura=False):
     raiz = directorio_estado()
     if not exclusivo and not raiz.is_dir():
         # Sin directorio de estado no hay ledger, y nadie instala sin ledger.
         yield True
         return
     # Append/open preserves the inode; never retire lock files.
-    with abrir_candado(raiz / "programa.lock", solo_lectura) as handle:
+    with abrir_candado(raiz / nombre, solo_lectura) as handle:
         if handle is None:
             yield True
             return

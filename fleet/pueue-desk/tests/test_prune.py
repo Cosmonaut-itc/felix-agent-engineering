@@ -68,6 +68,26 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(self.select({'1': done(100, 'Killed')})[1]['retenidas_killed'], 1)
         self.assertEqual(self.select({'1': done(100)})[1]['retenidas'], 1)
 
+    def test_I2_rapidas_keeps_three_hours_without_touching_other_groups_or_killed(self):
+        for group, age, result, expected in [
+            ('rapidas', 10801, 'Success', ['1']), ('rapidas', 10801, {'Failed': 1}, ['1']),
+            ('rapidas', 10800, 'Success', []), ('rapidas', 10801, 'Killed', []),
+            ('jale', 10801, 'Success', []), ('jale', 86401, 'Success', ['1']),
+        ]:
+            with self.subTest(group=group, age=age, result=result):
+                self.assertEqual(self.select({'1': dict(done(age, result), group=group, path='/elsewhere')})[0], expected)
+
+    def test_I2_rapidas_without_exit_keeps_a_day_for_the_orphan_closer(self):
+        run = self.root/'remote-run/runs/20261116-000000-abcdef'
+        run.mkdir(parents=True)
+        def ids(age, path=str(run)):
+            return self.select({'1': dict(done(age, {'Failed': 1}), group='rapidas', path=path)})[0]
+        self.assertEqual(ids(14400), [])
+        self.assertEqual(ids(14400, None), [])
+        self.assertEqual(ids(86401), ['1'])
+        (run/'exit').write_text('1')
+        self.assertEqual(ids(14400), ['1'])
+
     def test_I2_nanoseconds_and_timezone_never_shorten_retention(self):
         for end, now, expected in [
             ('2026-11-14T23:59:59.999999999Z', NOW, ['1']),

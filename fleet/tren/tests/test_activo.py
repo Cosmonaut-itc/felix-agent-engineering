@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import selectors
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -400,10 +401,7 @@ class ActivoTests(unittest.TestCase):
         self.assertEqual(self.estado().trenes[0].fase, Terminal("ATERRIZADO"))
         self.assertEqual(len(self.lineas("pushes.log")), 2)
 
-    def test_cli_real_carga_config_y_adaptador_sin_inyeccion(self):
-        # El CLI usa transporte real, sin nuestro logger: verificar escrituras
-        # por el reflog del origen, activado sólo después de crear la fixture.
-        self.comando(self.origen, "config", "core.logAllRefUpdates", "true")
+    def cli_real(self):
         ejecutables = self.raiz / "bin"
         ejecutables.mkdir()
         lanzador = self.raiz / "run.sh"
@@ -421,7 +419,42 @@ class ActivoTests(unittest.TestCase):
             ruta.chmod(0o700)
         privada = self.raiz / "config.json"
         privada.write_text(json.dumps({"repos": {REPO: config}}))
-        env = dict(os.environ, PATH=str(ejecutables) + os.pathsep + os.environ["PATH"])
+        return privada, dict(os.environ, PATH=str(ejecutables) + os.pathsep + os.environ["PATH"])
+
+    def test_romper_el_checkout_a_media_suite_no_afecta_al_tick_vivo(self):
+        privada, env = self.cli_real()
+        checkout, sano = self.raiz / "checkout", self.raiz / "sano"
+        for copia in (checkout, sano):
+            shutil.copytree(RAIZ, copia, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        lanzador, original = self.raiz / "run.sh", self.raiz / "run-original.sh"
+        lanzador.rename(original)
+        lanzador.write_text("#!/bin/sh\nfind " + shlex.quote(str(checkout)) + " -name '*.py' | while read -r f; do "
+                            "echo 'raise SystemExit(99)' > \"$f\"; done\nexec " + shlex.quote(str(original)) + ' "$@"\n')
+        lanzador.chmod(0o700)
+        for n in range(10):
+            proc = subprocess.run([sys.executable, "-I", "-B", str(checkout / "pao-tren"),
+                "tick", "--repo", REPO, "--config", str(privada)],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            if "SystemExit" in (checkout / "dominio.py").read_text():
+                break
+        else:
+            self.fail("la suite no corrió")
+        # El tick que corrió la suite guardó su resultado; la versión siguiente aterriza con él.
+        for n in range(10):
+            proc = subprocess.run([sys.executable, "-I", "-B", str(sano / "pao-tren"),
+                "tick", "--repo", REPO, "--config", str(privada)],
+                env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            if json.loads(proc.stdout.splitlines()[-1])["estado"]["trenes"][0]["fase"] == datos(Terminal("ATERRIZADO")):
+                break
+        self.assert_aterrizado_una_vez(verificar_pushes=False)
+
+    def test_cli_real_carga_config_y_adaptador_sin_inyeccion(self):
+        # El CLI usa transporte real, sin nuestro logger: verificar escrituras
+        # por el reflog del origen, activado sólo después de crear la fixture.
+        self.comando(self.origen, "config", "core.logAllRefUpdates", "true")
+        privada, env = self.cli_real()
         for n in range(10):
             proc = subprocess.run([sys.executable, "-I", str(RAIZ / "pao-tren"),
                 "tick", "--repo", REPO, "--config", str(privada)],

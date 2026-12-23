@@ -767,15 +767,15 @@ pao-tren ledger compactar
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
 payloads originales, únicos y comprimidos. El ahorro estimado por
 deduplicación excluye índices, metadatos y páginas de SQLite.
-En seco no se toma `programa.lock`, pero se lee el
+En seco no se toma ningún candado del programa, pero se lee el
 ledger entero en una sola transacción de lectura, con el candado de
 lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
 como mucho su plazo de 30 s.
 
-La conversión toma `programa.lock` en exclusivo y el candado exclusivo de
-SQLite. Si coincide con un tick o si SQLite está ocupado al tomar el
-candado, usa el código 75 para indicar que se puede reintentar. El
-ledger queda bloqueado durante toda la orden, no sólo durante la copia:
+La conversión toma `ticks.lock` y `programa.lock` en exclusivo y el candado
+exclusivo de SQLite. Si coincide con un tick o si SQLite está ocupado al tomar
+el candado, usa el código 75 para indicar que se puede reintentar. El ledger
+queda bloqueado durante toda la orden, no sólo durante la copia:
 
 - los ticks y `archivables` se omiten;
 - la vigía y la guardia registran una lectura fallida en las pasadas que
@@ -1264,23 +1264,77 @@ siga vivo en él y quita `.git/index.lock` si quedó. Después corre, bajo el
 candado, `git reset --hard` y otra vez el `merge --ff-only`. `reset --hard`
 descarta cambios locales, así que mira antes `git status`.
 
-El candado del programa es `programa.lock`, en el directorio de estado. Cada
-proceso `pao-tren tick`, activo o `--seco` y de cualquier carril, lo toma
-compartido al arrancar y lo conserva hasta salir: mientras corre sus ticks,
-mientras espera el CI y mientras espera una suite.
+**Convive o exclusiva.** Cada PR que cambia el motor (cualquier archivo de este
+directorio, salvo `tests/`, `convive/` y este README) dice si su versión puede
+convivir con un tick de la anterior.
 
-El coordinador de Jale prelanzado puede sobrevivir al tick y corre sin el
-candado del programa. Python lo ejecuta en modo aislado con importaciones
-de la biblioteca estándar. El tick espera hasta 5 s a que el coordinador
-tome el candado de la corrida o termine, para que cargue bajo el candado
-del programa. El coordinador ya podía sobrevivir sin ese candado cuando
-moría el tick que esperaba su resultado.
+- **Convive:** el PR añade un archivo `convive/<tema>.md` con una frase que
+  dice por qué.
+- **Exclusiva:** todo lo demás. Un PR sin ese archivo cuenta como exclusivo.
 
-`candado` lo toma en exclusiva sin esperar y corre el comando. Después
-conserva el candado 5 s más, lo suelta y sale con el código del comando. Su
-última línea es `{"candado": "tomado", "codigo": N}`. Si hay algún proceso de
-tick vivo, sale con 75 y `{"candado": "ocupado"}` sin correr el comando. No
-crea el ledger: sin él sale con 2.
+Es exclusivo un cambio de formato del ledger, de los tipos o campos guardados,
+del significado de un campo o de lo que el tick acuerda con sus coordinadores.
+Parte de eso no depende de la declaración. La instalación es exclusiva, diga lo
+que diga el PR, si algún commit entre la versión instalada y la nueva cambia
+cualquier línea de lo siguiente, aunque otro lo deshaga después:
+
+- `dominio.py`, que define los tipos guardados, u `operativo.py`, que elige qué
+  campos de un resultado se guardan;
+- un módulo que, en cualquiera de las dos versiones, contiene una orden SQL de
+  escritura o ejecuta algo que no es una lectura escrita a la vista. Si la orden se
+  arma por partes o llega de otro archivo, cuenta como escritura. También cuenta
+  un archivo que no se puede analizar, como `guardia-playbook.md`, que lee el agente
+  de la guardia.
+
+El resto no se ve en el código. El PR que se declara «convive» copia estas tres
+preguntas, y quien lo revisa contesta cada una:
+
+1. ¿Cambia el contenido de un evento u otro dato que este código entrega a otro
+   módulo para guardarlo?
+2. ¿Cambia el significado de un campo guardado, aunque sólo cambie quien lo lee?
+3. ¿Cambia algo de lo que el tick y sus coordinadores se pasan: archivos,
+   argumentos, descriptores, variables de entorno, señales o códigos de salida?
+
+Con un «sí», o sin respuesta, el PR es exclusivo.
+
+También es siempre exclusivo un cambio en `fleet/boat-pool`, salvo sus `tests/` y
+su documentación. Su instalador sustituye el paquete activo, y con eso niega la
+renovación de un arriendo del anterior aunque el código sea el mismo. Por eso una
+instalación que corre `install.sh` va sin `--version`. Si el tramo no cambia el
+pool, basta con avanzar el checkout.
+
+`pao-tren candado --version <sha> -- <comando>` revisa cada commit de la línea
+principal entre la versión instalada y `<sha>`, y pone en `exclusiva` el motivo,
+o `null` si todos conviven. En `main`, cada PR es un commit. El head de un PR
+todavía son varios: cada uno que toque el motor añade su propia declaración, o la
+instalación es exclusiva. Volver atrás, o avanzar desde una versión que no está
+en esa línea, es siempre exclusivo. Una instalación exclusiva no corre con ticks
+vivos. Una que convive sólo espera a que terminen de cargar.
+
+Hay dos candados en el directorio de estado. Cada proceso `pao-tren tick`,
+activo o `--seco` y de cualquier carril, los toma compartidos al arrancar:
+
+- `ticks.lock` lo conserva hasta salir: mientras corre sus ticks, mientras
+  espera el CI y mientras espera una suite.
+- `programa.lock` lo suelta en cuanto carga todos sus módulos. Desde ahí no
+  carga nada más del checkout. Entre ticks compara fechas y tamaños de sus
+  archivos: si cambiaron, deja de encadenar y el siguiente disparo de launchd
+  corre con el programa nuevo. Un tick `--seco` carga sobre la marcha y lo
+  conserva hasta salir.
+
+Los coordinadores de Jale y Hasito pueden sobrevivir al tick y corren sin
+candado. El tick lee su código al cargar, lo copia en la carpeta de cada
+corrida y lanza esa copia, así que no dependen del checkout.
+
+`candado` toma los dos en exclusiva, sin esperar, y corre el comando. Empieza
+por `programa.lock`, y con `--version` compara entonces la versión instalada, que
+ya no puede cambiar: si convive, no toma `ticks.lock`. Después
+los conserva 5 s más, los suelta y sale con el código del comando. Su
+última línea es `{"candado": "tomado", "codigo": N}`. Si alguno está tomado,
+sale con 75 y `{"candado": "ocupado"}` sin correr el comando; `exclusiva` falta
+si el ocupado era `programa.lock`. No crea el
+ledger: sin él sale con 2. Las órdenes que reescriben el ledger, como
+`ledger compactar`, toman siempre los dos.
 
 Un proceso de tick que arranca mientras alguien instala escribe
 `{"omitido": "instalacion-en-curso"}` y sale con 0. No abre el ledger, no
@@ -1297,8 +1351,8 @@ Cuándo sale 75:
   arranque. Si cierra el lote, espera sus candados hasta el segundo 110
   como máximo. Reintenta cada pocos segundos hasta caer en el hueco:
   `until pao-tren candado -- <comando>; [ $? -ne 75 ]; do sleep 2; done`.
-- Un tick activo puede impedir que `pao-tren candado` tome el candado de
-  instalación. Los coordinadores de Jale siguen entre ticks. Si la cola
+- Un tick activo impide una instalación exclusiva mientras vive. Una que
+  convive sólo espera su carga. Los coordinadores siguen entre ticks. Si la cola
   del host de pruebas está en pausa o retenida, la suite no termina sola.
 
 Límites conocidos:
@@ -1747,8 +1801,8 @@ ledger:**
 pao-tren ledger bajar-recuperacion
 ```
 
-La orden toma `programa.lock` en exclusivo. Rechaza la bajada con salida 2 y
-el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
+La orden toma `ticks.lock` y `programa.lock` en exclusivo. Rechaza la bajada
+con salida 2 y el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
 dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
 resolverlas. También la rechaza si el ledger no está en el formato físico 4.
 Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
@@ -1900,7 +1954,8 @@ bajar el ledger:**
 pao-tren ledger bajar-continuaciones
 ```
 
-La orden toma `programa.lock` en exclusivo y sale con 75 si está ocupado.
+La orden toma `ticks.lock` y `programa.lock` en exclusivo y sale con 75 si
+alguno está ocupado.
 Rechaza la bajada con salida 2 y el motivo si una continuación está en curso,
 si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un lote
 `CONTINUADO` o un diagnóstico que continúa otro. Desde que una continuación
