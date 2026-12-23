@@ -9,9 +9,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
-from admission import same_factor, separate_external, utc, weighted
+from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut
+from admission import billing, boat_deadline, check_discounts, digest, month, multiplier, physical_inventory
+from admission import project, quantity, require, same_factor, separate_external, spent_row, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
 from pool import remove
 
@@ -89,7 +89,7 @@ class Effect:
         return self
 
 
-def reconcile(book, cut, budget_args, live):
+def reconcile(book, cut, budget_args, live, own=frozenset()):
     sessions = {k: Session(**v) for k, v in book['sessions'].items()}
     known = set(sessions)
     for key, session in live.items():
@@ -104,6 +104,11 @@ def reconcile(book, cut, budget_args, live):
     book['sessions'] = {k: asdict(v) for k, v in sessions.items()}
     settlements = {}
     current, = budget_args['cycles']
+    # Lo gastado dentro de cada cota: sesiones que el corte anterior ya le asignó, salvo las VM del pool (`own`).
+    owners = {key: row['owner'] for key, row in book.get('external', {}).items()
+              if key in known and book['inventory'][key]['nombre'] not in own}
+    spent = {owner: spent_row(book, owner, cut['externos'][owner]['desde'], current['hasta'])
+             for owner in cut.get('politicas', {})}
     total = incorporated = 0
     for row in cut['liquidaciones']:
         item = Settlement(**row)
@@ -123,6 +128,11 @@ def reconcile(book, cut, budget_args, live):
         # el máximo. El cruce de saldo exige el consumo de las ya asentadas.
         if item.session in known:
             incorporated += weighted(max(0, item.through - start), session.factor)
+            row_spent = spent.get(owners.get(item.session))
+            if row_spent:
+                since = max(start, row_spent['desde'])
+                row_spent['segundos'] += weighted(max(0, item.through - since), session.factor)
+                row_spent['plazo'] = max(row_spent['plazo'], session.end - session.start)
         require(book['receipts'].setdefault(item.id, row) == row)
         settlements[item.session] = item
         if item.closed:
@@ -145,6 +155,7 @@ def reconcile(book, cut, budget_args, live):
     elif old:
         require(old['hasta'] <= current['desde'], 'ciclos solapados')
     book['cycle'] = current
+    book['consumido'] = spent
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}
     for key, session in sessions.items():
         prefix = settlements.get(key)
@@ -433,7 +444,8 @@ class Authority:
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data)
             self.extend_late_stops(book, data, observed, answered)
-            reconcile(book, data, args, live)
+            check_discounts(data, book, args['cycles'][0]['hasta'])
+            reconcile(book, data, args, live, self.pool.vms.keys())
             prune(book, data['corte'], observed)
 
     def check_renewals(self, book, data):

@@ -186,6 +186,10 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   esa suma y sólo puede incluir cada sesión una vez. Un importe agregado
   sigue restando íntegro. Un débito exterior también debe estar cubierto
   por la cota de factura del mismo productor.
+- La cota de un productor con política llega ya rebajada y trae `declarado`,
+  `consumido` y `minimo`. Al conciliar, `incluidos` debe ser
+  `max(minimo, declarado − consumido)` y `consumido`, lo que ese mismo libro
+  tenía asentado. Sin esos campos la cota resta íntegra.
 - `liquidaciones` conserva por sesión la última fila acumulada con ID propio,
   clave de sesión del libro, fin de prefijo `through`, consumo ponderado
   `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
@@ -301,6 +305,10 @@ La declaración del operador contiene:
   añadir; la pasada siguiente a la edición publica.
 - `externos` con los seis productores. En `incluye` basta listar el ID de VM
   o la huella de sesión. El generador calcula cada tramo desde el corte.
+  `incluidos` es siempre el **total** que el productor puede gastar entre
+  `desde` y `hasta`, no lo que le queda. Si el productor tiene política, cada
+  corte descuenta solo lo ya gastado (ver «Descuento de lo ya gastado»): no
+  lo rebajes a mano. `minimo`, opcional, es la cota que siempre queda.
 - `garantias`, una vez por VM: por nombre para una VM del pool (`factor`,
   `cola_s`, `sin_pendientes: true`, `prueba`; `repo`, si figura, debe ser el
   del pool) y por ID para una VM ajena concreta (además `repo` y, si Boat no
@@ -327,7 +335,7 @@ La declaración del operador contiene:
   la vez, `repo`, `cola_s`, `sin_pendientes: true`, `prueba` y, si Boat no
   lo informa, `factor`. Cada VM viva que casa entra sola en
   `externos.<productor>.incluye`, sin conocer su ID de antemano. La cota
-  `incluidos` del productor debe cubrir `tope × factor × (TTL + cola_s)`.
+  `incluidos` declarada debe cubrir al menos `tope × factor × (TTL + cola_s)`.
   Una VM viva que no casa con ninguna garantía ni política, que casa con
   dos políticas o que supera el tope sigue bloqueando la publicación.
   Entre cortes, una VM que aparece y casa con una política se cuenta dentro
@@ -340,6 +348,38 @@ La declaración del operador contiene:
   que Boat deja de listar se cierra sola con lo ya liquidado. Una sesión viva
   no se cierra a mano: un cierre declarado de una sesión viva no publica, y
   el motivo pide quitarlo. Las de más de 31 días se parten solas en tramos.
+
+#### Descuento de lo ya gastado
+
+Lo que un productor ya gastó bajó el saldo vivo de Boat. Si su cota siguiera
+entera, se restaría dos veces. Por eso, para cada productor con política, el
+corte publica `incluidos = max(minimo, declarado − consumido)`:
+
+- `declarado`: el `incluidos` de `operador.json`.
+- `consumido`: lo que el libro asentó hasta el corte anterior, en segundos
+  ponderados, de las sesiones que ese corte ya contaba dentro de la cota
+  (`incluye`). El saldo vivo ya lo refleja: `conciliar` lo exige. Sólo suma lo
+  posterior a `desde` y al inicio del ciclo.
+- `minimo`: el de `operador.json`. Si falta, `tope × factor × (TTL + cola_s)`,
+  con el mayor entre `TTL_MAX` y la sesión más larga vista de esa política, sin
+  pasar de lo declarado. En ambos casos cubre lo proyectado en `incluye` y lo
+  que `tope` VM gastan mientras vale un corte (900 s), hasta lo declarado. Un
+  `minimo` mayor que lo declarado sube la cota.
+
+El error va siempre hacia reservar de más. No se descuentan una VM que nació y
+murió entre dos cortes, el tramo de una VM anterior al primer corte que la ve,
+ni las VM del pool o con garantía propia, aunque su nombre case con la política.
+
+Qué hace cada edición:
+
+- Cambiar `desde` es una declaración nueva: `consumido` empieza de cero.
+- Cambiar `incluidos` sin cambiar `desde` corrige el total y conserva lo
+  consumido. Para declarar lo que queda a partir de hoy, cambia también `desde`.
+- Un ciclo nuevo de Boat también empieza de cero, porque repone el saldo.
+
+El acumulado vive en `consumido` del libro. Un libro sin ese campo vale cero, y
+la versión anterior lo conserva sin leerlo. Un productor sin política resta su
+cota entera.
 
 Boat informa `createdAt`, `archiveAfter` y `stoppedAt` con milisegundos
 (`2030-01-02T03:04:05.203Z`). Generador y autoridad los pasan a segundos
@@ -415,13 +455,16 @@ Antes de instalar, desde el checkout:
 ```json
 {"resultado": "publicaria", "motivos": [], "notas": ["autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)"],
  "instalacion": "pendiente", "instalacion_motivo": "faltan …/release.json",
- "corte": 1893553200, "vigente_hasta": 1893554100, "sesiones": ["…"]}
+ "corte": 1893553200, "vigente_hasta": 1893554100, "sesiones": ["…"],
+ "externos": {"ci": {"declarado": 200000, "consumido": 50000, "minimo": 43600, "publicado": 150000}, "…": {}}}
 ```
 
 `motivos` lista cada campo de `operador.json` que falta o no cuadra, cada VM
 viva que no cubre, el rechazo de la autoridad o el déficit. Cada rechazo de la
 autoridad nombra la VM, la regla y el valor. Con `resultado: publicaria`
-añade `corte`, `vigente_hasta` y los nombres de las sesiones. Sale con 0 si
+añade `corte`, `vigente_hasta`, los nombres de las sesiones y, en `externos`,
+`declarado`, `consumido`, `minimo` y `publicado` por productor (`minimo` es
+`null` sin política). Sale con 0 si
 publicaría y la instalación es `conforme` o `pendiente`, y con 75 si no.
 
 ### Poda del libro
