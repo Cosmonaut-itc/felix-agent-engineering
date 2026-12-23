@@ -10,8 +10,8 @@ from uuid import uuid4
 
 import budget
 from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
-from admission import billing, month, multiplier, physical_inventory, project, quantity, require, same_factor
-from admission import separate_external, utc, weighted
+from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
+from admission import same_factor, separate_external, utc, weighted
 from pool import READY, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive, private_dir
 from pool import remove
 
@@ -407,6 +407,11 @@ class Authority:
             require(book['generation'] == generation, 'conciliación pendiente')
             if book['proof'] != digest(data):
                 raise Moved('corte sin asentar')
+        # Conciliar suelta la expansión de una VM parada: su plazo se anota antes, para acreditar esa parada.
+        answered = {}
+        for item in book['expansions'].values():
+            if item['state'] == 'respondida':
+                answered.setdefault(item['vm'], set()).add(item['hasta'])
         self.settle_expansions(book, observed)
         reserved = sum(e['seconds'] for e in self.unabsorbed(book, data))
         charges, args = check_cut(data, self.org, limits, self.pool.thresholds, now, book['charges'], reserved)
@@ -427,6 +432,7 @@ class Authority:
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data)
+            self.extend_late_stops(book, data, observed, answered)
             reconcile(book, data, args, live)
             prune(book, data['corte'], observed)
 
@@ -439,6 +445,42 @@ class Authority:
             ours = key in pool_vms or row.get('nombre') in self.pool.vms
             if ours and old and row['fin'] > old['end']:
                 require(covered.get(key, 0) >= row['servicio_hasta'], 'plazo alargado sin expansión del libro')
+
+    def extend_late_stops(self, book, data, observed, answered):
+        """Alarga hasta su parada la sesión de una VM del pool que Boat apagó después de su fin acreditado.
+
+        Es gasto ya hecho, no un plazo nuevo. Exige la parada que Boat muestra ahora, la identidad de la sesión
+        y un `archiveAfter` nulo o acreditado: el fin de la sesión menos su cola, o el de una expansión que Boat
+        respondió (`answered`). Una pendiente no acredita nada: conciliar tampoco la reconoce en una VM parada.
+        """
+        vms = {vm.get('id'): vm for vm in observed}
+        for row in data['liquidaciones']:
+            session = book['sessions'].get(row['session'])
+            if not session or row['closed'] is not True or amount(row['through']) <= session['end']:
+                continue
+            identity, vm = book['inventory'][row['session']], vms.get(session['vm'], {})
+            name = identity['nombre']
+            subject = f'{name} ({session["vm"]}) paró después de su fin acreditado y '
+            require(name in self.pool.vms, subject + 'no es del pool')
+            guarantee = data['garantias'].get(name)
+            require(guarantee, subject + 'está sin garantía declarada: falta la cola que acredita su plazo')
+            deadlines = {session['end'] - amount(guarantee['cola_s'])} | answered.get(session['vm'], set())
+            try:
+                factor = same_factor(vm.get('billingMultiplier', session['factor']), session['factor'])
+            except INVALID:
+                factor = False
+            checks = (
+                (not billing(vm.get('state')), 'estado'),
+                (vm.get('stoppedAt') and boat_end(vm, 'stoppedAt') == row['through'], 'stoppedAt'),
+                (vm.get('name') == name, 'nombre'),
+                (vm.get('createdAt') == identity['creada'], 'createdAt'),
+                (vm.get('type', identity['tipo']) == identity['tipo'], 'tipo'),
+                (factor, 'multiplicador'),
+                (vm.get('archiveAfter') is None or boat_deadline(vm) in deadlines, 'archiveAfter'),
+            )
+            for ok, field in checks:
+                require(ok, f'{subject}no cuadra: {field}')
+            session['end'] = row['through']
 
     @staticmethod
     def unabsorbed(book, data):

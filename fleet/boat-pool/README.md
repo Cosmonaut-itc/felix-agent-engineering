@@ -272,7 +272,14 @@ publica por reemplazo atómico y concilia. Cada campo sale de una sola fuente:
   nombre, `createdAt`, tipo, `billingMultiplier` y `archiveAfter`
   (`servicio_hasta`). Una VM en transición (arrancando o parando) entra
   como viva. Un `stoppedAt` de una VM detenida o archivada fija el
-  cierre de su generación.
+  cierre de su generación. `archiveAfter` no garantiza el apagado: una VM del
+  pool puede parar después de su fin acreditado (`archiveAfter + cola_s`). El
+  corte la cobra hasta su `stoppedAt` si nombre, `createdAt`, tipo y
+  multiplicador son los de la sesión, su garantía sigue declarada y
+  `archiveAfter` es nulo, el del último corte o el que Boat respondió a una
+  expansión del libro. Si no, no publica y el motivo nombra el dato. Mientras
+  siga encendida fuera de plazo el corte tampoco se publica. Una VM ajena con
+  parada tardía sigue sin publicar.
 - **Estado local**: `revision` y sesiones del libro, `instalacion` de
   `active.json`, `config` de `pool.json` y el repo de cada VM del pool. Las
   liquidaciones cerradas se repiten tal cual. Cada sesión viva iniciada antes
