@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Corre un comando ligero (tipos, lint o formato) en este equipo, de uno en uno.
+
+uso: pao-ligero COMANDO [ARGUMENTO...]
+
+Espera a que termine el que esté corriendo y devuelve el código del comando.
+Si pasan PAO_LIGERO_ESPERA segundos (600) sin turno, sale con 75 sin correrlo.
+"""
+import fcntl
+import os
+import signal
+import subprocess
+import sys
+import time
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    carpeta = os.path.join(base, "pao-ligero")
+    os.makedirs(carpeta, exist_ok=True)
+    limite = time.monotonic() + float(os.environ.get("PAO_LIGERO_ESPERA", "600"))
+    # Python no hereda este descriptor: un demonio que deje el comando, como el
+    # de turbo, no se queda con el turno.
+    with open(os.path.join(carpeta, "turno"), "a", encoding="utf-8") as turno:
+        avisado = False
+        while True:
+            try:
+                fcntl.flock(turno, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= limite:
+                    print("pao-ligero: no hubo turno; el comando no corrió", file=sys.stderr)
+                    return 75
+                if not avisado:
+                    print("pao-ligero: otro comando está corriendo; espero turno", file=sys.stderr)
+                    avisado = True
+                time.sleep(0.2)
+        os.nice(5)
+        try:
+            hijo = subprocess.Popen(argv)
+        except OSError as error:
+            print(f"pao-ligero: {argv[0]}: {error.strerror}", file=sys.stderr)
+            return 127
+
+        def detener(numero, _marco):
+            hijo.send_signal(numero)
+
+        for numero in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(numero, detener)
+        codigo = hijo.wait()
+    return 128 - codigo if codigo < 0 else codigo
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

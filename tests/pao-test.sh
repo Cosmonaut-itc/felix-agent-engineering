@@ -93,7 +93,7 @@ clean_install() {
                 count=$((count + 2)) ;;
         esac
     done < "$PAO_MANIFEST"
-    assert test "$count" = 88
+    assert test "$count" = 89
     assert test ! -e "$HOME/.agents/skills/animate-expo"
     assert test ! -e "$HOME/.codex/opencode.json"
     assert test ! -e "$HOME/Library/LaunchAgents/com.github.cosmonaut-itc.pao.plist"
@@ -825,14 +825,16 @@ update_tren_al_dia() {
     release_tick "$HOME/release"
 }
 
+pao_ligero() { python3 -I "$REPO/tests/test_pao_ligero.py"; }
+
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
+for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup pao_ligero; do
     CASE=$((CASE + 1))
-    # The train's program lock needs fcntl, which Windows Python lacks; pao-tren never runs there.
+    # These locks need fcntl, which Windows Python lacks; pao-tren and pao-ligero never run there.
     case $test_case in
         update_tren_ausente) ;;
-        update_tren_*) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
+        update_tren_*|pao_ligero) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
     esac
     (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
     result=$?
