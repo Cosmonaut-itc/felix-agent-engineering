@@ -1163,7 +1163,7 @@ laptop_lock() {
     case "$(uname)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; esac
     mkdir -p "$bin"
     ln -sf "$REPO/bin/pao-ligero" "$bin/pao-ligero"
-    for command in tsc 'bunx tsc --noEmit' 'bunx --no-install tsc' 'bun x tsc -p .' 'pnpm exec eslint src' 'pnpm --filter web exec tsc' './node_modules/.bin/oxlint .' 'bun run typecheck' 'pnpm lint:web' 'npm run check-types' 'cd web && pnpm --filter web lint 2>&1 | tail' 'time bun run lint' 'FOO=1 tsc' 'for d in a b; do (cd $d && bun run lint); done' 'pao-ligero pnpm lint && pnpm typecheck' 'bun test; tsc'; do
+    for command in tsc 'bunx tsc --noEmit' 'bunx --no-install tsc' 'bun x tsc -p .' 'pnpm exec eslint src' 'pnpm --filter web exec tsc' './node_modules/.bin/oxlint .' 'bun run typecheck' 'pnpm lint:web' 'npm run check-types' 'cd web && pnpm --filter web lint 2>&1 | tail' 'time bun run lint' 'FOO=1 tsc' 'for d in a b; do (cd $d && bun run lint); done' 'pao-ligero pnpm lint && pnpm typecheck' 'bun test; tsc' $'cd web\npnpm lint' $'cat > a <<E && pnpm lint\ntexto\nE' $'cat > a <<\'E\'\ndon\'t\nE\npnpm lint' 'timeout 120 npx tsc' 'timeout -k 5 300 pnpm lint' 'nohup bun run typecheck &' 'if pnpm lint; then echo ok; fi' $'cd web # el doc no menciona; nada\npnpm lint' 'pao-ligero true; timeout 9 bunx tsc'; do
         PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")" | python3 -c '
 import json, sys
 value = json.load(sys.stdin)["hookSpecificOutput"]
@@ -1171,7 +1171,7 @@ assert value["permissionDecision"] == "deny", sys.argv[1]
 assert "pao-ligero pnpm run typecheck" in value["permissionDecisionReason"]
 ' "$command"
     done
-    for command in 'pao-ligero tsc' 'pao-ligero bun run lint' 'cd web && PAO_LIGERO_ESPERA=60 pao-ligero bunx tsc' 'lockf -k turno bun x tsc' 'ssh mini tsc' 'remote-run start -- pnpm lint' 'tsc --version' 'grep -rn tsc .' 'git log -- eslint' 'cat eslint.config.js' 'bun install' 'bun run lint-staged'; do
+    for command in 'pao-ligero tsc' 'pao-ligero bun run lint' 'cd web && PAO_LIGERO_ESPERA=60 pao-ligero bunx tsc' 'lockf -k turno bun x tsc' 'ssh mini tsc' 'remote-run start -- pnpm lint' 'tsc --version' 'npx --yes tsc -v' 'timeout 120 pao-ligero npx --no-install tsc' 'nohup pao-ligero bun x tsc > t.log 2>&1 &' 'if pao-ligero bunx tsc; then echo ok; fi' 'env A=1 pao-ligero npx tsc' 'sudo pao-ligero npx tsc' 'timeout 60 ssh mini bunx tsc' $'git status # y luego\n# pnpm lint; tsc' 'grep -rn tsc .' 'git log -- eslint' 'cat eslint.config.js' 'bun install' 'bun run lint-staged' $'cat > g.sh <<\'E\'\npnpm lint\nE' $'git commit -F - <<\'E\'\nfix: x\n\ntsc ya no falla\nE\ngit push' $'ssh mini \'cd repo\npnpm typecheck\ngit status\'' $'scripts/pruebas.sh dirigida x -- bash -c \'set -u\npnpm typecheck\nexit 0\'' $'CMD=\'set -u\npnpm typecheck\'\nscripts/pruebas.sh x -- bash -c "$CMD"'; do
         assert test -z "$(PATH="$bin:$PATH" hook "$(python3 -c 'import json,sys; print(json.dumps({"tool_input":{"command":sys.argv[1]}}))' "$command")")"
     done
     assert test -z "$(HOME=$TEST_TMP/sin-ligero PATH=/usr/bin:/bin hook '{"tool_input":{"command":"tsc"}}')"
