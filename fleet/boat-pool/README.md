@@ -27,7 +27,7 @@ renovación es una **expansión acotada**:
   `factor × (TTL + cola_s)` segundos ponderados contra el crédito incluido
   libre de la proyección, y su equivalente en microUSD contra el margen del
   tope mensual. Un arranque reserva además un arranque diario y
-  `RECOUNT` = 421 s más de VM, por lo que puede crecer su plazo.
+  `RECOUNT` = 480 s más de VM, por lo que puede crecer su plazo.
 - La petición lleva un plazo local de 60 s que se comprueba justo antes de
   enviar. Vencido, no se envía y la reserva se suelta.
 - La reserva se libera sólo con hechos de Boat: la VM parada o archivada con
@@ -45,8 +45,9 @@ renovación es una **expansión acotada**:
 - El plazo de un arranque puede crecer cuando la VM queda lista, después de un
   corte que ya lo anotó. Se observó una vez, con 50 s, y es compatible con que
   Boat cuente el TTL de nuevo en ese momento; su documentación no lo dice. La
-  reserva sigue el plazo nuevo si cabe en `RECOUNT` desde la respuesta: los
-  420 s de `RESUME_TIMEOUT` y uno por el truncado. Dentro de ese margen no se
+  reserva sigue el plazo nuevo si cabe en `RECOUNT` desde que se reservó: los
+  60 s del envío y los 420 s de `RESUME_TIMEOUT`. Contar desde la respuesta
+  admitiría más plazo que el reservado. Dentro de ese margen no se
   distingue de un alargue ajeno, pero su coste ya está reservado. Un plazo
   mayor se rechaza como alargue sin expansión.
 - El corte que ya proyecta el primer plazo deja contado sólo lo que aún puede
@@ -56,7 +57,7 @@ renovación es una **expansión acotada**:
 
 **Riesgo residual.** Una VM ajena sin plazo (`sin_plazo`) se proyecta en
 cada corte hasta `vigente_hasta + HORIZON + cola_s`, donde `HORIZON` =
-60 + 600 + 421 + 10 800 + 600 = 12 481 s es lo más lejos que llega el gasto de
+60 + 600 + 480 + 10 800 + 600 = 12 540 s es lo más lejos que llega el gasto de
 una expansión concedida bajo ese corte (plazo local de envío, `APPLY_MARGIN`,
 `RECOUNT`, `TTL_MAX` y `COLA_MAX`). La autoridad rechaza un corte cuya fila sin plazo
 acaba antes y niega una expansión que pase de ese fin, así que ninguna
@@ -67,8 +68,8 @@ después de que una pasada viera muerto al emisor. Por petición cuesta como
 mucho `FACTOR_MAX × (RECOUNT + TTL_MAX + COLA_MAX) / creditSecondsPerDollar` USD, con la
 tarifa que Boat informa en `limites`. La autoridad y el generador rechazan una
 garantía con `factor` por encima de `FACTOR_MAX` = 4 o `cola_s` por encima de
-`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 821 = 47 284 s, USD 0.473
-por petición (USD 0.236 con multiplicador 2). Sólo las VMs del pool envían
+`COLA_MAX` = 600 s. Con 100 000 s por USD son 4 × 11 880 = 47 520 s, USD 0.475
+por petición (USD 0.238 con multiplicador 2). Sólo las VMs del pool envían
 expansiones, así que `FACTOR_MAX` acota sus garantías y no las de VMs ajenas
 (una xlarge informa 5.555555555555555). Además, el plazo que esa petición
 alarga no cuadra con el corte: la pasada siguiente no publica y la autoridad

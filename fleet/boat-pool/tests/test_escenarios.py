@@ -212,8 +212,11 @@ class Expansiones(Escenario):
         self.at(200)
         self.rejected('plazo alargado sin expansión del libro')
 
-    def corte_durante_el_arranque(self, raw=600000):
-        """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista."""
+    def corte_durante_el_arranque(self, raw=600000, respuesta=0, perdida=False):
+        """La VM dos arranca en 80 y un corte anota su primer plazo antes de que quede lista.
+
+        Boat aplica el arranque al recibirlo; su respuesta llega `respuesta` segundos después, o se pierde.
+        """
         self.rate = 4
         self.roomy()
         self.inaugurate(raw=raw)
@@ -221,8 +224,21 @@ class Expansiones(Escenario):
         p, vm = self.authority_pool()
         dos = p.vms['vm-dos']
         dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
-        p.authority.expansion(dos, 'resume', 9000).send(lambda: p.boat.power(dos, 'resume', ttl=9000))
-        self.passed(100)
+        ticket = p.authority.expansion(dos, 'resume', 9000)
+
+        def envio():
+            result = p.boat.power(dos, 'resume', ttl=9000)
+            self.h.api.now += respuesta
+            if perdida:
+                raise OSError('respuesta perdida')
+            return result
+        if perdida:
+            with self.assertRaises(OSError):
+                ticket.send(envio)
+        else:
+            ticket.send(envio)
+        with patch.object(authority, 'pid_alive', return_value=not perdida):
+            self.passed(100 + respuesta)
         return p, vm
 
     def lista(self, plazo):
@@ -230,7 +246,7 @@ class Expansiones(Escenario):
         self.h.api.sandbox(DOS, state='ready', archiveAfter=pool.stamp(NOW + plazo).replace('Z', '.100Z'))
 
     def test_plazo_que_crece_al_quedar_lista_la_vm(self):
-        # Respondida en 80: el conteo nuevo empieza en 130.1 o en 500.1, éste a 420 s de una respuesta en 80.1.
+        # Reservada en 80: el conteo nuevo empieza en 130.1 o en 500.1, a 420 s de una respuesta en 80.1.
         for lista in (130, 80 + pool.RESUME_TIMEOUT):
             with self.subTest(lista=lista):
                 self.setUp()
@@ -245,21 +261,43 @@ class Expansiones(Escenario):
                 session, = (row for row in self.book()['sessions'].values() if row['vm'] == DOS)
                 self.assertEqual(session['end'], NOW + lista + 9001 + 100)
 
-    def test_plazo_alargado_despues_del_arranque_no_pasa(self):
+    def test_plazo_que_crece_mas_que_lo_reservado_no_pasa(self):
+        # El gasto corre desde 80, llegue cuando llegue la respuesta: el máximo no puede moverse con ella.
+        for caso in (dict(), dict(respuesta=30), dict(respuesta=30, perdida=True)):
+            with self.subTest(**caso):
+                self.setUp()
+                self.corte_durante_el_arranque(**caso)
+                item, = self.book()['expansions'].values()
+                self.assertEqual(item['respondida'], NOW + (80 if not caso else 130 if caso.get('perdida') else 110))
+                self.lista(80 + authority.RECOUNT - 1 + 9000)
+                self.passed(150)
+                session, = (row for row in self.book()['sessions'].values() if row['vm'] == DOS)
+                self.assertLessEqual(2 * (session['end'] - NOW - 80), item['seconds'])
+                self.lista(80 + authority.RECOUNT + 9000)
+                self.at(210)
+                self.rejected('plazo alargado sin expansión del libro')
+
+    def test_arranque_guardado_sin_segundo_conteo_no_gana_margen(self):
+        # Lo escribió una versión que no reservaba el segundo conteo: nada paga un plazo mayor.
         self.corte_durante_el_arranque()
-        self.lista(80 + authority.RECOUNT + 9000)
-        self.at(90 + pool.RESUME_TIMEOUT)
+        path = self.root / 'book.json'
+        book = pool.read_json(path)
+        item, = book['expansions'].values()
+        del item['conteo_s']
+        pool.atomic_json(path, book)
+        self.lista(130 + 9000)
+        self.at(150)
         self.rejected('plazo alargado sin expansión del libro')
 
     def test_arranque_sin_credito_para_el_segundo_conteo_no_sale(self):
-        # Alcanza para 2 × (9000 + 100) y no para los 421 s que puede crecer el plazo.
+        # Alcanza para 2 × (9000 + 100) y no para los 480 s que puede crecer el plazo.
         with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
-            self.corte_durante_el_arranque(raw=211041)
+            self.corte_durante_el_arranque(raw=211159)
         self.assertEqual((self.h.writes(), self.book()['expansions']), ([], {}))
 
     def test_el_corte_del_arranque_guarda_credito_para_el_segundo_conteo(self):
-        # 211042 es lo justo; 160 más por lo que el doble gasta de sobra antes de que arranque la VM dos.
-        p, vm = self.corte_durante_el_arranque(raw=211042 + 160)
+        # 211160 es lo justo; 160 más por lo que el doble gasta de sobra antes de que arranque la VM dos.
+        p, vm = self.corte_durante_el_arranque(raw=211160 + 160)
         with self.assertRaisesRegex(rules.Denied, 'reserva insuficiente: crédito incluido'):
             p.authority.expansion(vm, 'renew', 300)
         self.lista(80 + pool.RESUME_TIMEOUT + 9000)

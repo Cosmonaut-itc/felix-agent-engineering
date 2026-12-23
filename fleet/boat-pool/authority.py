@@ -29,9 +29,10 @@ FACTOR_MAX = 4
 # Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
 # pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
 APPLY_MARGIN = 600
-# Lo más tarde, desde la respuesta de un arranque, que Boat vuelve a contar su
-# TTL al dejar la VM lista. La respuesta se guarda truncada: un segundo más.
-RECOUNT = RESUME_TIMEOUT + 1
+# Lo más tarde, desde que se reserva un arranque, que se acepta que Boat vuelva a
+# contar su TTL al dejar la VM lista. Se mide desde la reserva, nunca posterior
+# al gasto: contarlo desde la respuesta admitiría más plazo que el reservado.
+RECOUNT = EXPANSION_WINDOW + RESUME_TIMEOUT
 # Lo más lejos que llega, desde el fin de un corte, el gasto de una expansión
 # concedida bajo ese corte: plazo local de envío, margen de aplicación, segundo
 # conteo de un arranque, TTL y cola. Una VM sin plazo se proyecta al menos hasta
@@ -489,9 +490,8 @@ class Authority:
     @staticmethod
     def latest(item):
         """El mayor archiveAfter que explica una respondida, con el segundo conteo que Boat aún puede hacer."""
-        if item['action'] != 'resume' or item.get('fijado'):
-            return item['hasta']
-        return max(item['hasta'], item['respondida'] + RECOUNT + item['ttl'])
+        recount = item.get('conteo_s')
+        return max(item['hasta'], item['creada'] + recount + item['ttl']) if recount else item['hasta']
 
     @classmethod
     def unabsorbed(cls, book, data):
@@ -508,7 +508,7 @@ class Authority:
             if item['state'] == 'pendiente' or projected is None or projected < item['hasta']:
                 rows.append((item['seconds'], item['micro'], item['starts']))
             elif (rest := cls.latest(item) - projected) > 0:
-                span = item['ttl'] + item.get('cola_s', 0) + item.get('conteo_s', 0)
+                span = item['ttl'] + item['cola_s'] + item['conteo_s']
                 rows.append((-(-item['seconds'] * rest // span), -(-item['micro'] * rest // span), 0))
         return rows
 
@@ -534,7 +534,7 @@ class Authority:
         El plazo de un arranque puede crecer al quedar lista la VM, como si Boat
         contara su TTL otra vez. La respuesta sigue ese plazo sólo hasta
         `latest`; más allá, es un alargue que nadie pidió. Con la VM lista y
-        pasado RECOUNT, el plazo queda fijado.
+        pasado `conteo_s`, el plazo ya no crece y se suelta ese resto.
         """
         vms = {vm.get('id'): vm for vm in observed}
         now = int(self.pool.now())
@@ -554,12 +554,12 @@ class Authority:
                         del expansions[key]
                     continue
                 item.update(state='respondida', respondida=now, hasta=after if after else now + item['ttl'])
-            if item['action'] == 'resume' and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
+            if item.get('conteo_s') and vm is not None and vm.get('state') in READY and vm.get('archiveAfter'):
                 after = boat_end(vm, 'archiveAfter')
                 if item['hasta'] < after <= self.latest(item):
                     item['hasta'] = after
-                if now > item['respondida'] + RECOUNT:
-                    item['fijado'] = True
+                if now > item['creada'] + item['conteo_s']:
+                    item['conteo_s'] = 0
             if vm is None or (not live and vm.get('stoppedAt')
                               and boat_end(vm, 'stoppedAt') >= item['respondida']):
                 del expansions[key]
