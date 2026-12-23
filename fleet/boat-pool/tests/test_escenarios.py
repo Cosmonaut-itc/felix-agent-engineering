@@ -469,6 +469,16 @@ class Expansiones(Escenario):
         self.passed(561)
         self.assertEqual(self.saldo(auth), (0, 0, 0))
 
+    def test_un_plazo_que_nadie_paga_no_suelta_el_margen(self):
+        p, vm = self.corte_durante_el_arranque()
+        auth = p.authority
+        self.lista(9560)  # Con milisegundos: 9561, uno más de lo pagado.
+        self.at(561)
+        antes = auth.load()
+        with self.assertRaises(rules.Refresh):
+            auth.reserve(vm, self.vm(), 'vigilar')
+        self.assertEqual(auth.load(), antes)
+
     def test_el_plazo_que_crece_no_gasta_otro_arranque_diario(self):
         p, vm = self.corte_durante_el_arranque(corte=False)
         self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 90))

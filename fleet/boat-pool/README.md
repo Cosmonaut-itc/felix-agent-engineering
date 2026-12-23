@@ -59,8 +59,8 @@ renovación es una **expansión acotada**:
 - Boat puede volver a contar el TTL al quedar lista la VM. Los 480 s de
   `RECOUNT` se miden desde la reserva del arranque e incluyen los 60 s de
   envío y los 420 s de `RESUME_TIMEOUT`. El margen sobrante se libera con
-  la VM lista y la ventana vencida. El servicio concedido sigue limitado
-  al plazo del corte.
+  la VM lista, la ventana vencida y un plazo que alguna expansión pague.
+  El servicio concedido sigue limitado al plazo del corte.
 - Antes de la primera sesión publicada, un primer plazo tardío atribuible
   al arranque amplía la reserva hasta esa fecha exacta, aunque ya hubiera
   respuesta inicial. No abre otro margen. Un alargue posterior sin explicación

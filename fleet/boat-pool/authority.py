@@ -754,11 +754,13 @@ class Authority:
             after = boat_deadline(vm) if live else None
             if after is not None:
                 self.observe(items, after, not old, now)
+            # Un plazo que ninguna paga no prueba que al arranque le sobre margen.
+            explained = after is not None and any(after <= account(i, None).limit for i in items)
             # Las respondidas de una sesión comparten plazo: cada una paga sólo lo que excede a las anteriores.
             paid = row
             for key, item in sorted(group.items(), key=lambda pair: pair[1]['creada']):
                 if after is not None and vm['state'] in READY and item['state'] == 'respondida':
-                    if item.get('conteo_s') and int(now) > item['creada'] + item['conteo_s']:
+                    if explained and item.get('conteo_s') and int(now) > item['creada'] + item['conteo_s']:
                         item['conteo_s'] = 0
                     # Un PATCH posterior no paga el prefijo, el arranque ni el margen de esta expansión.
                     if (row and account(item, row).seconds == 0
