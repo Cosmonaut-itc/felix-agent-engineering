@@ -186,6 +186,19 @@ class OpeningTurnsTests(DeskFixture):
                 self.tick(self.high, after=1)
                 self.write_mark(dict(boot_id=BOOT, ns=0, turns=[]))
 
+    def test_closing_leaves_an_unfinished_opening_for_the_first_pass_that_does_not_pause(self):
+        def lost(*args):raise subprocess.CalledProcessError(1, ['double'])
+        with patch.object(self.p, 'call', side_effect=lost):self.tick()
+        pending = self.state()['heavy_opening']
+        self.assertIsNone(pending['ns'])
+        with patch.object(control.MiniControl, '_opening_wait', side_effect=AssertionError):
+            self.tick(self.high, after=60*SECOND)
+        self.assertEqual(self.paused(), HEAVY)
+        self.assertEqual(self.state()['heavy_opening'], pending)
+        self.assertEqual(self.tick(after=60*SECOND), [])
+        self.assertEqual(self.tick(after=120*SECOND-1), [])
+        self.assertEqual(self.tick(after=1), HEAVY[1:2])
+
     def test_single_admission_waits_after_a_lost_reply(self):
         def lost(*args):raise subprocess.CalledProcessError(1, ['double'])
         with patch.object(self.p, 'call', side_effect=lost):self.tick()
