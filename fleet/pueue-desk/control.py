@@ -126,6 +126,12 @@ def admission_evidence(directory):
     return protected | client_module().protected_ids(MiniControl(None, directory))
 
 
+def run_closed(task):
+    """False while a remote-run folder lacks exit: the vigilante finds that orphan only through Pueue."""
+    path = task.get('path')
+    return isinstance(path, str) and ('/remote-run/runs/' not in path or os.path.exists(os.path.join(path, 'exit')))
+
+
 def select_prune(tasks, now, policy=None, protected=()):
     """Return oldest eligible ids and mutually exclusive exclusion counts, without effects."""
     policy = PRUNE_POLICY if policy is None else policy
@@ -175,7 +181,7 @@ def select_prune(tasks, now, policy=None, protected=()):
             counts['omitidas'] += 1
             continue
         cutoff = now - policy['killed_retention' if result == 'Killed' else
-                              'rapidas_retention' if task.get('group') == 'rapidas' else 'retention']
+                              'rapidas_retention' if task.get('group') == 'rapidas' and run_closed(task) else 'retention']
         numerator, denominator = cutoff.as_integer_ratio()
         boundary = divmod(numerator * 1_000_000_000 // denominator, 1_000_000_000)
         if ident in protected:

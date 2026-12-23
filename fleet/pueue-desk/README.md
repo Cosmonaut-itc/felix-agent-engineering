@@ -140,7 +140,9 @@ leer el permiso en `control.sqlite3`, la pasada no poda nada y registra
 
 `rapidas` tiene plazo propio porque aporta la mayor parte del historial y cada
 consulta a Pueue lo devuelve completo. Los demás grupos conservan 24 h porque el
-tren consulta en Pueue el resultado de tareas suyas ya terminadas.
+tren consulta en Pueue el resultado de tareas suyas ya terminadas. También las
+conserva una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
+encuentra esa corrida huérfana por su tarea en Pueue.
 
 La política está en `PRUNE_*` dentro del controlador único. `poda.json` limita
 la lectura adicional a una por hora; si se seleccionaron 500 tareas, el próximo

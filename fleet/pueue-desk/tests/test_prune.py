@@ -75,7 +75,18 @@ class PruneTests(unittest.TestCase):
             ('jale', 10801, 'Success', []), ('jale', 86401, 'Success', ['1']),
         ]:
             with self.subTest(group=group, age=age, result=result):
-                self.assertEqual(self.select({'1': dict(done(age, result), group=group)})[0], expected)
+                self.assertEqual(self.select({'1': dict(done(age, result), group=group, path='/elsewhere')})[0], expected)
+
+    def test_I2_rapidas_without_exit_keeps_a_day_for_the_orphan_closer(self):
+        run = self.root/'remote-run/runs/20261116-000000-abcdef'
+        run.mkdir(parents=True)
+        def ids(age, path=str(run)):
+            return self.select({'1': dict(done(age, {'Failed': 1}), group='rapidas', path=path)})[0]
+        self.assertEqual(ids(14400), [])
+        self.assertEqual(ids(14400, None), [])
+        self.assertEqual(ids(86401), ['1'])
+        (run/'exit').write_text('1')
+        self.assertEqual(ids(14400), ['1'])
 
     def test_I2_nanoseconds_and_timezone_never_shorten_retention(self):
         for end, now, expected in [
