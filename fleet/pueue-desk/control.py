@@ -95,11 +95,13 @@ _CONTROL_HANDLES = ContextVar('control_handles', default=())
 # Historial: bloque independiente de cuotas y arranque. De la admisión sólo lee
 # qué tarea sigue siendo evidencia de un permiso incierto.
 PRUNE_RETENTION = 24 * 60 * 60
+PRUNE_RAPIDAS_RETENTION = 3 * 60 * 60
 PRUNE_KILLED_RETENTION = 7 * 24 * 60 * 60
 PRUNE_INTERVAL = 60 * 60
 PRUNE_LIMIT = 500
 PRUNE_BATCH = 100
-PRUNE_POLICY = dict(retention=PRUNE_RETENTION, killed_retention=PRUNE_KILLED_RETENTION,
+PRUNE_POLICY = dict(retention=PRUNE_RETENTION, rapidas_retention=PRUNE_RAPIDAS_RETENTION,
+                    killed_retention=PRUNE_KILLED_RETENTION,
                     interval=PRUNE_INTERVAL, limit=PRUNE_LIMIT, batch=PRUNE_BATCH)
 
 
@@ -122,6 +124,12 @@ def admission_evidence(directory):
     if not client_support():
         raise ValueError('Diario cliente sin sus módulos; poda suspendida')
     return protected | client_module().protected_ids(MiniControl(None, directory))
+
+
+def run_closed(task):
+    """False while a remote-run folder lacks exit: the vigilante finds that orphan only through Pueue."""
+    path = task.get('path')
+    return isinstance(path, str) and ('/remote-run/runs/' not in path or os.path.exists(os.path.join(path, 'exit')))
 
 
 def select_prune(tasks, now, policy=None, protected=()):
@@ -172,7 +180,8 @@ def select_prune(tasks, now, policy=None, protected=()):
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             counts['omitidas'] += 1
             continue
-        cutoff = now - (policy['killed_retention'] if result == 'Killed' else policy['retention'])
+        cutoff = now - policy['killed_retention' if result == 'Killed' else
+                              'rapidas_retention' if task.get('group') == 'rapidas' and run_closed(task) else 'retention']
         numerator, denominator = cutoff.as_integer_ratio()
         boundary = divmod(numerator * 1_000_000_000 // denominator, 1_000_000_000)
         if ident in protected:
@@ -1267,6 +1276,7 @@ def prepare_start(engine, queue_path=None, configuration=None, dry_run=False, bo
 
 ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)
 ADMISSION_GAP_NS = 60_000_000_000
+OPENING_GAP_NS = 120_000_000_000  # avg60 needs this long to show what the last opening cost
 GATE_SECONDS = 10
 ADMISSION_CAUSES = {'fresh_sample', 'docker', 'generation', 'desired', 'event', 'admission',
                     'startup', 'authority', 'maintenance', 'reason', 'pressure_high', 'dependency',
@@ -2954,6 +2964,45 @@ class MiniControl:
         else:
             block('admission_unknown',group)
 
+    def _opening_wait(self, state, moment):
+        """Cause that retains every heavy group in this pass, or None.
+
+        The mark lives in the policy row, so each guard process sees it.
+        """
+        if moment is None:
+            return 'clock'
+        if 'heavy_opening' not in state:
+            return None
+        boot, ns = moment
+        mark = state['heavy_opening']
+        readable = (type(mark) is dict and set(mark) == {'boot_id','ns','turns'}
+                    and type(mark['boot_id']) is str
+                    and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',mark['boot_id'])
+                    and type(mark['turns']) is list and all(type(g) is str for g in mark['turns'])
+                    and (mark['ns'] is None or type(mark['ns']) is int and mark['ns'] >= 0
+                         and (boot != mark['boot_id'] or ns >= mark['ns'])))
+        if not readable or mark['ns'] is None:
+            # Neither an unreadable mark nor an opening without a confirmed end
+            # dates the last effect: start a full wait now instead of opening.
+            state['heavy_opening'] = dict(boot_id=boot,ns=ns,turns=mark['turns'] if readable else [])
+            with self.connect(write=True) as db:self.store(db,state)
+            return 'cooldown'
+        elapsed = ns-mark['ns'] if boot == mark['boot_id'] else ns
+        return 'cooldown' if elapsed < OPENING_GAP_NS else None
+
+    def _opening_order(self, state, tasks):
+        """Least recently opened first; groups with nothing queued give up their turn."""
+        turns = state.get('heavy_opening',{}).get('turns',[])
+        queued = {t['group'] for t in tasks.values() if 'Queued' in t['status']}
+        return sorted(self.profile, key=lambda g:(g not in queued, turns.index(g) if g in turns else -1))
+
+    def _mark_opening(self, state, group, finished):
+        boot, ns = self._boot_sample()
+        turns = state.get('heavy_opening',{}).get('turns',[])
+        state['heavy_opening'] = dict(boot_id=boot,ns=ns if finished else None,
+                                      turns=[g for g in turns if g != group]+[group])
+        with self.connect(write=True) as db:self.store(db,state)
+
     def guard(self, readings, proc=Path('/proc'), _collected=False):
         if not _collected:
             self.reconcile_clients()
@@ -2983,6 +3032,10 @@ class MiniControl:
             if state and state.get('startup') and state['startup']['phase'] != 'ready':
                 block('startup');can_open=False
             stage = 'fresh_sample'
+            try:
+                moment = self._boot_sample()  # before the reading, so the reading is never older
+            except (AttributeError,) + ADMISSION_ERRORS:
+                moment = None
             readings = readings if readings is not None else pressure(proc)
             normal = decide('desk',readings,PRESSURE_THRESHOLDS)
             rapid = decide('desk',readings,RAPIDAS_THRESHOLDS['desk'])
@@ -2993,8 +3046,15 @@ class MiniControl:
                 log(self.directory,'decision',tick_id=tick,accion=normal,accion_rapidas=rapid)
             except ADMISSION_ERRORS:
                 block('log');can_open=False
-            groups = self.pueue.status()['groups']
-            for group in self.profile:
+            snapshot = self.pueue.status()
+            groups, order, wait = snapshot['groups'], self.profile, None
+            if can_open and normal != 'pausar':
+                try:
+                    wait = self._opening_wait(state,moment)
+                    if normal == 'reanudar' and not wait:order = self._opening_order(state,snapshot['tasks'])
+                except ADMISSION_ERRORS as error:
+                    can_open=False;failure=error;block('authority')
+            for group in order:
                 if group not in groups:
                     continue
                 reasons = set(state['reasons'].get(group,[])) if state else set()
@@ -3049,6 +3109,10 @@ class MiniControl:
                     if not reasons <= {'pressure','startup'}:
                         block('reason',group,'resume');continue
                     if status != 'Paused':continue
+                    if group != 'rapidas':
+                        if wait:
+                            block(wait,None,'resume');continue
+                        wait = 'cooldown'  # one attempt per pass, whatever its outcome
                     cause,_,_,started = self._admission_gate(state,group,proc)
                     if cause:
                         block(cause,group,'resume')
@@ -3059,6 +3123,12 @@ class MiniControl:
                         log(self.directory,'apertura_intento',tick_id=tick,grupo=group)
                     except ADMISSION_ERRORS:
                         block('log',group,'resume');continue
+                    if group != 'rapidas':
+                        # Durable before the effect: a crash or a lost reply leaves it unfinished.
+                        try:
+                            self._mark_opening(state,group,finished=False)
+                        except ADMISSION_ERRORS as error:
+                            can_open=False;failure=failure or error;block('authority');continue
                     if time.monotonic()-started > GATE_SECONDS:
                         block('fresh_sample',group,'resume');continue
                     if self._event_stale(state):
@@ -3071,11 +3141,13 @@ class MiniControl:
                     state['reasons'][group] = sorted(reasons-{'pressure','startup'})
                     state.get('startup',{}).get('holds',{}).pop(group,None)
                     with self.connect(write=True) as db:self.store(db,state)
+                    if group != 'rapidas':self._mark_opening(state,group,finished=True)  # the wait starts when the RPC ends
                 elif can_open and status == 'Paused' and not reasons:
                     state['reasons'][group]=['manual']
                     with self.connect(write=True) as db:self.store(db,state)
             if normal == 'mantener' and can_open:
-                self._one(state,proc,block,tick,result)
+                if wait:block(wait)
+                else:self._one(state,proc,block,tick,result)
         except ADMISSION_ERRORS as error:
             failure=error
             block(stage)

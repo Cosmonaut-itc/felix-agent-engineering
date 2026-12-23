@@ -254,7 +254,8 @@ def auxiliares(raiz, ahora, trabajo, copia_minutos):
         nombres = {p.name for p in trabajo}
         claves = {clave_candado(p) for p in trabajo}
     ventana = copia_minutos * 60
-    texto_ventana = '7 días' if copia_minutos == 7 * 1440 else '6 horas'
+    # Regla temporal hasta SEN-7602: 60 min sólo en la emergencia de work.
+    texto_ventana = '7 días' if copia_minutos == 7 * 1440 else ('6 horas' if copia_minutos == 360 else '1 hora')
     resultado = []
     for carpeta, patron in (('espejos-estado', ESTADO_ESPEJO), ('locks', CANDADO_ESPEJO)):
         ruta = raiz / carpeta
@@ -298,7 +299,7 @@ def auxiliares(raiz, ahora, trabajo, copia_minutos):
 
 
 def inventariar(raiz, ahora=None, tamanos=False, copia_minutos=7 * 1440):
-    if copia_minutos not in (360, 7 * 1440):
+    if copia_minutos not in (60, 360, 7 * 1440):
         raise ValueError('umbral de copia no admitido')
     raiz = Path(os.path.abspath(os.path.expanduser(str(raiz))))
     ahora = time.time() if ahora is None else ahora
@@ -370,7 +371,7 @@ def inventariar(raiz, ahora=None, tamanos=False, copia_minutos=7 * 1440):
                           else 'lock huérfano con corrida terminal' if lock is not None
                           else 'sin lock ni corridas vivas o dudosas')
                 vieja = ahora - item['ultimoUso'] >= copia_minutos * 60
-                ventana = '7 días' if copia_minutos == 7 * 1440 else '6 horas'
+                ventana = '7 días' if copia_minutos == 7 * 1440 else ('6 horas' if copia_minutos == 360 else '1 hora')
                 item.update(clase=clase if vieja else 'reciente', borrable=vieja,
                             motivo=motivo + ('; al menos ' if vieja else '; menos de ') + ventana + ' sin uso')
         except (OSError, ValueError, UnicodeError) as exc:
@@ -415,7 +416,7 @@ def main(argv=None):
     parser.add_argument('--raiz', default='~/remote-run')
     parser.add_argument('--resumen', action='store_true')
     parser.add_argument('--tamanos', action='store_true')
-    parser.add_argument('--copia-minutos', type=int, choices=(360, 7 * 1440), default=7 * 1440)
+    parser.add_argument('--copia-minutos', type=int, choices=(60, 360, 7 * 1440), default=7 * 1440)
     args = parser.parse_args(argv)
     datos = inventariar(args.raiz, tamanos=args.tamanos, copia_minutos=args.copia_minutos)
     print(resumen(datos) if args.resumen else json.dumps(datos, ensure_ascii=False, indent=2, allow_nan=False))

@@ -1,0 +1,427 @@
+#!/bin/bash
+# Hook local: lee el comando y mira si existen rutas; no ejecuta nada.
+# Lo que no puede analizar pasa: fleet/git-memoria es la segunda barrera.
+set -uo pipefail
+command -v python3 >/dev/null 2>&1 || exit 0
+
+python3 -c '
+import json
+import os
+import re
+import sys
+
+BINARIES = ("git grep sobre commits sin -I también carga los binarios y puede agotar la memoria. "
+            "Pon -I antes del patrón: git grep -I -l -e <patrón> <commit> -- <ruta>. "
+            "Si lo que pasas son rutas, ponlas después de --.")
+PARALLEL = ("No repartas git grep con xargs -P: cada proceso suma su memoria y juntos pueden agotarla. "
+            "Quita -P: git rev-list <rango> | xargs -n 40 git grep -I -l -e <patrón>.")
+
+# Marcas dentro de una palabra: un valor desconocido y una lista de valores.
+ONE, MANY = "\0", "\1"
+KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
+# Programa que ejecuta sus argumentos: opciones cortas con valor y posicionales previos.
+WRAPPERS = {"env": ("uCSP", 0), "nice": ("n", 0), "nohup": ("", 0), "command": ("", 0),
+            "exec": ("a", 0), "time": ("fo", 0), "timeout": ("sk", 1), "gtimeout": ("sk", 1),
+            "sudo": ("ugCDhpRrTtU", 0), "caffeinate": ("tw", 0), "stdbuf": ("ioe", 0), "setsid": ("", 0)}
+WRAPPER_LONG = {"--unset", "--chdir", "--adjustment", "--signal", "--kill-after", "--user", "--group"}
+GIT_VALUED = {"-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"}
+GREP_VALUED = {"--threads", "--max-depth", "--max-count", "--context", "--before-context", "--after-context"}
+XARGS_VALUED = {"--max-args", "--delimiter", "--arg-file", "--max-chars", "--process-slot-var"}
+ALWAYS_REVISION = re.compile(r"(?:(?:(?:FETCH|ORIG|MERGE|CHERRY_PICK|REVERT)_)?HEAD|@)(?:[~^@:].*)?$|refs/")
+LOOKS_LIKE_REVISION = re.compile(
+    r"(?:main|master|trunk|develop|stash)$|[0-9a-f]{7,64}$|v\d|(?:origin|upstream|remotes|heads|tags)/"
+    r"|.*(?:[~^:]|@\{)")
+
+
+class Denied(Exception):
+    pass
+
+
+class Word:
+    def __init__(self, value="", brace=False, quoted=False):
+        self.value, self.brace, self.quoted = value, brace, quoted
+
+
+class Segment:
+    def __init__(self):
+        self.words, self.nested, self.stdin = [], [], ""
+
+
+def closing(text, index, opening, close):
+    depth = 0
+    while index < len(text):
+        if text[index] == "\\":
+            index += 1
+        elif text[index] == opening:
+            depth += 1
+        elif text[index] == close:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    raise ValueError("sin cierre")
+
+
+def expansion(text, index, nested):
+    """Lee $… o `…` y devuelve su marca y la posición siguiente."""
+    if text[index] == "`":
+        end = index + 1
+        while text[end:end + 1] != "`":
+            if end >= len(text):
+                raise ValueError("sin cierre")
+            end += 2 if text[end] == "\\" else 1
+        nested.append(parse(re.sub(r"\\([`$\\])", r"\1", text[index + 1:end]))[0])
+        return ONE, end + 1
+    if text.startswith("$((", index):
+        return ONE, closing(text, index + 1, "(", ")")
+    if text.startswith("$(", index):
+        program, end = parse(text, index + 2, True)
+        nested.append(program)
+        return ONE, end
+    if text.startswith("${", index):
+        end = closing(text, index + 1, "{", "}")
+        return (MANY if re.match(r"\$\{(?:[@*]|\w+\[[@*]\])", text[index:end]) else ONE), end
+    match = re.compile(r"\$(?:\w+|[@*#?$!-])").match(text, index)
+    if not match:
+        return "$", index + 1
+    return (MANY if match[0] in {"$@", "$*"} else ONE), match.end()
+
+
+def expand(text, nested, index=0, quoted=False):
+    """Lee un heredoc sin citar, o el interior de unas comillas dobles hasta su cierre."""
+    out = []
+    while index < len(text):
+        char = text[index]
+        if char == "\"" and quoted:
+            return "".join(out), index + 1
+        if char == "\\" and index + 1 < len(text):
+            pair = text[index:index + 2]
+            out.append("" if pair == "\\\n" else pair[1] if pair[1] in "$`\"\\" else pair)
+            index += 2
+        elif char in "$`":
+            value, index = expansion(text, index, nested)
+            out.append(value)
+        else:
+            out.append(char)
+            index += 1
+    if quoted:
+        raise ValueError("sin cierre")
+    return "".join(out), index
+
+
+def read_word(text, index, nested):
+    word, out = Word(), []
+    while index < len(text):
+        char = text[index]
+        if char in " \t\r\n;&|()<>":
+            break
+        if char == "\\":
+            if text[index + 1:index + 2] != "\n":
+                out.append(text[index + 1:index + 2])
+                word.quoted = True
+            index += 2
+        elif char == "\x27" or text.startswith("$\x27", index):
+            start = index + (1 if char == "\x27" else 2)
+            end = start
+            while text[end:end + 1] != "\x27":
+                if end >= len(text):
+                    raise ValueError("sin cierre")
+                end += 2 if char == "$" and text[end] == "\\" else 1
+            out.append(text[start:end])
+            word.quoted, index = True, end + 1
+        elif char == "\"":
+            value, index = expand(text, nested, index + 1, True)
+            out.append(value)
+            word.quoted = True
+        elif char in "$`":
+            value, index = expansion(text, index, nested)
+            out.append(value)
+        else:
+            word.brace = word.brace or char == "{"
+            out.append(char)
+            index += 1
+    word.value = "".join(out)
+    return word, index
+
+
+def read_heredoc(text, index, delimiter, strip, literal, segment):
+    lines = []
+    while index < len(text):
+        end = text.find("\n", index)
+        end = len(text) if end < 0 else end
+        line, index = text[index:end], end + 1
+        if strip:
+            line = line.lstrip("\t")
+        if line == delimiter:
+            body = "\n".join(lines)
+            segment.stdin = body if literal else expand(body, segment.nested)[0]
+            return index
+        lines.append(line)
+    raise ValueError("heredoc sin cierre")
+
+
+def parse(text, index=0, nested=False):
+    """Divide en comandos simples; conserva los paréntesis, que acotan cd."""
+    items, segment, pending, depth = [], Segment(), [], 0
+    while index < len(text):
+        char = text[index]
+        if char in " \t\r":
+            index += 1
+        elif text.startswith("\\\n", index):
+            index += 2
+        elif char == "#":
+            end = text.find("\n", index)
+            index = len(text) if end < 0 else end
+        elif text.startswith("((", index) and not segment.words:
+            index = closing(text, index, "(", ")")
+        elif char in "<>" or text.startswith("&>", index):
+            if text[index + 1:index + 2] == "(":
+                program, index = parse(text, index + 2, True)
+                segment.nested.append(program)
+                segment.words.append(Word(ONE))
+                continue
+            operator = re.compile(r"&>>?|<<<|<<-?|[<>]{1,2}[&|]?").match(text, index)[0]
+            index += len(operator)
+            while text[index:index + 1] in {" ", "\t"}:
+                index += 1
+            target, index = read_word(text, index, segment.nested)
+            if operator in {"<<", "<<-"}:
+                pending.append((target.value, operator == "<<-", target.quoted, segment))
+        elif char in ";&|()\n":
+            items.append(segment)
+            segment = Segment()
+            index += 1
+            if char == "\n":
+                for heredoc in pending:
+                    index = read_heredoc(text, index, *heredoc)
+                pending = []
+            elif char == "(":
+                depth += 1
+                items.append(char)
+            elif char == ")":
+                if nested and depth == 0:
+                    return items, index
+                depth -= 1
+                items.append(char)
+        else:
+            word, index = read_word(text, index, segment.nested)
+            # 2>archivo: el número es el descriptor, no un argumento.
+            if not (word.value.isdigit() and not word.quoted and text[index:index + 1] in {"<", ">"}):
+                segment.words.append(word)
+    if nested:
+        raise ValueError("sin cierre")
+    items.append(segment)
+    return items, index
+
+
+def skip_options(args, short, long=()):
+    index = 0
+    while index < len(args) and re.match(r"-.", args[index].value):
+        arg = args[index].value
+        index += 1
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            index += arg in long
+            continue
+        valued = next((k for k, char in enumerate(arg) if k and char in short), None)
+        index += valued == len(arg) - 1
+    return args[index:]
+
+
+def resolve(directory, value):
+    if ONE in value or MANY in value or value == "-":
+        return None
+    value = os.path.expanduser(value)
+    if directory is None and not os.path.isabs(value):
+        return None
+    return os.path.normpath(os.path.join(directory or "/", value))
+
+
+def is_path(word, directory):
+    """Decide si el primer argumento tras el patrón es una ruta, cuando no hay --.
+
+    Git exige ahí una revisión o una ruta que exista, y falla si es ambas cosas.
+    Por eso una ruta que existe es ruta y un nombre que no existe es revisión.
+    Un comodín o un prefijo : es un pathspec. Un valor desconocido ($x, $(…))
+    cuenta como revisión: la salida es escribir las rutas después de --.
+    Si no se conoce el directorio, decide la forma del nombre.
+    """
+    value = word.value
+    if ONE in value or MANY in value or ALWAYS_REVISION.match(value):
+        return False
+    if word.brace:
+        value = re.sub(r"\{([^{},]*),[^{}]*\}", r"\1", value)
+    if value.startswith(":") or re.search(r"[*?\[\\]", value):
+        return True
+    if directory is not None and os.path.isdir(directory):
+        return os.path.lexists(resolve(directory, value))
+    return not LOOKS_LIKE_REVISION.match(value)
+
+
+def git_grep(args, directory, from_xargs, parallel):
+    if parallel:
+        raise Denied(PARALLEL)
+    index, skips_binaries, pattern, worktree = 0, False, False, False
+    # Git deja de leer opciones en el primer argumento que no lo es.
+    while index < len(args):
+        arg = args[index].value
+        if arg == "--" or not (re.match(r"-.", arg) or arg in {"(", ")"}):
+            break
+        index += 1
+        if arg.startswith("--"):
+            index += arg in GREP_VALUED
+            worktree = worktree or arg in {"--cached", "--untracked", "--no-index"}
+            skips_binaries = skips_binaries and arg != "--text"
+        elif arg.startswith("-"):
+            for position, char in enumerate(arg[1:], 1):
+                if char in "Ia":  # Vale la última.
+                    skips_binaries = char == "I"
+                elif char in "efABCm":
+                    pattern = pattern or char in "ef"
+                    index += position == len(arg) - 1
+                    break
+                elif char == "O":
+                    break
+    if skips_binaries or worktree:  # Con --cached y similares git no admite revisiones.
+        return
+    rest = args[index:]
+    if not pattern:
+        if rest and rest[0].value == "--":
+            rest = rest[1:]
+        # La lista que añade xargs trae el patrón y también lo que sigue.
+        if rest and not (from_xargs and MANY in rest[0].value):
+            rest = rest[1:]
+    separator = next((k for k, word in enumerate(rest) if word.value == "--"), None)
+    # Antes de -- todo son revisiones. Sin --, si el primero es ruta, los demás también.
+    if separator or (separator is None and rest and not is_path(rest[0], directory)):
+        raise Denied(BINARIES)
+
+
+def git(args, directory, from_xargs, parallel):
+    index = 0
+    while index < len(args) and args[index].value.startswith("-"):
+        flag = args[index].value
+        index += 1
+        if flag == "-C" and index < len(args):
+            directory = resolve(directory, args[index].value)
+        index += flag == "-C" or flag in GIT_VALUED
+    if index < len(args) and args[index].value == "grep":
+        git_grep(args[index + 1:], directory, from_xargs, parallel)
+
+
+def xargs(args, directory, parallel):
+    index, replace, processes = 0, None, "1"
+    while index < len(args) and re.match(r"-.", args[index].value):
+        arg = args[index].value
+        index += 1
+        following = args[index].value if index < len(args) else ""
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name, equal, value = arg.partition("=")
+            if name == "--max-procs":
+                processes = value if equal else following
+                index += not equal
+            elif name == "--replace":
+                replace = value or "{}"
+            else:
+                index += not equal and name in XARGS_VALUED
+            continue
+        for position, char in enumerate(arg[1:], 1):
+            attached = arg[position + 1:]
+            if char in "adEILnPRsSJ":
+                value = attached or following
+                index += not attached
+                if char == "P":
+                    processes = value
+                elif char in "IJ":
+                    replace = value
+                break
+            if char in "eil":  # Su valor sólo puede ir pegado.
+                if char == "i":
+                    replace = attached or "{}"
+                break
+    command = args[index:]
+    if replace:
+        command = [Word(word.value.replace(replace, ONE), word.brace, word.quoted) for word in command]
+    else:
+        command = command + [Word(MANY)]
+    simple(command, "", directory, True, parallel or not re.match(r"0*1$", processes))
+
+
+def shell(args, stdin, directory, from_xargs, parallel):
+    index = 0
+    while index < len(args) and re.match(r"[-+].", args[index].value):
+        flag = args[index].value
+        index += 2 if flag in {"-o", "+o", "-O", "+O"} else 1
+        if not flag.startswith("--") and "c" in flag[1:]:
+            script = skip_options(args[index:], "oO")
+            if script:
+                run(parse(script[0].value)[0], directory, from_xargs, parallel)
+            return
+    if index >= len(args):
+        run(parse(stdin)[0], directory, from_xargs, parallel)
+
+
+def simple(words, stdin, directory, from_xargs, parallel):
+    """Revisa un comando simple y devuelve el directorio en que queda el shell."""
+    while words:
+        value = words[0].value
+        name = value.rsplit("/", 1)[-1]
+        name = name[:-4] if name.endswith(".exe") else name
+        if value in KEYWORDS or re.match(r"\w+\+?=", value):
+            words = words[1:]
+        elif name in WRAPPERS:
+            short, positional = WRAPPERS[name]
+            words = skip_options(words[1:], short, WRAPPER_LONG)[positional:]
+        else:
+            break
+    if not words:
+        return directory
+    args = words[1:]
+    if name in {"cd", "pushd"}:
+        target = skip_options(args, "")
+        return resolve(directory, target[0].value if target else "~")
+    if name == "popd":
+        return None
+    if name == "git":
+        git(args, directory, from_xargs, parallel)
+    elif name == "git-grep":
+        git_grep(args, directory, from_xargs, parallel)
+    elif name == "xargs":
+        xargs(args, directory, parallel)
+    elif name in SHELLS:
+        shell(args, stdin, directory, from_xargs, parallel)
+    elif name == "eval":
+        run(parse(" ".join(word.value for word in args))[0], directory, from_xargs, parallel)
+    return directory
+
+
+def run(items, directory, from_xargs=False, parallel=False):
+    outer = []
+    for item in items:
+        if item == "(":
+            outer.append(directory)
+        elif item == ")":
+            directory = outer.pop() if outer else directory
+        else:
+            for program in item.nested:
+                run(program, directory, from_xargs, parallel)
+            directory = simple(item.words, item.stdin, directory, from_xargs, parallel)
+
+
+try:
+    payload = json.load(sys.stdin)
+    command = payload["tool_input"]["command"]
+    if payload.get("tool_name", "Bash") == "Bash" and "grep" in command:
+        run(parse(command)[0], payload.get("cwd") or os.getcwd())
+except Denied as denial:
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+          "permissionDecision": "deny", "permissionDecisionReason": str(denial)},
+          "systemMessage": "git-grep-guard: búsqueda que puede agotar la memoria bloqueada"}, ensure_ascii=False))
+except Exception:
+    pass
+' 2>/dev/null || true
+exit 0

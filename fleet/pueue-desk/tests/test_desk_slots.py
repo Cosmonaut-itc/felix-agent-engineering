@@ -55,6 +55,9 @@ def load_source(path, name, source):
     return module
 
 
+BOOT = '12345678-1234-1234-1234-123456789abc'
+
+
 class DeskFixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='u32-sol-', dir='/tmp')
@@ -68,6 +71,8 @@ class DeskFixture(unittest.TestCase):
         self.p.groups.update(default=dict(parallel_tasks=1, status='Paused'), ajeno=dict(parallel_tasks=6, status='Paused'))
         self.engine = control.MiniControl(self.p, self.root/'host', clock=lambda:self.now,
                                           generation=lambda:self.gen, host='desk')
+        self.uptime = 10_000_000_000_000
+        self.engine.boot_clock = lambda:(BOOT, self.uptime)
         with control.locked(self.engine.directory):
             self.engine.adopt(self.root/'pid')
         self.low = dict(io=0, cpu=0, memory=8*1024**3)
@@ -87,6 +92,12 @@ class DeskFixture(unittest.TestCase):
     def state(self):
         with self.engine.connect() as db:
             return self.engine.state(db)
+
+    def reopen_all(self):
+        # Heavy groups open one per pass, two minutes apart.
+        for _ in control.GROUP_LIMITS:
+            self.engine.guard(self.low)
+            self.uptime += control.OPENING_GAP_NS
 
     def set_desire(self, target):
         s = self.state()
@@ -428,14 +439,14 @@ class DeskSlotsTests(DeskFixture):
             self.assertTrue(self.engine.reconcile())
             self.assertEqual(self.engine.view()['slots'], control.desk_profile(self.now))
             with patch.object(control, 'pressure', return_value=self.low):
-                self.engine.guard(self.low)
+                self.reopen_all()
             self.assertTrue(all(self.p.groups[g]['status'] == 'Running' for g in control.GROUP_LIMITS))
             self.engine.guard(high)
             self.assertEqual(list(self.engine.directory.glob('pause-*.manual')), [])
             for g in control.GROUP_LIMITS:
                 self.assertEqual(self.state()['reasons'][g], ['pressure'])
             with patch.object(control, 'pressure', return_value=self.low):
-                self.engine.guard(self.low)
+                self.reopen_all()
             self.assertTrue(all(self.p.groups[g]['status'] == 'Running' for g in control.GROUP_LIMITS))
             self.assertEqual(self.engine.view()['foreign_work'], 1)
         self.assertEqual(self.p.groups['default']['status'], 'Paused')
@@ -951,7 +962,7 @@ class DeskInstallTests(DeskFixture):
                 self.assertEqual(permit(engine)['grupo'], 'mitote-tren')
                 self.assertEqual(new.admission_evidence(engine.directory), set())
                 queue(engine, 8, 'otros'); self.p.calls.clear()
-                guard(engine, mid, 220_000_000_000)
+                guard(engine, mid, 280_000_000_000)  # two minutes after mitote-tren reopened
                 self.assertEqual(self.p.calls, [('start', 8)])
                 self.assertEqual(permit(engine), dict(at=control.utc_at(self.now), grupo='otros', id=8))
                 (engine.directory/'maintenance').touch()
