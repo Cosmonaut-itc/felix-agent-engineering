@@ -22,8 +22,9 @@ import types
 from contextvars import ContextVar
 
 # Reparto medido el 2026-11-13, con cuotas de Hasito y Jale revisadas
-# el 2026-12-02 (README, «Reparto»). Cada tabla suma 15/20. Cambiar
-# DESK_TABLE migra la autoridad en los dos sentidos por el mismo camino
+# el 2026-12-02 (README, «Reparto»). El tope de cada modo es la suma de la
+# tabla, y el rack sólo acepta las sumas de su DESK_CAPS. Cambiar DESK_TABLE
+# migra la autoridad en los dos sentidos por el mismo camino
 # («Cambiar GROUP_LIMITS después de adoptar»).
 DESK_TABLES = {
     "caja@1": {
@@ -46,8 +47,19 @@ DESK_TABLES = {
         "caja": {"dia": 1, "noche": 2},
         "mitote-tren": {"dia": 1, "noche": 1},
     },
+    # De noche jale baja de 6 a 2: cinco corridas a la vez agotaron la memoria.
+    "mitote-tren@2": {
+        "hasito": {"dia": 3, "noche": 2},
+        "jale": {"dia": 2, "noche": 2},
+        "jale-verify": {"dia": 1, "noche": 1},
+        "otros": {"dia": 2, "noche": 2},
+        "pesadas": {"dia": 2, "noche": 3},
+        "rapidas": {"dia": 3, "noche": 3},
+        "caja": {"dia": 1, "noche": 2},
+        "mitote-tren": {"dia": 1, "noche": 1},
+    },
 }
-DESK_TABLE = "mitote-tren@1"
+DESK_TABLE = "mitote-tren@2"
 GROUP_LIMITS = DESK_TABLES[DESK_TABLE]
 # Sólo el desk: fleet/rack/snapshot.py lee pause y resume con su CPU.
 PRESSURE_THRESHOLDS = {

@@ -33,12 +33,16 @@ MITOTE_TREN_TABLE = {'caja': {'dia': 1, 'noche': 2}, 'hasito': {'dia': 3, 'noche
                      'jale-verify': {'dia': 1, 'noche': 1}, 'mitote-tren': {'dia': 1, 'noche': 1},
                      'otros': {'dia': 2, 'noche': 2}, 'pesadas': {'dia': 2, 'noche': 3}, 'rapidas': {'dia': 3, 'noche': 3}}
 
+JALE_DOS_TABLE = dict(MITOTE_TREN_TABLE, jale={'dia': 2, 'noche': 2})
+
 
 # Each migration names both sides; neither depends on the shipped DESK_TABLE.
 CAJA_SOURCE = pinned_table_source(CONTROL_SOURCE, 'caja@1')
 MITOTE_TREN_SOURCE = pinned_table_source(CONTROL_SOURCE, 'mitote-tren@1')
 CAJA_HASH = '06149091a32f8f88ef6b23308a48a98a9028d220fa19d81679c4cf4acb77c1cc'
 MITOTE_TREN_HASH = '4c0d5795af4cddf9ba80df613794fadd8cc1c24cb949fbf867bf9a3973b791bc'
+JALE_DOS_SOURCE = pinned_table_source(CONTROL_SOURCE, 'mitote-tren@2')
+JALE_DOS_HASH = '0bf6b9695b81b3d11ed500c0c8edd71071ce96709bb2942e1f344eae20ba26a0'
 
 
 def pre_caja_source():
@@ -840,17 +844,19 @@ class DeskInstallTests(DeskFixture):
         self.assertEqual(self.p.calls, [])
         self.assertTrue((engine.directory/'slots.disabled').exists())
 
-    def test_tabla_activa_es_mitote_tren_y_caja_sigue_conocida(self):
+    def test_tabla_activa_baja_jale_de_noche_y_las_anteriores_siguen_conocidas(self):
         # The only test of the shipped DESK_TABLE: activating or reverting changes it and control.py.
         shipped = load_source(self.root/'shipped-control.py', 'shipped_control', CONTROL_SOURCE)
-        self.assertEqual(shipped.DESK_TABLE, 'mitote-tren@1')
-        self.assertEqual(shipped.DESK_POLICY_HASH, MITOTE_TREN_HASH)
+        self.assertEqual(shipped.DESK_TABLE, 'mitote-tren@2')
+        self.assertEqual(shipped.DESK_POLICY_HASH, JALE_DOS_HASH)
+        self.assertEqual(shipped.DESK_TABLES['mitote-tren@2'], JALE_DOS_TABLE)
         self.assertEqual(shipped.DESK_TABLES['mitote-tren@1'], MITOTE_TREN_TABLE)
-        for mode, cap in (('dia', 15), ('noche', 20)):
-            self.assertEqual(sum(row[mode] for row in MITOTE_TREN_TABLE.values()), cap)
+        for table, caps in ((MITOTE_TREN_TABLE, (15, 20)), (JALE_DOS_TABLE, (15, 16))):
+            self.assertEqual(tuple(sum(row[mode] for row in table.values()) for mode in ('dia', 'noche')), caps)
         caja = set(shipped.DESK_TABLES['caja@1'])
         self.assertEqual(shipped.desk_policy_hash(shipped.DESK_TABLES['caja@1']), CAJA_HASH)
         self.assertEqual(shipped.KNOWN_DESK_GROUPS, {CAJA_HASH: caja, MITOTE_TREN_HASH: set(MITOTE_TREN_TABLE),
+                                                     JALE_DOS_HASH: set(JALE_DOS_TABLE),
                                                      shipped.PRE_CAJA_DESK_POLICY_HASH: caja - {'caja'}})
 
     def test_migracion_caja_a_mitote_tren_seco_e_instalar(self):
@@ -882,6 +888,26 @@ class DeskInstallTests(DeskFixture):
                                  ({}, new.DESK_POLICY_HASH, before['revision'] + 1))
                 self.assertEqual(engine.view()['slots'], after['desired'])
                 self.assertEqual(self.p.calls, calls)
+
+    def test_migracion_baja_jale_a_dos_de_noche_y_vuelve(self):
+        # De día las dos tablas son iguales; de noche sólo cambia jale, y el tope baja con él.
+        # La cuota de otros vuelve sola: el fixture parte con un ajuste vigente, que la migración retira.
+        for source, target_source, table, when, mode, calls, cap in (
+                (MITOTE_TREN_SOURCE, JALE_DOS_SOURCE, JALE_DOS_TABLE, '2026-11-15T16:00:00', 'dia', [], 15),
+                (MITOTE_TREN_SOURCE, JALE_DOS_SOURCE, JALE_DOS_TABLE, '2026-11-16T06:00:00', 'noche', [('parallel', 'jale', 2)], 16),
+                (JALE_DOS_SOURCE, MITOTE_TREN_SOURCE, MITOTE_TREN_TABLE, '2026-11-16T06:00:00', 'noche', [('parallel', 'jale', 6)], 20)):
+            with self.subTest(mode=mode, cap=cap):
+                installer, new, home, old, engine, target, commands = self.migration_fixture(
+                    old_source=source, new_source=target_source, when=when)
+                self.p.calls.clear()
+                with redirect_stdout(io.StringIO()):
+                    installer.install(home, self.root/'pid', new)
+                with engine.connect() as db:
+                    after = engine.state(db)
+                self.assertEqual(after['desired'], {g: row[mode] for g, row in table.items()})
+                self.assertEqual((after['overrides'], after['policy_hash']), ({}, new.DESK_POLICY_HASH))
+                self.assertEqual((engine.view()['slots'], engine.view()['cap']), (after['desired'], cap))
+                self.assertEqual(sorted(self.p.calls), sorted(calls + [('parallel', 'otros', 2)]))
 
     def test_migracion_inversa_mitote_tren_a_caja(self):
         installer, new, home, old, engine, target, commands = self.migration_fixture(
