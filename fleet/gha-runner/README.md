@@ -380,7 +380,7 @@ la versión en `github.com/actions/runner/releases`.
   (`local.pao.pueue-mini.daemon` no declara ninguna). Con la CPU ocupada, un
   trabajo de Jale adelanta así a las tareas de Pueue (prioridad 33 o más frente
   a 20 en `ps -o pri`), y el gate nocturno de Hasito compite con ellas de igual
-  a igual. El 2026-12-23, con carga de 20 a 45, las pruebas con datos de Jale
+  a igual. El 2026-12-23, con carga de 20 a 50, las pruebas con datos de Jale
   pasaron de una mediana de 216 s (17 corridas verdes) a 121 s (5 corridas,
   todas verdes). El costo ya se conoce: con esta clase, la carga de la Mini
   subía al correr trabajos de Jale y varios gates de Hasito terminaban en 75
