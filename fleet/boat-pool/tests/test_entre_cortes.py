@@ -259,6 +259,7 @@ class EntreCortes(Base):
         self.assertIn('bx_ci00001', self.published()['sesiones'])
 
     def test_b05d_vm_del_pool_arrancando(self):
+        self.roomy()
         self.setup_ci()
         self.at(200)
         code, _, err = self.pedir('encender', repo='ejemplo/dos')
@@ -315,7 +316,8 @@ class Reserva(Base):
     def test_a07_reserva_sigue_y_patch_tardio_no_pasa_el_tope(self):
         # Mes con USD 249.80 cargados: quedan USD 0.19 tras la cota externa.
         self.rate = 10
-        self.inaugurate(raw=231400)
+        # Con crédito para ambas peticiones se aísla la negativa por tope mensual.
+        self.inaugurate(raw=240000)
         self.passed(180)
         p, vm = self.authority_pool()
         first = p.authority.expansion(vm, 'renew', 9000)

@@ -95,15 +95,16 @@ class Escenario(base.Generator):
         return lambda: p.boat.renew_lifetime(vm, seconds)
 
 
-class Expansiones(Escenario):
-    """Relajación 1: POST/PATCH con TTL acotado y el peor caso reservado antes de enviar."""
-
     def roomy(self):
         """Con un cargo del mes de USD 36.80 en vez de 136.80: margen para un TTL máximo bajo el tope de USD 250."""
         for row in self.operator['movimientos']:
             if row['id'] == 'b':
                 row['usd'] = '36.80'
         self.declare()
+
+
+class Expansiones(Escenario):
+    """Relajación 1: POST/PATCH con TTL acotado y el peor caso reservado antes de enviar."""
 
     def test_tope_mensual_de_sen(self):
         # El mes ya lleva USD 249.80 de cargos: no cabe el peor caso de un TTL máximo.
@@ -760,6 +761,10 @@ class Operacion(Escenario):
     """A-01, A-05/B-02 y pedir: un día sin editar operador.json tras la declaración inicial."""
     # Holgado: hasta cinco sesiones vivas de multiplicador 2 a la vez.
     rate = 10
+
+    def setUp(self):
+        super().setUp()
+        self.roomy()  # El margen de 0.19 del doble no cubre un arranque de 0.1916.
 
     def cross(self, hook, after):
         """Publica otro corte la primera vez que se cruza `hook` tras el arranque del escenario."""
