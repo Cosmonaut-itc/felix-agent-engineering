@@ -5,6 +5,7 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime
+import errno
 import fcntl
 import json
 import hashlib
@@ -898,6 +899,23 @@ def orphan_stat(proc, pid):
                 start=int(fields[19]), rss=max(0, int(fields[21])), comm=comm[:32])
 
 
+def unit_members(folder, check):
+    """PID de la unidad y de sus subgrupos. Un subgrupo que desaparece a media lectura ya no tiene procesos."""
+    def vanished(error):
+        if error.errno not in (errno.ENOENT, errno.ENODEV):
+            raise error
+    members = {int(pid) for pid in (folder / 'cgroup.procs').read_text().split()}
+    for current, _, _ in os.walk(folder, onerror=vanished):
+        check()
+        if Path(current) == folder:
+            continue
+        try:
+            members.update(int(pid) for pid in (Path(current) / 'cgroup.procs').read_text().split())
+        except OSError as error:
+            vanished(error)
+    return members
+
+
 def desk_orphans(data, proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup'), unit='pueued.service'):
     """Lee una unidad; una sola espera compartida y plazo total de un segundo."""
     deadline = time.monotonic() + ORPHANS_BUDGET
@@ -912,8 +930,8 @@ def desk_orphans(data, proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup'), unit='
                 if line.startswith('0::'))
     if not path.startswith('/') or '..' in Path(path).parts or path == '/':
         raise ValueError('Cgroup inválido')
-    members_file = cgroup / path.lstrip('/') / 'cgroup.procs'
-    members = {int(pid) for pid in members_file.read_text().split()}
+    folder = cgroup / path.lstrip('/')
+    members = unit_members(folder, check)
     if main not in members:
         raise ValueError('MainPID fuera del cgroup')
     boot = next(int(line.split()[1]) for line in (proc / 'stat').read_text().splitlines() if line.startswith('btime '))
@@ -945,7 +963,7 @@ def desk_orphans(data, proc=Path('/proc'), cgroup=Path('/sys/fs/cgroup'), unit='
         time.sleep(min(.05, max(0, deadline - time.monotonic())))
     rows = []
     # La segunda pertenencia evita publicar procesos que abandonaron la unidad.
-    remaining = {int(pid) for pid in members_file.read_text().split()}
+    remaining = unit_members(folder, check)
     for pid, (before, sampled) in candidates.items():
         check()
         if pid not in remaining:
