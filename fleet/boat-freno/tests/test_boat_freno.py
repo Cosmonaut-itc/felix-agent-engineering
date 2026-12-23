@@ -1,0 +1,700 @@
+import contextlib
+import fcntl
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+RAIZ = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('boat_freno', RAIZ / 'boat_freno.py')
+freno = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(freno)
+
+HORA = 3600
+PISO = 10
+REPO = 'org-ejemplo/proyecto'
+AVISO = 20
+FLUJOS = ['nocturno.yml', 'a.yml']  # El orden es el de la configuración, no el alfabético.
+FLUJO, FLUJO_2 = (f'workflow:{REPO}/{archivo}' for archivo in FLUJOS)
+TOPES = {'org-ejemplo/uno': 4, 'org-ejemplo/dos': 2}
+# Espaciado irregular: restaurar debe devolver el mismo archivo, byte por byte.
+CONFIG_GESTOR = '''{ "boat": "/x/boat", "repos": [
+  {"repo": "org-ejemplo/uno", "tope":4, "etiquetas": {"a": "large"}},
+    {"repo": "org-ejemplo/dos",   "tope" : 2}],
+  "nota": "ñ"}
+'''
+# Doble del gestor instalado: expone lo que el freno usa del real. MINIMO imita la versión que rechaza 0.
+GESTOR = '''
+from types import SimpleNamespace
+class Archivos: pass
+def configuracion(ruta, archivos):
+    archivos.leer_llave(ruta)
+    repos = [SimpleNamespace(tope=repo['tope']) for repo in archivos.leer_config(ruta)['repos']]
+    if any(type(repo.tope) is not int or repo.tope < MINIMO for repo in repos): raise ValueError
+    return SimpleNamespace(repos=repos)
+'''
+# Un solo doble para boat, boat-pool, gh y osascript. Todo su estado vive en $DOBLES.
+DOBLE = r'''
+import json, os, sys, time
+from pathlib import Path
+base, nombre, args = Path(os.environ['DOBLES']), Path(sys.argv[0]).name, sys.argv[1:]
+with (base / 'llamadas').open('a') as registro:
+    registro.write(' '.join([nombre, *args]).replace('\n', ' ') + '\n')
+if (base / ('cuelga-' + nombre)).exists():
+    time.sleep(8)
+if (base / ('falla-' + nombre)).exists():
+    sys.exit('fallo del doble')
+if nombre == 'boat':
+    lecturas = (base / 'saldos').read_text().split('\n')
+    if len(lecturas) > 1:
+        (base / 'saldos').write_text('\n'.join(lecturas[1:]))
+    print(lecturas[0])
+elif nombre == 'boat-pool' and '--help' not in args:
+    vms = json.loads((Path(os.environ['XDG_CONFIG_HOME']) / 'boat-pool/pool.json').read_text())['vms']
+    for vm in vms:
+        carpeta = Path(os.environ['XDG_STATE_HOME']) / 'boat-pool/vms' / vm['nombre']
+        marca = carpeta / 'pausa.json'
+        if args[1] not in (vm['nombre'], vm['repo']) or not (carpeta / 'registro.json').exists():
+            continue
+        if args[0] == 'pausar' and not marca.exists():
+            marca.write_text(json.dumps({'desde': str(time.time_ns())}))
+        elif args[0] == 'reanudar':
+            marca.unlink()
+elif nombre == 'gh':
+    estado = base / 'workflow'
+    if '/contents/' in args[-1]:
+        print((base / 'gestor-en-main').read_text())
+        sys.exit()
+    if '/a.yml' in ' '.join(args):
+        estado = base / 'workflow-2'
+    if args[:3] == ['api', '-X', 'PUT']:
+        estado.write_text({'disable': 'disabled_manually', 'enable': 'active'}[args[3].rsplit('/', 1)[1]])
+    elif args[-1] == '.state':
+        print(estado.read_text())
+    else:
+        print((base / 'permiso').read_text())
+'''
+
+
+class Interrupcion(BaseException):
+    pass
+
+
+def lectura(horas):
+    return json.dumps({'creditBalanceSeconds': int(horas * HORA)})
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.base = Path(temporal.name).resolve()
+        self.dobles, bin_ = self.base / 'dobles', self.base / 'bin'
+        self.config = self.base / 'config/boat-freno/freno.json'
+        self.pool_json = self.base / 'config/boat-pool/pool.json'
+        self.estado = self.base / 'state/boat-freno'
+        self.vms = self.base / 'state/boat-pool/vms'
+        self.gestor = self.base / 'gestor/config.json'
+        for carpeta in (self.dobles, bin_, self.config.parent, self.pool_json.parent, self.gestor.parent):
+            carpeta.mkdir(parents=True)
+        for nombre in ('boat', 'boat-pool', 'gh', 'osascript'):
+            (bin_ / nombre).write_text(f'#!{sys.executable} -IB\n{DOBLE}')
+            (bin_ / nombre).chmod(0o755)
+        self.privado(self.gestor, CONFIG_GESTOR)
+        self.programa(minimo=0)
+        self.ajustes = {'piso_horas': PISO, 'aviso_horas': AVISO, 'org': 'org-ejemplo',
+                        'gestor': {'programa': str(self.base / 'gestor/programa.py'),
+                                   'configuraciones': [{'archivo': str(self.gestor), 'guiones_en_main': {}}]},
+                        'workflows': [{'repo': REPO, 'archivo': archivo} for archivo in FLUJOS]}
+        self.privado(self.config, json.dumps(self.ajustes))
+        self.declarar('vm-1', 'vm-2')
+        for nombre in ('workflow', 'workflow-2'):
+            (self.dobles / nombre).write_text('active')
+        (self.dobles / 'permiso').write_text('true')
+        self.saldo(PISO - 1)
+        self.g = f'gestor:{self.gestor}'
+        for parche in (mock.patch.dict(os.environ, {
+                'HOME': str(self.base), 'DOBLES': str(self.dobles), 'XDG_CONFIG_HOME': str(self.base / 'config'),
+                'XDG_STATE_HOME': str(self.base / 'state'), 'PATH': f"{bin_}:{os.environ['PATH']}"}),
+                mock.patch.object(freno, 'PAUSA_S', 0), mock.patch.object(freno, 'OSASCRIPT', str(bin_ / 'osascript'))):
+            parche.start()
+            self.addCleanup(parche.stop)
+
+    def privado(self, ruta, texto):
+        ruta.write_text(texto, encoding='utf-8')
+        ruta.chmod(0o600)
+
+    def programa(self, minimo):
+        (self.base / 'gestor/programa.py').write_text(f'MINIMO = {minimo}\n{GESTOR}')
+
+    def exigir_main(self, minimo):
+        """La CI de un repo lee la configuración con el gestor de su `main`. Hay otro archivo que nadie más lee."""
+        (self.dobles / 'gestor-en-main').write_text(f'MINIMO = {minimo}\n{GESTOR}')
+        self.otro = self.gestor.with_name('otro.json')
+        self.privado(self.otro, CONFIG_GESTOR)
+        self.ajustes['gestor']['configuraciones'] = [
+            {'archivo': str(self.gestor), 'guiones_en_main': {'org-ejemplo/uno': 'scripts/gestor.py'}},
+            {'archivo': str(self.otro), 'guiones_en_main': {}}]
+        self.privado(self.config, json.dumps(self.ajustes))
+
+    def declarar(self, *nombres):
+        self.privado(self.pool_json, json.dumps({'vms': [{'nombre': vm, 'repo': REPO} for vm in nombres]}))
+        for vm in nombres:
+            (self.vms / vm).mkdir(parents=True, exist_ok=True)
+            (self.vms / vm / 'registro.json').write_text('{}')
+
+    def saldo(self, *horas):
+        self.lecturas(*map(lectura, horas))
+
+    def lecturas(self, *textos):
+        (self.dobles / 'saldos').write_text('\n'.join(textos))
+
+    def correr(self, *args):
+        self.salida, self.errores = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(self.salida), contextlib.redirect_stderr(self.errores):
+            return freno.main(args)
+
+    def llamadas(self, texto=''):
+        ruta = self.dobles / 'llamadas'
+        return [linea for linea in ruta.read_text().splitlines() if texto in linea] if ruta.exists() else []
+
+    def piezas(self):
+        return json.loads((self.estado / 'diario.json').read_text())['piezas']
+
+    def topes(self):
+        return {repo['repo']: repo['tope'] for repo in json.loads(self.gestor.read_text())['repos']}
+
+    def pausadas(self):
+        return sorted(ruta.parent.name for ruta in self.vms.glob('*/pausa.json'))
+
+    def workflow(self):
+        return (self.dobles / 'workflow').read_text()
+
+    def arbol(self):
+        return {str(ruta.relative_to(self.base)): (ruta.lstat().st_mode, ruta.lstat().st_mtime_ns,
+                                                  ruta.read_bytes() if ruta.is_file() else None)
+                for ruta in self.base.rglob('*') if ruta != self.dobles / 'llamadas' and ruta != self.dobles}
+
+    def assert_cortado(self):
+        self.assertEqual(self.topes(), dict.fromkeys(TOPES, 0))
+        self.assertEqual(self.pausadas(), ['vm-1', 'vm-2'])
+        self.assertEqual(self.workflow(), 'disabled_manually')
+
+    def assert_abierto(self):
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+        self.assertEqual(self.pausadas(), [])
+        self.assertEqual(self.workflow(), 'active')
+
+
+class Saldo(Base):
+    def test_encima_no_corta(self):
+        self.lecturas(json.dumps({'creditBalanceSeconds': PISO * HORA + 1}))
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_abierto()
+
+    def test_justo_en_el_piso_corta_todo_en_orden(self):
+        self.saldo(PISO)
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.assert_cortado()
+        self.assertEqual(list(self.piezas()), [self.g, 'pool:vm-1', 'pool:vm-2', FLUJO, FLUJO_2])
+        self.assertEqual([linea.split('/')[-2] for linea in self.llamadas('PUT')], FLUJOS)
+        self.assertEqual(self.piezas()[self.g]['valor'], TOPES)
+        self.assertEqual(self.gestor.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'),
+                         CONFIG_GESTOR.replace('"tope":4', '"tope":0').replace('"tope" : 2', '"tope" : 0'))
+        self.assertEqual(self.llamadas('boat ')[0], 'boat --org org-ejemplo limits --json --no-update')
+        self.assertEqual(len(self.llamadas('boat-pool')), 1, 'el proyecto se pausa con una sola orden')
+
+    def test_debajo_corta_con_cero(self):
+        self.saldo(0)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+
+    def test_una_sola_lectura_baja_no_corta(self):
+        self.saldo(PISO - 1, PISO + 1)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_abierto()
+        self.lecturas(lectura(PISO - 1), '{}')
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assert_abierto()
+
+    def test_las_dos_lecturas_van_separadas(self):
+        with mock.patch.object(freno, 'PAUSA_S', 7), mock.patch.object(freno.time, 'sleep') as dormir:
+            self.correr('revisar')
+        # `subprocess` también duerme mientras espera a sus hijos.
+        self.assertEqual(dormir.call_args_list.count(mock.call(7)), 1)
+
+    def test_un_dato_malo_no_corta_y_sale_distinto_de_cero(self):
+        for texto in ('', 'x', '[]', 'null', '{}', *('{"creditBalanceSeconds": %s}' % valor for valor in
+                      ('null', '-1', '"5"', 'true', 'false', 'NaN', '-Infinity', '[]', '1' + '0' * 400))):
+            with self.subTest(texto[:40]):
+                self.lecturas(texto)
+                self.assertEqual(self.correr('revisar'), 1)
+                self.assertIn('sin lectura buena', self.errores.getvalue())
+                self.assert_abierto()
+
+    def test_boat_falla_o_se_cuelga(self):
+        (self.dobles / 'falla-boat').touch()
+        self.assertEqual(self.correr('revisar'), 1)
+        (self.dobles / 'falla-boat').unlink()
+        (self.dobles / 'cuelga-boat').touch()
+        with mock.patch.object(freno.orden, '__defaults__', (1, '')):
+            self.assertEqual(self.correr('revisar'), 1)
+        self.assertIn('no terminó en 1 s', self.errores.getvalue())
+        self.assert_abierto()
+
+    def test_avisa_una_vez_a_los_30_min_sin_lectura(self):
+        self.lecturas('x')
+        with mock.patch.object(freno.time, 'time') as reloj:
+            for minuto, avisos in ((0, 0), (29, 0), (30, 1), (35, 1)):
+                reloj.return_value = 1e9 + minuto * 60
+                self.assertEqual(self.correr('revisar'), 1)
+                self.assertEqual(len(self.llamadas('osascript')), avisos, minuto)
+            self.saldo(AVISO + 1)
+            self.assertEqual(self.correr('revisar'), 0)
+            self.lecturas('x')
+            reloj.return_value += 29 * 60
+            self.correr('revisar')
+            self.assertEqual(len(self.llamadas('osascript')), 1)
+
+    def test_aviso_previo_una_sola_vez_y_sin_cortar(self):
+        for horas, avisos in ((AVISO + 1, 0), (AVISO, 1), (PISO + 1, 1), (AVISO + 1, 1), (AVISO - 1, 2)):
+            self.saldo(horas)
+            self.assertEqual(self.correr('revisar'), 0)
+            self.assertEqual(len(self.llamadas('osascript')), avisos, horas)
+            self.assert_abierto()
+
+
+class Corte(Base):
+    def test_segunda_pasada_sin_efectos(self):
+        self.correr('revisar')
+        antes, avisos = self.arbol(), len(self.llamadas('osascript'))
+        self.assertEqual(self.correr('revisar'), 0)
+        despues = self.arbol()
+        for arbol in (antes, despues):
+            arbol.pop('state/boat-freno/estado.json')
+            arbol.pop('state/boat-freno')
+        self.assertEqual(despues, antes)
+        self.assertEqual((len(self.llamadas('osascript')), avisos), (1, 1))
+        self.assertEqual(len(self.llamadas('PUT')), 2)
+
+    def test_gestor_que_no_acepta_cero(self):
+        self.programa(minimo=1)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-1', 'vm-2'], 'disabled_manually'))
+        self.assertNotIn(self.g, self.piezas())
+        self.assertEqual(len(self.llamadas('no acepta tope 0')), 1)
+        self.correr('revisar')
+        self.assertEqual(len(self.llamadas('no acepta tope 0')), 1)
+        self.programa(minimo=0)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+
+    def test_main_que_no_acepta_cero_deja_intacto_ese_archivo_y_corta_lo_demas(self):
+        self.exigir_main(minimo=1)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+        self.assertNotIn('"tope":4', self.otro.read_text(encoding='utf-8'))
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-1', 'vm-2'], 'disabled_manually'))
+        self.assertEqual(len(self.llamadas('main de org-ejemplo/uno no acepta tope 0')), 1)
+        self.assertEqual(self.llamadas('/contents/')[0].split()[-1],
+                         'repos/org-ejemplo/uno/contents/scripts/gestor.py?ref=main')
+        self.exigir_main(minimo=0)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+
+    def test_main_que_no_se_pudo_leer_deja_intacto_ese_archivo(self):
+        self.exigir_main(minimo=0)
+        (self.dobles / 'gestor-en-main').unlink()
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+
+    def test_solo_da_ordenes_que_dejan_de_conceder(self):
+        self.exigir_main(minimo=0)
+        for orden in (['revisar', '--seco'], ['revisar'], ['estado'], ['soltar']):
+            self.assertEqual(self.correr(*orden), 0, self.errores.getvalue())
+        permitidas = ('boat --org org-ejemplo limits --json --no-update', 'boat-pool pausar ', 'boat-pool reanudar ',
+                      'gh api repos/', 'gh api -H Accept: ', 'osascript ')
+        flujo = f'gh api -X PUT repos/{REPO}/actions/workflows/'
+        for llamada in self.llamadas():
+            self.assertTrue(llamada.startswith(permitidas) or llamada.startswith(flujo)
+                            and llamada.endswith(('/disable', '/enable')), llamada)
+
+    def test_no_toca_nada_mas_del_pool(self):
+        def resto():
+            return {ruta: datos for ruta, datos in self.arbol().items() if 'boat-pool' in ruta
+                    and not ruta.endswith(('/pausa.json', '/vm-1', '/vm-2'))}
+        (self.vms.parent / 'cobertura.json').write_text('{}')
+        antes = resto()
+        self.assertIn('config/boat-pool/pool.json', antes)
+        self.correr('revisar')
+        self.assertEqual(self.pausadas(), ['vm-1', 'vm-2'])
+        self.correr('soltar')
+        self.assertEqual(resto(), antes)
+
+    def test_lo_ya_apagado_no_se_anota_ni_se_reabre(self):
+        self.privado(self.gestor, CONFIG_GESTOR.replace('"tope":4', '"tope":0'))
+        (self.vms / 'vm-1/pausa.json').write_text('{"desde": "ajena"}')
+        (self.dobles / 'workflow').write_text('disabled_inactivity')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(set(self.piezas()), {self.g, 'pool:vm-2', FLUJO_2})
+        self.assertEqual(self.piezas()[self.g]['valor'], {'org-ejemplo/dos': 2})
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.topes(), {'org-ejemplo/uno': 0, 'org-ejemplo/dos': 2})
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-1'], 'disabled_inactivity'))
+
+    def test_una_pieza_rota_no_frena_a_las_demas(self):
+        for rota, intactas in (('falla-boat-pool', 'pool'), ('falla-gh', 'workflow')):
+            with self.subTest(rota):
+                self.setUp()
+                (self.dobles / rota).touch()
+                self.assertEqual(self.correr('revisar'), 1)
+                self.assertEqual(self.topes(), dict.fromkeys(TOPES, 0))
+                self.assertEqual(self.pausadas(), [] if intactas == 'pool' else ['vm-1', 'vm-2'])
+                self.assertEqual(self.workflow(), 'active' if intactas == 'workflow' else 'disabled_manually')
+                (self.dobles / rota).unlink()
+                self.assertEqual(self.correr('revisar'), 0)
+                self.assert_cortado()
+        self.setUp()
+        self.gestor.chmod(0o644)
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-1', 'vm-2'], 'disabled_manually'))
+
+    def test_pool_json_ilegible_avisa_y_corta_lo_demas(self):
+        self.privado(self.pool_json, '{')
+        self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual((self.topes(), self.workflow()), (dict.fromkeys(TOPES, 0), 'disabled_manually'))
+        self.assertEqual(len(self.llamadas('osascript')), 2)
+
+    def test_una_vm_declarada_despues_tambien_se_pausa_sin_tocar_la_soltada(self):
+        self.correr('revisar')
+        (self.vms / 'vm-1/pausa.json').unlink()
+        self.declarar('vm-1', 'vm-2', 'vm-3')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.pausadas(), ['vm-2', 'vm-3'])
+
+    def test_cambio_del_gestor_durante_el_corte_no_se_pisa(self):
+        ajena = CONFIG_GESTOR.replace('"tope":4', '"tope":9')
+        original = freno.Freno.anotar
+
+        def cambiar(objeto, nombre, **campos):
+            original(objeto, nombre, **campos)
+            if nombre == self.g and self.gestor.read_text(encoding='utf-8') == CONFIG_GESTOR:
+                self.privado(self.gestor, ajena)
+        with mock.patch.object(freno.Freno, 'anotar', cambiar):
+            self.assertEqual(self.correr('revisar'), 1)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), ajena)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.piezas()[self.g]['valor'], {**TOPES, 'org-ejemplo/uno': 9})
+
+    def test_un_candado_evita_dos_pasadas(self):
+        self.estado.mkdir(parents=True)
+        with (self.estado / 'candado').open('a') as candado:
+            fcntl.flock(candado, fcntl.LOCK_EX)
+            self.assertEqual(self.correr('revisar'), 75)
+            self.assertEqual(self.correr('soltar'), 75)
+        self.assert_abierto()
+
+    def test_configuracion_mala_no_corta_y_avisa_una_vez(self):
+        enlace = self.base / 'otro.json'
+        self.privado(enlace, json.dumps(self.ajustes))
+
+        def enlazar():
+            self.config.unlink()
+            self.config.symlink_to(enlace)
+        for nombre, romper in (
+                ('permisos', lambda: self.config.chmod(0o640)), ('enlace', enlazar), ('ausente', lambda: self.config.unlink()),
+                ('json', lambda: self.config.write_text('{')),
+                *((f'piso {valor}', lambda valor=valor: self.config.write_text(
+                    json.dumps({**self.ajustes, 'piso_horas': valor}))) for valor in (None, 0, -1, '10', True, AVISO)),
+                ('org', lambda: self.config.write_text(json.dumps({**self.ajustes, 'org': '--org'}))),
+                ('clave', lambda: self.config.write_text(json.dumps({**self.ajustes, 'otra': 1})))):
+            with self.subTest(nombre):
+                self.setUp()
+                romper()
+                self.assertEqual((self.correr('revisar'), self.correr('revisar')), (2, 2))
+                self.assertEqual(len(self.llamadas('osascript')), 1)
+                self.assertFalse(self.llamadas('boat '))
+                self.assert_abierto()
+
+    def test_diario_danado_no_corta(self):
+        self.estado.mkdir(parents=True)
+        self.privado(self.estado / 'diario.json', '{"soltado": false, "piezas": {"x": {}}}')
+        self.assertEqual(self.correr('revisar'), 2)
+        self.assert_abierto()
+
+    def test_aviso_sin_entregar_se_reintenta(self):
+        self.privado(self.config, '{')
+        (self.dobles / 'falla-osascript').touch()
+        self.correr('revisar')
+        (self.dobles / 'falla-osascript').unlink()
+        self.correr('revisar')
+        self.correr('revisar')
+        self.assertEqual(len(self.llamadas('osascript')), 2)
+
+
+class Interrupciones(Base):
+    def interrumpir(self, orden, limite, despues):
+        """Corta la ejecución antes o después de su efecto número `limite`. Devuelve si llegó a cortarla."""
+        cuenta = iter(range(limite + 1))
+        reales = {nombre: getattr(freno, nombre) for nombre in ('escribir', 'orden')}
+
+        def envolver(real):
+            def efecto(*args, **kwargs):
+                ultimo = next(cuenta) == limite
+                if ultimo and not despues:
+                    raise Interrupcion
+                resultado = real(*args, **kwargs)
+                if ultimo:
+                    raise Interrupcion
+                return resultado
+            return efecto
+        with mock.patch.multiple(freno, **{nombre: envolver(real) for nombre, real in reales.items()}):
+            try:
+                self.correr(orden)
+            except Interrupcion:
+                return True
+        return False
+
+    def recorrer(self, orden, comprobar, despues, preparar=lambda: None):
+        for limite in range(100):
+            with self.subTest(limite=limite):
+                self.setUp()
+                preparar()
+                if not self.interrumpir(orden, limite, despues):
+                    self.assertGreater(limite, 8)
+                    return
+                comprobar()
+        self.fail('la orden no terminó')
+
+    def corte_reanudado(self):
+        self.assertEqual(self.correr('revisar'), 0, self.errores.getvalue())
+        self.assert_cortado()
+        self.assertEqual(self.piezas()[self.g]['valor'], TOPES)
+        self.assertEqual({registro['estado'] for registro in self.piezas().values()}, {'cortada'})
+        self.assertEqual(self.correr('soltar'), 0, self.errores.getvalue())
+        self.assert_abierto()
+
+    def suelta_reanudada(self):
+        # La pasada del LaunchAgent puede llegar antes que la persona: no debe volver a cortar.
+        antes = self.topes(), self.pausadas(), self.workflow()
+        soltado = json.loads((self.estado / 'diario.json').read_text())['soltado']
+        self.correr('revisar')
+        self.assertEqual((self.topes(), self.pausadas(), self.workflow()), antes, soltado)
+        self.assertEqual(self.correr('soltar'), 0, self.errores.getvalue())
+        self.assert_abierto()
+
+    def test_corte_interrumpido_antes_de_cada_paso(self):
+        self.recorrer('revisar', self.corte_reanudado, despues=False)
+
+    def test_corte_interrumpido_despues_de_cada_paso(self):
+        self.recorrer('revisar', self.corte_reanudado, despues=True)
+
+    def test_soltar_interrumpido_antes_de_cada_paso(self):
+        self.recorrer('soltar', self.suelta_reanudada, False, lambda: self.correr('revisar'))
+
+    def test_soltar_interrumpido_despues_de_cada_paso(self):
+        self.recorrer('soltar', self.suelta_reanudada, True, lambda: self.correr('revisar'))
+
+    def test_soltar_una_pieza_a_medias_e_interrumpirse_no_la_vuelve_a_cortar(self):
+        with mock.patch.object(freno.Gestor, 'marca', side_effect=Interrupcion), self.assertRaises(Interrupcion):
+            self.correr('revisar')
+        self.assertEqual(self.piezas()[self.g]['estado'], 'cortando')
+        with mock.patch.object(freno.Gestor, 'encender', autospec=True, side_effect=freno.Gestor.encender) as encender:
+            real = encender.side_effect
+
+            def restaurar(*args):
+                real(*args)
+                raise Interrupcion
+            encender.side_effect = restaurar
+            with self.assertRaises(Interrupcion):
+                self.correr('soltar', self.g)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.topes(), TOPES)
+
+    def test_un_reemplazo_fallido_deja_el_archivo_entero(self):
+        antes = self.arbol()
+        with mock.patch.object(freno.os, 'replace', side_effect=OSError), self.assertRaises(OSError):
+            freno.escribir(self.gestor, 'a medias')
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+        self.assertEqual(self.arbol().keys(), antes.keys())
+
+
+class Soltar(Base):
+    def test_soltar_todo_restaura_y_no_vuelve_a_cortar(self):
+        self.correr('revisar')
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_abierto()
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertIn('nada que soltar', self.salida.getvalue())
+        # También vale para lo que aún no estaba en el diario.
+        self.declarar('vm-1', 'vm-2', 'vm-3')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.pausadas(), [])
+
+    def test_soltar_una_deja_las_demas_cortadas(self):
+        self.correr('revisar')
+        self.assertEqual(self.correr('soltar', 'pool:vm-1'), 0)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.pausadas(), ['vm-2'])
+        self.assertEqual((self.topes(), self.workflow()), (dict.fromkeys(TOPES, 0), 'disabled_manually'))
+        self.assertEqual(self.correr('soltar', 'pool:vm-1'), 64)
+
+    def test_no_pisa_un_cambio_ajeno(self):
+        self.correr('revisar')
+        self.privado(self.gestor, self.gestor.read_text(encoding='utf-8').replace('"tope":0', '"tope":9'))
+        (self.vms / 'vm-1/pausa.json').write_text('{"desde": "ajena"}')
+        (self.dobles / 'workflow').write_text('disabled_inactivity')
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assertEqual(self.topes(), {'org-ejemplo/uno': 9, 'org-ejemplo/dos': 2})
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-1'], 'disabled_inactivity'))
+        self.assertEqual(self.salida.getvalue().count('no se toca'), 3)
+
+    def test_respeta_lo_que_alguien_solto_por_fuera(self):
+        self.correr('revisar')
+        self.privado(self.gestor, CONFIG_GESTOR)
+        (self.vms / 'vm-1/pausa.json').unlink()
+        (self.dobles / 'workflow').write_text('active')
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.gestor.read_text(encoding='utf-8'), CONFIG_GESTOR)
+        self.assertEqual((self.pausadas(), self.workflow()), (['vm-2'], 'active'))
+
+    def test_el_saldo_alto_rearma_lo_soltado_y_no_suelta_lo_cortado(self):
+        self.correr('revisar')
+        self.correr('soltar', 'pool:vm-1')
+        self.saldo(PISO + 1, PISO - 1)
+        self.correr('revisar')
+        self.assertIn('pool:vm-1', self.piezas(), 'una sola lectura alta no rearma')
+        self.saldo(PISO + 1)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assertEqual(self.pausadas(), ['vm-2'])
+        self.assertEqual(self.workflow(), 'disabled_manually')
+        self.saldo(PISO - 1)
+        self.assertEqual(self.correr('revisar'), 0)
+        self.assert_cortado()
+        # El rearme conservó los valores anteriores de lo que seguía cortado.
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
+
+    def test_soltar_no_necesita_la_configuracion(self):
+        self.correr('revisar')
+        self.config.unlink()
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
+
+    def test_lo_que_no_se_pudo_soltar_sigue_cortado(self):
+        self.correr('revisar')
+        (self.dobles / 'falla-gh').touch()
+        self.assertEqual(self.correr('soltar'), 1)
+        (self.dobles / 'falla-gh').unlink()
+        self.assertEqual(self.workflow(), 'disabled_manually')
+        self.assertEqual(self.correr('soltar'), 0)
+        self.assert_abierto()
+
+
+class Consulta(Base):
+    def test_seco_no_escribe_nada(self):
+        cortar = lambda: self.correr('revisar')
+        for nombre, preparar, horas, codigo, texto in (
+                ('bajo', lambda: None, PISO - 1, 0, 'ahora cortaría'),
+                ('alto', lambda: None, PISO + 1, 0, 'ahora no cortaría'),
+                ('cortado', cortar, PISO - 1, 0, 'cortada'),
+                ('gestor viejo', lambda: self.programa(minimo=1), PISO - 1, 1, ''),
+                ('main atrasado', lambda: self.exigir_main(minimo=1), PISO + 1, 1, ''),
+                ('aviso', lambda: None, AVISO - 5, 0, 'faltan 0.0 h para el aviso (20 h) y 5.0 h para el corte (10 h)'),
+                ('sin permiso', lambda: (self.dobles / 'permiso').write_text('false'), PISO - 1, 1, ''),
+                ('configuración mala', lambda: self.config.chmod(0o644), PISO - 1, 2, '')):
+            with self.subTest(nombre):
+                self.setUp()
+                preparar()
+                self.saldo(horas)
+                antes, avisos = self.arbol(), len(self.llamadas('osascript'))
+                self.assertEqual(self.correr('revisar', '--seco'), codigo, self.errores.getvalue())
+                self.assertEqual(self.arbol(), antes)
+                self.assertEqual(len(self.llamadas('osascript')), avisos)
+                self.assertIn(texto, self.salida.getvalue())
+        self.setUp()
+        self.lecturas('x')
+        self.assertEqual(self.correr('revisar', '--seco'), 1)
+        self.assertIn('se cortaría', self.salida.getvalue())
+
+    def test_seco_dice_que_contestaria_el_pool(self):
+        self.correr('revisar', '--seco')
+        self.assertIn(f'{REPO}\t2 VM\tun pedido recibiría sin_vm', self.salida.getvalue())
+        (self.vms / 'vm-1/enferma.json').touch()
+        self.correr('revisar', '--seco')
+        self.assertIn('recibiría enferma', self.salida.getvalue())
+        self.correr('revisar')
+        self.correr('soltar', 'pool:vm-1')
+        self.correr('revisar', '--seco')
+        self.assertIn('sin_lugar: sigue abierta pool:vm-1', self.salida.getvalue())
+
+    def test_seco_falla_si_no_puede_saber_las_vm(self):
+        self.pool_json.unlink()
+        self.assertEqual(self.correr('revisar', '--seco'), 1)
+
+    def test_estado(self):
+        self.assertEqual(self.correr('estado'), 0)
+        self.assertIn('cortado\tno', self.salida.getvalue())
+        self.programa(minimo=1)
+        self.correr('revisar')
+        antes = self.arbol()
+        self.assertEqual(self.correr('estado'), 0)
+        self.assertEqual(self.arbol(), antes)
+        texto = self.salida.getvalue()
+        for parte in ('saldo 9.0 h', '0.0 h para el corte (10 h)', 'cortado\tsí, 4 piezas', f'{self.g}\tsin cortar\tahora encendida',
+                      'pool:vm-1\tcortada\tahora apagada\tantes {"pausa": false}', 'aviso\tNo se pudo cortar'):
+            self.assertIn(parte, texto)
+
+
+class Instalador(Base):
+    def setUp(self):
+        super().setUp()
+        for nombre in ('launchctl', 'plutil'):
+            ruta = self.base / 'bin' / nombre
+            ruta.write_text('#!/bin/sh\necho "$(basename "$0") $*" >> "$DOBLES/llamadas"\n[ "$1" != print ]\n')
+            ruta.chmod(0o755)
+        self.agente = self.base / 'Library/LaunchAgents/local.pao.boat-freno.plist'
+        self.enlace = self.base / '.local/bin/boat-freno'
+
+    def instalar(self, *args):
+        return subprocess.run([str(RAIZ / 'instalar.sh'), *args], capture_output=True, text=True)
+
+    def test_instala_versiones_sin_activar(self):
+        versiones = []
+        for _ in range(2):
+            proceso = self.instalar()
+            self.assertEqual(proceso.returncode, 0, proceso.stderr)
+            versiones.append(self.enlace.resolve())
+        self.assertNotEqual(*versiones)
+        self.assertTrue(all(ruta.exists() for ruta in versiones))
+        self.assertIn(str(versiones[0]), proceso.stdout)
+        self.assertFalse(self.agente.exists())
+        self.assertFalse(self.llamadas('launchctl'))
+
+    def test_activar_exige_una_revision_en_seco_limpia(self):
+        self.instalar()
+        # El shebang usa el Python del sistema; aquí basta comprobar que sin él verde no se activa.
+        self.enlace.resolve().write_text('#!/bin/sh\nexit "${SECO:-0}"\n')
+        with mock.patch.dict(os.environ, SECO='1'):
+            self.assertNotEqual(self.instalar('--activar').returncode, 0)
+        self.assertFalse(self.agente.exists())
+        proceso = self.instalar('--activar')
+        self.assertEqual(proceso.returncode, 0, proceso.stderr)
+        self.assertTrue(self.agente.exists())
+        self.assertEqual(len(self.llamadas('launchctl bootstrap')), 1)
+        self.assertEqual(self.instalar('--desactivar').returncode, 0)
+        self.assertFalse(self.agente.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
