@@ -170,6 +170,7 @@ class ParadaTardia(esc.Escenario):
         self.rejected('sin garantía declarada')
 
     def test_ajena_con_parada_tardia_sigue_rechazada(self):
+        self.rate = 3 * FACTOR  # La tercera también factura en el corte de control.
         self.operator['garantias'][AJENA] = dict(repo='otro/repo', tipo='large', factor=FACTOR, cola_s=COLA,
                                                  prueba='garantia-ajena', sin_pendientes=True)
         self.h.api.sandbox(AJENA, name='ajena', type='large', billingMultiplier=FACTOR)

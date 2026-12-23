@@ -223,7 +223,7 @@ class Expansiones(Escenario):
         self.rate = 4
         self.roomy()
         self.inaugurate(raw=raw)
-        self.at(80)
+        self.clock(NOW + 80, consumed=2 * 80)  # Hasta el POST sólo factura la primera.
         p, vm = self.authority_pool()
         dos = p.vms['vm-dos']
         dos.id, dos.prepared, dos.apt = dos.registration(self.h.api.now)
