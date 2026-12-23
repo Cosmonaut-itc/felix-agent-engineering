@@ -57,12 +57,18 @@ def review(command, folder, follow=True):
                 args = args[1:]
         return args[0].split(":", 1)[0] if args else ""
 
+    variables = dict(os.environ)
+
+    def expand(word):
+        value = lambda match: variables.get(match[1] or match[2], match[0])
+        return re.sub(r"\$(?:(\w+)|\{(\w+)\})", value, word)
+
     def path(words, folder):
-        return os.path.join(folder, os.path.expanduser(os.path.expandvars(words[0]))) if words else ""
+        return os.path.join(folder, os.path.expanduser(expand(words[0]))) if words else ""
 
     def script(name):
         # Un guion de shell se revisa como si se tecleara; lo que él llame ya no.
-        if not os.path.isfile(name) or os.path.getsize(name) > 200000:
+        if not os.path.isfile(name) or os.path.getsize(name) > 150000:
             return False
         with open(name, encoding="utf-8", errors="replace") as file:
             text = file.read()
@@ -74,23 +80,45 @@ def review(command, folder, follow=True):
         except ValueError:
             return False
 
+    # Una función que pasa sus argumentos a `pao-ligero` cuenta como él.
+    passes = r"([\w-]+)\s*\(\)\s*\{(?:(?!\n\}|\(\)\s*\{).)*?pao-ligero[\x27\x22]?\s+\x22?\$@"
+    wrappers = {"pao-ligero", "lockf", *re.findall(passes, command, re.S)}
     # Un segmento que corre en otra máquina se salta entero; el resto se revisa.
     # Estas palabras, sus opciones y su duración van delante del comando.
-    prefix = {"time", "timeout", "gtimeout", "nohup", "env", "exec", "command", "nice", "caffeinate", "if", "elif", "while", "until", "do", "then", "else", "{", "!"}
-    segment_start, remote, wrapped, previous = True, False, False, ""
+    prefix = {"time", "timeout", "gtimeout", "nohup", "env", "export", "exec", "command", "nice", "caffeinate", "if", "elif", "while", "until", "do", "then", "else", "{", "!"}
+    fresh = True, False, False, ""
+    segment_start, remote, wrapped, previous = fresh
+    # Lo que sigue a `$(…)` o `<(…)` continúa el comando de fuera, y `X=(…)` es una lista.
+    outer = []
     for index, token in enumerate(tokens):
         if boundary(token):
-            segment_start, remote, wrapped, previous = True, False, False, ""
+            before = tokens[index - 1] if index else ""
+            for char in token:
+                state, back = fresh, None
+                if char == "(" and before.endswith(("$", "<", ">")):
+                    back = segment_start, remote, wrapped, previous
+                elif char == "(" and before.endswith("="):
+                    state = False, remote, wrapped, before
+                elif char == ")" and outer:
+                    state = outer.pop() or fresh
+                if char == "(":
+                    outer.append(back)
+                segment_start, remote, wrapped, previous = state
+                before = char
             continue
-        name = token.rsplit("/", 1)[-1]
+        name, first = token.rsplit("/", 1)[-1], segment_start
         if segment_start:
-            if token in prefix or re.match(r"[A-Za-z_][A-Za-z0-9_]*=|-|\d+[smhd]?$", token):
+            assigned = re.match(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", token, re.S)
+            if assigned:
+                variables[assigned[1]] = expand(assigned[2])
+            if assigned or token in prefix or re.match(r"-|\d+[smhd]?$|\$$", token):
                 continue
             segment_start = False
-            if name == "cd":
-                folder = path(arguments(index)[:1], folder) or folder
+            target = path(arguments(index)[:1], folder) if name == "cd" else ""
+            if os.path.isdir(target):
+                folder = target
         remote |= name in {"ssh", "scp", "remote-run"}
-        wrapped |= name in {"pao-ligero", "lockf"}
+        wrapped |= name in wrappers
         if remote:
             continue
         args = arguments(index)
@@ -99,8 +127,8 @@ def review(command, folder, follow=True):
                 light |= previous in {"", "bunx", "npx", "pnpx", "x", "exec", "dlx"}
             elif name in {"bun", "pnpm", "npm", "yarn"} and not previous:
                 light |= action(args) in {"typecheck", "check-types", "lint"}
-            if follow and not previous:
-                light |= script(path([token] if "/" in token else arguments(index)[:1] if name in shells else [], folder))
+            if follow and first:
+                light |= script(path([token] if "/" in expand(token) else args[:1] if name in shells else [], folder))
         if not token.startswith("-"):
             previous = name
         if name in {"orb", "orbctl", "vite", "vitest", "jest", "xcodebuild", "gradlew", "postgres"}:

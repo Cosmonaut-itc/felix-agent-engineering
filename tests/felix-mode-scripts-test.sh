@@ -1185,6 +1185,7 @@ laptop_lock_scripts() {
     printf '#!/bin/bash\ntipos() { cd web && bun run typecheck; }\ntipos\n' > "$dir/scripts/tipos.sh"
     printf '#!/usr/bin/env bash\npnpm lint\n' > "$dir/scripts/sin-extension"
     printf '#!/bin/bash\npao-ligero pnpm lint\nssh mini pnpm typecheck\nremote-run start -- pnpm lint\necho "pnpm lint"\n' > "$dir/scripts/bien.sh"
+    printf '#!/bin/bash\npaso() { # nombre, comando\n  echo "$1"; shift\n  ( cd web && pao-ligero "$@" )\n}\npaso tipos bun x tsc --noEmit\n' > "$dir/scripts/paso.sh"
     printf '#!/usr/bin/env python3\nprint(1) ; tsc\n' > "$dir/scripts/otro.py"
     printf '#!/bin/bash\nbash scripts/tipos.sh\necho "sin cerrar\n' > "$dir/scripts/roto.sh"
     while IFS='|' read -r verdict command; do
@@ -1202,12 +1203,29 @@ no|cd scripts && bash tipos.sh
 no|source scripts/tipos.sh
 no|timeout 60 bash scripts/tipos.sh > t.log 2>&1 &
 no|pao-ligero true; bash scripts/tipos.sh
+no|SALIDA=$(bash scripts/tipos.sh)
+no|(cd scripts; ./tipos.sh)
+no|V=$(date) bash scripts/tipos.sh
+no|echo $(date); bash scripts/tipos.sh
+no|case $1 in a) bash scripts/tipos.sh;; esac
+no|D=scripts; bash $D/tipos.sh
+no|export R=$PWD D=scripts && cd "${D}" && ./tipos.sh
+no|D=scripts E=$D/tipos.sh; "$E"
+no|cd "$(git rev-parse --show-toplevel)" && bash scripts/tipos.sh
 si|pao-ligero bash scripts/tipos.sh
 si|PAO_LIGERO_ESPERA=60 pao-ligero scripts/tipos.sh
 si|ssh mini bash scripts/tipos.sh
 si|remote-run start -- bash scripts/tipos.sh
 si|cat scripts/tipos.sh
+si|sed -i '' 's/a/b/' scripts/tipos.sh
+si|grep -rn hola web/ scripts/tipos.sh
+si|grep -n x $(which remote-run) scripts/tipos.sh | head
+si|diff <(git show HEAD:scripts/tipos.sh) scripts/tipos.sh
+si|wc -l $(git ls-files $(date)) scripts/tipos.sh
+si|guiones=(scripts/tipos.sh scripts/bien.sh)
+si|pao-ligero env V=$(date) bash scripts/tipos.sh
 si|bash scripts/bien.sh
+si|bash scripts/paso.sh
 si|scripts/otro.py
 si|bash scripts/roto.sh
 si|bash scripts/no-existe.sh
