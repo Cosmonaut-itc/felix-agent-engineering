@@ -4,6 +4,7 @@
 uso: pao-ligero COMANDO [ARGUMENTO...]
 
 Los que esperan entran por orden de llegada. Devuelve el código del comando.
+Dentro de otro `pao-ligero` no espera: usa el turno que ya tiene.
 Si pasan PAO_LIGERO_ESPERA segundos (600) sin turno, sale con 75 sin correrlo.
 """
 import fcntl
@@ -35,10 +36,29 @@ def esperar(turno, segundos):
         signal.setitimer(signal.ITIMER_REAL, 0)
 
 
+def turno_propio():
+    """El que tiene el turno deja su PID a su comando; vale mientras siga vivo."""
+    try:
+        os.kill(int(os.environ["PAO_LIGERO_TURNO"]), 0)
+        return True
+    except (KeyError, ValueError, OSError):
+        return False
+
+
+def no_corre(argv, error):
+    print(f"pao-ligero: {argv[0]}: {error.strerror}", file=sys.stderr)
+    return 127
+
+
 def main(argv):
     if not argv or argv[0].startswith("-"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
+    if turno_propio():
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as error:
+            return no_corre(argv, error)
     base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
     carpeta = os.path.join(base, "pao-ligero")
     os.makedirs(carpeta, exist_ok=True)
@@ -54,11 +74,11 @@ def main(argv):
                 print("pao-ligero: no hubo turno; el comando no corrió", file=sys.stderr)
                 return 75
         os.nice(5)
+        os.environ["PAO_LIGERO_TURNO"] = str(os.getpid())
         try:
             hijo = subprocess.Popen(argv)
         except OSError as error:
-            print(f"pao-ligero: {argv[0]}: {error.strerror}", file=sys.stderr)
-            return 127
+            return no_corre(argv, error)
 
         def detener(numero, _marco):
             hijo.send_signal(numero)
