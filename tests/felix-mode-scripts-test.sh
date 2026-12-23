@@ -1139,7 +1139,7 @@ laptop_warnings() {
 import json, sys
 value = json.load(sys.stdin)
 assert "permissionDecision" not in value["hookSpecificOutput"]
-assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que sólo edita y sirve Metro. Corre gates, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
+assert value["hookSpecificOutput"] == {"hookEventName": "PreToolUse", "additionalContext": "Estás en la MacBook de Felix, que edita, sirve Metro y comprueba tipos y lint con `pao-ligero COMANDO`. Corre gates completos, pruebas, builds, contenedores, bases de datos y servidores en la Mac Mini o en Felix DESKTOP, con el lanzador del repositorio (`remote-run start`, `scripts/mini/run.sh` o `run-remote.sh`). Lee ~/.agents/docs/ejecucion-remota.md para elegir el host. Si este comando es ligero y debe correr aquí, dilo en tu respuesta."}
 assert value["systemMessage"] == "laptop-guard: trabajo pesado en la MacBook"
 '
     done
