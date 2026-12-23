@@ -489,9 +489,9 @@ MODE_CASES += [
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
  ('rack', 'host_action.py', "if caps['mode'] and result.get('mode_note') is None:", 'if False:',
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
- ('rack', 'host_action.py', 'sum(tables[m].values()) != cap', 'False',
-  'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
- ('rack', 'host_action.py', "not vector(tables[m], 'desk', like=value['slots'])", 'False',
+ ('rack', 'host_action.py', '(m, sum(t.values())) not in desk_caps', 'False',
+  'DeskChannelTests.test_acepta_el_tope_de_noche_de_cada_tabla_y_rechaza_el_ajeno'),
+ ('rack', 'host_action.py', "not vector(t, 'desk', like=value['slots'])", 'False',
   'ModeChannelTests.test_host_tables_and_mode_notes_reject_opposite_mode_and_invalid_hours'),
 ]
 
