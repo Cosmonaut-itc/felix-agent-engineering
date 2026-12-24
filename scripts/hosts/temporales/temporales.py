@@ -18,6 +18,7 @@ import time
 HORAS, HORAS_NOMBRADO = 24, 72
 CARGA_MAXIMA = 20
 PASADA_S = 60
+HORAS_DE_AVISO = 6
 CASA = os.path.expanduser('~')
 RAIZ = '/private/tmp'
 FIN = 0
@@ -54,8 +55,10 @@ def resta():
 def correr(argv, entrada=None, codigos=(0,)):
     try:
         r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=resta(),
-                           # launchd no trae la carpeta de Homebrew, donde está pueue.
-                           env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin', 'GIT_OPTIONAL_LOCKS': '0'})
+                           # launchd no trae la carpeta de Homebrew, donde está pueue. Un clon parcial pediría a la red, uno
+                           # por uno, los objetos que no tiene: sin red, cuentan como que Git no los tiene.
+                           env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin',
+                                'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1'})
     except subprocess.TimeoutExpired:
         raise SinTiempo(f'{argv[0]} no terminó en los {PASADA_S} s de la pasada')
     except OSError as error:
@@ -309,7 +312,7 @@ def identidad(ruta):
 
 
 def tren_ocupado():
-    """Las partes del tren corren en el grupo `suites`, junto con pruebas de iPhone que tampoco conviene estorbar."""
+    """Si hay que cederle la vuelta. Las partes del tren corren en el grupo `suites`, junto con pruebas de iPhone que tampoco conviene estorbar."""
     try:
         tareas = json.loads(correr(['pueue', 'status', '--json', '--group', 'suites']))['tasks'].values()
         # El estado es un texto (`Queued`) o un objeto con su nombre como única llave (`{"Running": …}`).
@@ -330,7 +333,7 @@ def pasada():
     freno = 'carga alta' if os.getloadavg()[0] > CARGA_MAXIMA else 'el grupo suites tiene trabajo' if tren_ocupado() else ''
     if freno:
         anotar('sin-pasada', motivo=freno)
-        return
+        return freno
     (citados, ilegibles), protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
     en_uso, leido = uso(), time.monotonic()
     ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
@@ -387,6 +390,23 @@ def pasada():
     resumen = [f'{n} {m}' for m, n in cuenta.most_common()] + [f'{len(ilegibles)} encargos ilegibles'] * bool(ilegibles)
     resumen += [f'cortada a los {PASADA_S} s, faltan {faltan}'] * bool(faltan)
     anotar('pasada', motivo='; '.join(['encendido' if encendido else 'ensayo'] + resumen))
+    return ''
+
+
+def contar_salto(motivo):
+    """Avisa cada HORAS_DE_AVISO mientras no haya pasada, por el motivo que sea. Avisar no cambia los frenos."""
+    archivo, ahora = ESTADO + '/saltos.json', time.time()
+    salto = (leer_json(archivo) or dict(desde=ahora, aviso=ahora)) if motivo else {}
+    if motivo and ahora - salto['aviso'] >= HORAS_DE_AVISO * 3600:
+        texto = f"{(ahora - salto['desde']) / 3600:.0f} h sin limpiar temporales: {motivo}"
+        script = 'on run argv\ndisplay notification (item 1 of argv) with title "Temporales"\nend run'
+        try:
+            subprocess.run(['osascript', '-e', script, texto], check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            salto['aviso'] = ahora
+            anotar('aviso', motivo=texto)
+        except (OSError, subprocess.SubprocessError) as error:
+            anotar('aviso-sin-entregar', motivo=f'{texto} ({type(error).__name__})')
+    guardar_json(archivo, salto)
 
 
 def main():
@@ -399,11 +419,12 @@ def main():
     if os.path.exists(ESTADO + '/apagado'):
         return 0
     try:
-        pasada()
+        motivo, codigo = pasada(), 0
     except SinLectura as error:
-        anotar('sin-lectura', motivo=str(error))
-        return 3
-    return 0
+        motivo, codigo = str(error), 3
+        anotar('sin-lectura', motivo=motivo)
+    contar_salto(motivo)
+    return codigo
 
 
 if __name__ == '__main__':

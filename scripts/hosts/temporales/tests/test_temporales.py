@@ -235,6 +235,21 @@ class SeQuedan(Base):
         for nombre, motivo in esperados.items():
             self.assertEqual(self.queda(nombre), motivo != 'borrada', nombre)
 
+    def test_un_clon_parcial_no_sale_a_la_red(self):
+        self.encender()
+        parcial = self.casa / 'VSCODE/parcial'
+        self.git('-C', self.origen, 'config', 'uploadpack.allowFilter', 'true')
+        self.git('clone', '-q', '--filter=blob:none', f'file://{self.origen}', parcial)
+        sonda = self.falsos / 'sonda'
+        sonda.write_text(f'#!/bin/sh\ntouch {self.base}/red\nexit 1\n')
+        sonda.chmod(0o755)
+        self.git('-C', parcial, 'config', 'remote.origin.uploadpack', sonda)
+        self.escribir('pt-propio/scripts/a.py', 'print(2)\n')
+        self.pasar(80)
+        self.assertFalse((self.base / 'red').exists())
+        self.assertTrue(self.queda('pt-propio'))
+        self.assertIn('código que Git no tiene', self.motivos()['pt-propio'])
+
     def test_posibles_llaves(self):
         self.encender()
         llaves = ['.env', '.env.local', 'a.pem', 'a.p12', 'a.pfx', 'a.key', 'a.keystore', 'a.jks', 'a.mobileprovision',
@@ -377,6 +392,32 @@ class Frenos(Base):
         self.assertTrue(self.queda('pt-lenta'))
         self.assertFalse(self.queda('pt-viejo'))
         self.assertIn('faltan 1', self.registro('pasada')[-1])
+
+    def test_avisa_cada_seis_horas_sin_pasada_y_no_se_cuela(self):
+        falso = self.falsos / 'osascript'
+        falso.write_text(f'#!/bin/sh\necho "$3" >> {self.base}/avisos\n')
+        falso.chmod(0o755)
+        self.pueue(('suites', 'Running'))
+        for hora in (25, 30, 31.1, 32, 37.2):
+            self.pasar(hora)
+        self.assertTrue(self.queda('pt-viejo/a'))
+        avisos = (self.base / 'avisos').read_text().splitlines()
+        self.assertEqual([a.split(' sin ')[0] for a in avisos], ['6 h', '12 h'])
+        self.pueue()
+        self.pasar(38)
+        self.assertFalse(self.queda('pt-viejo'))
+        self.pueue(salida=1)
+        self.pasar(45, codigo=3)
+        self.pasar(51.1, codigo=3)
+        self.assertEqual(len((self.base / 'avisos').read_text().splitlines()), 3)
+
+    def test_un_aviso_que_no_sale_se_repite_en_la_siguiente(self):
+        falso = self.falsos / 'osascript'
+        falso.write_text('#!/bin/sh\nexit 1\n')
+        falso.chmod(0o755)
+        for hora in (25, 31.1, 32.1):
+            self.pasar(hora, PRUEBA_CARGA='50')
+        self.assertEqual(len(self.registro('aviso-sin-entregar')), 2)
 
     def test_con_carga_alta(self):
         self.pasar(PRUEBA_CARGA='50')

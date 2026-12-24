@@ -37,6 +37,9 @@ entradas faltan y la siguiente empieza por ellas. Sólo termina lo que ya
 estaba leyendo o borrando en ese momento. Lo leído de hilos y encargos se
 guarda, así que la primera lectura puede tomar varias pasadas.
 
+Si lleva 6 h sin una pasada, por el motivo que sea, manda una notificación de
+macOS y la repite cada 6 h. No por eso se salta ningún freno.
+
 Estado, en `~/.local/state/pao/temporales/`:
 
 - `protegidos.txt`: obligatorio, un patrón de nombre por línea; `#` comenta.
