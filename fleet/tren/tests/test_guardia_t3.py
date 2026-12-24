@@ -423,6 +423,41 @@ class AbsolucionesTests(HilosBase):
         self.seguir(15, 25, pausa=None)
         self.assertEqual((len(self.avisos), self.envios()), (1, [PRIMERO]))
 
+    def test_aviso_de_macos_fallido_se_repite_hasta_cinco_veces_sin_repetir_el_de_t3(self):
+        for fallos, intentos in ((2, 3), (9, 5)):
+            with self.subTest(fallos=fallos):
+                intentados, notificar = [], self.notificar
+                def falla(mensaje):
+                    intentados.append(mensaje)
+                    if len(intentados) <= fallos:
+                        raise OSError("osascript")
+                    notificar(mensaje)
+                inicio = 0 if fallos == 2 else 100
+                self.seguir(inicio, inicio, pausa=None)
+                enviados = len(self.recibidos())
+                self.absolver(T0 + (inicio + 1) * MIN, unidad=f"tests/a.py::test_{fallos}")
+                with patch.object(self, "notificar", falla):
+                    self.seguir(inicio + 5, inicio + 50, pausa=None)
+                self.assertEqual((len(intentados), len(self.recibidos()) - enviados), (intentos, 1))
+
+    def test_pasada_cortada_al_avisar_no_repite_el_aviso_de_macos(self):
+        self.seguir(0, 0, pausa=None)
+        self.absolver(T0 + MIN)
+        with patch.object(self, "notificar", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.seguir(5, 5, pausa=None)
+        self.seguir(10, 20, pausa=None)
+        self.assertEqual((self.avisos, len(self.recibidos())), ([], 1))
+
+    def test_cada_cambio_de_la_entrega_a_t3_queda_registrado(self):
+        self.seguir(0, 0, pausa=None)
+        self.cambiar(PRIMERO, {"activeRunId": "run-1"})
+        self.absolver(T0 + MIN)
+        self.seguir(5, 10, pausa=None)
+        self.cambiar(PRIMERO, {"activeRunId": None})
+        self.seguir(15, 20, pausa=None)
+        lineas = [r for r in self.registro_local() if r["tipo"] == "guardia-t3"]
+        self.assertEqual([(r["estado"], r["hilo"]) for r in lineas], [("ocupado", None), ("entregado", PRIMERO)])
+
     def test_en_seco_la_muestra_sin_avisar_ni_darla_por_vista(self):
         self.seguir(0, 0, pausa=None)
         self.absolver(T0 + MIN)

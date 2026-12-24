@@ -2338,7 +2338,8 @@ habitual de pre-aterrizaje y promoción.
 `pao-tren estado` lista las de los últimos siete días en
 `absoluciones_automaticas`, con fecha, unidad, lote y C. La guardia avisa una
 vez por cada absolución nueva, en macOS y en los hilos de `hilos_t3`, aunque el
-tren no esté detenido. Su primera pasada sólo fija desde dónde avisar.
+tren no esté detenido. Si el aviso de macOS falla, lo repite en las pasadas
+siguientes, hasta cinco intentos. Su primera pasada sólo fija desde dónde avisar.
 
 Las decisiones admitidas se filtran también por la fase/evidencia guardada:
 no se reanuda infraestructura sin comando durable o fuera del presupuesto

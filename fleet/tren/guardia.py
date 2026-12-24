@@ -1316,14 +1316,19 @@ def avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj):
         ahora = reloj()
         if not sigue_detenido(repo, caso, estado_g, ahora, cfg["tick_atorado_min"] * 60):
             continue
-        anterior = entrega["estado"]
-        texto = texto_t3(repo, caso, entrega, ahora)
-        aviso_t3.entregar(entrega, cfg["hilos_t3"], texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
-        if entrega["estado"] != anterior:
-            registrar(repo, "guardia-t3", {"clave": caso["clave"], "estado": entrega["estado"],
-                                           "hilo": entrega.get("hilo"), "marca": entrega["marca"],
-                                           "contesto": entrega.get("contesto", False)}, ahora)
-        guardar(ruta_g, estado_g, ahora)
+        entregar_t3(repo, cfg, caso["clave"], entrega, texto_t3(repo, caso, entrega, ahora),
+                    estado_g, ruta_g, ahora)
+
+
+def entregar_t3(repo, cfg, llave, entrega, texto, estado_g, ruta_g, ahora):
+    """Un paso de la entrega a T3; cada cambio de estado deja su `guardia-t3`."""
+    anterior = entrega["estado"]
+    aviso_t3.entregar(entrega, cfg["hilos_t3"], texto, ahora, lambda: guardar(ruta_g, estado_g, ahora))
+    if entrega["estado"] != anterior:
+        registrar(repo, "guardia-t3", {"clave": llave, "estado": entrega["estado"],
+                                       "hilo": entrega.get("hilo"), "marca": entrega["marca"],
+                                       "contesto": entrega.get("contesto", False)}, ahora)
+    guardar(ruta_g, estado_g, ahora)
 
 
 def avisar_absoluciones(repo, cfg, estado_g, ruta_g, efectos, seco):
@@ -1342,21 +1347,29 @@ def avisar_absoluciones(repo, cfg, estado_g, ruta_g, efectos, seco):
     if not seco:
         for a in nuevas:
             estado_g["t3"][f"absolucion:{a['seq']}"] = {
-                "estado": "pendiente", "desde": ahora,
+                "estado": "pendiente", "desde": ahora, "macos": "pendiente", "intentos_macos": 0,
                 "marca": clave("aviso-t3", repo, "absolucion", str(a["seq"]))[:12],
                 "absolucion": {k: a[k] for k in ("fecha", "unidad", "tren", "C", "intentos_C", "intentos_B")}}
         estado_g["absolucion_vista"] = max([vista, *(a["seq"] for a in nuevas)])
-        # Se guarda antes de avisar: una pasada cortada no repite el aviso de macOS.
         guardar(ruta_g, estado_g, ahora)
-        for a in nuevas:
-            efectos.avisar(f"{repo}: el tren absolvió solo una prueba intermitente, {a['unidad']} "
-                           f"(lote {a['tren'][:8]}).")
-        for entrega in estado_g["t3"].values():
-            if cfg["hilos_t3"] and "absolucion" in entrega and entrega["estado"] != "entregado":
-                aviso_t3.entregar(entrega, cfg["hilos_t3"], texto_absolucion(repo, entrega), ahora,
-                                  lambda: guardar(ruta_g, estado_g, ahora))
-                guardar(ruta_g, estado_g, ahora)
+        for llave, entrega in estado_g["t3"].items():
+            if "absolucion" in entrega:
+                avisar_absolucion(repo, cfg, llave, entrega, estado_g, ruta_g, efectos, ahora)
     return [{"fecha": a["fecha"], "unidad": a["unidad"], "lote": a["tren"]} for a in nuevas]
+
+
+def avisar_absolucion(repo, cfg, llave, entrega, estado_g, ruta_g, efectos, ahora):
+    """Avisa por macOS y por T3, cada uno con su estado; sólo repite el que falló."""
+    if entrega["macos"] in ("pendiente", "fallido") and entrega["intentos_macos"] < AVISOS_FALLIDOS:
+        # Se reserva antes de avisar: una pasada cortada no repite el aviso.
+        entrega.update(macos="reservado", intentos_macos=entrega["intentos_macos"] + 1)
+        guardar(ruta_g, estado_g, ahora)
+        a = entrega["absolucion"]
+        entrega["macos"] = efectos.avisar(
+            f"{repo}: el tren absolvió solo una prueba intermitente, {a['unidad']} (lote {a['tren'][:8]}).")
+        guardar(ruta_g, estado_g, ahora)
+    if cfg["hilos_t3"] and entrega["estado"] != "entregado":
+        entregar_t3(repo, cfg, llave, entrega, texto_absolucion(repo, entrega), estado_g, ruta_g, ahora)
 
 
 def texto_absolucion(repo, entrega):
