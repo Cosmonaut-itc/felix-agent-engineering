@@ -10,9 +10,9 @@ from pathlib import Path
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import MICRO, Behind, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical
 from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
-from admission import check_deadline, same_factor, separate_external, utc, weighted
+from admission import check_cut, check_deadline, digest, same_factor, separate_external, utc, weighted
 from pool import READY, RESUME_TIMEOUT, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive
 from pool import private_dir, remove
 
@@ -919,9 +919,9 @@ class Authority:
                     require(vm.id not in data['sesiones'], 'estado de archivo contradictorio')
                     return False
                 if vm.id not in data['sesiones'] and vm.id in covered:
-                    raise Refresh('VM encendida por una expansión posterior al corte')
+                    raise Behind('VM encendida por una expansión posterior al corte')
                 if info['state'] not in READY:
-                    raise Refresh('VM en transición')
+                    raise Behind('VM en transición')
                 bound = data['sesiones'][vm.id]
                 s = Session(vm.id, bound['generacion'], bound['inicio'], bound['fin'], bound['factor'])
                 deadline = amount(bound['servicio_hasta'])
@@ -951,7 +951,7 @@ class Authority:
                 raise
             if self.pool.now() + duration >= deadline:
                 if after > deadline:
-                    raise Refresh('plazo renovado después del corte')
+                    raise Behind('plazo renovado después del corte')
                 raise Denied('plazo sin cubrir')
             self.require_no_stop(book, vm.id)
             if request:

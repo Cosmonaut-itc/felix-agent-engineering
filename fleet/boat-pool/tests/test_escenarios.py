@@ -1260,8 +1260,8 @@ class Operacion(Escenario):
         """`change` ocurre una vez, justo después de financiar y sin corte nuevo."""
         fund, pending = pool.Pool.fund, [change]
 
-        def funding(*args):
-            funded = fund(*args)
+        def funding(*args, **own):
+            funded = fund(*args, **own)
             if pending:
                 pending.pop()()
             return funded

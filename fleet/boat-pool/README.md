@@ -622,6 +622,15 @@ de log. El stderr del agente queda en `launchd.err.log`.
   entonces puede seguir sondeando dentro de su `--esperar` y probar
   otras candidatas. Estados como `error` o `cancelled` provocan el rechazo
   inmediato. Si `pedir` no consigue un arriendo, sale con 75.
+  Si a un pedido sólo le falta un corte de cobertura y su propia pasada no lo
+  publica, reintenta cada 15 s hasta 300 s después de entrar, o 120 s sin
+  `--esperar`. Con la VM apagada sólo pasa 35 s de `--esperar`, porque aún
+  falta el arranque. Si el que falta es el de una sola VM y hay otra, prueba
+  con la otra sin esperar. Mientras espera no tiene el candado de ninguna VM,
+  ni arriendo, ni puesto en la fila, y el diario de la VM lo anota con
+  `espera_corte`. Cada intento repite todas las comprobaciones. Una pausa, un
+  libro bloqueado, un déficit o la muerte de quien pidió terminan la espera.
+  Con el último corte ya vencido no espera.
 - `pedir --repo R --corrida ID --clase preparar --vm NOMBRE` reserva toda
   la VM para el repositorio dueño aunque el registro indique `apta: false`.
   Un turno `preparar` impide que la VM siga otorgando lugares y tiene
