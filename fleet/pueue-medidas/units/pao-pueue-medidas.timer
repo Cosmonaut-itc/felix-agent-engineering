@@ -1,0 +1,10 @@
+[Unit]
+Description=Medidas de carga por grupo de Pueue, cada minuto
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

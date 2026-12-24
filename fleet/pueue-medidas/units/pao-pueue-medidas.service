@@ -1,0 +1,9 @@
+[Unit]
+Description=Medidas de carga por grupo de Pueue
+ConditionPathExists=!%h/.local/state/pao/pueue-medidas/apagado
+
+[Service]
+Type=oneshot
+Nice=10
+TimeoutStartSec=40
+ExecStart=/usr/bin/python3 -I %h/.local/lib/pao-pueue-medidas/medidas.py
