@@ -163,11 +163,13 @@ class Plazos(Base):
         self.addCleanup(destino.cleanup)
         enlazado = os.path.basename(destino.name)
         os.symlink('/tmp/' + enlazado, self.encargos / 'enlace')
-        nombrados = ['pt-en-mensaje', 'pt-en-turno', 'pt-en-encargo', enlazado]
+        nombrados = ['pt-en-mensaje', 'pt-en-turno', 'pt-en-encargo', 'pt-en-la-frontera', enlazado]
         # Al inicio de una línea: en el JSON queda como \n/tmp/.
         self.mensaje('Mira:\n/tmp/pt-en-mensaje/x y sigue.')
         self.mensaje('salida en /private/tmp/pt-en-turno.', tabla='turn_items')
         (self.encargos / 'brief.md').write_text('Trabaja en `/tmp/pt-en-encargo`.\n')
+        # Los archivos se leen de 1 MiB en 1 MiB: este nombre queda partido entre dos trozos.
+        (self.encargos / 'largo.log').write_text(' ' * (2**20 - 9) + '/tmp/pt-en-la-frontera')
         self.hilo('cerrado', archivado='2026-01-01')
         self.mensaje('/tmp/pt-de-archivado', hilo='cerrado')
         for nombre in nombrados + ['pt-de-archivado']:
@@ -217,6 +219,10 @@ class SeQuedan(Base):
         self.escribir('pt-codigo/copia/scripts/a.py', 'print("sólo aquí")\n')
         self.escribir('pt-codigo-igual/scripts/a.py', 'print(1)\n')
         self.clon(self.raiz / 'pt-limpio')
+        ido = self.base / 'ido.git'
+        self.git('clone', '-q', '--bare', self.origen, ido)
+        self.git('clone', '-q', ido, self.raiz / 'pt-origen-ido')
+        shutil.rmtree(ido)
         self.pasar()
         esperados = {
             'pt-sucio': 'Git: cambios sin guardar',
@@ -224,6 +230,7 @@ class SeQuedan(Base):
             'pt-commits': 'Git: commits que su origen no tiene',
             'pt-stash': 'Git: commits que su origen no tiene',
             'pt-origen-temporal': 'Git: su origen también es temporal',
+            'pt-origen-ido': 'Git: su origen ya no existe',
             'pt-worktree': 'Git: worktree de otro repositorio',
             'pt-con-copias': 'Git: otras copias dependen de ella',
             'pt-codigo': 'código que Git no tiene: pt-codigo/copia/scripts/a.py',
@@ -234,6 +241,39 @@ class SeQuedan(Base):
         self.assertEqual({n: motivos[n] for n in esperados}, esperados)
         for nombre, motivo in esperados.items():
             self.assertEqual(self.queda(nombre), motivo != 'borrada', nombre)
+
+    def test_codigo_suelto_de_un_clon_a_cualquiera_de_las_profundidades(self):
+        self.encender()
+        for i, donde in enumerate(('.t3/projects/p', '.t3/projects/grupo/p', 'VSCODE/GRUPO/p', '.local/share/personal-agent-orchestration')):
+            otro = self.casa / donde
+            self.git('init', '-q', otro)
+            self.escribir(otro / f'src{i}/a.py')
+            self.git('-C', otro, 'add', '.')
+            self.escribir(f'pt-{i}/src{i}/a.py', 'print("sólo aquí")\n')
+        self.pasar()
+        self.assertEqual(self.motivos(), {f'pt-{i}': f'código que Git no tiene: pt-{i}/src{i}/a.py' for i in range(4)})
+
+    def test_codigo_suelto_en_la_raiz_del_repositorio_o_de_tmp(self):
+        self.encender()
+        self.escribir(self.nuestro / 'package.json', '{}')
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'b')
+        self.escribir('scripts/a.py', 'print("sólo aquí")\n')
+        self.escribir('pt-raiz/copia/scripts/a.py', 'print(1)\n')
+        self.escribir('pt-raiz/copia/package.json', '{"a": 1}')
+        self.escribir('pt-otra-cosa/package.json', '{"b": 1}')
+        self.pasar()
+        self.assertEqual(self.motivos(), {'scripts': 'código que Git no tiene: scripts/a.py',
+                                          'pt-raiz': 'código que Git no tiene: pt-raiz/copia/package.json',
+                                          'pt-otra-cosa': 'borrada'})
+
+    def test_nombres_que_la_regla_no_sabe_buscar(self):
+        self.encender()
+        nombres = ('pt con espacio', 'pt-año', 'pt,coma', 'pt=igual', 'pt~virgulilla', 'pt-punto.')
+        for nombre in nombres:
+            self.escribir(nombre + '/a')
+        self.pasar(73)
+        self.assertEqual([n for n in nombres if not self.queda(n)], [])
 
     def test_un_clon_parcial_no_sale_a_la_red(self):
         self.encender()
@@ -256,7 +296,11 @@ class SeQuedan(Base):
                   'id_rsa', 'id_ed25519', 'id_ecdsa', '.netrc', '.pgpass', '.npmrc', 'auth.json', 'credentials',
                   'credential.json', 'storage-state.json', 'storagestate.json', 'cookies.sqlite', 'session.db', 'token',
                   'api-token.txt', 'secret', 'secreto.env', 'secretos.yaml', 'password', 'contraseña.txt',
-                  'contrasena', 'db_key.json']
+                  'contrasena', 'db_key.json', 'prod.env', '.envrc', '.env.sh', '.dev.vars', '.git-credentials',
+                  'gcp-credentials.json', 'application_default_credentials.json', '.pypirc', '.htpasswd', 'kubeconfig',
+                  'AuthKey_ABC123.p8', 'a.ppk', 'a.gpg', 'id_dsa', 'service-account.json', 'serviceAccountKey.json',
+                  'cookies.txt', 'cookiejar', 'Cookies', 'tokens.json', 'accessToken.json', 'apikey.txt', 'keys.json',
+                  'passwords.txt', 'contraseñas.txt', 'claves.txt', 'llave.txt', 'secrets.sh', 'token-prod.sh']
         for n, llave in enumerate(llaves):
             self.escribir(f'pt-llave-{n}/dentro/{llave}')
         self.escribir('pt-suelta.pem')
@@ -351,6 +395,19 @@ class Frenos(Base):
         (self.falsos / 'lsof').write_text('#!/bin/sh\nexit 2\n')
         (self.falsos / 'lsof').chmod(0o755)
         self.assert_sin_lectura()
+        (self.falsos / 'lsof').write_text('#!/bin/sh\necho n/una\n')
+        self.assert_sin_lectura()
+
+    def test_sin_ningun_hilo_abierto(self):
+        base = sqlite3.connect(self.hilos)
+        base.execute('delete from orchestration_v2_projection_threads')
+        base.commit()
+        base.close()
+        self.assert_sin_lectura()
+
+    def test_sin_ningun_clon(self):
+        shutil.rmtree(self.nuestro)
+        self.assert_sin_lectura()
 
     def test_sin_protegidos(self):
         (self.estado / 'protegidos.txt').unlink()
@@ -439,6 +496,25 @@ class Frenos(Base):
         self.pasar()
         self.assertTrue(self.queda('pt-uno') and self.queda('pt-dos'))
         self.assertEqual(self.registro('borrada'), [])
+
+    def test_un_borrado_que_falla_a_la_mitad_queda_anotado(self):
+        cerrada = self.escribir('pt-medias/z/a').parent
+        self.escribir('pt-medias/b')
+        cerrada.chmod(0o555)
+        self.addCleanup(cerrada.chmod, 0o755)
+        self.pasar()
+        self.assertTrue(self.queda('pt-medias/z/a'))
+        self.assertEqual(self.registro('borrada-a-medias'), ['pt-medias'])
+        self.assertIn('borrada a medias: PermissionError', self.motivos()['pt-medias'])
+
+    def test_lo_que_se_abre_entre_medir_y_borrar_se_queda(self):
+        clon = self.clon(self.raiz / 'pt-se-abre')
+        # Abrir para leer no cambia ninguna fecha: sólo lo ve una lectura de uso posterior.
+        self.git_falso(f'"{clon}"', f'(exec 3<"{clon}/scripts/a.py"; exec sleep 20) >/dev/null 2>&1 & echo $! > {self.base}/pid')
+        self.pasar()
+        os.kill(int((self.base / 'pid').read_text()), 15)
+        self.assertTrue(self.queda('pt-se-abre/scripts/a.py'))
+        self.assertEqual(self.motivos()['pt-se-abre'], 'cambió durante la pasada')
 
     def test_lo_que_cambia_entre_medir_y_borrar_se_queda(self):
         clon = self.clon(self.raiz / 'pt-cambia')

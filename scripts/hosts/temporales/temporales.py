@@ -25,16 +25,20 @@ FIN = 0
 ESTADO = CASA + '/.local/state/pao/temporales'
 HILOS = CASA + '/.t3/userdata/statev2.sqlite'
 ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
-CLONES = [CASA + '/.t3/projects/*/*', CASA + '/VSCODE/*', CASA + '/.local/share/personal-agent-orchestration']
+CLONES = [CASA + p for p in ('/.t3/projects/*', '/.t3/projects/*/*', '/VSCODE/*', '/VSCODE/*/*', '/.local/share/personal-agent-orchestration')]
 # La sesión de Claude y lo de macOS tienen su propia limpieza. Los nombres propios de la máquina van en protegidos.txt.
 PROTEGIDOS = ['.*', 'claude-*', 'com.apple*']
 # En el JSON de la base, una ruta al inicio de una línea va precedida por las dos letras de `\n`.
 NOMBRE = re.compile(rb'(?:(?<![\w.])|(?<=\\[ntr]))(?:/private)?/tmp/([A-Za-z0-9._@+-]+)')
-LLAVE = re.compile(
-    r'^(\.env(\..+)?|.*\.(pem|p12|pfx|key|keystore|jks|mobileprovision)|id_(rsa|ed25519|ecdsa).*|\.netrc|\.pgpass|\.npmrc'
-    r'|auth\.json|credentials?(\.\w+)?|.*(storage-?state|cookies?|session)\.(json|sqlite|db)'
-    r'|(.*[-_.])?(token|secreto?s?|password|contrase(ñ|n)a|key)([-_.][^.]*)?(\.(txt|json|env|ya?ml))?)$', re.I)
-NO_LLAVE = re.compile(r'\.(example|sample|template|plantilla)\b|\.(ts|tsx|js|mjs|cjs|py|go|rs|sh|md|html|css|map|snap|svg|png)$', re.I)
+LLAVE = re.compile(r"""^(
+    \.env.* | .*\.env | \.dev\.vars | \.netrc | \.pgpass | \.npmrc | \.pypirc | \.htpasswd | kubeconfig | auth\.json
+    | .*\.(pem|p8|p12|pfx|ppk|gpg|key|keystore|jks|mobileprovision) | id_(rsa|dsa|ed25519|ecdsa).*
+    | .*credentials?.* | .*service-?account.*\.json | .*cookies?(-?jar)?(\.(json|sqlite|db|txt))?
+    | .*(storage-?state|session)\.(json|sqlite|db)
+    | (.*[-_.]|.*(api|access|auth|refresh|account))?(tokens?|secreto?s?|passwords?|contrase.{1,2}as?|claves?|llaves?|keys?)
+      ([-_.][^.]*)?(\.(txt|json|env|ya?ml|sh))?
+    )$""", re.I | re.X)
+NO_LLAVE = re.compile(r'\.(example|sample|template|plantilla)\b|\.(ts|tsx|js|mjs|cjs|py|go|rs|md|html|css|map|snap|svg|png)$', re.I)
 
 
 class SinLectura(Exception):
@@ -207,12 +211,12 @@ def nombrados():
 
 
 def clones():
-    encontrados = [c for patron in CLONES for c in sorted(glob.glob(patron)) if os.path.exists(c + '/.git')]
+    encontrados = [c for patron in CLONES for c in sorted(glob.glob(patron)) if os.path.isdir(c + '/.git')]
     if not encontrados:
         raise SinLectura('ningún clon con el que comparar el código')
     rutas = set()
     for c in encontrados:
-        rutas.update(r for r in git(c, 'ls-files', '-z').split('\0') if '/' in r)
+        rutas.update(git(c, 'ls-files', '-z').split('\0'))
     return encontrados, rutas
 
 
@@ -224,27 +228,45 @@ def copia_sin_guardar(copia):
         return 'otras copias dependen de ella'
     if git(copia, 'rev-parse', '--is-bare-repository').strip() == 'false' and git(copia, 'status', '--porcelain', '--untracked-files=normal'):
         return 'cambios sin guardar'
-    origenes = git(copia, 'config', '--get-regexp', r'^remote\..*\.url$', codigos=(0, 1)).split('\n')
-    if any(canonica(o.split(' ', 1)[-1].replace('file://', '')).startswith(RAIZ + '/') for o in origenes if o):
-        return 'su origen también es temporal'
+    for linea in git(copia, 'config', '--get-regexp', r'^remote\..*\.url$', codigos=(0, 1)).splitlines():
+        origen = linea.split(' ', 1)[-1].replace('file://', '')
+        if ':' not in origen:
+            origen = canonica(os.path.normpath(os.path.join(copia, origen)))
+            if origen.startswith(RAIZ + '/'):
+                return 'su origen también es temporal'
+            if not os.path.exists(origen):
+                return 'su origen ya no existe'
     if git(copia, 'rev-list', '--max-count=1', '--all', '--reflog', '--not', '--remotes'):
         return 'commits que su origen no tiene'
     return ''
 
 
 def codigo_sin_guardar(ruta, repos, rutas):
-    """Un archivo con la ruta de uno nuestro cuyo contenido no está en ningún clon, o ''."""
-    contenidos = {}
+    """Un archivo con la ruta de uno nuestro cuyo contenido no está en ningún clon, o ''.
+
+    Los de la raíz de un repositorio (`package.json`) sólo cuentan junto a otro que sí traiga carpeta.
+    """
+    sospechosos, de_raiz, bases = [], {}, set()
     for carpeta, hijas, archivos in os.walk(ruta):
         hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
         for archivo in archivos:
             resta()
             hijo = os.path.join(carpeta, archivo)
-            partes = os.path.relpath(hijo, ruta).split('/')
-            if os.path.isfile(hijo) and not os.path.islink(hijo) and any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1)):
-                with open(hijo, 'rb') as f:
-                    datos = f.read()
-                contenidos.setdefault(hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest(), hijo)
+            if not os.path.isfile(hijo) or os.path.islink(hijo):
+                continue
+            partes = os.path.relpath(hijo, RAIZ).split('/')
+            suyas = [tuple(partes[:i]) for i in range(len(partes) - 1) if '/'.join(partes[i:]) in rutas]
+            bases.update(suyas)
+            if suyas:
+                sospechosos.append(hijo)
+            elif archivo in rutas:
+                de_raiz.setdefault(tuple(partes[:-1]), []).append(hijo)
+    contenidos = {}
+    for hijo in sospechosos + [h for base in bases for h in de_raiz.get(base, ())]:
+        resta()
+        with open(hijo, 'rb') as f:
+            datos = f.read()
+        contenidos.setdefault(hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest(), hijo)
     for repo in repos:
         if not contenidos:
             break
@@ -261,6 +283,8 @@ def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
     abiertas, en_ordenes = en_uso
     if any(fnmatch.fnmatch(nombre, p) for p in protegidos):
         return 'protegido'
+    if not NOMBRE.fullmatch(b'/tmp/' + os.fsencode(nombre)) or nombre.endswith('.'):
+        return 'nombre que la regla no sabe buscar en hilos, encargos y procesos'
     if ruta in abiertas or nombre in en_ordenes:
         return 'en uso'
     if nombre in citados and time.time() - medida['ultimo'] < HORAS_NOMBRADO * 3600:
@@ -306,9 +330,16 @@ def lista_de_protegidos():
         raise SinLectura(f'protegidos.txt: {error}')
 
 
-def identidad(ruta):
-    s = os.lstat(ruta)
-    return s.st_dev, s.st_ino
+def borrar(ruta):
+    """Lo que falló, o ''. Una carpeta puede quedar a medias, por ejemplo si trae otra sin permiso de escritura."""
+    try:
+        if os.path.isdir(ruta):
+            shutil.rmtree(ruta)
+        else:
+            os.unlink(ruta)
+    except OSError as error:
+        return f'{type(error).__name__}: {error.filename}'
+    return ''
 
 
 def tren_ocupado():
@@ -335,7 +366,7 @@ def pasada():
         anotar('sin-pasada', motivo=freno)
         return freno
     (citados, ilegibles), protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
-    en_uso, leido = uso(), time.monotonic()
+    en_uso = uso()
     ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
     limite = time.time() - HORAS * 3600
     entradas, corte, faltan = por_turno(), {}, 0
@@ -354,16 +385,17 @@ def pasada():
                 continue
             motivo = juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas)
             if not motivo and encendido:
-                if time.monotonic() - leido > 45:
-                    en_uso, leido = uso(), time.monotonic()
+                # Poner otra entrada en su lugar también cambia la medida: moverla le renueva el ctime.
+                igual, en_uso = medir(ruta) == medida, uso()
                 if os.path.exists(ESTADO + '/apagado'):
                     break
-                if ruta in en_uso[0] or nombre in en_uso[1] or list(identidad(ruta)) != quien or medir(ruta) != medida:
+                if not igual or ruta in en_uso[0] or nombre in en_uso[1]:
                     motivo = 'cambió durante la pasada'
-                elif stat.S_ISDIR(s.st_mode):
-                    shutil.rmtree(ruta)
                 else:
-                    os.unlink(ruta)
+                    fallo = borrar(ruta)
+                    if fallo:
+                        motivo = 'borrada a medias: ' + fallo
+                        anotar('borrada-a-medias', medida, nombre, fallo)
         except FileNotFoundError:
             continue
         except SinTiempo:

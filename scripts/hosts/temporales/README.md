@@ -13,12 +13,16 @@ Nunca borra:
 
 - algo abierto por un proceso o nombrado en la orden de uno;
 - un worktree de otro repositorio, un clon con otras copias, cambios sin
-  guardar, commits o stashes que su origen no tiene, o un origen también
-  temporal;
+  guardar, commits o stashes que su origen no tiene, o un origen local que
+  también es temporal o ya no existe;
 - archivos con la ruta de uno de nuestros repositorios cuyo contenido Git no
-  tiene;
-- lo que contenga archivos que parezcan llaves (`.env`, `.pem`, `auth.json`,
-  tokens, cookies y similares);
+  tiene. Los de la raíz (`package.json`) cuentan si junto a ellos hay otro
+  del mismo repositorio dentro de una carpeta. Los repositorios son los clones
+  que encuentre en las carpetas de `CLONES`;
+- lo que contenga archivos que parezcan llaves o contraseñas (`.env`, `.pem`,
+  `auth.json`, tokens, cookies y similares);
+- nombres con espacios, acentos u otros signos fuera de `A-Za-z0-9._@+-`, o
+  con punto final: no los sabría buscar en hilos, encargos y procesos;
 - entradas que no son archivo ni carpeta (enlaces, sockets), lo de otro dueño
   y lo que tenga otro volumen montado dentro;
 - nombres ocultos, `claude-*`, `com.apple*` y los patrones de
@@ -45,7 +49,9 @@ Estado, en `~/.local/state/pao/temporales/`:
 - `protegidos.txt`: obligatorio, un patrón de nombre por línea; `#` comenta.
 - `encendido`: sin este archivo sólo ensaya.
 - `apagado`: detiene la pasada, también a la mitad.
-- `registro.tsv`: hora UTC, acción, GiB, nombre y motivo.
+- `registro.tsv`: hora UTC, acción, GiB, nombre y motivo. `borrada-a-medias`
+  es una carpeta que perdió parte de su contenido antes de un error; los GiB
+  son los que tenía.
 - `ultima.tsv`: la última pasada, motivo por entrada, GiB y nombre.
 
 Instalar, en la Mini y desde un commit que ya esté en `origin/main`:

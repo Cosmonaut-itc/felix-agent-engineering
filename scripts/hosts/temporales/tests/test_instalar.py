@@ -89,6 +89,7 @@ class Instaladores(unittest.TestCase):
         self.assert_nada_instalado()
 
     def test_desk_instala_y_activa_el_temporizador(self):
+        (self.carpeta / 'imagenes.py').write_text('cambio sin commitear\n')
         r = self.instalar('desk')
         self.assertEqual(r.returncode, 0, r.stderr)
         destino = self.casa / '.local/share/pao/imagenes'
