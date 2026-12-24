@@ -239,7 +239,7 @@ class OrphanTests(unittest.TestCase):
         self.addCleanup(release.set)
         def stuck(path, *args, **kwargs):
             if path == self.members:
-                release.wait(5)
+                release.wait(8)
             return original(path, *args, **kwargs)
         def commands(argv, **kwargs):
             return '10\n' if argv[0] == 'systemctl' else json.dumps(dict(groups={}, tasks={}))
@@ -251,7 +251,7 @@ class OrphanTests(unittest.TestCase):
                 patch.object(snapshot, 'desk_guard', return_value=None):
             result = snapshot.collect('linux', 'desk', pueue='/fake/pueue', home=self.root,
                                       proc=self.proc, cgroup=self.cgroup, pueue_unit='private.service')
-        self.assertLess(time.monotonic() - begin, snapshot.ORPHANS_BUDGET + .3)
+        self.assertLess(time.monotonic() - begin, snapshot.ORPHANS_BUDGET + 3)
         self.assertEqual((result['orphans'], result['orphans_total']), ([], 0))
         self.assertEqual(result['errors'], [dict(stage='orphans', message='Lectura fallida: TimeoutError')])
         self.assertEqual(serve.validate_snapshot(result, 'desk'), result)

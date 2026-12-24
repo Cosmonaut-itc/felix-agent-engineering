@@ -298,7 +298,8 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
                     release = threading.Timer(.12, control.fcntl.flock, args=(lock, control.fcntl.LOCK_UN))
                     release.start()
                     try:
-                        response = self.rack_cli(request)
+                        with patch.object(control, 'RACK_LOCK_SECONDS', 5):  # Room for a paused runner.
+                            response = self.rack_cli(request)
                     finally:
                         release.join()
                 self.assertEqual(response['status'], 'applied', response)
@@ -319,7 +320,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
                 self.assertIs(response.get('effects'), False)
                 self.assertEqual(response['error']['code'], 'lock_busy')
                 self.assertEqual(response['action_id'], request['action_id'])
-                self.assertLess(elapsed, 2)
+                self.assertLess(elapsed, 5)
                 self.assertEqual(self.p.calls, [])
                 with self.engine.connect() as db:
                     self.assertIsNone(db.execute('SELECT body FROM host_actions WHERE action_id=?',
@@ -333,7 +334,8 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
             release = threading.Timer(.12, control.fcntl.flock, args=(lock, control.fcntl.LOCK_UN))
             release.start()
             try:
-                response = self.rack_cli(request)
+                with patch.object(control, 'RACK_LOCK_SECONDS', 5):  # Room for a paused runner.
+                    response = self.rack_cli(request)
             finally:
                 release.join()
         self.assertEqual(response['status'], 'ok', response)

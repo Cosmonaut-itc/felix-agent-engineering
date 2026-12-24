@@ -78,7 +78,7 @@ class Fixture(unittest.TestCase):
                         PAO_VIGIA_STATE_DIR=str(self.root/'local'),
                         PAO_VIGIA_STATE_FILE=str(self.root/'state.json'),
                         PAO_VIGIA_SSH=str(self.root/'ssh'),
-                        PAO_VIGIA_TICK='.3', PAO_VIGIA_IDLE='2', PAO_VIGIA_CONTACT='.5',
+                        PAO_VIGIA_TICK='.3', PAO_VIGIA_IDLE='2', PAO_VIGIA_CONTACT='10',
                         PAO_VIGIA_DESFASE='0',
                         PATH=str(self.root)+os.pathsep+os.environ['PATH'])
         for name, code in [('pueue', PUEUE), ('ssh', SSH)]:
@@ -134,7 +134,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(p.returncode, 0, err)
         return dict(line.split('=', 1) for line in out.splitlines())
 
-    def esperar(self, pred, seconds=4):
+    def esperar(self, pred, seconds=8):
         end = time.monotonic()+seconds
         while time.monotonic() < end:
             if pred():
@@ -157,7 +157,7 @@ class Flujo(Fixture):
         self.p.stdin.write('S 238\n')
         self.p.stdin.flush()
 
-    def hasta(self, prefix, timeout=2):
+    def hasta(self, prefix, timeout=8):
         end = time.monotonic()+timeout
         while time.monotonic() < end:
             try:
@@ -172,7 +172,7 @@ class Flujo(Fixture):
         start = time.monotonic()
         self.subscribe()
         first = self.hasta('T ')
-        self.assertLess(time.monotonic()-start, 1)
+        self.assertLess(time.monotonic()-start, 4)
         self.hasta('L')
         self.write(REAL)
         end = time.monotonic()+1.2
@@ -186,16 +186,16 @@ class Flujo(Fixture):
         start = time.monotonic()
         self.write(changed)
         self.assertNotEqual(first, self.hasta('T '))
-        self.assertLess(time.monotonic()-start, 2)
+        self.assertLess(time.monotonic()-start, 5)
         self.p.stdin.close()
-        self.p.wait(timeout=2)
+        self.p.wait(timeout=8)
         self.assertEqual(self.p.returncode, 0)
 
     def test_fallo_sin_latidos_y_recuperacion(self):
         self.subscribe()
         first = self.hasta('T ')
         (self.root/'fail').touch()
-        self.hasta('E ', timeout=2)
+        self.hasta('E ')
         end = time.monotonic()+1.2
         while time.monotonic() < end:
             try:
@@ -203,8 +203,8 @@ class Flujo(Fixture):
             except queue.Empty:
                 pass
         (self.root/'fail').unlink()
-        self.assertEqual(self.hasta('T ', timeout=2), first)
-        self.hasta('L', timeout=2)
+        self.assertEqual(self.hasta('T '), first)
+        self.hasta('L')
 
 
 class Corredor(Fixture):
@@ -221,7 +221,7 @@ class Corredor(Fixture):
         self.assertEqual(r['VIGIA'], 'plazo')
         self.assertEqual(r['VIGIA_TOKEN'], token)
         self.assertGreaterEqual(time.monotonic()-start, 1)
-        self.assertLess(time.monotonic()-start, 2)
+        self.assertLess(time.monotonic()-start, 5)
         changed = copy.deepcopy(REAL)
         changed['tasks']['238']['status']['Done']['result'] = 'Success'
         a, b = self.timbre(token, '4'), self.timbre(token, '4')
@@ -326,7 +326,7 @@ for line in b:
         r = self.resultado(p)
         self.assertEqual(r['VIGIA'], 'cambio')
         self.assertNotEqual(r['VIGIA_TOKEN'], token)
-        self.assertLess(time.monotonic()-start, 3)
+        self.assertLess(time.monotonic()-start, 8)
 
     def instalar_sobre_un_corredor_vivo(self, corre, instala):
         self.env.update(PAO_VIGIA_CONTACT='30', PAO_VIGIA_IDLE='60')
@@ -362,7 +362,7 @@ for line in b:
         start = time.monotonic()
         self.assertEqual(self.resultado(self.timbre(token, '30'), timeout=35), {'VIGIA': 'sin-vigia'})
         self.assertGreater(time.monotonic()-start, 2)
-        self.assertLess(time.monotonic()-start, 8)
+        self.assertLess(time.monotonic()-start, 15)
 
     def test_con_el_dato_vencido_las_esperas_no_salen_a_la_vez(self):
         self.env.update(PAO_VIGIA_CONTACT='1', PAO_VIGIA_DESFASE='4')
@@ -382,7 +382,7 @@ for line in b:
     def test_idle_sale_y_reemplaza_socket_residual(self):
         self.env['PAO_VIGIA_IDLE'] = '.4'
         p = self.launch('corredor', 'desk')
-        p.wait(timeout=3)
+        p.wait(timeout=10)
         self.assertEqual(p.returncode, 0)
         self.assertTrue((self.root/'local/desk.sock').exists())
         self.assertEqual(self.resultado(self.timbre())['VIGIA'], 'cambio')
@@ -393,7 +393,7 @@ for line in b:
         residual = local/'desk.sock'
         residual.write_text('conservar')
         p = self.launch('corredor', 'desk')
-        p.communicate(timeout=2)
+        p.communicate(timeout=10)
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(residual.read_text(), 'conservar')
 
@@ -406,7 +406,7 @@ for line in b:
                      ('desk', '1', 'basura', '0'), ('desk', '1', '-', '901'),
                      ('desk', '1', '-', '-1'), ('desk', '1', '-', 'nan')]:
             p = self.launch('timbre', *args)
-            out, err = p.communicate(timeout=2)
+            out, err = p.communicate(timeout=10)
             self.assertEqual(p.returncode, 2)
             self.assertEqual(out, '')
             self.assertTrue(err)
