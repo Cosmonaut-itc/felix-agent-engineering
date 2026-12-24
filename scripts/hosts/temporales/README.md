@@ -25,7 +25,9 @@ Nunca borra:
   `protegidos.txt`.
 
 Si no puede leer hilos, encargos, procesos, los clones o `protegidos.txt`, no
-borra nada y anota `sin-lectura`. Con carga mayor que 20 anota `sin-pasada`.
+borra nada y anota `sin-lectura`. Un archivo o una carpeta sueltos sin permiso
+de lectura dentro de los encargos no la frenan: se saltan y la línea `pasada`
+los cuenta. Con carga mayor que 20 anota `sin-pasada`.
 
 Estado, en `~/.local/state/pao/temporales/`:
 

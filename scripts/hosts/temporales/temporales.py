@@ -121,7 +121,7 @@ def leer_por_trozos(ruta):
         yield from iter(lambda: f.read(1 << 20), b'')
 
 
-def fuentes():
+def fuentes(ilegibles):
     """Cada hilo abierto y cada archivo de encargo, con una firma que cambia cuando cambia su texto."""
     base = sqlite3.connect(f'file:{HILOS}?mode=ro', uri=True, timeout=30)
     abiertos = base.execute(
@@ -139,8 +139,11 @@ def fuentes():
     for hilo, firma in abiertos:
         yield 'hilo ' + hilo, firma, lambda hilo=hilo: textos(hilo)
     for raiz in ENCARGOS:
-        def fallo(error):
-            raise error
+        def fallo(error, raiz=raiz):
+            # Una carpeta suelta sin permiso no frena la regla para siempre: se salta y se cuenta. La raíz sí la frena.
+            if not isinstance(error, PermissionError) or error.filename == raiz:
+                raise error
+            ilegibles.append(error.filename)
         for carpeta, hijas, archivos in os.walk(raiz, onerror=fallo):
             hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
             # os.walk pone los enlaces a carpetas entre las hijas.
@@ -155,11 +158,11 @@ def fuentes():
 
 
 def nombrados():
-    """Nombres de /tmp que cita un hilo abierto o un encargo. Relee sólo lo que cambió desde la última pasada."""
+    """Nombres de /tmp que cita un hilo abierto o un encargo, y lo que no se dejó leer. Relee sólo lo que cambió."""
     archivo, fin = ESTADO + '/menciones.json', time.monotonic() + LECTURA_S
-    antes, ahora, leidas = leer_json(archivo), {}, 0
+    antes, ahora, leidas, ilegibles = leer_json(archivo), {}, 0, []
     try:
-        for fuente, firma, trozos in fuentes():
+        for fuente, firma, trozos in fuentes(ilegibles):
             previa = antes.get(fuente)
             if previa and previa[0] == firma:
                 ahora[fuente] = previa
@@ -170,14 +173,15 @@ def nombrados():
                 ahora[fuente] = [firma, nombres_en(trozos())]
             except FileNotFoundError:
                 continue
+            except PermissionError:
+                ilegibles.append(fuente)
+                continue
             leidas += 1
-    except (OSError, sqlite3.Error) as error:
-        raise SinLectura(f'hilos o encargos: {error}')
-    except SinLectura:
+    except (OSError, sqlite3.Error, SinLectura) as error:
         guardar_json(archivo, {**antes, **ahora})
-        raise
+        raise SinLectura(f'hilos o encargos: {error}')
     guardar_json(archivo, ahora)
-    return {nombre for _, nombres in ahora.values() for nombre in nombres}
+    return {nombre for _, nombres in ahora.values() for nombre in nombres}, ilegibles
 
 
 def clones():
@@ -289,7 +293,7 @@ def pasada():
     if os.getloadavg()[0] > CARGA_MAXIMA:
         anotar('sin-pasada', motivo='carga alta')
         return
-    citados, protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
+    (citados, ilegibles), protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
     en_uso, leido = uso(), time.monotonic()
     ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
     limite = time.time() - HORAS * 3600
@@ -336,7 +340,8 @@ def pasada():
     guardar_json(ESTADO + '/ensayo.json', sigue)
     with open(ESTADO + '/ultima.tsv', 'w', errors='surrogateescape') as f:
         f.writelines(f'{motivo}\t{tamano / 2**30:.4f}\t{nombre}\n' for motivo, tamano, nombre in sorted(juicios, key=lambda j: -j[1]))
-    anotar('pasada', motivo=('encendido' if encendido else 'ensayo') + '; ' + '; '.join(f'{n} {m}' for m, n in cuenta.most_common()))
+    resumen = [f'{n} {m}' for m, n in cuenta.most_common()] + [f'{len(ilegibles)} encargos ilegibles'] * bool(ilegibles)
+    anotar('pasada', motivo='; '.join(['encendido' if encendido else 'ensayo'] + resumen))
 
 
 def main():

@@ -297,10 +297,29 @@ class Frenos(Base):
         self.encargos.rmdir()
         self.assert_sin_lectura()
 
-    def test_con_un_encargo_ilegible(self):
-        (self.encargos / 'brief.md').write_text('x')
-        (self.encargos / 'brief.md').chmod(0)
+    def test_con_la_carpeta_de_encargos_ilegible(self):
+        self.encargos.chmod(0)
+        self.addCleanup(self.encargos.chmod, 0o755)
         self.assert_sin_lectura()
+
+    def test_un_encargo_suelto_ilegible_se_salta_y_se_cuenta(self):
+        self.escribir('pt-citado/a')
+        (self.encargos / 'a.md').write_text('x')
+        (self.encargos / 'a.md').chmod(0)
+        cerrada = self.encargos / 'b'
+        cerrada.mkdir(mode=0)
+        self.addCleanup(cerrada.chmod, 0o755)
+        (self.encargos / 'c.md').write_text('/tmp/pt-citado')
+        self.pasar()
+        self.assertFalse(self.queda('pt-viejo'))
+        self.assertTrue(self.queda('pt-citado/a'))
+        self.assertIn('2 encargos ilegibles', self.registro('pasada')[0])
+
+    def test_una_lectura_que_falla_conserva_lo_leido(self):
+        self.mensaje('/tmp/pt-viejo')
+        self.encargos.rmdir()
+        self.assert_sin_lectura()
+        self.assertEqual(json.loads((self.estado / 'menciones.json').read_text())['hilo abierto'][1], ['pt-viejo'])
 
     def test_si_lsof_falla(self):
         (self.falsos / 'lsof').write_text('#!/bin/sh\nexit 2\n')
