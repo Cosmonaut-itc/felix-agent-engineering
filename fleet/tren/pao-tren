@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cache_github import CacheGitHub
 from dominio import (MAX_MINUTOS_PAUSA, Terminal, Admitido, Decision, Entrada, Entrega, Estado, Observacion,
                      admision_entrada, datos, reducir)
-from inscripcion import activacion, modo
+from inscripcion import activacion, inscritos, modo
 from ledger import (CandadoOcupado, Ledger, candado_programa, conectar_ledger, directorio_estado,
                     filas_medicion, lectura_medicion)
 from medicion import decision_json, instante_iso, medir
@@ -31,10 +31,19 @@ from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion, 
 from sombra import paso_sombra
 
 
+SIN_INSCRIBIR = "{} no está inscrito en el tren: revisa el nombre o ~/.config/pao-tren/inscritos"
+
+
 def repositorio(valor):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", valor):
         raise argparse.ArgumentTypeError("repo debe ser owner/repo")
     return valor
+
+
+def nombre_inscrito(valor):
+    """El ledger distingue mayúsculas y el tick usa el nombre inscrito: con otro, nadie procesa la entrega."""
+    repositorio(valor)
+    return next((nombre for nombre, _ in inscritos() if nombre.lower() == valor.lower()), valor)
 
 
 def head(valor):
@@ -81,14 +90,14 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     comandos = cli.add_subparsers(dest="comando", required=True)
     entregar = comandos.add_parser("entregar")
-    entregar.add_argument("--repo", required=True, type=repositorio)
+    entregar.add_argument("--repo", required=True, type=nombre_inscrito)
     entregar.add_argument("--pr", required=True, type=positivo)
     entregar.add_argument("--head", required=True, type=head)
     entregar.add_argument("--apto", required=True)
     entregar.add_argument("--dirigida", required=True)
     entregar.add_argument("--config", help="JSON privado por repo para observar la entrega en sombra")
     estado = comandos.add_parser("estado")
-    estado.add_argument("--repo", required=True, type=repositorio)
+    estado.add_argument("--repo", required=True, type=nombre_inscrito)
     estado.add_argument("--juicio", action="store_true")
     releer = comandos.add_parser("releer-main", help="reabrir una lectura agotada para el próximo tick")
     releer.add_argument("--repo", required=True, type=repositorio)
@@ -325,6 +334,8 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                     refs.append(json.dumps(objeto, sort_keys=True, separators=(",", ":")))
                 else:
                     refs.append(str(Path(v).resolve()))
+            if modo(args.repo) is None:
+                return 2, {"error": SIN_INSCRIBIR.format(args.repo)}
             entrega = Entrega(args.repo, args.pr, args.head, *refs)
             if modo(args.repo) != "sombra":
                 recibo = ledger.entregar(entrega, ahora)
@@ -355,10 +366,13 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 return 0, {"recibo": recibo, "estado": "custodia",
                            "admision": decision_json(entrada.admision)}
         if args.comando == "estado":
+            from ledger import secuencia_repo
             from operativo import resumen_outbox
             from preaterrizaje import resumen_cancelaciones, resumen_envios
             # Snapshot SQLite consistente, legible incluso con IO bajo flock.
             with ledger.transaccion(escritura=False):
+                if modo(args.repo) is None and not secuencia_repo(ledger.db, args.repo):
+                    return 2, {"error": SIN_INSCRIBIR.format(args.repo)}
                 resultado = {"estado": datos(ledger.estado(args.repo, historia=True)),
                            "sombra": datos(ledger.estado(args.repo, sombra=True,
                                                          historia=True,
@@ -372,7 +386,6 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 eventos = ledger.leer_ultimos_eventos(args.repo)
                 if args.juicio:
                     from juicios import capturar_expediente, expediente
-                    from ledger import secuencia_repo
                     estado_juicio = ledger.estado(args.repo, operativo=True)
                     lecturas = capturar_expediente(ledger, args.repo, estado_juicio)
                     techo = secuencia_repo(ledger.db, args.repo)

@@ -95,6 +95,10 @@ pao-tren entregar --repo "$repo" --pr "$pr" --head "$head" \
   --apto "$directorio/$head.json" --dirigida "$dirigida"
 ```
 
+`--repo` no distingue mayúsculas: el comando usa el nombre tal como está inscrito.
+`entregar` rechaza con código 2 un repositorio sin inscribir. `estado` hace lo mismo,
+salvo que el ledger guarde historia suya.
+
 Al avanzar main vuelve a comprobar el dictamen y las aristas de cada head
 sobre la nueva base. Escribe el JSON completo en otro archivo del mismo
 directorio y reemplaza el original mediante rename atómico. El observador
