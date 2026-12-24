@@ -1302,7 +1302,7 @@ El turno lo gana primero una parte del tren y después la tarea más antigua de 
 id numérico y grupo. Dentro del grupo que lo gana entra la de mayor prioridad de Pueue y, a igual prioridad, la más
 antigua. Una prioridad no le da el turno a su grupo ni adelanta a una parte del tren. Sí puede retrasar un lugar a las tareas más
 nuevas de otros grupos: usa el turno de la más antigua de su grupo, que conserva su hora y gana también el siguiente,
-siempre dentro del cupo del grupo. `admision_una` anota entonces `por_prioridad_antes_de` con el id de la que cedió su
+siempre dentro del cupo del grupo. Con varias, el retraso se repite por cada una. `admision_una` anota entonces `por_prioridad_antes_de` con el id de la que cedió su
 lugar. Sólo Queued, con identidad y dependencias
 presentes Done/Success. Running, Paused y Locked cuentan contra el
 `parallel_tasks` vigente. No se alteran cuotas ni se mata trabajo. Pueue 4.0.4
@@ -1368,9 +1368,10 @@ Para revertir basta el controlador anterior, que ignora la marca.
 
 **El tren primero (sólo el desk).** Una parte del tren de merges que espera con lugar
 en su grupo toma el siguiente turno de la guardia. Con presión media, gana la
-candidatura de a una tarea; entre partes del tren, y entre las demás, sigue el FIFO.
-Con presión baja, arranca por id antes de abrir un grupo, con los mismos gates y los
-60 s entre admisiones, y esa pasada no abre ninguno. No se abre su grupo porque
+candidatura de a una tarea. Entre partes del tren, y entre las demás, el turno es de
+la más antigua y dentro de su grupo decide la prioridad. Con presión baja, la parte
+que sale de esa misma elección arranca por id antes de abrir un grupo, con los mismos
+gates y los 60 s entre admisiones, y esa pasada no abre ninguno. No se abre su grupo porque
 Pueue tomaría la primera de la fila, que puede ser de una sesión.
 
 La reconoce la etiqueta completa, en los grupos de `TRAIN_GROUPS`: nombre

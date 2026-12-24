@@ -77,6 +77,13 @@ class TrainFirstTests(DeskFixture):
         self.queue(1,'hasito',SESSION,priority=9); self.queue(2,'otros',priority=9); self.queue(3,'hasito',LOT)
         self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
 
+    def test_priority_decides_between_train_parts_of_one_group(self):
+        for pressure in (self.mid, self.low):
+            with self.subTest(cpu=pressure['cpu']):
+                self.tasks.clear()
+                self.queue(1,'hasito',LOT); self.queue(2,'mitote-tren',PART); self.queue(3,'hasito',LOT,priority=5)
+                self.assertEqual([self.tick(pressure, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
+
     def test_low_pressure_starts_the_train_by_id_and_opens_no_group(self):
         self.queue(1,'jale'); self.queue(2,'hasito',SESSION); self.queue(3,'hasito',LOT)
         self.assertEqual(self.tick(after=120*SECOND), [3])
