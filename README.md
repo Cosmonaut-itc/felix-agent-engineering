@@ -239,7 +239,9 @@ lo reintenta en la pasada siguiente, a las 4 h. Sin nada que avanzar no toma
 el candado. Sin `pao-tren` en el checkout, sin `python3` o sin ledger del tren
 (nunca corrió aquí) avanza como antes y lo anota. Si el propio candado falla
 por otra causa también avanza, para no congelar las actualizaciones, y deja
-`warn git` en `status`. Variables
+`warn git` en `status`. Con el [gancho del candado](fleet/tren/README.md)
+instalado, esos avances sin candado se rechazan: el checkout conserva su versión
+y `status` queda en `error git`. Variables
 de prueba: `PAO_TREN`, `PAO_TREN_PS`, `PAO_TREN_ESPERA_POOL`.
 Después sincroniza enlaces y plugins. Si encuentra un archivo real durante
 la actualización, lo conserva y lo marca `held`. En macOS notifica los

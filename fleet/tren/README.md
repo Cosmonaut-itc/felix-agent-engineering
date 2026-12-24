@@ -1230,6 +1230,40 @@ En una instalación del tren sin Boat, usa el comando de avance del checkout.
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
+**Gancho del candado.** Un gancho de Git rechaza un `git pull` o un `git merge`
+en el checkout instalado cuando nadie tiene el candado del programa. Se instala
+una vez, desde el checkout:
+
+```sh
+python3 -I fleet/tren/instalar.py --gancho
+```
+
+`--gancho --retirar` lo quita. El instalador deja una copia en `.git/hooks`, así
+que el gancho sigue activo si vuelves a una versión que no lo trae. Si una
+versión nueva lo cambia, repite el comando. Se detiene con 2 y no toca nada si ya
+hay otro gancho `reference-transaction`, si `core.hooksPath` manda los ganchos a
+otro directorio o si Git es anterior a 2.51. Con Git 2.43, un `git pull --rebase`
+con divergencia se rechaza cuando ya cambió archivos. Si el equipo tiene varios
+Git, todos los que actualicen el checkout deben cumplir ese mínimo.
+
+- El rechazo llega antes de que Git cambie archivos o ramas, y su mensaje trae
+  el comando correcto. `git pull` se rechaza aunque no haya nada que traer. Si
+  no puede saber si el candado está tomado, también rechaza y dice por qué.
+- Sólo actúa en el checkout al que enlaza `~/.local/bin/pao-tren`. `git fetch`,
+  las demás copias de trabajo y un clon que ya no es el instalado siguen igual.
+- El gancho comprueba que alguien tenga el candado, no que sea quien actualiza.
+- `git reset`, `git checkout` y `git rebase` pasan sin comprobación. Para volver
+  a la versión anterior, toma el candado tú:
+  `pao-tren candado -- git -C <checkout instalado> reset --keep <sha anterior>`.
+- Si `pao update` no puede usar `pao-tren candado`, intenta avanzar sin él. Con
+  el gancho, ese avance se rechaza y el checkout se queda en su versión.
+
+Si una actualización se corta a la mitad, el checkout puede quedar con archivos
+de dos versiones y la rama en la anterior. Comprueba que ningún proceso de Git
+siga vivo en él y quita `.git/index.lock` si quedó. Después corre, bajo el
+candado, `git reset --hard` y otra vez el `merge --ff-only`. `reset --hard`
+descarta cambios locales, así que mira antes `git status`.
+
 **Convive o exclusiva.** Cada PR que cambia el motor (cualquier archivo de este
 directorio, salvo `tests/`, `convive/` y este README) dice si su versión puede
 convivir con un tick de la anterior.
