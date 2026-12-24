@@ -1324,6 +1324,39 @@ def is_train(task):
     match = TRAIN_LABEL.fullmatch(label) if task['group'] in TRAIN_GROUPS and type(label) is str else None
     return match is not None and match[1].startswith(match[2])
 
+
+JALE_QUEUE = Path.home() / '.local/state/jale/pueue'
+JALE_TRAIN_CLAIM = re.compile(r'pao-jale-[0-9a-f]{64}\.(?:inicial|relevo)\.json')
+
+
+def jale_train_ids(tasks):
+    """Queued tasks Jale's launcher admitted under a merge-train key; it sets no Pueue label.
+
+    The claim must name both the task id and the job folder its command runs. Anything
+    unreadable or different is not a train part and waits its ordinary turn.
+    """
+    order = re.compile(re.escape(f'exec bash {JALE_QUEUE}/') + r'(job-[A-Za-z0-9]{8})/task\.sh')
+    waiting = {}
+    for ident, task in tasks.items():
+        match = order.fullmatch(task['command']) if type(task.get('command')) is str else None
+        if match and type(task.get('status')) is dict and 'Queued' in task['status']:
+            waiting[ident] = match[1]
+    found = set()
+    if not waiting:
+        return found
+    try:
+        names = os.listdir(JALE_QUEUE / 'claves')
+    except OSError:
+        return found
+    for name in filter(JALE_TRAIN_CLAIM.fullmatch, names):
+        try:
+            claim = json.loads((JALE_QUEUE / 'claves' / name).read_text())
+            if claim['id'] in waiting and waiting[claim['id']] == claim['ref']:
+                found.add(int(claim['id']))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return found
+
 GATE_SECONDS = 10
 ADMISSION_CAUSES = {'fresh_sample', 'docker', 'generation', 'desired', 'event', 'admission',
                     'startup', 'authority', 'maintenance', 'reason', 'pressure_high', 'dependency',
@@ -2812,6 +2845,7 @@ class MiniControl:
                     or type(task.get('id')) is not int or str(task['id']) != key
                     or not 0 <= task['id'] < 2**64):
                 raise ValueError('Identidad de cola inválida')
+        jale = jale_train_ids(tasks)
         for group in self.profile:
             if group == 'rapidas':
                 continue
@@ -2858,7 +2892,7 @@ class MiniControl:
                         continue
                     if type(task['priority']) is not int:
                         raise ValueError('Prioridad inválida')
-                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],task['priority'],is_train(task)))
+                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],task['priority'],is_train(task) or ident in jale))
                 except ADMISSION_ERRORS:
                     block('task_changed',group)
         if not candidates:
@@ -3420,10 +3454,28 @@ class MiniControl:
         if resume and os.path.lexists(self.pause_fence(group)):
             self.pause_fence(group).unlink()
 
+    def release(self, group):
+        """Turn a manual pause into a pressure one without opening; the next pass decides."""
+        with self.connect() as db:
+            state = self.state(db)
+        reasons = set(state['reasons'].get(group, []))
+        if 'manual' not in reasons or reasons - {'manual', 'pressure'}:
+            raise ValueError('Sólo suelta un grupo con pausa manual y sin otra retención')
+        if self.pueue.status()['groups'][group]['status'] != 'Paused':
+            raise ValueError('El grupo no está en pausa')
+        state.get('startup', {}).get('holds', {}).pop(group, None)
+        if self.fence_reason(group):
+            self.recover_pressure_fence(state, group, set())
+        else:
+            state['reasons'][group] = ['pressure']
+            with self.connect(write=True) as db:
+                self.store(db, state)
+        log(self.directory, 'pausa_suelta', grupo=group)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["client", "aplicar", "guardia", "pausar", "reanudar", "adoptar", "rack", "preparar", "retirar", "parada", "resolver-admision"])
+    parser.add_argument("command", choices=["client", "aplicar", "guardia", "pausar", "soltar", "reanudar", "adoptar", "rack", "preparar", "retirar", "parada", "resolver-admision"])
     parser.add_argument("group", nargs="?")
     parser.add_argument("--host", choices=["desk", "mini"], default="desk")
     parser.add_argument('--pid-file', type=Path)
@@ -3457,6 +3509,8 @@ def main():
     if args.seco and args.command != 'preparar':
         parser.error('--seco sólo para preparar; rack usa dry_run')
     groups = MINI_GROUPS if args.host == "mini" else GROUP_LIMITS
+    if args.command == 'soltar' and (args.host != 'desk' or args.group is None):
+        parser.error('soltar necesita un grupo del desk')
     foreign_resume = args.command == 'reanudar'
     if args.group is not None and args.group not in groups and not foreign_resume and not (args.command == 'retirar' and args.group in RETIRABLE_DESK_GROUPS):
         parser.error("grupo desconocido para el host")
@@ -3518,6 +3572,10 @@ def main():
                 if args.group is None:
                     parser.error('reanudar necesita un grupo')
                 engine.manual(args.group, resume=True)
+            elif args.command == 'soltar':
+                if not has_authority(directory):
+                    raise ValueError('soltar necesita un desk adoptado')
+                engine.release(args.group)
             elif args.command == "aplicar":
                 for attempt in range(30):
                     try:
