@@ -46,6 +46,14 @@ def suite_fixture(candidato=CANDIDATO, codigo=1, fallos=(F,), restantes=()):
         tambien_base=parte["tambien_base"], sospecha_arnes=[], restantes=list(restantes), reanudar=None)
 
 
+def suite_con_caso(check_s, testigos, fallo=F):
+    """El check entero dura `check_s`; `testigos` son sus rondas, como las publica el candidato."""
+    r = suite_fixture(fallos=(fallo,))
+    r["partes"][0]["etapas"][0]["checks"][0].update(
+        segundos=check_s, corridas=dict(candidato=dict(testigos=testigos)))
+    return r
+
+
 def suite_cortada_fixture():
     """El rojo de una parte cortó a la otra: veredicto 1, parte en 75, interrupción en arnés."""
     r = suite_fixture(restantes=("check-pendiente",))
@@ -875,6 +883,50 @@ class HasitoTests(Aislado):
                 fallo, = leer_suite(r, C, B).fallos
                 self.assertEqual(fallo.duracion_s, 10)
                 self.assertEqual(planificar((fallo,), (1, 2, 3), (), 3600).siguiente.objetivo, "C")
+
+    def test_duracion_del_fallo_es_la_de_su_caso_con_un_minimo_de_arranque(self):
+        otro = "tests/test_producto.py::test_otro"
+        for nombre, check_s, testigos, esperado in (
+                ("caso largo", 1124, {"0": {F.unidad: ["ejecutada", 200.5], otro: ["ejecutada", 900]}}, 200.5),
+                ("caso corto", 1124, {"0": {F.unidad: ["ejecutada", 0.699]}}, 60),
+                ("caso en cero", 1124, {"0": {F.unidad: ["ejecutada", 0]}}, 60),
+                ("la ronda más lenta", 1124, {"0": {F.unidad: ["ejecutada", 70]},
+                                             "1": {F.unidad: ["ejecutada", 90]}}, 90),
+                ("no pasa del check", 10, {"0": {F.unidad: ["ejecutada", 0.7]}}, 10),
+                ("check sin casos", 664, {"0": None}, 664),
+                ("caso ausente", 664, {"0": {otro: ["ejecutada", 1]}}, 664),
+                ("caso sin tiempo", 664, {"0": {F.unidad: ["ejecutada"]}}, 664),
+                ("tiempo ilegible", 664, {"0": {F.unidad: ["ejecutada", None]}}, 664),
+                ("testigos ausentes", 664, None, 664)):
+            with self.subTest(nombre):
+                resultado = leer_suite(suite_con_caso(check_s, testigos), C, B)
+                self.assertEqual(resultado.fallos[0].duracion_s, esperado)
+                self.assertEqual(resultado.costo_s, check_s)
+
+    def test_fallo_que_se_repite_con_el_check_entero_reserva_el_check(self):
+        for unidad, motivo, esperado in (("tests/a.vitest.ts", "solo-en-completa", 635),
+                                         ("tests/a.vitest.ts", "", 60),
+                                         (F.unidad, "solo-en-completa", 60)):
+            with self.subTest(unidad=unidad, motivo=motivo):
+                r = suite_con_caso(635, {"0": {unidad: ["ejecutada", 8.4]}}, replace(F, unidad=unidad))
+                r["solo_candidato"][0]["motivo"] = motivo
+                self.assertEqual(leer_suite(r, C, B).fallos[0].duracion_s, esperado)
+
+    def test_caso_corto_de_un_check_largo_se_repite_y_si_no_falla_pausa(self):
+        self.obs = replace(self.obs, costo_suite_sana_s=2000, archivos_lote=("producto.py",))
+        estado, efectos, solicitudes = self.diagnosticar(
+            lambda _: ("pasa", "pasa"),
+            suite=suite_con_caso(1124, {"0": {F.unidad: ["ejecutada", 0.699]}}))
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + F.unidad)
+        self.assertIsInstance(estado.trenes[0].fase, Diagnosticando)
+        self.assertEqual(efectos, ())
+
+    def test_check_largo_sin_casos_agota_el_presupuesto_y_pausa(self):
+        self.obs = replace(self.obs, costo_suite_sana_s=2000)
+        estado, efectos, _ = self.iniciar(suite=suite_con_caso(1124, {"0": None}))
+        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado:" + F.unidad)
+        self.assertEqual(efectos, ())
 
     def test_resultados_ajenos_no_cambian_estado(self):
         estado, _, obs = self.iniciar()

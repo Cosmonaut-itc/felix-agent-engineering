@@ -1661,13 +1661,19 @@ Presupuesto: `min(3600 s, 0.5 * costo_suite_sana_s)`. La medida sana
 viene de `Observacion.costo_suite_sana_s` o de la última suite verde limpia
 guardada en `Estado`; si falta, pausa para juicio. No se estima una suite
 sana desde una suite roja cortada. Cada ensayo reserva dos veces el máximo
-entre segundos del check original y duraciones por intento ya observadas;
+entre la duración de origen del fallo y las de los intentos ya observados;
 el consumo es el máximo entre reserva y costo observado. Sin duración o sin
 saldo, no despacha la reproducción. En serie se suman los costos. Con
 `repeticiones_paralelas` mayor que 1 se suma el mayor costo de cada tanda
 presupuestaria (todas las confirmaciones juntas y un grupo por tamaño de
 subconjunto), aunque el host haya puesto las corridas en fila. El costo de
 infraestructura de cada reanudación se suma aparte.
+
+En Hasito, la duración de origen es la del caso que falló, con un mínimo de
+60 s por el arranque y sin pasar de los segundos de su check. Si el check no
+mide sus casos, como los de un solo comando, vale el check entero. También vale
+el check entero para un fallo `solo-en-completa` de bun o vitest, porque Hasito
+lo repite así.
 
 Los culpables reciben `Entrada.terminal=Terminal("DEVUELTO")`; `devolver`
 es sólo un dato idempotente por PR, con lote, B, C, fallos, firmas, conjuntos
