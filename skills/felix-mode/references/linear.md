@@ -14,7 +14,9 @@ T3 que lo toma. En un programa, es el hilo del orquestador.
    ya liga los tickets con la sesión.
    Cámbialo sólo si cambia el tema.
 3. **Tomar.** Lee el ticket con `get_issue`. Está libre si no lleva etiqueta
-   `sesión` o si la que lleva está retirada. Si lleva otra etiqueta activa,
+   del grupo `sesión` o si la que lleva está retirada. Las del grupo
+   `sesión-archivo` son de sesiones cerradas y no lo ocupan: déjalas puestas,
+   y nunca tomes un ticket con una de ellas. Si lleva otra etiqueta activa,
    déjalo y avisa al usuario, que decide si la sesión anterior murió. Si está
    libre, en un solo `save_issue` añade tu etiqueta con `addLabels` y pasa el
    estado a In Progress. Un ticket ya terminado (In Review, Done o Canceled)
@@ -34,5 +36,8 @@ T3 que lo toma. En un programa, es el hilo del orquestador.
    título como en el paso 2 y después comenta
    `Retomado por el hilo «<título>»` en cada ticket abierto del programa.
 7. **Cerrar.** Al cerrar la sesión o el programa, retira su etiqueta con
-   `retire_issue_label`. Sigue visible en los tickets, nadie la reusa y sus
-   tickets quedan libres si se reabren.
+   `retire_issue_label` y después muévela al grupo `sesión-archivo`,
+   cambiando su `parent`. Linear admite 250 etiquetas por grupo y cuenta las
+   retiradas, así que sin moverla `sesión` se llena y nadie puede crear la
+   suya. Comprueba que quedó en `sesión-archivo` y retirada. Sigue visible en
+   los tickets, nadie la reusa y sus tickets quedan libres si se reabren.
