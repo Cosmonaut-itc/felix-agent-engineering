@@ -209,6 +209,7 @@ class Flujo(Fixture):
 
 class Corredor(Fixture):
     def test_dos_timbres_un_corredor_mismo_cambio_y_plazo(self):
+        self.env['PAO_VIGIA_CONTACT'] = '3'  # Menos que el plazo: sólo los latidos evitan `sin-vigia`.
         a, b = self.timbre(), self.timbre()
         ra, rb = self.resultado(a), self.resultado(b)
         self.assertEqual(ra, rb)
@@ -217,11 +218,11 @@ class Corredor(Fixture):
         self.assertEqual((self.root/'local/desk.sock').stat().st_mode & 0o777, 0o600)
         token = ra['VIGIA_TOKEN']
         start = time.monotonic()
-        r = self.resultado(self.timbre(token, '1'))
+        r = self.resultado(self.timbre(token, '5'))
         self.assertEqual(r['VIGIA'], 'plazo')
         self.assertEqual(r['VIGIA_TOKEN'], token)
-        self.assertGreaterEqual(time.monotonic()-start, 1)
-        self.assertLess(time.monotonic()-start, 5)
+        self.assertGreaterEqual(time.monotonic()-start, 5)
+        self.assertLess(time.monotonic()-start, 9)
         changed = copy.deepcopy(REAL)
         changed['tasks']['238']['status']['Done']['result'] = 'Success'
         a, b = self.timbre(token, '4'), self.timbre(token, '4')

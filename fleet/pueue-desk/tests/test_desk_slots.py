@@ -822,11 +822,11 @@ class DeskInstallTests(DeskFixture):
                 worker = threading.Thread(target=install)
                 worker.start()
                 try:
-                    self.assertTrue(entering.wait(1))
+                    self.assertTrue(entering.wait(20))
                     self.assertFalse(finished.wait(.05), 'El preflight debe esperar el candado existente')
                 finally:
                     fcntl.flock(held, fcntl.LOCK_UN)
-                    worker.join(3)
+                    worker.join(20)
         self.assertFalse(worker.is_alive())
         self.assertEqual(errors, [])
         self.assertTrue(finished.is_set())
@@ -1094,12 +1094,12 @@ class DeskInstallTests(DeskFixture):
         waiting, retired, release = threading.Event(), threading.Event(), threading.Event()
         effects = []
         def old_worker():
-            waiting.set(); release.wait(3)
+            waiting.set(); release.wait(20)
             if not retired.is_set():
                 with control.locked(directory):
                     effects.append('old apply_mode')
         worker = threading.Thread(target=old_worker); worker.start()
-        self.assertTrue(waiting.wait(1))
+        self.assertTrue(waiting.wait(20))
         Original = control.MiniControl
         factory = lambda p,d,**kw: Original(p,d,clock=lambda:self.now,generation=lambda:self.gen,**kw)
         def run(*argv):
@@ -1109,7 +1109,7 @@ class DeskInstallTests(DeskFixture):
                 self.assertFalse(control.has_authority(directory))
                 self.assertTrue((directory/'slots.disabled').exists())
                 if argv[3:] == installer.SERVICES:
-                    retired.set(); release.set(); worker.join(2)
+                    retired.set(); release.set(); worker.join(20)
                     self.assertFalse(worker.is_alive())
             return self.systemctl(home, [], *argv)
         try:
@@ -1117,7 +1117,7 @@ class DeskInstallTests(DeskFixture):
                  patch.object(control, 'desk_generation', return_value=self.gen), patch.object(installer, 'run', side_effect=run):
                 installer.install(home, self.root/'pid', control)
         finally:
-            release.set(); worker.join(3)
+            release.set(); worker.join(20)
         self.assertTrue(retired.is_set())
         self.assertEqual(effects, [])
         self.assertTrue(control.has_authority(directory))

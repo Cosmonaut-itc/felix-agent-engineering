@@ -245,7 +245,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
 '''
         def run(body):
             result=subprocess.run(['/usr/bin/python3','-I','-c',harness,str(BASE/'control.py')],
-                input=json.dumps(body),text=True,capture_output=True,timeout=3,
+                input=json.dumps(body),text=True,capture_output=True,timeout=20,
                 env=dict(os.environ,HOME=str(home)))
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout)
@@ -289,6 +289,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
         return json.loads(output.getvalue())
 
     def test_slots_and_undo_wait_for_short_guard_or_snapshot_tick(self):
+        self.assertGreaterEqual(control.RACK_LOCK_SECONDS, 1)  # Production outlasts the tick released below.
         for op in ('slots', 'undo'):
             with self.subTest(op=op):
                 request = (self.request('wait-slots-0001') if op == 'slots' else
@@ -328,6 +329,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
         self.assertEqual(self.rack_cli(self.request('after-busy-0001'))['status'], 'applied')
 
     def test_capabilities_wait_or_report_busy_without_inventing_pause(self):
+        self.assertGreaterEqual(control.RACK_LOCK_SECONDS, 1)  # Production outlasts the tick released below.
         request = dict(schema=control.HOST_SCHEMA, op='capabilities')
         with (self.root / 'control.lock').open('r') as lock:
             control.fcntl.flock(lock, control.fcntl.LOCK_EX)

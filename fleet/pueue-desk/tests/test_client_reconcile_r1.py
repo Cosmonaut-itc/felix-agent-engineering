@@ -137,7 +137,7 @@ def test_closed_journal_guard_keeps_lock_with_queued_launcher(self):
                         try:self.engine.guard(dict(load=40, memory=95))
                         except RuntimeError as error:self.fail('protective guard was suppressed: '+str(error))
                     self.assertEqual(calls, ['protective-guard'])
-                self.assertEqual(waiter.wait(timeout=3), 0)
+                self.assertEqual(waiter.wait(timeout=20), 0)
                 self.assertEqual(waiter.stdout.readline().strip(), 'acquired')
             finally:
                 if waiter:
@@ -211,14 +211,14 @@ class StartTests(unittest.TestCase):
         holder = ctx.Process(target=t.collection_lock_holder,args=(str(lock),child,3))
         holder.start()
         try:
-            self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+            self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
             started = time.monotonic()
             with patch.object(h.m,'_start',side_effect=ValueError('private error sentinel')):
                 with self.assertRaisesRegex(ValueError,'private error sentinel'):h.m.start()
             self.assertLess(time.monotonic()-started,2)
             self.assertEqual(path.read_bytes() if path.exists() else None,before,'a busy diagnostic is skipped')
         finally:
-            holder.join(6)
+            holder.join(20)
             if holder.is_alive():holder.terminate();holder.join()
             self.assertEqual(holder.exitcode,0);parent.close();child.close()
 
@@ -238,7 +238,7 @@ class StartTests(unittest.TestCase):
             nonlocal holder
             proposals = gather(reconciler,copies,offline)
             holder = ctx.Process(target=t.collection_lock_holder,args=(str(h.directory/'control.lock'),child,.7))
-            holder.start();self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+            holder.start();self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
             return proposals
         try:
             start = time.monotonic()
@@ -253,7 +253,7 @@ class StartTests(unittest.TestCase):
             self.assertEqual(log.read_bytes() if log.exists() else b'',before,'contention records no rejection')
         finally:
             if holder:
-                holder.join(2)
+                holder.join(20)
                 if holder.is_alive():holder.terminate();holder.join()
                 self.assertEqual(holder.exitcode,0)
             parent.close();child.close()

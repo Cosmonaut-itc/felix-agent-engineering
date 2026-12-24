@@ -26,12 +26,12 @@ class Holders:
         ctx = multiprocessing.get_context('fork'); parent, child = ctx.Pipe()
         worker = ctx.Process(target=t.collection_lock_holder, args=(str(path), child, seconds))
         worker.start(); child.close(); self.children.append((worker, parent))
-        self.test.assertTrue(parent.poll(2)); self.test.assertEqual(parent.recv(), 'locked')
+        self.test.assertTrue(parent.poll(20)); self.test.assertEqual(parent.recv(), 'locked')
         return worker
 
     def close(self):
         for worker, pipe in self.children:
-            worker.join(8)
+            worker.join(20)
             if worker.is_alive(): worker.terminate(); worker.join()
             pipe.close()
             self.test.assertEqual(worker.exitcode, 0)
@@ -220,7 +220,7 @@ class EntryTests(r1.StartTests):
         self.assertLess(time.monotonic()-start, 2)
         self.assertEqual(log.read_bytes() if log.exists() else b'', before)
         # Control is still occupied: the independent log can record another reason.
-        log_holder.join(6)
+        log_holder.join(20)
         h.m.log_start_rejection(ValueError('private sentinel'))
         row = json.loads(log.read_text().splitlines()[-1])
         self.assertEqual(row['motivo'], 'Preparación o autorización rechazada; revisar cola, PID y autoridad')

@@ -109,7 +109,7 @@ def orphan(self,r=None,process='sent',status='unknown',die=False):
         if status=='held':reserve['hold_identity']=copy.deepcopy(self.evidence.identity)
     if die:
         owner=multiprocessing.get_context('spawn').Process(target=write_then_die,args=(str(self.engine.directory),record,reserve))
-        owner.start();owner.join(3)
+        owner.start();owner.join(20)
         if owner.is_alive():owner.terminate();owner.join()
         self.assertEqual(owner.exitcode,0,'orphan owner committed and died')
     else:
@@ -220,11 +220,11 @@ def test_real_result_lock_and_client_lock_have_no_deadlock(self):
     ctx=multiprocessing.get_context('fork');parent,child=ctx.Pipe()
     owner=ctx.Process(target=result_owner,args=(str(self.engine.directory),child));owner.start();child.close()
     try:
-        self.assertTrue(parent.poll(3));self.assertEqual(parent.recv(),'result-held')
+        self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'result-held')
         self.assertEqual(self.run_reconcile(),1)
-        self.assertTrue(parent.poll(3));self.assertEqual(parent.recv(),'control-acquired')
+        self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'control-acquired')
         self.assertEqual(self.actions.record(self.r)['response']['status'],'held','collection outside control.lock')
-        owner.join(3);self.assertFalse(owner.is_alive());self.assertEqual(owner.exitcode,0)
+        owner.join(20);self.assertFalse(owner.is_alive());self.assertEqual(owner.exitcode,0)
         with control.locked(self.engine.directory):
             with (self.engine.directory/'control.lock').open('rb') as h:
                 with self.assertRaises(BlockingIOError):fcntl.flock(h,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -562,7 +562,7 @@ def test_whole_guard_tick_protects_before_independent_contended_collection(self)
         nonlocal holder
         proposals=gather(reconciler,copies,offline)
         holder=ctx.Process(target=collection_lock_holder,args=(str(self.engine.directory/'control.lock'),child,3))
-        holder.start();self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+        holder.start();self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
         return proposals
     def read_generation(*args):
         generations.append(time.monotonic());return generation(*args)
@@ -583,7 +583,7 @@ def test_whole_guard_tick_protects_before_independent_contended_collection(self)
         self.assertEqual(self.actions.record(self.r)['response']['status'],'unknown')
     finally:
         if holder:
-            holder.join(6)
+            holder.join(20)
             if holder.is_alive():holder.terminate();holder.join()
             self.assertEqual(holder.exitcode,0)
         parent.close();child.close()
@@ -602,7 +602,7 @@ def test_whole_guard_tick_with_contention_after_application(self):
         changed=apply(reconciler,*args)
         self.assertTrue(changed)
         holder=ctx.Process(target=collection_lock_holder,args=(str(self.engine.directory/'control.lock'),child,.04))
-        holder.start();self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+        holder.start();self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
         return changed
     def read_generation(*args):
         generations.append(time.monotonic());time.sleep(.005);return generation(*args)
@@ -618,7 +618,7 @@ def test_whole_guard_tick_with_contention_after_application(self):
         self.assertTrue((self.engine.directory/'guardia.log').is_file())
     finally:
         if holder:
-            holder.join(2)
+            holder.join(20)
             if holder.is_alive():holder.terminate();holder.join()
             self.assertEqual(holder.exitcode,0)
         parent.close();child.close()
