@@ -46,9 +46,9 @@ class TrainFirstTests(DeskFixture):
         sensor.start(); self.addCleanup(sensor.stop)
         self.tick(self.high)
 
-    def queue(self, ident, group, label=None):
+    def queue(self, ident, group, label=None, priority=0):
         stamp = control.utc_at(self.now-1000+ident)
-        self.tasks[str(ident)] = dict(id=ident, group=group, created_at=stamp, dependencies=[], label=label,
+        self.tasks[str(ident)] = dict(id=ident, group=group, priority=priority, created_at=stamp, dependencies=[], label=label,
                                       status={'Queued':{'enqueued_at':stamp}})
 
     def done(self, ident):
@@ -72,6 +72,17 @@ class TrainFirstTests(DeskFixture):
     def test_middle_pressure_admits_the_train_before_older_work(self):
         self.queue(1,'jale'); self.queue(2,'otros'); self.queue(3,'mitote-tren',PART)
         self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
+
+    def test_priority_never_passes_the_train(self):
+        self.queue(1,'hasito',SESSION,priority=9); self.queue(2,'otros',priority=9); self.queue(3,'hasito',LOT)
+        self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
+
+    def test_priority_decides_between_train_parts_of_one_group(self):
+        for pressure in (self.mid, self.low):
+            with self.subTest(cpu=pressure['cpu']):
+                self.tasks.clear()
+                self.queue(1,'hasito',LOT); self.queue(2,'mitote-tren',PART); self.queue(3,'hasito',LOT,priority=5)
+                self.assertEqual([self.tick(pressure, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
 
     def test_low_pressure_starts_the_train_by_id_and_opens_no_group(self):
         self.queue(1,'jale'); self.queue(2,'hasito',SESSION); self.queue(3,'hasito',LOT)

@@ -2856,10 +2856,18 @@ class MiniControl:
                     if any(tasks.get(str(d),{}).get('status',{}).get('Done',{}).get('result') != 'Success' for d in dependencies):
                         block('dependency',group)
                         continue
-                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],is_train(task)))
+                    if type(task['priority']) is not int:
+                        raise ValueError('Prioridad inválida')
+                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],task['priority'],is_train(task)))
                 except ADMISSION_ERRORS:
                     block('task_changed',group)
-        return min(candidates,key=lambda c:(not c[-1],c)) if candidates else None
+        if not candidates:
+            return None
+        # The oldest task wins the turn for its group; priority only decides who uses it.
+        turn = min(candidates,key=lambda c:(not c[-1],c))
+        peers = [c for c in candidates if (c[2],c[-1]) == (turn[2],turn[-1])]
+        chosen = min(peers,key=lambda c:(-c[-2],c))
+        return (*chosen[:-1], turn[1] if chosen != turn else None, chosen[-1])
 
     def _execution_confirmed(self, attempt, state):
         if self.generation(state) != attempt['generation']:
@@ -2966,7 +2974,7 @@ class MiniControl:
                 block('clock' if elapsed < 0 else 'cooldown')
                 result['evento'] = 'tope_alcanzado'
                 return
-        _,ident,group,created,enqueue,occupied,quota,_ = candidate
+        _,ident,group,created,enqueue,occupied,quota,_,passed,_ = candidate
         attempt = dict(boot_id=boot,reserved_ns=ns,completed_ns=None,at=utc_at(self.clock()),
                        generation=state['generation'],grupo=group,id=ident,created_at=created,
                        enqueued_at=enqueue,outcome='reserved')
@@ -3009,6 +3017,8 @@ class MiniControl:
         if outcome == 'confirmed':
             result.update(evento='admision_una',grupo=group,id=ident,resultado='confirmed',
                           presion=sample,cuota=quota,ocupados_antes=occupied)
+            if passed is not None:
+                result['por_prioridad_antes_de'] = passed
         else:
             block('admission_unknown',group)
         return True

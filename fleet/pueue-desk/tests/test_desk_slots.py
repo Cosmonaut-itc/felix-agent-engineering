@@ -944,7 +944,7 @@ class DeskInstallTests(DeskFixture):
         self.enter_context(patch.object(self.p, 'status', side_effect=with_tasks))
         self.enter_context(patch.object(self.p, 'call', side_effect=start))
         def queue(engine, ident, group):
-            tasks[str(ident)] = dict(id=ident, group=group, created_at=control.utc_at(self.now-100), dependencies=[],
+            tasks[str(ident)] = dict(id=ident, group=group, priority=0, created_at=control.utc_at(self.now-100), dependencies=[],
                                      status={'Queued': {'enqueued_at': control.utc_at(self.now-90)}}, envs={}, command='suite')
             self.p.groups[group]['status'] = 'Paused'
             with engine.connect() as db:

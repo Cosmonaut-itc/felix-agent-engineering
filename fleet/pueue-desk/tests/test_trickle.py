@@ -49,8 +49,8 @@ class TrickleTests(DeskFixture):
     def iso(self, offset=0):
         return control.datetime.fromtimestamp(self.now+offset,control.timezone.utc).isoformat()
 
-    def add_task(self, ident, group, offset=0, status=None):
-        self.tasks[str(ident)] = dict(id=ident,group=group,created_at=self.iso(-100+offset),
+    def add_task(self, ident, group, offset=0, status=None, priority=0):
+        self.tasks[str(ident)] = dict(id=ident,group=group,priority=priority,created_at=self.iso(-100+offset),
             dependencies=[],status=status or {'Queued':{'enqueued_at':self.iso(-90+offset)}},
             envs={'PRIVATE':'SECRET-SENTINEL'},command='SECRET-SENTINEL')
 
@@ -62,6 +62,59 @@ class TrickleTests(DeskFixture):
     def starts(self):return [c for c in self.p.calls if c[0]=='start' and len(c)==2]
     def rows(self):return [json.loads(x) for x in (self.engine.directory/'guardia.log').read_text().splitlines()]
     def causes(self):return [b['causa'] for r in self.rows() for b in r.get('bloqueos',[])]
+
+    def order(self):
+        """Ids in the order the middle band admits them, each one done before the next."""
+        ids = []
+        while any('Queued' in t['status'] for t in self.tasks.values()):
+            self.run_guard()
+            ids.append(self.starts()[-1][1])
+            self.tasks[str(ids[-1])]['status'] = {'Done':dict(result='Success')}
+            self.ns += 60_000_000_000
+            self.assertLessEqual(len(ids), len(self.tasks))
+        return ids
+
+    def test_priority_decides_inside_the_group_and_then_age(self):
+        self.tasks.clear()
+        for ident, priority in ((1,0),(2,7),(3,-1),(4,7)):
+            self.add_task(ident,'jale',offset=ident,priority=priority)
+        self.assertEqual(self.order(), [2,4,1,3])
+
+    def test_priority_never_wins_the_turn_for_its_group(self):
+        self.tasks.clear()
+        self.add_task(1,'jale',offset=1); self.add_task(2,'jale',offset=4,priority=5)
+        self.add_task(3,'pesadas',offset=2); self.add_task(4,'pesadas',offset=3,priority=99)
+        # jale holds the oldest task until it runs; its priority uses the first turn, never an extra one.
+        self.assertEqual(self.order(), [2,1,4,3])
+
+    def test_priority_delays_newer_work_of_another_group_by_one_place(self):
+        for priority, expected in ((0,[1,2,3]),(1,[3,1,2])):
+            with self.subTest(priority=priority):
+                self.tasks.clear(); self.ns += 60_000_000_000
+                self.add_task(1,'jale',offset=1); self.add_task(2,'pesadas',offset=2)
+                self.add_task(3,'jale',offset=3,priority=priority)
+                self.assertEqual(self.order(), expected)
+
+    def test_log_says_which_task_gave_up_its_place(self):
+        self.tasks.clear()
+        self.add_task(1,'jale',offset=1,priority=1); self.add_task(2,'jale',offset=2,priority=5)
+        self.order()
+        self.assertEqual([(r['id'],r.get('por_prioridad_antes_de')) for r in self.rows() if r['evento']=='admision_una'],
+                         [(2,1),(1,None)])
+
+    def test_equal_priorities_keep_the_global_age_order(self):
+        for priority in (0,5):
+            with self.subTest(priority=priority):
+                self.tasks.clear(); self.ns += 60_000_000_000
+                for ident, group in ((1,'pesadas'),(2,'jale'),(3,'jale'),(4,'pesadas')):
+                    self.add_task(ident,group,offset=ident,priority=priority)
+                self.assertEqual(self.order(), [1,2,3,4])
+
+    def test_unreadable_priority_is_not_admitted(self):
+        self.tasks['1']['priority'] = '9'
+        self.run_guard()
+        self.assertEqual(self.starts(), [('start',2)])
+        self.assertIn('task_changed', self.causes())
 
     def test_band_positive_fifo_and_property_then_low(self):
         self.run_guard()
