@@ -1,14 +1,16 @@
 """Avisos de la guardia a hilos de T3: CLI falso con el comportamiento observado del real."""
 import json
 import sys
+import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from unittest.mock import patch
 
 from test_guardia import CAUSA, CONFIRMACION, MIN, OTRA, OTRO_CANDIDATO, REPO, T0, GuardiaBase, cli, entrega
 import aviso_t3
 from dominio import Entrada, Motivo, Pausa, Retenido
 import guardia
+from ledger import EVENTO_ABSOLUCION, Ledger
 
 PRIMERO, SEGUNDO, TERCERO = "hilo-1", "hilo-2", "hilo-3"
 RETENIDO = dict(entradas=(Entrada(entrega(7, "e" * 40), 1.0, Retenido(Motivo.INFRAESTRUCTURA)),),
@@ -42,7 +44,7 @@ else:
 '''
 
 
-class AvisoT3Tests(GuardiaBase):
+class HilosBase(GuardiaBase):
     def setUp(self):
         super().setUp()
         self.cli = self.raiz / ".t3/bin/t3"
@@ -76,6 +78,8 @@ class AvisoT3Tests(GuardiaBase):
         entrega, = self.estado_guardia()["t3"].values()
         return entrega
 
+
+class AvisoT3Tests(HilosBase):
     def test_hilo_libre_recibe_un_solo_aviso_con_los_datos_del_episodio(self):
         self.seguir(0, 60)
         texto, = self.recibidos()
@@ -369,6 +373,64 @@ class AvisoT3Tests(GuardiaBase):
                        {"solo_aviso": 1}):
             with self.subTest(ajuste), self.assertRaises(ValueError):
                 guardia.ajustes({"guardia": ajuste})
+
+
+class AbsolucionesTests(HilosBase):
+    """El tren absuelve una prueba sin detenerse: no hay episodio, pero sí aviso."""
+
+    def absolver(self, instante, unidad="tests/a.py::test_uno", lote="lote-abcdef"):
+        with closing(Ledger()) as ledger, ledger.transaccion():
+            ledger.evento(REPO, EVENTO_ABSOLUCION, instante, {
+                "repo": REPO, "tren": lote, "B": "b" * 40, "C": "c" * 40, "unidad": unidad, "firma": "f",
+                "caso": 1, "intentos_C": ["pasa", "pasa"], "intentos_B": ["pasa", "pasa"]})
+
+    def listado(self, ahora):
+        codigo, salida = cli.ejecutar(cli.parser().parse_args(["estado", "--repo", REPO]), ahora=ahora)
+        self.assertEqual(codigo, 0)
+        return salida["absoluciones_automaticas"]
+
+    def test_estado_lista_prueba_lote_y_fecha_de_los_ultimos_siete_dias(self):
+        self.absolver(T0 - 8 * 86400, unidad="tests/a.py::test_vieja")
+        self.absolver(T0)
+        esperada = {"fecha": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0)),
+                    "unidad": "tests/a.py::test_uno", "lote": "lote-abcdef", "C": "c" * 40}
+        self.assertEqual(self.listado(T0 + MIN), [esperada])
+
+    def test_avisa_una_vez_por_absolucion_sin_que_el_tren_se_detenga(self):
+        self.absolver(T0 - MIN, unidad="tests/a.py::test_anterior")
+        self.seguir(0, 5, pausa=None)
+        self.assertEqual((self.avisos, self.envios()), ([], []))
+        self.absolver(T0 + 6 * MIN)
+        self.absolver(T0 + 7 * MIN, unidad="tests/a.py::test_dos")
+        self.seguir(10, 30, pausa=None)
+        self.assertEqual([a.split("intermitente, ")[1] for a in self.avisos],
+                         ["tests/a.py::test_uno (lote lote-abc).", "tests/a.py::test_dos (lote lote-abc)."])
+        self.assertEqual((len(self.recibidos()), self.recibidos(SEGUNDO)), (2, []))
+        texto = self.recibidos()[0]
+        self.assertTrue(texto.startswith(aviso_t3.ENCABEZADO))
+        for dato in ("Repositorio: " + REPO, "Prueba: tests/a.py::test_uno", "Lote: lote-abc",
+                     "Fecha: " + time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 6 * MIN)),
+                     "candidato pasa, pasa; base pasa, pasa"):
+            self.assertIn(dato, texto)
+
+    def test_hilo_ocupado_recibe_la_absolucion_al_liberarse(self):
+        self.seguir(0, 0, pausa=None)
+        self.cambiar(PRIMERO, {"activeRunId": "run-1"})
+        self.absolver(T0 + MIN)
+        self.seguir(5, 10, pausa=None)
+        self.assertEqual((len(self.avisos), self.envios()), (1, []))
+        self.cambiar(PRIMERO, {"activeRunId": None})
+        self.seguir(15, 25, pausa=None)
+        self.assertEqual((len(self.avisos), self.envios()), (1, [PRIMERO]))
+
+    def test_en_seco_la_muestra_sin_avisar_ni_darla_por_vista(self):
+        self.seguir(0, 0, pausa=None)
+        self.absolver(T0 + MIN)
+        reporte, = self.pasar(T0 + 2 * MIN, seco=True)["guardia"]
+        self.assertEqual([a["unidad"] for a in reporte["absoluciones"]], ["tests/a.py::test_uno"])
+        self.assertEqual(self.avisos, [])
+        self.seguir(5, 5, pausa=None)
+        self.assertEqual(len(self.avisos), 1)
 
 
 class SoloAvisoTests(GuardiaBase):

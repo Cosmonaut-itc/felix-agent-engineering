@@ -365,7 +365,10 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                                                          doble_camino=modo(args.repo) == "sombra")),
                            "outbox": resumen_outbox(ledger, args.repo),
                            "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo),
-                           "envios_retenidos": resumen_envios(ledger, args.repo)}
+                           "envios_retenidos": resumen_envios(ledger, args.repo),
+                           "absoluciones_automaticas": [
+                               {"fecha": a["fecha"], "unidad": a["unidad"], "lote": a["tren"], "C": a["C"]}
+                               for a in ledger.absoluciones(args.repo, ahora)]}
                 recuperacion = ledger.recuperacion_main(args.repo)
                 if recuperacion:
                     resultado["recuperacion_main"] = recuperacion

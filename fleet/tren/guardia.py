@@ -30,7 +30,8 @@ from dominio import (Admitido, LIMITE_RELEGACIONES_SIN_ATRIBUCION, Motivo, Recha
 from inscripcion import activacion
 from instalar import atomico
 from juicios import base_y_commit, expediente, politica, tren_pausado
-from ledger import Ledger, conectar_ledger, directorio_estado, firma_pausa, lectura_medicion
+from ledger import (Ledger, conectar_ledger, directorio_estado, firma_pausa, lectura_medicion,
+                    secuencia_repo)
 
 PLAYBOOK = Path(__file__).resolve().with_name("guardia-playbook.md")
 PAO_TREN = Path(__file__).resolve().with_name("pao-tren")
@@ -1325,6 +1326,49 @@ def avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj):
         guardar(ruta_g, estado_g, ahora)
 
 
+def avisar_absoluciones(repo, cfg, estado_g, ruta_g, efectos, seco):
+    """Un aviso por cada prueba que el tren dio por intermitente sin que nadie lo decidiera.
+
+    La primera pasada sólo fija desde dónde avisar: las anteriores se leen en `pao-tren estado`.
+    """
+    ahora = efectos.reloj()
+    with lectura_medicion() as db:
+        ledger = Ledger.__new__(Ledger)
+        ledger.db = db
+        recientes = ledger.absoluciones(repo, ahora)
+        ultima = secuencia_repo(db, repo)
+    vista = estado_g.get("absolucion_vista", ultima)
+    nuevas = [a for a in recientes if a["seq"] > vista]
+    if not seco:
+        for a in nuevas:
+            estado_g["t3"][f"absolucion:{a['seq']}"] = {
+                "estado": "pendiente", "desde": ahora,
+                "marca": clave("aviso-t3", repo, "absolucion", str(a["seq"]))[:12],
+                "absolucion": {k: a[k] for k in ("fecha", "unidad", "tren", "C", "intentos_C", "intentos_B")}}
+        estado_g["absolucion_vista"] = max([vista, *(a["seq"] for a in nuevas)])
+        # Se guarda antes de avisar: una pasada cortada no repite el aviso de macOS.
+        guardar(ruta_g, estado_g, ahora)
+        for a in nuevas:
+            efectos.avisar(f"{repo}: el tren absolvió solo una prueba intermitente, {a['unidad']} "
+                           f"(lote {a['tren'][:8]}).")
+        for entrega in estado_g["t3"].values():
+            if cfg["hilos_t3"] and "absolucion" in entrega and entrega["estado"] != "entregado":
+                aviso_t3.entregar(entrega, cfg["hilos_t3"], texto_absolucion(repo, entrega), ahora,
+                                  lambda: guardar(ruta_g, estado_g, ahora))
+                guardar(ruta_g, estado_g, ahora)
+    return [{"fecha": a["fecha"], "unidad": a["unidad"], "lote": a["tren"]} for a in nuevas]
+
+
+def texto_absolucion(repo, entrega):
+    a = entrega["absolucion"]
+    return "\n".join([aviso_t3.ENCABEZADO, "", f"Repositorio: {repo}",
+                      "El tren absolvió solo una prueba intermitente y siguió con el lote.",
+                      f"Prueba: {a['unidad']}", f"Lote: {a['tren'][:8]}", f"Candidato: {a['C'][:9]}",
+                      f"Fecha: {a['fecha']}",
+                      f"Repeticiones: candidato {', '.join(a['intentos_C'])}; base {', '.join(a['intentos_B'])}",
+                      f"Referencia: {entrega['marca']}"])
+
+
 def verificar_pendientes(repo, estado_g, ruta_g, ahora, efectos, reposo):
     """Comprueba que el tick aplicó cada juicio ejecutado, aunque el caso ya no aparezca."""
     for destino in [*estado_g["dias"].values(), *estado_g["episodios"].values()]:
@@ -1811,6 +1855,11 @@ def pasada_repo(repo, config, efectos, seco, reloj, inicio):
                     episodio.update(aviso="omitido", cerrado=True)
         if cfg["hilos_t3"]:
             avisar_hilos(repo, cfg, casos, estado_g, ruta_g, reloj)
+    if (directorio_estado() / "ledger.sqlite3").exists():
+        absoluciones = avisar_absoluciones(repo, cfg, estado_g, ruta_g, efectos, seco)
+        if absoluciones:
+            resultado["absoluciones"] = absoluciones
+    if not seco:
         estado_g["ultima_pasada"] = reloj()
         guardar(ruta_g, estado_g, reloj())
         podar(repo, reloj())
