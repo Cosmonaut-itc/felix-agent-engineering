@@ -65,6 +65,9 @@ jobs:
       - name: Test git-memoria
         if: runner.os == 'macOS'
         run: /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
+      - name: Test temporales and old images cleanup
+        if: runner.os != 'Windows'
+        run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/temporales/tests -v
       - name: Validate and test
         run: |
           export HOME="$RUNNER_TEMP/pao-check-home"

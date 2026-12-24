@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""Borra de /private/tmp lo que lleva 24 h sin cambios y nadie usa. Sin el archivo `encendido` sólo ensaya. Ver README.md."""
+import collections
+import fnmatch
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+
+HORAS, HORAS_NOMBRADO = 24, 72
+CARGA_MAXIMA = 20
+LECTURA_S = 900
+CASA = os.path.expanduser('~')
+RAIZ = '/private/tmp'
+ESTADO = CASA + '/.local/state/pao/temporales'
+HILOS = CASA + '/.t3/userdata/statev2.sqlite'
+ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
+CLONES = [CASA + '/.t3/projects/*/*', CASA + '/VSCODE/*', CASA + '/.local/share/personal-agent-orchestration']
+# La sesión de Claude y lo de macOS tienen su propia limpieza. Los nombres propios de la máquina van en protegidos.txt.
+PROTEGIDOS = ['.*', 'claude-*', 'com.apple*']
+# En el JSON de la base, una ruta al inicio de una línea va precedida por las dos letras de `\n`.
+NOMBRE = re.compile(rb'(?:(?<![\w.])|(?<=\\[ntr]))(?:/private)?/tmp/([A-Za-z0-9._@+-]+)')
+LLAVE = re.compile(
+    r'^(\.env(\..+)?|.*\.(pem|p12|pfx|key|keystore|jks|mobileprovision)|id_(rsa|ed25519|ecdsa).*|\.netrc|\.pgpass|\.npmrc'
+    r'|auth\.json|credentials?(\.\w+)?|.*(storage-?state|cookies?|session)\.(json|sqlite|db)'
+    r'|(.*[-_.])?(token|secreto?s?|password|contrase(ñ|n)a|key)([-_.][^.]*)?(\.(txt|json|env|ya?ml))?)$', re.I)
+NO_LLAVE = re.compile(r'\.(example|sample|template|plantilla)\b|\.(ts|tsx|js|mjs|cjs|py|go|rs|sh|md|html|css|map|snap|svg|png)$', re.I)
+
+
+class SinLectura(Exception):
+    """Falta una fuente que protege algo: la pasada termina sin borrar."""
+
+
+def correr(argv, plazo=60, entrada=None, codigos=(0,)):
+    try:
+        r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=plazo,
+                           env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'})
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise SinLectura(f'{argv[0]}: {type(error).__name__}')
+    if r.returncode not in codigos:
+        raise SinLectura(f'{argv[0]} salió {r.returncode}')
+    return r.stdout.decode('utf-8', 'surrogateescape')
+
+
+def git(carpeta, *args, **kw):
+    return correr(['git', '-C', carpeta, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', *args], **kw)
+
+
+def medir(ruta, limite=None):
+    """Tamaño, entradas, último cambio, copias de Git y posibles llaves. None si algo cambió después de `limite`.
+
+    Cuenta el ctime: lo que se extrae de un paquete conserva un mtime viejo.
+    """
+    total = entradas = 0
+    ultimo, copias, llaves = 0, [], []
+    dispositivo = os.lstat(os.path.dirname(ruta)).st_dev
+    pila = [(os.path.dirname(ruta), [os.path.basename(ruta)], False)]
+    while pila:
+        carpeta, nombres, ajeno = pila.pop()
+        if nombres is None:
+            nombres = os.listdir(carpeta)
+            if '.git' in nombres or {'HEAD', 'objects', 'refs'} <= set(nombres):
+                copias.append(carpeta)
+        for nombre in nombres:
+            hijo = os.path.join(carpeta, nombre)
+            s = os.lstat(hijo)
+            if s.st_dev != dispositivo:
+                raise OSError('otro volumen montado dentro: ' + hijo)
+            cambio = max(s.st_mtime, s.st_ctime)
+            if limite and cambio > limite:
+                return None
+            entradas += 1
+            total += s.st_blocks * 512
+            ultimo = max(ultimo, cambio)
+            if stat.S_ISDIR(s.st_mode):
+                # Dentro de .git y de dependencias no hay copias ni llaves del usuario, pero sí tamaño y cambios.
+                interno = ajeno or nombre in ('.git', 'node_modules', 'site-packages')
+                pila.append((hijo, os.listdir(hijo) if interno else None, interno))
+            elif not ajeno and s.st_size and LLAVE.match(nombre) and not NO_LLAVE.search(nombre):
+                llaves.append(hijo)
+    return dict(bytes=total, entradas=entradas, ultimo=ultimo, copias=copias, llaves=llaves)
+
+
+def uso():
+    """Rutas abiertas, con sus carpetas de arriba, y las órdenes de los procesos vivos."""
+    # lsof sale con 1 cuando no pudo ver algún proceso ajeno.
+    abiertas = {linea[1:] for linea in correr(['lsof', '-nP', '-w', '-Fn'], codigos=(0, 1)).split('\n') if linea.startswith('n/')}
+    ordenes = correr(['ps', '-axwwo', 'command='])
+    if len(abiertas) < 100 or 'temporales' not in ordenes:
+        raise SinLectura('lsof o ps no dieron una lectura creíble')
+    con_padres = set()
+    for ruta in abiertas:
+        ruta = canonica(ruta)
+        while ruta not in con_padres and ruta != '/':
+            con_padres.add(ruta)
+            ruta = os.path.dirname(ruta)
+    return con_padres, {n.decode() for n in NOMBRE.findall(os.fsencode(ordenes))}
+
+
+def canonica(ruta):
+    return '/private' + ruta if ruta.startswith('/tmp/') else ruta
+
+
+def nombres_en(trozos):
+    vistos, cola = set(), b''
+    for trozo in trozos:
+        vistos.update(NOMBRE.findall(cola + trozo))
+        cola = trozo[-300:]
+    return sorted({n.decode().rstrip('.') for n in vistos})
+
+
+def leer_por_trozos(ruta):
+    with open(ruta, 'rb') as f:
+        yield from iter(lambda: f.read(1 << 20), b'')
+
+
+def fuentes():
+    """Cada hilo abierto y cada archivo de encargo, con una firma que cambia cuando cambia su texto."""
+    base = sqlite3.connect(f'file:{HILOS}?mode=ro', uri=True, timeout=30)
+    abiertos = base.execute(
+        "select thread_id, coalesce(json_extract(payload_json,'$.updatedAt'),'') from orchestration_v2_projection_threads"
+        " where json_extract(payload_json,'$.archivedAt') is null and json_extract(payload_json,'$.deletedAt') is null").fetchall()
+    if not abiertos:
+        raise SinLectura('ningún hilo abierto')
+
+    def textos(hilo):
+        for tabla in ('messages', 'turn_items'):
+            for (texto,) in base.execute(f"select payload_json from orchestration_v2_projection_{tabla}"
+                                         " where thread_id=? and instr(payload_json,'/tmp/')", (hilo,)):
+                # El espacio evita que el solape entre trozos junte dos mensajes en un solo nombre.
+                yield texto.encode('utf-8', 'replace') + b' ' * 300
+    for hilo, firma in abiertos:
+        yield 'hilo ' + hilo, firma, lambda hilo=hilo: textos(hilo)
+    for raiz in ENCARGOS:
+        def fallo(error):
+            raise error
+        for carpeta, hijas, archivos in os.walk(raiz, onerror=fallo):
+            hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
+            # os.walk pone los enlaces a carpetas entre las hijas.
+            for archivo in archivos + [h for h in hijas if os.path.islink(os.path.join(carpeta, h))]:
+                ruta = os.path.join(carpeta, archivo)
+                s = os.lstat(ruta)
+                if stat.S_ISLNK(s.st_mode):
+                    destino = os.path.normpath(os.path.join(carpeta, os.readlink(ruta)))
+                    yield ruta, destino, lambda destino=destino: [os.fsencode(destino)]
+                elif stat.S_ISREG(s.st_mode):
+                    yield ruta, f'{s.st_mtime_ns} {s.st_size}', lambda ruta=ruta: leer_por_trozos(ruta)
+
+
+def nombrados():
+    """Nombres de /tmp que cita un hilo abierto o un encargo. Relee sólo lo que cambió desde la última pasada."""
+    archivo, fin = ESTADO + '/menciones.json', time.monotonic() + LECTURA_S
+    antes, ahora, leidas = leer_json(archivo), {}, 0
+    try:
+        for fuente, firma, trozos in fuentes():
+            previa = antes.get(fuente)
+            if previa and previa[0] == firma:
+                ahora[fuente] = previa
+                continue
+            if time.monotonic() > fin:
+                raise SinLectura(f'la lectura de hilos y encargos no terminó: {leidas} fuentes nuevas; sigue en la próxima')
+            try:
+                ahora[fuente] = [firma, nombres_en(trozos())]
+            except FileNotFoundError:
+                continue
+            leidas += 1
+    except (OSError, sqlite3.Error) as error:
+        raise SinLectura(f'hilos o encargos: {error}')
+    except SinLectura:
+        guardar_json(archivo, {**antes, **ahora})
+        raise
+    guardar_json(archivo, ahora)
+    return {nombre for _, nombres in ahora.values() for nombre in nombres}
+
+
+def clones():
+    encontrados = [c for patron in CLONES for c in sorted(glob.glob(patron)) if os.path.exists(c + '/.git')]
+    if not encontrados:
+        raise SinLectura('ningún clon con el que comparar el código')
+    rutas = set()
+    for c in encontrados:
+        rutas.update(r for r in git(c, 'ls-files', '-z').split('\0') if '/' in r)
+    return encontrados, rutas
+
+
+def copia_sin_guardar(copia):
+    """Por qué una copia de Git no se puede borrar, o ''. Un worktree lo quita su dueño con `git worktree remove`."""
+    if not os.path.isdir(copia + '/.git') and '.git' in os.listdir(copia):
+        return 'worktree de otro repositorio'
+    if git(copia, 'worktree', 'list', '--porcelain').count('worktree ') > 1:
+        return 'otras copias dependen de ella'
+    if git(copia, 'rev-parse', '--is-bare-repository').strip() == 'false' and git(copia, 'status', '--porcelain', '--untracked-files=normal'):
+        return 'cambios sin guardar'
+    origenes = git(copia, 'config', '--get-regexp', r'^remote\..*\.url$', codigos=(0, 1)).split('\n')
+    if any(canonica(o.split(' ', 1)[-1].replace('file://', '')).startswith(RAIZ + '/') for o in origenes if o):
+        return 'su origen también es temporal'
+    if git(copia, 'rev-list', '--max-count=1', '--all', '--reflog', '--not', '--remotes'):
+        return 'commits que su origen no tiene'
+    return ''
+
+
+def codigo_sin_guardar(ruta, repos, rutas):
+    """Un archivo con la ruta de uno nuestro cuyo contenido no está en ningún clon, o ''."""
+    contenidos = {}
+    for carpeta, hijas, archivos in os.walk(ruta):
+        hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
+        for archivo in archivos:
+            hijo = os.path.join(carpeta, archivo)
+            partes = os.path.relpath(hijo, ruta).split('/')
+            if os.path.isfile(hijo) and not os.path.islink(hijo) and any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1)):
+                with open(hijo, 'rb') as f:
+                    datos = f.read()
+                contenidos.setdefault(hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest(), hijo)
+    for repo in repos:
+        if not contenidos:
+            break
+        salida = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)', entrada='\n'.join(contenidos).encode() + b'\n')
+        for linea in salida.split('\n'):
+            if linea.endswith(' blob'):
+                contenidos.pop(linea.split()[0], None)
+    return next(iter(contenidos.values()), '')
+
+
+def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
+    """Por qué se queda, o '' si se puede borrar."""
+    ruta = os.path.join(RAIZ, nombre)
+    abiertas, en_ordenes = en_uso
+    if any(fnmatch.fnmatch(nombre, p) for p in protegidos):
+        return 'protegido'
+    if ruta in abiertas or nombre in en_ordenes:
+        return 'en uso'
+    if nombre in citados and time.time() - medida['ultimo'] < HORAS_NOMBRADO * 3600:
+        return 'lo nombra un hilo abierto o un encargo'
+    if medida['llaves']:
+        return 'posible llave: ' + os.path.relpath(medida['llaves'][0], RAIZ)
+    for copia in medida['copias']:
+        motivo = copia_sin_guardar(copia)
+        if motivo:
+            return 'Git: ' + motivo
+    if os.path.isdir(ruta):
+        suelto = codigo_sin_guardar(ruta, repos, rutas)
+        if suelto:
+            return 'código que Git no tiene: ' + os.path.relpath(suelto, RAIZ)
+    return ''
+
+
+def leer_json(ruta):
+    try:
+        with open(ruta) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def guardar_json(ruta, dato):
+    with open(ruta + '.nuevo', 'w') as f:
+        json.dump(dato, f)
+    os.replace(ruta + '.nuevo', ruta)
+
+
+def anotar(accion, medida=None, nombre='', motivo=''):
+    linea = '\t'.join([time.strftime('%FT%TZ', time.gmtime()), accion, f"{medida['bytes'] / 2**30:.4f}" if medida else '', nombre, motivo])
+    with open(ESTADO + '/registro.tsv', 'a', errors='surrogateescape') as f:
+        f.write(linea + '\n')
+
+
+def lista_de_protegidos():
+    try:
+        with open(ESTADO + '/protegidos.txt') as f:
+            return PROTEGIDOS + [linea.strip() for linea in f if linea.strip() and not linea.startswith('#')]
+    except OSError as error:
+        raise SinLectura(f'protegidos.txt: {error}')
+
+
+def identidad(ruta):
+    s = os.lstat(ruta)
+    return s.st_dev, s.st_ino
+
+
+def pasada():
+    encendido = os.path.exists(ESTADO + '/encendido')
+    if os.getloadavg()[0] > CARGA_MAXIMA:
+        anotar('sin-pasada', motivo='carga alta')
+        return
+    citados, protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
+    en_uso, leido = uso(), time.monotonic()
+    ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
+    limite = time.time() - HORAS * 3600
+    for entrada in os.scandir(RAIZ):
+        nombre, ruta = entrada.name, entrada.path
+        try:
+            s = entrada.stat(follow_symlinks=False)
+            if s.st_uid != os.getuid() or not (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)):
+                continue
+            quien = [s.st_dev, s.st_ino]
+            propuesta = ensayo.get(nombre)
+            medida = medir(ruta, limite)
+            if propuesta and propuesta['quien'] == quien and (medida is None or ruta in en_uso[0]):
+                anotar('usada-después', motivo=f"la propuse el {propuesta['cuando']}", nombre=nombre)
+            if medida is None:
+                continue
+            motivo = juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas)
+            if not motivo and encendido:
+                if time.monotonic() - leido > 45:
+                    en_uso, leido = uso(), time.monotonic()
+                if os.path.exists(ESTADO + '/apagado'):
+                    break
+                if ruta in en_uso[0] or nombre in en_uso[1] or list(identidad(ruta)) != quien or medir(ruta) != medida:
+                    motivo = 'cambió durante la pasada'
+                elif stat.S_ISDIR(s.st_mode):
+                    shutil.rmtree(ruta)
+                else:
+                    os.unlink(ruta)
+        except FileNotFoundError:
+            continue
+        except (OSError, SinLectura) as error:
+            medida, motivo = dict(bytes=0), f'no se pudo comprobar: {error}'
+        juicios.append((motivo or ('borrada' if encendido else 'borraría'), medida['bytes'], nombre))
+        cuenta[(motivo or 'borrar').split(':')[0]] += 1
+        if motivo:
+            continue
+        if encendido:
+            anotar('borrada', medida, nombre)
+        else:
+            if not propuesta or propuesta['quien'] != quien:
+                propuesta = dict(quien=quien, cuando=time.strftime('%FT%TZ', time.gmtime()))
+                anotar('borraría', medida, nombre)
+            sigue[nombre] = propuesta
+    guardar_json(ESTADO + '/ensayo.json', sigue)
+    with open(ESTADO + '/ultima.tsv', 'w', errors='surrogateescape') as f:
+        f.writelines(f'{motivo}\t{tamano / 2**30:.4f}\t{nombre}\n' for motivo, tamano, nombre in sorted(juicios, key=lambda j: -j[1]))
+    anotar('pasada', motivo=('encendido' if encendido else 'ensayo') + '; ' + '; '.join(f'{n} {m}' for m, n in cuenta.most_common()))
+
+
+def main():
+    os.nice(15)
+    os.makedirs(ESTADO, exist_ok=True)
+    if os.path.exists(ESTADO + '/apagado'):
+        return 0
+    try:
+        pasada()
+    except SinLectura as error:
+        anotar('sin-lectura', motivo=str(error))
+        return 3
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

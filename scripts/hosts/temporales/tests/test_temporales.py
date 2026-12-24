@@ -1,0 +1,358 @@
+"""Pasadas completas de temporales.py sobre una raíz, una casa, git y sqlite propios. Se mira el disco y el registro."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+GUION = Path(__file__).resolve().parents[1] / 'temporales.py'
+GIT = shutil.which('git')
+# El ctime no se puede envejecer: se adelanta el reloj de la pasada.
+ARRANQUE = """
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location('temporales', sys.argv[1])
+t = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(t)
+t.RAIZ = sys.argv[2]
+real, salto = time.time, float(sys.argv[3]) * 3600
+time.time = lambda: real() + salto
+os.nice = lambda n: 0
+os.getloadavg = lambda: (float(os.environ.get('PRUEBA_CARGA', 0)),) * 3
+if 'PRUEBA_UID' in os.environ: os.getuid = lambda: int(os.environ['PRUEBA_UID'])
+sys.exit(t.main())
+"""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        temporal = tempfile.TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.base = Path(temporal.name).resolve()
+        self.raiz, self.casa, self.falsos = self.base / 'raiz', self.base / 'casa', self.base / 'falsos'
+        self.estado = self.casa / '.local/state/pao/temporales'
+        self.encargos = self.casa / '.claude/encargos'
+        self.hilos = self.casa / '.t3/userdata/statev2.sqlite'
+        for carpeta in (self.raiz, self.falsos, self.estado, self.encargos,
+                        self.casa / '.claude/orchestrate', self.hilos.parent):
+            carpeta.mkdir(parents=True)
+        (self.estado / 'protegidos.txt').write_text('# de esta máquina\npt-fijo*\n')
+        self.env = dict(HOME=str(self.casa), PATH=f"{self.falsos}:{os.environ['PATH']}", GIT_CONFIG_NOSYSTEM='1',
+                        GIT_AUTHOR_NAME='p', GIT_AUTHOR_EMAIL='p@example.com',
+                        GIT_COMMITTER_NAME='p', GIT_COMMITTER_EMAIL='p@example.com')
+        base = sqlite3.connect(self.hilos)
+        base.execute('create table orchestration_v2_projection_threads (thread_id text, payload_json text)')
+        for tabla in ('messages', 'turn_items'):
+            base.execute(f'create table orchestration_v2_projection_{tabla} (thread_id text, payload_json text)')
+        base.commit()
+        base.close()
+        self.hilo('abierto')
+        self.origen = self.base / 'origen.git'
+        self.git('init', '-q', '--bare', '-b', 'main', self.origen)
+        self.nuestro = self.clon(self.casa / 'VSCODE/nuestro')
+        self.escribir(self.nuestro / 'scripts/a.py', 'print(1)\n')
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'a')
+        self.git('-C', self.nuestro, 'push', '-q', 'origin', 'HEAD:main')
+
+    def git(self, *args):
+        subprocess.run([GIT, *map(str, args)], env=self.env, check=True, capture_output=True)
+
+    def clon(self, destino):
+        self.git('clone', '-q', self.origen, destino)
+        return destino
+
+    def escribir(self, ruta, texto='x'):
+        ruta = self.raiz / ruta
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text(texto)
+        return ruta
+
+    def queda(self, nombre):
+        return os.path.lexists(self.raiz / nombre)
+
+    def hilo(self, hilo, archivado=None):
+        base = sqlite3.connect(self.hilos)
+        base.execute('insert into orchestration_v2_projection_threads values (?,?)',
+                     (hilo, json.dumps({'updatedAt': '1', 'archivedAt': archivado, 'deletedAt': None})))
+        base.commit()
+        base.close()
+
+    def mensaje(self, texto, hilo='abierto', tabla='messages'):
+        base = sqlite3.connect(self.hilos)
+        base.execute(f'insert into orchestration_v2_projection_{tabla} values (?,?)', (hilo, json.dumps({'text': texto})))
+        base.commit()
+        base.close()
+
+    def encender(self):
+        (self.estado / 'encendido').touch()
+
+    def pasar(self, horas=25, codigo=0, **env):
+        r = subprocess.run([sys.executable, '-I', '-B', '-c', ARRANQUE, str(GUION), str(self.raiz), str(horas)],
+                           env={**self.env, **env}, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual(r.returncode, codigo, r.stderr + str(self.registro()))
+
+    def registro(self, accion=None):
+        ruta = self.estado / 'registro.tsv'
+        lineas = [l.split('\t') for l in ruta.read_text().splitlines()] if ruta.exists() else []
+        return [l[3] or l[4] for l in lineas if l[1] == accion] if accion else lineas
+
+    def motivos(self):
+        lineas = (self.estado / 'ultima.tsv').read_text().splitlines()
+        return {nombre: motivo for motivo, _, nombre in (l.split('\t') for l in lineas)}
+
+    def git_falso(self, patron, despues):
+        """Hace `despues` justo después de que la pasada consulte el estado de una copia que case con `patron`."""
+        falso = self.falsos / 'git'
+        falso.write_text(f'#!/bin/sh\n"{GIT}" "$@"\nr=$?\n'
+                         f'case "$2 $*" in {patron}" "*" status "*) {despues} ;; esac\nexit $r\n')
+        falso.chmod(0o755)
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'corre en la Mini: depende de su lsof y de /private/tmp')
+class Plazos(Base):
+    def test_ensayo_propone_una_sola_vez_y_no_borra(self):
+        self.escribir('pt-carpeta/a')
+        self.escribir('pt-suelto')
+        for _ in range(3):
+            self.pasar()
+        self.assertTrue(self.queda('pt-carpeta/a') and self.queda('pt-suelto'))
+        self.assertEqual(sorted(self.registro('borraría')), ['pt-carpeta', 'pt-suelto'])
+        self.assertEqual(self.registro('borrada'), [])
+
+    def test_encendido_borra_lo_viejo_y_deja_lo_reciente(self):
+        self.encender()
+        self.escribir('pt-viejo/a')
+        self.escribir('pt-suelto')
+        hondo = self.escribir('pt-hondo/b/c/d/nuevo')
+        reciente = hondo.stat().st_mtime + 47 * 3600
+        os.utime(hondo, (reciente, reciente))
+        self.pasar(48)
+        self.assertFalse(self.queda('pt-viejo') or self.queda('pt-suelto'))
+        self.assertTrue(self.queda('pt-hondo/b/c/d/nuevo'))
+        self.assertEqual(sorted(self.registro('borrada')), ['pt-suelto', 'pt-viejo'])
+
+    def test_basta_un_ctime_reciente(self):
+        self.encender()
+        extraido = self.escribir('pt-extraido/a')
+        for ruta in (extraido, extraido.parent):
+            os.utime(ruta, (0, 0))
+        self.pasar(0)
+        self.assertTrue(self.queda('pt-extraido/a'))
+        self.pasar(25)
+        self.assertFalse(self.queda('pt-extraido'))
+
+    def test_lo_nombrado_aguanta_72_horas(self):
+        self.encender()
+        # Un enlace a carpeta necesita que su destino exista, con la forma /tmp/<nombre>.
+        destino = tempfile.TemporaryDirectory(prefix='pt-enlace-', dir='/private/tmp')
+        self.addCleanup(destino.cleanup)
+        enlazado = os.path.basename(destino.name)
+        os.symlink('/tmp/' + enlazado, self.encargos / 'enlace')
+        nombrados = ['pt-en-mensaje', 'pt-en-turno', 'pt-en-encargo', enlazado]
+        # Al inicio de una línea: en el JSON queda como \n/tmp/.
+        self.mensaje('Mira:\n/tmp/pt-en-mensaje/x y sigue.')
+        self.mensaje('salida en /private/tmp/pt-en-turno.', tabla='turn_items')
+        (self.encargos / 'brief.md').write_text('Trabaja en `/tmp/pt-en-encargo`.\n')
+        self.hilo('cerrado', archivado='2026-01-01')
+        self.mensaje('/tmp/pt-de-archivado', hilo='cerrado')
+        for nombre in nombrados + ['pt-de-archivado']:
+            self.escribir(nombre + '/a')
+        self.pasar(71)
+        self.assertEqual([n for n in nombrados if self.queda(n)], nombrados)
+        self.assertFalse(self.queda('pt-de-archivado'))
+        for nombre in nombrados:
+            self.assertEqual(self.motivos()[nombre], 'lo nombra un hilo abierto o un encargo')
+        self.pasar(73)
+        self.assertEqual([n for n in nombrados if self.queda(n)], [])
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'corre en la Mini: depende de su lsof y de /private/tmp')
+class SeQuedan(Base):
+    def test_en_uso(self):
+        self.encender()
+        abierto = open(self.escribir('pt-abierto/a'))
+        self.addCleanup(abierto.close)
+        self.escribir('pt-orden/a')
+        proceso = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(120)', '/tmp/pt-orden/a'])
+        self.addCleanup(proceso.wait)
+        self.addCleanup(proceso.kill)
+        self.escribir('pt-libre/a')
+        self.pasar()
+        self.assertTrue(self.queda('pt-abierto/a') and self.queda('pt-orden/a'))
+        self.assertFalse(self.queda('pt-libre'))
+        self.assertEqual(self.motivos(), {'pt-abierto': 'en uso', 'pt-orden': 'en uso', 'pt-libre': 'borrada'})
+
+    def test_git(self):
+        self.encender()
+        sucio = self.clon(self.raiz / 'pt-sucio')
+        (sucio / 'scripts/a.py').write_text('print(2)\n')
+        oculto = self.clon(self.raiz / 'pt-sin-seguimiento')
+        self.git('-C', oculto, 'config', 'status.showUntrackedFiles', 'no')
+        (oculto / 'nuevo.py').write_text('print(3)\n')
+        commits = self.clon(self.raiz / 'pt-commits')
+        self.git('-C', commits, 'commit', '-qm', 'local', '--allow-empty')
+        stash = self.clon(self.raiz / 'pt-stash')
+        (stash / 'scripts/a.py').write_text('print(4)\n')
+        self.git('-C', stash, 'stash')
+        self.git('clone', '-q', '--bare', self.origen, self.raiz / 'pt-bare')
+        self.git('clone', '-q', self.raiz / 'pt-bare', self.raiz / 'pt-origen-temporal')
+        self.git('-C', self.nuestro, 'worktree', 'add', '-q', '--detach', self.raiz / 'pt-worktree')
+        compartido = self.clon(self.raiz / 'pt-con-copias')
+        self.git('-C', compartido, 'worktree', 'add', '-q', '--detach', self.base / 'fuera')
+        self.escribir('pt-codigo/copia/scripts/a.py', 'print("sólo aquí")\n')
+        self.escribir('pt-codigo-igual/scripts/a.py', 'print(1)\n')
+        self.clon(self.raiz / 'pt-limpio')
+        self.pasar()
+        esperados = {
+            'pt-sucio': 'Git: cambios sin guardar',
+            'pt-sin-seguimiento': 'Git: cambios sin guardar',
+            'pt-commits': 'Git: commits que su origen no tiene',
+            'pt-stash': 'Git: commits que su origen no tiene',
+            'pt-origen-temporal': 'Git: su origen también es temporal',
+            'pt-worktree': 'Git: worktree de otro repositorio',
+            'pt-con-copias': 'Git: otras copias dependen de ella',
+            'pt-codigo': 'código que Git no tiene: pt-codigo/copia/scripts/a.py',
+            'pt-codigo-igual': 'borrada',
+            'pt-limpio': 'borrada',
+        }
+        motivos = self.motivos()
+        self.assertEqual({n: motivos[n] for n in esperados}, esperados)
+        for nombre, motivo in esperados.items():
+            self.assertEqual(self.queda(nombre), motivo != 'borrada', nombre)
+
+    def test_posibles_llaves(self):
+        self.encender()
+        llaves = ['.env', '.env.local', 'a.pem', 'a.p12', 'a.pfx', 'a.key', 'a.keystore', 'a.jks', 'a.mobileprovision',
+                  'id_rsa', 'id_ed25519', 'id_ecdsa', '.netrc', '.pgpass', '.npmrc', 'auth.json', 'credentials',
+                  'credential.json', 'storage-state.json', 'storagestate.json', 'cookies.sqlite', 'session.db', 'token',
+                  'api-token.txt', 'secret', 'secreto.env', 'secretos.yaml', 'password', 'contraseña.txt',
+                  'contrasena', 'db_key.json']
+        for n, llave in enumerate(llaves):
+            self.escribir(f'pt-llave-{n}/dentro/{llave}')
+        self.escribir('pt-suelta.pem')
+        self.escribir('pt-no-es/.env.example')
+        self.escribir('pt-no-es/token.ts')
+        self.escribir('pt-no-es/vacio/.env', '')
+        self.pasar()
+        self.assertEqual([l for n, l in enumerate(llaves) if not self.queda(f'pt-llave-{n}/dentro/{l}')], [])
+        self.assertTrue(self.queda('pt-suelta.pem'))
+        self.assertFalse(self.queda('pt-no-es'))
+
+    def test_protegidos_enlaces_y_ocultos(self):
+        self.encender()
+        fuera = self.base / 'fuera'
+        fuera.write_text('x')
+        for nombre in ('pt-fijo-1/a', '.oculto/a', 'claude-pt/a', 'com.apple.pt/a', 'pt-con-enlace/a'):
+            self.escribir(nombre)
+        os.symlink(fuera, self.raiz / 'pt-enlace')
+        os.symlink(self.base, self.raiz / 'pt-con-enlace/arriba')
+        self.pasar()
+        for nombre in ('pt-fijo-1/a', '.oculto/a', 'claude-pt/a', 'com.apple.pt/a', 'pt-enlace'):
+            self.assertTrue(self.queda(nombre), nombre)
+        # Se borra la carpeta sin seguir el enlace que lleva dentro.
+        self.assertFalse(self.queda('pt-con-enlace'))
+        self.assertTrue(fuera.exists())
+
+    def test_de_otro_dueno(self):
+        self.encender()
+        self.escribir('pt-ajeno/a')
+        self.pasar(PRUEBA_UID=str(os.getuid() + 1))
+        self.assertTrue(self.queda('pt-ajeno/a'))
+
+    def test_otro_volumen_montado_dentro(self):
+        self.encender()
+        punto = self.raiz / 'pt-volumen/disco'
+        punto.mkdir(parents=True)
+        imagen = str(self.base / 'disco.dmg')
+        subprocess.run(['hdiutil', 'create', '-quiet', '-size', '2m', '-fs', 'HFS+', imagen], check=True)
+        subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-mountpoint', str(punto), imagen], check=True)
+        self.addCleanup(subprocess.run, ['hdiutil', 'detach', '-quiet', '-force', str(punto)], check=True)
+        (punto / 'a').write_text('x')
+        self.pasar()
+        self.assertTrue((punto / 'a').exists())
+        self.assertIn('otro volumen montado dentro', self.motivos()['pt-volumen'])
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'corre en la Mini: depende de su lsof y de /private/tmp')
+class Frenos(Base):
+    def setUp(self):
+        super().setUp()
+        self.encender()
+        self.escribir('pt-viejo/a')
+
+    def assert_sin_lectura(self):
+        self.pasar(codigo=3)
+        self.assertTrue(self.queda('pt-viejo/a'))
+        self.assertEqual([l[1] for l in self.registro()][-1], 'sin-lectura')
+
+    def test_sin_la_base_de_hilos(self):
+        self.hilos.unlink()
+        self.assert_sin_lectura()
+
+    def test_sin_carpeta_de_encargos(self):
+        self.encargos.rmdir()
+        self.assert_sin_lectura()
+
+    def test_con_un_encargo_ilegible(self):
+        (self.encargos / 'brief.md').write_text('x')
+        (self.encargos / 'brief.md').chmod(0)
+        self.assert_sin_lectura()
+
+    def test_si_lsof_falla(self):
+        (self.falsos / 'lsof').write_text('#!/bin/sh\nexit 2\n')
+        (self.falsos / 'lsof').chmod(0o755)
+        self.assert_sin_lectura()
+
+    def test_sin_protegidos(self):
+        (self.estado / 'protegidos.txt').unlink()
+        self.assert_sin_lectura()
+
+    def test_con_carga_alta(self):
+        self.pasar(PRUEBA_CARGA='50')
+        self.assertTrue(self.queda('pt-viejo/a'))
+        self.assertEqual([l[1] for l in self.registro()], ['sin-pasada'])
+
+    def test_apagado(self):
+        (self.estado / 'apagado').touch()
+        self.pasar()
+        self.assertTrue(self.queda('pt-viejo/a'))
+        self.assertEqual(self.registro(), [])
+
+    def test_apagado_a_la_mitad(self):
+        shutil.rmtree(self.raiz / 'pt-viejo')
+        for nombre in ('pt-uno', 'pt-dos'):
+            self.clon(self.raiz / nombre)
+        # Da igual cuál se consulte primero: cualquiera de los dos apaga.
+        self.git_falso(f'"{self.raiz}"/*', f': > "{self.estado}/apagado"')
+        self.pasar()
+        self.assertTrue(self.queda('pt-uno') and self.queda('pt-dos'))
+        self.assertEqual(self.registro('borrada'), [])
+
+    def test_lo_que_cambia_entre_medir_y_borrar_se_queda(self):
+        clon = self.clon(self.raiz / 'pt-cambia')
+        self.git_falso(f'"{clon}"', f'echo x > "{clon}/llegó"')
+        self.pasar()
+        self.assertTrue(self.queda('pt-cambia/llegó'))
+        self.assertEqual(self.motivos()['pt-cambia'], 'cambió durante la pasada')
+
+
+@unittest.skipUnless(sys.platform == 'darwin', 'corre en la Mini: depende de su lsof y de /private/tmp')
+class Ensayo(Base):
+    def test_anota_la_propuesta_que_despues_se_usa(self):
+        tocado = self.escribir('pt-tocado/a')
+        abierto = self.escribir('pt-abierto/a')
+        self.pasar(25)
+        reciente = tocado.stat().st_mtime + 47 * 3600
+        os.utime(tocado, (reciente, reciente))
+        with open(abierto):
+            self.pasar(48)
+            self.pasar(48)
+        self.assertEqual(sorted(self.registro('usada-después')), ['pt-abierto', 'pt-tocado'])
+
+
+if __name__ == '__main__':
+    unittest.main()
