@@ -283,6 +283,13 @@ class GanchoTests(unittest.TestCase):
 
     def test_un_gancho_ajeno_no_se_toca(self):
         ruta = self.motor / ".git/hooks/reference-transaction"
+
+        def huella():
+            # Sin la hora de lectura: el instalador lee el gancho para reconocerlo.
+            s = os.lstat(ruta)
+            return (s.st_mode, s.st_ino, s.st_dev, s.st_nlink, s.st_uid, s.st_gid,
+                    s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
         for ajeno in ("archivo", "enlace roto"):
             with self.subTest(ajeno):
                 if ajeno == "archivo":
@@ -290,12 +297,12 @@ class GanchoTests(unittest.TestCase):
                 else:
                     ruta.unlink()
                     ruta.symlink_to(self.raiz / "no existe")
-                antes = os.lstat(ruta)
+                antes = huella()
                 for opciones in ((), ("--retirar",)):
                     codigo, texto = self.instalar(*opciones)
                     self.assertEqual(codigo, 2)
                     self.assertIn("ya hay otro gancho y no se toca: " + str(ruta), texto)
-                    self.assertEqual(os.lstat(ruta), antes)
+                    self.assertEqual(huella(), antes)
 
     def test_no_se_instala_donde_git_no_lo_leeria(self):
         self.git("config", "core.hooksPath", str(self.raiz / "otros"))
