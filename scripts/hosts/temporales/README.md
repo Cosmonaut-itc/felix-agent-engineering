@@ -27,7 +27,15 @@ Nunca borra:
 Si no puede leer hilos, encargos, procesos, los clones o `protegidos.txt`, no
 borra nada y anota `sin-lectura`. Un archivo o una carpeta sueltos sin permiso
 de lectura dentro de los encargos no la frenan: se saltan y la línea `pasada`
-los cuenta. Con carga mayor que 20 anota `sin-pasada`.
+los cuenta.
+
+Para no estorbar, anota `sin-pasada` y no recorre nada con carga mayor que 20
+o si el grupo `suites` de Pueue tiene algo en marcha o en cola; si Pueue no
+contesta, `sin-lectura`. Cada pasada, lectura incluida, dura 60 s como mucho,
+con prioridad baja de CPU y disco. Al cumplirse deja de mirar, anota cuántas
+entradas faltan y la siguiente empieza por ellas. Sólo termina lo que ya
+estaba leyendo o borrando en ese momento. Lo leído de hilos y encargos se
+guarda, así que la primera lectura puede tomar varias pasadas.
 
 Estado, en `~/.local/state/pao/temporales/`:
 

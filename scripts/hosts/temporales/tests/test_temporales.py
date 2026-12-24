@@ -20,6 +20,9 @@ spec.loader.exec_module(t)
 t.RAIZ = sys.argv[2]
 real, salto = time.time, float(sys.argv[3]) * 3600
 time.time = lambda: real() + salto
+# `vencido` acaba el plazo de la pasada en cuanto aparece.
+cronometro, vencido = time.monotonic, os.path.join(os.environ['HOME'], 'vencido')
+time.monotonic = lambda: cronometro() + 3600 * os.path.exists(vencido)
 os.nice = lambda n: 0
 os.getloadavg = lambda: (float(os.environ.get('PRUEBA_CARGA', 0)),) * 3
 if 'PRUEBA_UID' in os.environ: os.getuid = lambda: int(os.environ['PRUEBA_UID'])
@@ -50,6 +53,7 @@ class Base(unittest.TestCase):
         base.commit()
         base.close()
         self.hilo('abierto')
+        self.pueue()
         self.origen = self.base / 'origen.git'
         self.git('init', '-q', '--bare', '-b', 'main', self.origen)
         self.nuestro = self.clon(self.casa / 'VSCODE/nuestro')
@@ -86,6 +90,13 @@ class Base(unittest.TestCase):
         base.execute(f'insert into orchestration_v2_projection_{tabla} values (?,?)', (hilo, json.dumps({'text': texto})))
         base.commit()
         base.close()
+
+    def pueue(self, *tareas, salida=0):
+        """Cada tarea es (grupo, estado), con las dos formas que da Pueue 4: texto u objeto."""
+        dato = {'tasks': {str(i): {'group': g, 'status': e if e == 'Queued' else {e: {}}} for i, (g, e) in enumerate(tareas)}}
+        falso = self.falsos / 'pueue'
+        falso.write_text(f"#!/bin/sh\ncat <<'E'\n{json.dumps(dato)}\nE\nexit {salida}\n")
+        falso.chmod(0o755)
 
     def encender(self):
         (self.estado / 'encendido').touch()
@@ -330,6 +341,43 @@ class Frenos(Base):
         (self.estado / 'protegidos.txt').unlink()
         self.assert_sin_lectura()
 
+    def test_con_una_parte_del_tren_en_marcha_o_en_cola(self):
+        for estado in ('Running', 'Queued'):
+            self.pueue(('default', 'Done'), ('suites', estado))
+            self.pasar()
+        self.assertTrue(self.queda('pt-viejo/a'))
+        self.assertEqual([l[1] for l in self.registro()], ['sin-pasada'] * 2)
+
+    def test_lo_terminado_lo_apartado_y_otros_grupos_no_frenan(self):
+        self.pueue(('suites', 'Done'), ('suites', 'Stashed'), ('rapidas', 'Running'))
+        self.pasar()
+        self.assertFalse(self.queda('pt-viejo'))
+
+    def test_si_pueue_falla(self):
+        self.pueue(salida=1)
+        self.assert_sin_lectura()
+
+    def test_si_pueue_contesta_otra_cosa(self):
+        (self.falsos / 'pueue').write_text('#!/bin/sh\necho "{}"\n')
+        self.assert_sin_lectura()
+
+    def test_sin_tiempo_para_leer(self):
+        falso = self.falsos / 'pueue'
+        falso.write_text(falso.read_text().replace('exit 0', f'touch {self.casa}/vencido'))
+        self.assert_sin_lectura()
+
+    def test_al_acabarse_el_minuto_corta_y_la_siguiente_empieza_por_las_que_faltaban(self):
+        self.clon(self.raiz / 'pt-lenta')
+        self.git_falso('*pt-lenta', f'touch {self.casa}/vencido')
+        self.pasar()
+        self.assertTrue(self.queda('pt-lenta') and self.queda('pt-viejo/a'))
+        self.assertIn('faltan 2', self.registro('pasada')[-1])
+        (self.casa / 'vencido').unlink()
+        self.pasar()
+        self.assertTrue(self.queda('pt-lenta'))
+        self.assertFalse(self.queda('pt-viejo'))
+        self.assertIn('faltan 1', self.registro('pasada')[-1])
+
     def test_con_carga_alta(self):
         self.pasar(PRUEBA_CARGA='50')
         self.assertTrue(self.queda('pt-viejo/a'))
@@ -371,6 +419,26 @@ class Ensayo(Base):
             self.pasar(48)
             self.pasar(48)
         self.assertEqual(sorted(self.registro('usada-después')), ['pt-abierto', 'pt-tocado'])
+
+    def test_una_pasada_cortada_no_olvida_lo_propuesto(self):
+        self.clon(self.raiz / 'pt-lenta')
+        self.escribir('pt-viejo')
+        self.pasar()
+        self.git_falso('*pt-lenta', f'touch {self.casa}/vencido')
+        self.pasar()
+        (self.casa / 'vencido').unlink()
+        (self.falsos / 'git').unlink()
+        self.pasar()
+        self.assertEqual(sorted(self.registro('borraría')), ['pt-lenta', 'pt-viejo'])
+
+    def test_el_plazo_tambien_corta_lo_que_no_lanza_ordenes(self):
+        self.escribir('pt-suelto')
+        falso = self.falsos / 'ps'
+        falso.write_text(f'#!/bin/sh\n/bin/ps "$@"\ntouch {self.casa}/vencido\n')
+        falso.chmod(0o755)
+        self.pasar()
+        self.assertEqual(self.registro('borraría'), [])
+        self.assertIn('faltan 1', self.registro('pasada')[0])
 
 
 if __name__ == '__main__':

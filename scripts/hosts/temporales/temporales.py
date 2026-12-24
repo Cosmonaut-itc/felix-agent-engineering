@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Borra de /private/tmp lo que lleva 24 h sin cambios y nadie usa. Sin el archivo `encendido` sólo ensaya. Ver README.md."""
 import collections
+import ctypes
 import fnmatch
 import glob
 import hashlib
@@ -16,9 +17,10 @@ import time
 
 HORAS, HORAS_NOMBRADO = 24, 72
 CARGA_MAXIMA = 20
-LECTURA_S = 900
+PASADA_S = 60
 CASA = os.path.expanduser('~')
 RAIZ = '/private/tmp'
+FIN = 0
 ESTADO = CASA + '/.local/state/pao/temporales'
 HILOS = CASA + '/.t3/userdata/statev2.sqlite'
 ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
@@ -38,11 +40,25 @@ class SinLectura(Exception):
     """Falta una fuente que protege algo: la pasada termina sin borrar."""
 
 
-def correr(argv, plazo=60, entrada=None, codigos=(0,)):
+class SinTiempo(SinLectura):
+    """Se acabaron los segundos de esta pasada."""
+
+
+def resta():
+    segundos = FIN - time.monotonic()
+    if segundos <= 0:
+        raise SinTiempo(f'la pasada llegó a {PASADA_S} s')
+    return segundos
+
+
+def correr(argv, entrada=None, codigos=(0,)):
     try:
-        r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=plazo,
-                           env={**os.environ, 'GIT_OPTIONAL_LOCKS': '0'})
-    except (OSError, subprocess.TimeoutExpired) as error:
+        r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=resta(),
+                           # launchd no trae la carpeta de Homebrew, donde está pueue.
+                           env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin', 'GIT_OPTIONAL_LOCKS': '0'})
+    except subprocess.TimeoutExpired:
+        raise SinTiempo(f'{argv[0]} no terminó en los {PASADA_S} s de la pasada')
+    except OSError as error:
         raise SinLectura(f'{argv[0]}: {type(error).__name__}')
     if r.returncode not in codigos:
         raise SinLectura(f'{argv[0]} salió {r.returncode}')
@@ -63,6 +79,7 @@ def medir(ruta, limite=None):
     dispositivo = os.lstat(os.path.dirname(ruta)).st_dev
     pila = [(os.path.dirname(ruta), [os.path.basename(ruta)], False)]
     while pila:
+        resta()
         carpeta, nombres, ajeno = pila.pop()
         if nombres is None:
             nombres = os.listdir(carpeta)
@@ -162,7 +179,7 @@ def fuentes(ilegibles):
 
 def nombrados():
     """Nombres de /tmp que cita un hilo abierto o un encargo, y lo que no se dejó leer. Relee sólo lo que cambió."""
-    archivo, fin = ESTADO + '/menciones.json', time.monotonic() + LECTURA_S
+    archivo = ESTADO + '/menciones.json'
     antes, ahora, leidas, ilegibles = leer_json(archivo), {}, 0, []
     try:
         for fuente, firma, trozos in fuentes(ilegibles):
@@ -170,8 +187,7 @@ def nombrados():
             if previa and previa[0] == firma:
                 ahora[fuente] = previa
                 continue
-            if time.monotonic() > fin:
-                raise SinLectura(f'la lectura de hilos y encargos no terminó: {leidas} fuentes nuevas; sigue en la próxima')
+            resta()
             try:
                 ahora[fuente] = [firma, nombres_en(trozos())]
             except FileNotFoundError:
@@ -182,7 +198,7 @@ def nombrados():
             leidas += 1
     except (OSError, sqlite3.Error, SinLectura) as error:
         guardar_json(archivo, {**antes, **ahora})
-        raise SinLectura(f'hilos o encargos: {error}')
+        raise SinLectura(f'hilos o encargos: {error}; {leidas} fuentes nuevas leídas')
     guardar_json(archivo, ahora)
     return {nombre for _, nombres in ahora.values() for nombre in nombres}, ilegibles
 
@@ -219,6 +235,7 @@ def codigo_sin_guardar(ruta, repos, rutas):
     for carpeta, hijas, archivos in os.walk(ruta):
         hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
         for archivo in archivos:
+            resta()
             hijo = os.path.join(carpeta, archivo)
             partes = os.path.relpath(hijo, ruta).split('/')
             if os.path.isfile(hijo) and not os.path.islink(hijo) and any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1)):
@@ -291,16 +308,35 @@ def identidad(ruta):
     return s.st_dev, s.st_ino
 
 
+def tren_ocupado():
+    """Las partes del tren corren en el grupo `suites`, junto con pruebas de iPhone que tampoco conviene estorbar."""
+    try:
+        tareas = json.loads(correr(['pueue', 'status', '--json', '--group', 'suites']))['tasks'].values()
+        # El estado es un texto (`Queued`) o un objeto con su nombre como única llave (`{"Running": …}`).
+        return any(t['group'] == 'suites' and {'Running', 'Queued'} & set([t['status']] if isinstance(t['status'], str) else t['status'])
+                   for t in tareas)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise SinLectura(f'pueue: {type(error).__name__}')
+
+
+def por_turno():
+    """Las entradas de RAIZ, empezando después de la que cortó la pasada anterior: así una muy lenta no tapa a las demás."""
+    corte = leer_json(ESTADO + '/corte.json').get('nombre', '')
+    return sorted(os.scandir(RAIZ), key=lambda e: (e.name <= corte, e.name))
+
+
 def pasada():
     encendido = os.path.exists(ESTADO + '/encendido')
-    if os.getloadavg()[0] > CARGA_MAXIMA:
-        anotar('sin-pasada', motivo='carga alta')
+    freno = 'carga alta' if os.getloadavg()[0] > CARGA_MAXIMA else 'el grupo suites tiene trabajo' if tren_ocupado() else ''
+    if freno:
+        anotar('sin-pasada', motivo=freno)
         return
     (citados, ilegibles), protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
     en_uso, leido = uso(), time.monotonic()
     ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
     limite = time.time() - HORAS * 3600
-    for entrada in os.scandir(RAIZ):
+    entradas, corte, faltan = por_turno(), {}, 0
+    for i, entrada in enumerate(entradas):
         nombre, ruta = entrada.name, entrada.path
         try:
             s = entrada.stat(follow_symlinks=False)
@@ -327,6 +363,10 @@ def pasada():
                     os.unlink(ruta)
         except FileNotFoundError:
             continue
+        except SinTiempo:
+            corte, faltan = dict(nombre=nombre), len(entradas) - i
+            sigue.update((e.name, ensayo[e.name]) for e in entradas[i:] if e.name in ensayo)
+            break
         except (OSError, SinLectura) as error:
             medida, motivo = dict(bytes=0), f'no se pudo comprobar: {error}'
         juicios.append((motivo or ('borrada' if encendido else 'borraría'), medida['bytes'], nombre))
@@ -341,14 +381,20 @@ def pasada():
                 anotar('borraría', medida, nombre)
             sigue[nombre] = propuesta
     guardar_json(ESTADO + '/ensayo.json', sigue)
+    guardar_json(ESTADO + '/corte.json', corte)
     with open(ESTADO + '/ultima.tsv', 'w', errors='surrogateescape') as f:
         f.writelines(f'{motivo}\t{tamano / 2**30:.4f}\t{nombre}\n' for motivo, tamano, nombre in sorted(juicios, key=lambda j: -j[1]))
     resumen = [f'{n} {m}' for m, n in cuenta.most_common()] + [f'{len(ilegibles)} encargos ilegibles'] * bool(ilegibles)
+    resumen += [f'cortada a los {PASADA_S} s, faltan {faltan}'] * bool(faltan)
     anotar('pasada', motivo='; '.join(['encendido' if encendido else 'ensayo'] + resumen))
 
 
 def main():
+    global FIN
+    FIN = time.monotonic() + PASADA_S
     os.nice(15)
+    # Disco en el nivel más bajo (IOPOL_THROTTLE) también cuando se corre a mano, sin el plist. Lo heredan git y lsof.
+    ctypes.CDLL(None).setiopolicy_np(0, 0, 3)
     os.makedirs(ESTADO, exist_ok=True)
     if os.path.exists(ESTADO + '/apagado'):
         return 0
