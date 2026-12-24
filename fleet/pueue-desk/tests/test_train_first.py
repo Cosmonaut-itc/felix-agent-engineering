@@ -1,5 +1,6 @@
 """A waiting merge-train part takes the next heavy turn; every other group keeps getting turns."""
 import copy
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -270,6 +271,16 @@ class TrainFirstTests(DeskFixture):
         self.release('hasito')
         self.assertEqual((self.engine.fence_reason('hasito'), self.reasons('hasito')), (None, ['pressure']))
 
+    def test_release_accepts_a_manual_pause_known_only_by_its_mark(self):
+        # A protective close with an unreadable state leaves the mark and nothing in SQLite.
+        self.engine.fence_pause('hasito')
+        self.assertNotIn('manual', self.reasons('hasito'))
+        try:
+            self.release('hasito')
+        except ValueError as error:
+            self.fail(error)
+        self.assertEqual((self.engine.fence_reason('hasito'), self.reasons('hasito')), (None, ['pressure']))
+
     def test_release_refuses_anything_but_a_plain_manual_pause(self):
         def refused(group):
             before = self.fingerprint()
@@ -290,13 +301,15 @@ class TrainFirstTests(DeskFixture):
 
 
     def test_release_command_needs_an_adopted_desk_and_a_group(self):
+        errors = io.StringIO()
         def run(*args, directory=self.engine.directory):
             with patch.object(control, 'STATE_DIR', directory), patch.object(control, 'Pueue', return_value=self.p), patch('sys.argv', ['control.py','soltar',*args]), \
-                 patch('sys.stderr'):
+                 patch('sys.stderr', errors):
                 control.main()
         self.engine.manual('hasito')
-        for args in ((), ('hasito','--host','mini'), ('ajeno',)):
+        for args, message in (((), 'soltar necesita un grupo del desk'), (('hasito','--host','mini'), 'soltar necesita un grupo del desk'), (('ajeno',), 'grupo desconocido')):
             with self.subTest(args=args), self.assertRaises(SystemExit):run(*args)
+            self.assertIn(message, errors.getvalue().splitlines()[-1])
         with self.assertRaises(ValueError):run('hasito', directory=self.root/'sin-adoptar')
         self.assertIn('manual', self.reasons('hasito'))
         run('hasito')

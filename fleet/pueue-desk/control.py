@@ -3458,13 +3458,14 @@ class MiniControl:
         """Turn a manual pause into a pressure one without opening; the next pass decides."""
         with self.connect() as db:
             state = self.state(db)
-        reasons = set(state['reasons'].get(group, []))
+        mark = self.fence_reason(group)
+        reasons = set(state['reasons'].get(group, [])) | ({mark} if mark else set())
         if 'manual' not in reasons or reasons - {'manual', 'pressure'}:
             raise ValueError('Sólo suelta un grupo con pausa manual y sin otra retención')
         if self.pueue.status()['groups'][group]['status'] != 'Paused':
             raise ValueError('El grupo no está en pausa')
         state.get('startup', {}).get('holds', {}).pop(group, None)
-        if self.fence_reason(group):
+        if mark:
             self.recover_pressure_fence(state, group, set())
         else:
             state['reasons'][group] = ['pressure']
