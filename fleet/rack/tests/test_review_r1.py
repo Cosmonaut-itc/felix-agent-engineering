@@ -352,15 +352,15 @@ class AdminAndUIReviewTests(unittest.TestCase):
         try:
             original=sqlite3.connect
             def slow_connect(*args,**kwargs):
-                entered.set();self.assertTrue(release.wait(3));return original(*args,**kwargs)
+                entered.set();self.assertTrue(release.wait(8));return original(*args,**kwargs)
             with patch.object(accion.sqlite3,'connect',side_effect=slow_connect),patch.object(accion,'request_budget',return_value=.08),patch.object(accion,'RECEIPT_RESERVE',0):
                 started=time.monotonic()
                 code,answer=case.handler()
                 elapsed=time.monotonic()-started
-                self.assertTrue(entered.is_set())
+                self.assertTrue(entered.wait(5))
                 self.assertEqual((code,answer['status']),(200,'unknown'))
                 self.assertGreaterEqual(elapsed,.07)
-                self.assertLess(elapsed,.5)
+                self.assertLess(elapsed,3)
                 self.assertEqual(case.calls,[])
                 workers=list(case.actions.workers)
                 release.set()

@@ -33,11 +33,17 @@ En sombra no edites `heads_autorizados`.
    En alto riesgo exige también **Verificado**. La suite completa la corre
    el tren sobre C, el commit candidato del lote, sólo en modo activo.
 2. En modo activo, un PR de alto riesgo, o uno que toca un patrón de
-   `sensibles` del repo en la configuración del tren (en Jale y en Hasito:
-   CI, despliegue, gobierno y lockfiles), queda en merge-ready hasta que su
-   head esté en `heads_autorizados`. En Jale y en Hasito no le pidas el OK a
-   Felix: lo autorizó por evidencia, en Jale el 2026-11-27 y en Hasito el
-   2026-11-30, con producción incluida desde el 2026-12-01. El APTO de
+   `sensibles` del repo en la configuración del tren (en Jale, en Hasito y
+   en Mitote: CI, despliegue, gobierno y lockfiles), queda en merge-ready
+   hasta que su head esté en `heads_autorizados`. En esos tres repos no le
+   pidas el OK a Felix: lo autorizó por evidencia, en Jale el 2026-11-27 y en
+   Hasito el 2026-11-30, con producción incluida desde el 2026-12-01, y en
+   Mitote el 2026-12-24. En Mitote ese permiso sólo cubre entrar a `main`, con
+   el PR solo en su lote. Ponle la etiqueta `alto-riesgo` antes de entregarlo:
+   el tren sólo conoce el alto riesgo por ella, y sin ella puede juntar con
+   otros el que no toca `sensibles` o sólo toca gobierno. Pídele el OK a Felix
+   para desplegar, encender agentes, tocar producción o llaves, borrar datos o
+   aceptar una falla. El APTO de
    la entrega debe ser un archivo local con ruta absoluta, no una URL de
    comentario, y traer `verificado` y una lista `revisores`. Esa lista lleva
    el veredicto del revisor GPT y el de Opus, los dos en `high` y sobre el mismo head:
@@ -48,7 +54,7 @@ En sombra no edites `heads_autorizados`.
                  {"modelo":"opus-5.6","esfuerzo":"high","veredicto":"APTO","head":"<SHA40>"}]}
    ```
 
-   Antes de entregar uno de esos PRs en Jale o en Hasito, mira el APTO que
+   Antes de entregar uno de esos PRs en alguno de los tres, mira el APTO que
    tienes. Un cierre por comando no es el veredicto de ninguno de los dos
    revisores, así que cada uno que no dio veredicto sobre el head cerrado lo
    da ahora. Si
@@ -65,7 +71,10 @@ En sombra no edites `heads_autorizados`.
    `${XDG_STATE_HOME:-~/.local/state}/pao-tren/ventanas/<owner>__<repo>.json`
    y en el evento `autorizado-apto-doble` del ledger. El tren sigue exigiendo
    CI verde y, con migración, el journal sincronizado con `main`. No edites
-   `heads_autorizados` a mano. En un repo activo que no sea Jale ni Hasito,
+   `heads_autorizados` a mano. Ese autorizador sólo recorre los repos cuya
+   configuración tiene `ventanas`. Mientras Mitote no la tenga, añades tú el
+   head con el APTO doble, como indica abajo la vía manual, y citas la decisión
+   del 2026-12-24. En un repo activo que no sea uno de esos tres,
    o sin `revisores`, el head espera a que Felix lo autorice con
    AskUserQuestion. Con su OK, añade
    el SHA40 a `repos["<owner/repo>"].heads_autorizados` en

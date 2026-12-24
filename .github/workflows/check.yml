@@ -65,6 +65,9 @@ jobs:
       - name: Test git-memoria
         if: runner.os == 'macOS'
         run: /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
+      - name: Test pueue-medidas
+        if: runner.os == 'Linux'
+        run: python3 -I -m unittest discover -s fleet/pueue-medidas/tests -v
       - name: Test temporales and old images cleanup
         if: runner.os != 'Windows'
         run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/temporales/tests -v
@@ -78,6 +81,21 @@ jobs:
           tests/pao-test.sh
           tests/felix-mode-scripts-test.sh
           tests/duplicate-session-guard-test.sh
+  guardia:
+    name: guardia, panel y vigía (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test pueue-desk
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/pueue-desk/tests -v
+      # Cada paso corre aunque otro falle, para ver todos los fallos en una corrida.
+      - name: Test rack
+        if: ${{ !cancelled() }}
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/rack/tests -v
+      - name: Test pao-vigia
+        if: ${{ !cancelled() }}
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/vigia/tests -v
   tren:
     strategy:
       fail-fast: false

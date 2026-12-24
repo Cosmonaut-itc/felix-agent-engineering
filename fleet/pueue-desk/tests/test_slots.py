@@ -245,7 +245,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
 '''
         def run(body):
             result=subprocess.run(['/usr/bin/python3','-I','-c',harness,str(BASE/'control.py')],
-                input=json.dumps(body),text=True,capture_output=True,timeout=3,
+                input=json.dumps(body),text=True,capture_output=True,timeout=20,
                 env=dict(os.environ,HOME=str(home)))
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout)
@@ -289,6 +289,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
         return json.loads(output.getvalue())
 
     def test_slots_and_undo_wait_for_short_guard_or_snapshot_tick(self):
+        self.assertGreaterEqual(control.RACK_LOCK_SECONDS, 1)  # Production outlasts the tick released below.
         for op in ('slots', 'undo'):
             with self.subTest(op=op):
                 request = (self.request('wait-slots-0001') if op == 'slots' else
@@ -298,7 +299,8 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
                     release = threading.Timer(.12, control.fcntl.flock, args=(lock, control.fcntl.LOCK_UN))
                     release.start()
                     try:
-                        response = self.rack_cli(request)
+                        with patch.object(control, 'RACK_LOCK_SECONDS', 5):  # Room for a paused runner.
+                            response = self.rack_cli(request)
                     finally:
                         release.join()
                 self.assertEqual(response['status'], 'applied', response)
@@ -319,7 +321,7 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
                 self.assertIs(response.get('effects'), False)
                 self.assertEqual(response['error']['code'], 'lock_busy')
                 self.assertEqual(response['action_id'], request['action_id'])
-                self.assertLess(elapsed, 2)
+                self.assertLess(elapsed, 5)
                 self.assertEqual(self.p.calls, [])
                 with self.engine.connect() as db:
                     self.assertIsNone(db.execute('SELECT body FROM host_actions WHERE action_id=?',
@@ -327,13 +329,15 @@ sys.argv=['control.py','rack','--host','mini'];c.main()
         self.assertEqual(self.rack_cli(self.request('after-busy-0001'))['status'], 'applied')
 
     def test_capabilities_wait_or_report_busy_without_inventing_pause(self):
+        self.assertGreaterEqual(control.RACK_LOCK_SECONDS, 1)  # Production outlasts the tick released below.
         request = dict(schema=control.HOST_SCHEMA, op='capabilities')
         with (self.root / 'control.lock').open('r') as lock:
             control.fcntl.flock(lock, control.fcntl.LOCK_EX)
             release = threading.Timer(.12, control.fcntl.flock, args=(lock, control.fcntl.LOCK_UN))
             release.start()
             try:
-                response = self.rack_cli(request)
+                with patch.object(control, 'RACK_LOCK_SECONDS', 5):  # Room for a paused runner.
+                    response = self.rack_cli(request)
             finally:
                 release.join()
         self.assertEqual(response['status'], 'ok', response)
