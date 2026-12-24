@@ -9,6 +9,7 @@ from unittest.mock import patch
 import unittest
 import test_desk_slots
 from test_desk_slots import BOOT, CONTROL_SOURCE, DeskFixture, load_source
+from test_startup import task as stored_task
 
 with tempfile.TemporaryDirectory(dir='/tmp') as folder:
     control = load_source(Path(folder)/'control.py', 'shipped_control_train', CONTROL_SOURCE)  # active table, not pinned
@@ -289,16 +290,81 @@ class TrainFirstTests(DeskFixture):
         refused('hasito')  # paused by pressure
         self.engine.manual('hasito')
         with self.engine.connect() as db:state = self.engine.state(db)
-        for extra in ('ambiguous','startup'):
-            with self.subTest(extra=extra):
-                state['reasons']['hasito'] = ['manual', extra]
-                with self.engine.connect(write=True) as db:self.engine.store(db, state)
-                refused('hasito')
+        state['reasons']['hasito'] = ['ambiguous', 'manual']
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        refused('hasito')
         state['reasons']['hasito'] = ['manual']
         with self.engine.connect(write=True) as db:self.engine.store(db, state)
         self.p.groups['hasito']['status'] = 'Running'
         refused('hasito')
 
+    def reboot(self, *paused):
+        """Pause by hand, stop Pueue and come back through the real preparer. The guard has not run yet."""
+        for group in paused:self.engine.manual(group)
+        self.processes, self.docker = [], None
+        def run(argv, **kwargs):
+            self.processes.append(argv)
+            if argv == ['/usr/bin/docker','info'] and self.docker:raise self.docker
+            return subprocess.CompletedProcess(argv, 1 if argv[0] == '/bin/ps' else 0, '', '')
+        processes = patch.object(control.subprocess, 'run', side_effect=run)
+        processes.start(); self.addCleanup(processes.stop)
+        state = self.state(); state['startup_version'] = 1
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        data = self.root/'data'; data.mkdir()
+        tasks = {i:dict(stored_task(t['id'], t['status'], t['group']), **t) for i, t in self.tasks.items()}
+        (data/'state.json').write_text(json.dumps(dict(groups=self.p.groups, tasks=tasks)))
+        with control.locked(self.engine.directory), patch.object(self.p, 'status', side_effect=subprocess.CalledProcessError(1, ['off'])):
+            image = control.prepare_start(self.engine, data/'state.json', dict(data=data, pid_file=self.root/'pid'))
+        self.p.groups, self.gen = image['groups'], self.gen[:-1]+'2'
+
+    def refused_release(self, group, message):
+        before = self.fingerprint(), len(self.p.calls)
+        with self.assertRaisesRegex(ValueError, message):self.release(group)
+        self.assertEqual((self.fingerprint(), len(self.p.calls)), before)
+
+    def test_after_a_reboot_released_groups_take_turns_and_the_rest_stay_closed(self):
+        for ident, group in enumerate(('hasito','jale','otros','caja'), 1):self.queue(ident, group)
+        self.queue(5, 'hasito')
+        groups = ('hasito','jale','otros','caja')
+        self.reboot(*control.GROUP_LIMITS)
+        busy = dict(self.low, cpu=40)
+        self.assertEqual(self.tick(busy, after=60*SECOND), [])
+        self.assertEqual(self.reasons('hasito'), ['manual','pressure','startup'])
+        for group in groups[:3]:self.release(group)
+        self.assertEqual([self.reasons(g) for g in groups], [['pressure']]*3+[['manual','pressure','startup']])
+        self.assertEqual({g['status'] for g in self.p.groups.values()}, {'Paused'})
+        self.assertNotIn('hasito', self.state()['startup']['holds'])
+        self.assertEqual(self.tick(busy, after=60*SECOND), [])
+        self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(5)], [[1],[2],[3],[5],[]])
+        opened = [self.tick(self.low, after=60*SECOND) for _ in range(6)]
+        self.assertEqual([len(turn) for turn in opened], [1,0,1,0,1,0])
+        self.assertEqual({g for turn in opened for g in turn}, set(groups[:3]))
+        self.assertEqual(self.p.groups['caja']['status'], 'Paused')
+
+    def test_after_a_reboot_release_waits_for_the_guard_and_for_docker(self):
+        self.reboot('hasito')
+        self.refused_release('hasito', 'Arranque sin verificar')
+        self.tick(self.high, after=60*SECOND)
+        for error in (subprocess.TimeoutExpired(['docker'], 5), subprocess.CalledProcessError(1, ['docker']), OSError('absent')):
+            self.docker = error
+            self.refused_release('hasito', 'Docker no responde')
+        self.docker = None
+        with patch.object(self.p, 'status', side_effect=subprocess.CalledProcessError(1, ['pueue'])), self.assertRaises(subprocess.CalledProcessError):
+            self.release('hasito')
+        self.assertEqual(self.reasons('hasito'), ['manual','pressure','startup'])
+        self.release('hasito')
+        self.assertEqual(self.reasons('hasito'), ['pressure'])
+
+    def test_after_a_reboot_release_refuses_a_pause_of_unknown_origin(self):
+        self.tick(self.low, after=60*SECOND)
+        state = self.state()
+        state['reasons']['hasito'] = []
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        self.p.groups['hasito']['status'] = 'Paused'  # paused straight in Pueue, by nobody we know
+        self.reboot('jale')
+        self.tick(self.high, after=60*SECOND)
+        self.assertEqual(self.state()['startup']['holds']['hasito'], 'pausa de origen desconocido')
+        self.refused_release('hasito', 'pausa de origen desconocido')
 
     def test_release_command_needs_an_adopted_desk_and_a_group(self):
         errors = io.StringIO()

@@ -105,6 +105,9 @@ Con presión no abre y conserva la pausa manual. Para devolver el grupo a la gua
 `ssh desk '/usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py soltar hasito'`.
 Cambia la pausa manual por una de presión, no abre el grupo ni arranca tareas, y la guardia decide desde su
 vuelta siguiente. Se niega si el grupo no tiene pausa manual o tiene además otra retención.
+Tras reiniciar el equipo funciona igual, grupo por grupo, cuando la guardia ya hizo su primera pasada y Docker
+responde; si no, se niega y dice por qué. Tampoco suelta un grupo retenido por una pausa de origen desconocido o
+una tarea ambigua: ésos se revisan y se abren con `reanudar`.
 El guardia respeta grupos previamente pausados. **Si el guardia ya había
 pausado el grupo, usar siempre el comando `pausar` anterior**: Pueue no distingue
 una segunda pausa manual de la suya. Ese comando retira la propiedad del guardia
@@ -894,6 +897,10 @@ Felix revisa la causa y resuelve por el SSH existente, por ejemplo:
 ```sh
 /usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py reanudar jale --host desk
 ```
+
+`reanudar` exige presión baja en ese momento y abre el grupo entero. Con varios
+grupos en pausa manual, usar `control.py soltar GRUPO`: la guardia los abre por
+turnos y admite tareas de una en una con presión media.
 
 La reanudación solicita admisión por el mismo motor; si falla Docker, presión,
 cuotas, generación o mantenimiento, conserva el cierre. Relanzar una tarea
