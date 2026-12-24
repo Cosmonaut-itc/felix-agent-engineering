@@ -101,6 +101,10 @@ Pausar a mano, dejando terminar tareas:
 Reanudar en un desk adoptado:
 `ssh desk '/usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py reanudar hasito'`.
 Ese comando retira la razón manual/ambigua y comprueba cuotas, horario, generación, presión y Docker antes de abrir.
+Con presión no abre y conserva la pausa manual. Para devolver el grupo a la guardia sin esperar a que baje:
+`ssh desk '/usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py soltar hasito'`.
+Cambia la pausa manual por una de presión, no abre el grupo ni arranca tareas, y la guardia decide desde su
+vuelta siguiente. Se niega si el grupo no tiene pausa manual o tiene además otra retención.
 El guardia respeta grupos previamente pausados. **Si el guardia ya había
 pausado el grupo, usar siempre el comando `pausar` anterior**: Pueue no distingue
 una segunda pausa manual de la suya. Ese comando retira la propiedad del guardia
@@ -343,8 +347,8 @@ protector contiene exactamente `pressure\n` sólo si la guardia leyó el estado 
 esa pasada y no había razones `manual` ni `ambiguous`; sin esa prueba escribe
 `manual\n`. Un fallo al soltar propiedad tras un arranque externo siempre escribe
 `manual\n`; también se sube una marca pressure si no pudo retirarse antes de
-soltar esa propiedad. Una marca previa distinta de los bytes exactos `pressure\n` nunca se
-rebaja a presión; contenido vacío, desconocido, ilegible o un enlace roto retiene
+soltar esa propiedad. La guardia nunca rebaja a presión una marca previa distinta de
+los bytes exactos `pressure\n`; contenido vacío, desconocido, ilegible o un enlace roto retiene
 como manual. La marca no asigna cuotas ni evita los gates de admisión.
 
 El preparador del reinicio incorpora la marca antes de inferir pausas sin dueño.
@@ -352,8 +356,9 @@ En la primera pasada sana, la guardia guarda `pressure` en SQLite y **después**
 borra su marca; la presión y los gates normales deciden cuándo reabrir.
 `pausar GRUPO` sube una marca existente a `manual\n` con fsync antes de guardar
 la pausa manual o enviar su RPC; sin marca no crea una. Las marcas manuales
-siguen reteniendo después de reparar SQLite y sólo `control.py reanudar GRUPO`
-(con `--host mini` en la Mini), con reconciliación y sensores frescos, las retira.
+siguen reteniendo después de reparar SQLite. Sólo las retiran `control.py reanudar GRUPO`
+(con `--host mini` en la Mini), con reconciliación y sensores frescos, y en el desk
+`control.py soltar GRUPO`, que las cambia por una pausa por presión sin abrir.
 No borrar marcas a mano para recuperar admisión.
 
 En la Mini, la generación se identifica con el `pid_path` configurado, su fecha y la identidad
@@ -1380,6 +1385,12 @@ hexadecimales y `sha=` igual al principio de ese commit. El motor trabaja en una
 copia sin `origin` cuya carpeta se llama como el commit, y `remote-run` escribe ese
 nombre; una sesión lleva el nombre de su repositorio. Evita accidentes, no es una
 credencial. Si la etiqueta falta o no cumple, la tarea espera como cualquiera.
+
+El lanzador de Jale no pone etiqueta. Sus partes se reconocen, en cualquier grupo menos
+`rapidas`, por el registro que él guarda en `~/.local/state/jale/pueue/claves/` al admitir una
+clave del tren, `pao-jale-` y 64 hexadecimales: el id y la carpeta del trabajo deben ser los de
+la orden en fila. Una parte que cae de Boat al desk con otra clave espera como cualquiera, igual
+que si el registro falta o no se puede leer.
 
 Los demás grupos conservan su turno: el tren ocupa como máximo los lugares de sus
 grupos y, con ellos llenos, deja de competir. Si una parte del tren no puede arrancar

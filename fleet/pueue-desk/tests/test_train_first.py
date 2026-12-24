@@ -1,5 +1,6 @@
 """A waiting merge-train part takes the next heavy turn; every other group keeps getting turns."""
 import copy
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -185,6 +186,134 @@ class TrainFirstTests(DeskFixture):
         self.assertEqual(self.tick(self.high, after=120*SECOND), [])
         self.engine.manual('mitote-tren')
         self.assertNotIn(1, self.tick(self.mid, after=60*SECOND)+self.tick(after=120*SECOND))
+
+
+    def jale(self, ident, ref='job-Abcd1234', key='pao-jale-'+'7'*64+'.inicial', group='pesadas', claim=None, **fields):
+        """Queue a task as Jale's launcher does: no label, and a claim under its key."""
+        if not hasattr(self, 'claims'):
+            queue = self.root/'jale-pueue'
+            self.claims = queue/'claves'; self.claims.mkdir(parents=True)
+            place = patch.object(control, 'JALE_QUEUE', queue); place.start(); self.addCleanup(place.stop)
+        self.queue(ident, group)
+        self.tasks[str(ident)]['command'] = f'exec bash {control.JALE_QUEUE}/{ref}/task.sh'
+        if key:
+            (self.claims/(key+'.json')).write_text(claim if claim is not None else json.dumps(dict(dict(id=str(ident),ref=ref,sha=SHA), **fields)))
+
+    def test_jale_train_part_takes_the_next_turn_in_any_heavy_group(self):
+        for phase in ('inicial','relevo'):
+            for group in ('pesadas','jale'):
+                with self.subTest(phase=phase, group=group):
+                    self.tasks.clear()
+                    self.queue(1,'otros'); self.queue(2,group); self.jale(3, key='pao-jale-'+'7'*64+'.'+phase, group=group)
+                    self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(3)], [[3],[1],[2]])
+                    (self.claims/('pao-jale-'+'7'*64+'.'+phase+'.json')).unlink()
+
+    def test_jale_train_part_starts_by_id_with_low_pressure(self):
+        self.queue(1,'otros'); self.queue(2,'pesadas'); self.jale(3)
+        self.assertEqual(self.tick(after=120*SECOND), [3])
+
+    def test_jale_work_without_an_exact_train_claim_keeps_todays_order(self):
+        key = 'pao-jale-'+'7'*64+'.inicial'
+        cases = dict(no_claim=dict(key=None), session=dict(key='jale-'+'7'*40+'.inicial'), short=dict(key='pao-jale-'+'7'*63+'.inicial'),
+                     suffix=dict(key=key+'.tmp'), other_task=dict(id='9'), other_job=dict(ref_claim='job-Zzzz9999'), number=dict(id=2),
+                     broken=dict(claim='{'), listed=dict(claim='[]'), unhashable=dict(id=[]), empty=dict(claim='{}'))
+        for name, case in cases.items():
+            with self.subTest(name=name):
+                self.tasks.clear()
+                for path in self.claims.iterdir() if hasattr(self,'claims') else ():path.unlink()
+                other = case.pop('ref_claim', None)
+                self.queue(1,'otros'); self.jale(2, **case)
+                if other:(self.claims/(key+'.json')).write_text(json.dumps(dict(id='2',ref=other)))
+                self.assertEqual([self.tick(self.mid, after=60*SECOND) for _ in range(2)], [[1],[2]])
+
+    def test_jale_claim_never_covers_another_command(self):
+        self.jale(2)
+        order = self.tasks['2']['command']
+        for command in (None, 'true; '+order, order+' x', order.replace('task.sh','body.sh'), order.replace('jale-pueue','ajeno'), order.replace('exec bash','exec  bash')):
+            with self.subTest(command=command):
+                self.assertEqual(control.jale_train_ids({'2':dict(self.tasks['2'], command=command)}), set())
+        self.assertEqual(control.jale_train_ids(self.tasks), {2})
+
+    def test_one_unreadable_claim_hides_no_other_and_a_missing_folder_is_no_train(self):
+        self.jale(2)
+        (self.claims/('pao-jale-'+'1'*64+'.inicial.json')).mkdir()
+        (self.claims/('pao-jale-'+'2'*64+'.inicial.json')).write_bytes(b'\xff')
+        self.assertEqual(control.jale_train_ids(self.tasks), {2})
+        self.claims.rename(self.root/'fuera')
+        self.assertEqual(control.jale_train_ids(self.tasks), set())
+
+    def release(self, group):
+        with control.locked(self.engine.directory):self.engine.release(group)
+
+    def reasons(self, group):
+        with self.engine.connect() as db:return self.engine.state(db)['reasons'].get(group)
+
+    def test_released_pause_opens_nothing_and_the_next_pass_decides(self):
+        self.queue(1,'hasito')
+        self.engine.manual('hasito')
+        self.assertEqual(self.tick(self.mid, after=60*SECOND), [])
+        before = len(self.p.calls)
+        self.sample = self.high
+        self.release('hasito')
+        self.assertEqual([c for c in self.p.calls[before:] if c[0] != 'status'], [])
+        self.assertEqual(self.reasons('hasito'), ['pressure'])
+        self.assertEqual(self.last(), dict(self.last(), evento='pausa_suelta', grupo='hasito'))
+        self.assertEqual(self.tick(self.high, after=60*SECOND), [])
+        self.assertEqual(self.tick(self.mid, after=60*SECOND), [1])
+
+    def test_release_removes_the_pause_mark_only_after_saving_the_new_owner(self):
+        self.engine.fence_pause('hasito', 'pressure')
+        self.engine.manual('hasito')
+        self.assertEqual(self.engine.fence_reason('hasito'), 'manual')
+        with patch.object(self.engine, 'store', side_effect=OSError('disk')), self.assertRaises(OSError):
+            self.release('hasito')
+        self.assertEqual((self.engine.fence_reason('hasito'), 'manual' in self.reasons('hasito')), ('manual', True))
+        self.release('hasito')
+        self.assertEqual((self.engine.fence_reason('hasito'), self.reasons('hasito')), (None, ['pressure']))
+
+    def test_release_accepts_a_manual_pause_known_only_by_its_mark(self):
+        # A protective close with an unreadable state leaves the mark and nothing in SQLite.
+        self.engine.fence_pause('hasito')
+        self.assertNotIn('manual', self.reasons('hasito'))
+        try:
+            self.release('hasito')
+        except ValueError as error:
+            self.fail(error)
+        self.assertEqual((self.engine.fence_reason('hasito'), self.reasons('hasito')), (None, ['pressure']))
+
+    def test_release_refuses_anything_but_a_plain_manual_pause(self):
+        def refused(group):
+            before = self.fingerprint()
+            with self.assertRaises(ValueError):self.release(group)
+            self.assertEqual(self.fingerprint(), before)
+        refused('hasito')  # paused by pressure
+        self.engine.manual('hasito')
+        with self.engine.connect() as db:state = self.engine.state(db)
+        for extra in ('ambiguous','startup'):
+            with self.subTest(extra=extra):
+                state['reasons']['hasito'] = ['manual', extra]
+                with self.engine.connect(write=True) as db:self.engine.store(db, state)
+                refused('hasito')
+        state['reasons']['hasito'] = ['manual']
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        self.p.groups['hasito']['status'] = 'Running'
+        refused('hasito')
+
+
+    def test_release_command_needs_an_adopted_desk_and_a_group(self):
+        errors = io.StringIO()
+        def run(*args, directory=self.engine.directory):
+            with patch.object(control, 'STATE_DIR', directory), patch.object(control, 'Pueue', return_value=self.p), patch('sys.argv', ['control.py','soltar',*args]), \
+                 patch('sys.stderr', errors):
+                control.main()
+        self.engine.manual('hasito')
+        for args, message in (((), 'soltar necesita un grupo del desk'), (('hasito','--host','mini'), 'soltar necesita un grupo del desk'), (('ajeno',), 'grupo desconocido')):
+            with self.subTest(args=args), self.assertRaises(SystemExit):run(*args)
+            self.assertIn(message, errors.getvalue().splitlines()[-1])
+        with self.assertRaises(ValueError):run('hasito', directory=self.root/'sin-adoptar')
+        self.assertIn('manual', self.reasons('hasito'))
+        run('hasito')
+        self.assertEqual(self.reasons('hasito'), ['pressure'])
 
 
 if __name__ == '__main__':
