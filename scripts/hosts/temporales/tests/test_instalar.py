@@ -60,7 +60,8 @@ class Instaladores(unittest.TestCase):
 
     def test_mini_instala_lo_del_commit_sin_encender(self):
         self.proteger()
-        (self.carpeta / 'temporales.py').write_text('cambio sin commitear\n')
+        for nombre in ('temporales.py', 'com.cosmonaut.temporales.plist'):
+            (self.carpeta / nombre).write_text('cambio sin commitear\n')
         r = self.instalar('mini')
         self.assertEqual(r.returncode, 0, r.stderr)
         destino = self.casa / '.local/share/pao/temporales'
@@ -89,7 +90,8 @@ class Instaladores(unittest.TestCase):
         self.assert_nada_instalado()
 
     def test_desk_instala_y_activa_el_temporizador(self):
-        (self.carpeta / 'imagenes.py').write_text('cambio sin commitear\n')
+        for nombre in ('imagenes.py', 'imagenes-viejas.service', 'imagenes-viejas.timer'):
+            (self.carpeta / nombre).write_text('cambio sin commitear\n')
         r = self.instalar('desk')
         self.assertEqual(r.returncode, 0, r.stderr)
         destino = self.casa / '.local/share/pao/imagenes'
@@ -97,6 +99,8 @@ class Instaladores(unittest.TestCase):
         unidades = self.casa / '.config/systemd/user'
         self.assertEqual(sorted(p.name for p in unidades.iterdir()),
                          ['imagenes-viejas.service', 'imagenes-viejas.timer'])
+        for unidad in unidades.iterdir():
+            self.assertEqual(unidad.read_bytes(), (FUENTE / unidad.name).read_bytes())
         self.assertIn('sha=', (destino / 'version').read_text())
         self.assertIn('systemctl --user enable --now imagenes-viejas.timer', self.ordenes())
 

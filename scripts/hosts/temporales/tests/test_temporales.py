@@ -54,6 +54,7 @@ class Base(unittest.TestCase):
         base.close()
         self.hilo('abierto')
         self.pueue()
+        self.docker('')
         self.origen = self.base / 'origen.git'
         self.git('init', '-q', '--bare', '-b', 'main', self.origen)
         self.nuestro = self.clon(self.casa / 'VSCODE/nuestro')
@@ -96,6 +97,11 @@ class Base(unittest.TestCase):
         dato = {'tasks': {str(i): {'group': g, 'status': e if e == 'Queued' else {e: {}}} for i, (g, e) in enumerate(tareas)}}
         falso = self.falsos / 'pueue'
         falso.write_text(f"#!/bin/sh\ncat <<'E'\n{json.dumps(dato)}\nE\nexit {salida}\n")
+        falso.chmod(0o755)
+
+    def docker(self, montaje, salida=0):
+        falso = self.falsos / 'docker'
+        falso.write_text(f'#!/bin/sh\n[ "$*" = "ps -q" ] && echo c1\n[ "$1 $4" = "inspect c1" ] && echo "{montaje}"\nexit {salida}\n')
         falso.chmod(0o755)
 
     def encender(self):
@@ -163,7 +169,10 @@ class Plazos(Base):
         self.addCleanup(destino.cleanup)
         enlazado = os.path.basename(destino.name)
         os.symlink('/tmp/' + enlazado, self.encargos / 'enlace')
-        nombrados = ['pt-en-mensaje', 'pt-en-turno', 'pt-en-encargo', 'pt-en-la-frontera', enlazado]
+        pegados = ['pt-tras-color', 'pt-tras-opcion', 'pt-doble-barra']
+        self.mensaje('\x1b[36m/tmp/pt-tras-color\x1b[0m')
+        self.mensaje('tar -C/tmp/pt-tras-opcion y /tmp//pt-doble-barra')
+        nombrados = pegados + ['pt-en-mensaje', 'pt-en-turno', 'pt-en-encargo', 'pt-en-la-frontera', enlazado]
         # Al inicio de una línea: en el JSON queda como \n/tmp/.
         self.mensaje('Mira:\n/tmp/pt-en-mensaje/x y sigue.')
         self.mensaje('salida en /private/tmp/pt-en-turno.', tabla='turn_items')
@@ -172,6 +181,8 @@ class Plazos(Base):
         (self.encargos / 'largo.log').write_text(' ' * (2**20 - 9) + '/tmp/pt-en-la-frontera')
         self.hilo('cerrado', archivado='2026-01-01')
         self.mensaje('/tmp/pt-de-archivado', hilo='cerrado')
+        (self.casa / '.claude/orchestrate/units.tsv').write_text('/tmp/pt-en-programa')
+        nombrados.append('pt-en-programa')
         for nombre in nombrados + ['pt-de-archivado']:
             self.escribir(nombre + '/a')
         self.pasar(71)
@@ -199,6 +210,15 @@ class SeQuedan(Base):
         self.assertFalse(self.queda('pt-libre'))
         self.assertEqual(self.motivos(), {'pt-abierto': 'en uso', 'pt-orden': 'en uso', 'pt-libre': 'borrada'})
 
+    def test_montado_en_un_contenedor_en_marcha(self):
+        self.encender()
+        self.escribir('pt-montado/datos/a')
+        self.escribir('pt-libre/a')
+        self.docker(self.raiz / 'pt-montado/datos')
+        self.pasar()
+        self.assertEqual(self.motivos(), {'pt-montado': 'en uso', 'pt-libre': 'borrada'})
+        self.assertTrue(self.queda('pt-montado/datos/a'))
+
     def test_git(self):
         self.encender()
         sucio = self.clon(self.raiz / 'pt-sucio')
@@ -213,6 +233,10 @@ class SeQuedan(Base):
         self.git('-C', stash, 'stash')
         self.git('clone', '-q', '--bare', self.origen, self.raiz / 'pt-bare')
         self.git('clone', '-q', self.raiz / 'pt-bare', self.raiz / 'pt-origen-temporal')
+        self.git('clone', '-q', f"file://{self.raiz / 'pt-bare'}", self.raiz / 'pt-origen-temporal-url')
+        reflog = self.clon(self.raiz / 'pt-reflog')
+        self.git('-C', reflog, 'commit', '-qm', 'local', '--allow-empty')
+        self.git('-C', reflog, 'reset', '-q', '--hard', 'origin/main')
         self.git('-C', self.nuestro, 'worktree', 'add', '-q', '--detach', self.raiz / 'pt-worktree')
         compartido = self.clon(self.raiz / 'pt-con-copias')
         self.git('-C', compartido, 'worktree', 'add', '-q', '--detach', self.base / 'fuera')
@@ -229,7 +253,10 @@ class SeQuedan(Base):
             'pt-sin-seguimiento': 'Git: cambios sin guardar',
             'pt-commits': 'Git: commits que su origen no tiene',
             'pt-stash': 'Git: commits que su origen no tiene',
+            'pt-reflog': 'Git: commits que su origen no tiene',
+            'pt-bare': 'Git: commits que su origen no tiene',
             'pt-origen-temporal': 'Git: su origen también es temporal',
+            'pt-origen-temporal-url': 'Git: su origen también es temporal',
             'pt-origen-ido': 'Git: su origen ya no existe',
             'pt-worktree': 'Git: worktree de otro repositorio',
             'pt-con-copias': 'Git: otras copias dependen de ella',
@@ -247,11 +274,13 @@ class SeQuedan(Base):
         for i, donde in enumerate(('.t3/projects/p', '.t3/projects/grupo/p', 'VSCODE/GRUPO/p', '.local/share/personal-agent-orchestration')):
             otro = self.casa / donde
             self.git('init', '-q', otro)
-            self.escribir(otro / f'src{i}/a.py')
+            self.escribir(otro / f'src{i}/a.py', f'print({i}, "nuestro")\n')
             self.git('-C', otro, 'add', '.')
             self.escribir(f'pt-{i}/src{i}/a.py', 'print("sólo aquí")\n')
+            self.escribir(f'pt-igual-{i}/src{i}/a.py', f'print({i}, "nuestro")\n')
         self.pasar()
-        self.assertEqual(self.motivos(), {f'pt-{i}': f'código que Git no tiene: pt-{i}/src{i}/a.py' for i in range(4)})
+        self.assertEqual(self.motivos(), {**{f'pt-{i}': f'código que Git no tiene: pt-{i}/src{i}/a.py' for i in range(4)},
+                                          **{f'pt-igual-{i}': 'borrada' for i in range(4)}})
 
     def test_codigo_suelto_en_la_raiz_del_repositorio_o_de_tmp(self):
         self.encender()
@@ -267,6 +296,48 @@ class SeQuedan(Base):
                                           'pt-raiz': 'código que Git no tiene: pt-raiz/copia/package.json',
                                           'pt-otra-cosa': 'borrada'})
 
+    def test_codigo_nuevo_o_sin_el_principio_de_su_ruta_en_una_copia_nuestra(self):
+        self.encender()
+        largo = 'print("un archivo nuestro")\n' * 20
+        self.escribir(self.nuestro / 'packages/caja/caja/calculo.py', largo)
+        self.escribir(self.nuestro / 'packages/caja/caja/semana.py', largo + '1')
+        self.escribir(self.nuestro / 'packages/caja/caja/corto.py', '1\n')
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'b')
+        self.escribir('pt-nuevo/head/scripts/a.py', 'print(1)\n')
+        self.escribir('pt-nuevo/head/scripts/otra/nuevo.py', 'print("sólo aquí")\n')
+        self.escribir('pt-paquete/caja/calculo.py', largo)
+        self.escribir('pt-paquete/caja/semana.py', largo + 'sólo aquí')
+        self.escribir('pt-paquete-igual/caja/calculo.py', largo)
+        self.escribir('pt-paquete-igual/salida.txt', 'no es código')
+        self.escribir('pt-ajeno/caja/corto.py', '1\n')
+        self.escribir('pt-ajeno/otro.py', 'print("de otro proyecto")\n')
+        self.pasar()
+        self.assertEqual(self.motivos(), {
+            'pt-nuevo': 'código que Git no tiene: pt-nuevo/head/scripts/otra/nuevo.py',
+            'pt-paquete': 'código que Git no tiene: pt-paquete/caja/semana.py',
+            'pt-paquete-igual': 'borrada', 'pt-ajeno': 'borrada'})
+
+    def test_las_llaves_que_git_ya_tiene_se_quedan_y_se_cuentan_aparte(self):
+        self.encender()
+        self.escribir(self.nuestro / 'pruebas/token.txt', 'de mentira')
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'b')
+        self.escribir('pt-en-git/token.txt', 'de mentira')
+        self.escribir('pt-en-git/relleno', 'x' * 2**25)
+        self.escribir('pt-mezcla/token.txt', 'de mentira')
+        self.escribir('pt-mezcla/otro/token.txt', 'de verdad')
+        # Sin la llave tampoco se borraría: no cuenta como espacio que se ganaría.
+        sucio = self.clon(self.raiz / 'pt-sucio')
+        self.escribir(sucio / 'token.txt', 'de mentira')
+        self.pasar()
+        self.assertEqual(self.motivos(), {
+            'pt-en-git': 'posible llave que Git ya tiene: pt-en-git/token.txt',
+            'pt-mezcla': 'posible llave: pt-mezcla/otro/token.txt', 'pt-sucio': 'Git: cambios sin guardar'})
+        self.assertTrue(self.queda('pt-en-git/token.txt'))
+        self.assertIn('1 posible llave que Git ya tiene (0.03 GiB)', self.registro('pasada')[0])
+        self.assertIn('1 posible llave (0.00 GiB)', self.registro('pasada')[0])
+
     def test_nombres_que_la_regla_no_sabe_buscar(self):
         self.encender()
         nombres = ('pt con espacio', 'pt-año', 'pt,coma', 'pt=igual', 'pt~virgulilla', 'pt-punto.')
@@ -274,6 +345,15 @@ class SeQuedan(Base):
             self.escribir(nombre + '/a')
         self.pasar(73)
         self.assertEqual([n for n in nombres if not self.queda(n)], [])
+
+    def test_no_corre_lo_que_configure_una_copia(self):
+        self.encender()
+        sonda = self.falsos / 'sonda'
+        sonda.write_text(f'#!/bin/sh\ntouch {self.base}/corrió\n')
+        sonda.chmod(0o755)
+        self.git('-C', self.clon(self.raiz / 'pt-clon'), 'config', 'core.fsmonitor', sonda)
+        self.pasar()
+        self.assertFalse((self.base / 'corrió').exists())
 
     def test_un_clon_parcial_no_sale_a_la_red(self):
         self.encender()
@@ -300,12 +380,19 @@ class SeQuedan(Base):
                   'gcp-credentials.json', 'application_default_credentials.json', '.pypirc', '.htpasswd', 'kubeconfig',
                   'AuthKey_ABC123.p8', 'a.ppk', 'a.gpg', 'id_dsa', 'service-account.json', 'serviceAccountKey.json',
                   'cookies.txt', 'cookiejar', 'Cookies', 'tokens.json', 'accessToken.json', 'apikey.txt', 'keys.json',
-                  'passwords.txt', 'contraseñas.txt', 'claves.txt', 'llave.txt', 'secrets.sh', 'token-prod.sh']
+                  'client_secret_1-a.apps.googleusercontent.com.json', 'clientSecret.json', 'p-firebase-adminsdk-a-0.json',
+                  'privatekey.txt', 'secretkey.txt', 'github_ed25519', 'deploy_rsa', 'a.kdbx', 'idToken.txt', 'jwt.txt',
+                  'jwt-nube', 'passwd', 'cookies.jar', 'cookies-prod.txt', 'storageState-admin.json', 'session-admin.json',
+                  'prod.env.local', 'prod.env.bak', 'passwords.txt', 'contraseñas.txt', 'claves.txt', 'llave.txt', 'secrets.sh', 'token-prod.sh',
+                  'credenciales.json', 'creds.json', 'keyfile.json', 'firma.keychain-db', 'keystore.properties',
+                  'llave-privada.asc']
         for n, llave in enumerate(llaves):
             self.escribir(f'pt-llave-{n}/dentro/{llave}')
         self.escribir('pt-suelta.pem')
         self.escribir('pt-no-es/.env.example')
         self.escribir('pt-no-es/token.ts')
+        self.escribir('pt-no-es/monkey.json')
+        self.escribir('pt-no-es/environment.txt')
         self.escribir('pt-no-es/vacio/.env', '')
         self.pasar()
         self.assertEqual([l for n, l in enumerate(llaves) if not self.queda(f'pt-llave-{n}/dentro/{l}')], [])
@@ -397,6 +484,16 @@ class Frenos(Base):
         self.assert_sin_lectura()
         (self.falsos / 'lsof').write_text('#!/bin/sh\necho n/una\n')
         self.assert_sin_lectura()
+
+    def test_si_ps_no_da_nada(self):
+        (self.falsos / 'ps').write_text('#!/bin/sh\nexit 0\n')
+        (self.falsos / 'ps').chmod(0o755)
+        self.assert_sin_lectura()
+
+    def test_con_docker_apagado_la_pasada_sigue(self):
+        self.docker('', salida=1)
+        self.pasar()
+        self.assertFalse(self.queda('pt-viejo'))
 
     def test_sin_ningun_hilo_abierto(self):
         base = sqlite3.connect(self.hilos)
@@ -515,6 +612,14 @@ class Frenos(Base):
         os.kill(int((self.base / 'pid').read_text()), 15)
         self.assertTrue(self.queda('pt-se-abre/scripts/a.py'))
         self.assertEqual(self.motivos()['pt-se-abre'], 'cambió durante la pasada')
+
+    def test_lo_que_un_proceso_nombra_entre_medir_y_borrar_se_queda(self):
+        clon = self.clon(self.raiz / 'pt-se-nombra')
+        self.git_falso(f'"{clon}"', f'(exec sh -c "sleep 20; :" /tmp/pt-se-nombra) >/dev/null 2>&1 & echo $! > {self.base}/pid')
+        self.pasar()
+        os.kill(int((self.base / 'pid').read_text()), 15)
+        self.assertTrue(self.queda('pt-se-nombra'))
+        self.assertEqual(self.motivos()['pt-se-nombra'], 'cambió durante la pasada')
 
     def test_lo_que_cambia_entre_medir_y_borrar_se_queda(self):
         clon = self.clon(self.raiz / 'pt-cambia')

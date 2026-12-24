@@ -34,6 +34,8 @@ if args[:2] == ['image', 'ls']:
 elif args[:2] == ['image', 'inspect']:
     print(json.dumps([imagenes[args[2]]]))
 elif args[0] == 'ps':
+    if estado.get('ps_falla'):
+        sys.exit('Error response from daemon')
     time.sleep(estado.get('ps_tarda', 0))
     if imagenes[args[-1].split('=')[1]].get('en_uso'):
         print('abc123')
@@ -147,6 +149,11 @@ class Imagenes(unittest.TestCase):
         self.pasar(codigo=3)
         self.assertEqual(self.quedan(), [0])
         self.assertEqual(self.registro()[0][0], 'parada')
+
+    def test_para_si_docker_ps_falla(self):
+        self.docker(imagen('jale-r2-probe:a'), ps_falla=True)
+        self.pasar(codigo=3)
+        self.assertEqual(self.quedan(), [0])
 
     def test_para_si_docker_ps_tarda(self):
         self.docker(imagen('jale-r2-probe:a'), imagen('jale-r2-probe:b'), ps_tarda=3)

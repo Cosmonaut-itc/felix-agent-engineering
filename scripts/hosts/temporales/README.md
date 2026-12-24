@@ -11,22 +11,30 @@ T3 Code o un archivo de encargo, aguantan 72 h.
 
 Nunca borra:
 
-- algo abierto por un proceso o nombrado en la orden de uno;
+- algo abierto por un proceso, nombrado en la orden de uno o montado en un
+  contenedor en marcha;
 - un worktree de otro repositorio, un clon con otras copias, cambios sin
   guardar, commits o stashes que su origen no tiene, o un origen local que
   también es temporal o ya no existe;
-- archivos con la ruta de uno de nuestros repositorios cuyo contenido Git no
-  tiene. Los de la raíz (`package.json`) cuentan si junto a ellos hay otro
-  del mismo repositorio dentro de una carpeta. Los repositorios son los clones
-  que encuentre en las carpetas de `CLONES`;
-- lo que contenga archivos que parezcan llaves o contraseñas (`.env`, `.pem`,
-  `auth.json`, tokens, cookies y similares);
+- copias de nuestros repositorios con código que Git no tiene. Una entrada es
+  copia nuestra si trae un archivo con la ruta de uno nuestro o con el mismo
+  contenido; entonces la protege cualquier archivo de código que ningún clon
+  tenga, aunque sea nuevo o esté en otra carpeta. Los repositorios son los
+  clones que encuentre en las carpetas de `CLONES`;
+- lo que contenga archivos cuyo nombre parezca de llave o contraseña (`.env`,
+  `.pem`, `auth.json`, tokens, cookies y similares), también cuando Git ya
+  tiene ese archivo. Ese caso lleva su propio motivo, `posible llave que Git
+  ya tiene`, para saber cuánto suma;
 - nombres con espacios, acentos u otros signos fuera de `A-Za-z0-9._@+-`, o
   con punto final: no los sabría buscar en hilos, encargos y procesos;
 - entradas que no son archivo ni carpeta (enlaces, sockets), lo de otro dueño
   y lo que tenga otro volumen montado dentro;
 - nombres ocultos, `claude-*`, `com.apple*` y los patrones de
   `protegidos.txt`.
+
+Lo que no puede saber: si una carpeta sin `.git` es la copia de un repositorio
+que no tiene clon en esas carpetas, no hay con qué compararla y se trata como
+cualquier temporal. Para conservarla más de 72 h, ponla en `protegidos.txt`.
 
 Si no puede leer hilos, encargos, procesos, los clones o `protegidos.txt`, no
 borra nada y anota `sin-lectura`. Un archivo o una carpeta sueltos sin permiso
@@ -51,7 +59,8 @@ Estado, en `~/.local/state/pao/temporales/`:
 - `apagado`: detiene la pasada, también a la mitad.
 - `registro.tsv`: hora UTC, acción, GiB, nombre y motivo. `borrada-a-medias`
   es una carpeta que perdió parte de su contenido antes de un error; los GiB
-  son los que tenía.
+  son los que tenía. `pasada` cierra cada vuelta con cuántas entradas y GiB
+  hay por motivo.
 - `ultima.tsv`: la última pasada, motivo por entrada, GiB y nombre.
 
 Instalar, en la Mini y desde un commit que ya esté en `origin/main`:

@@ -28,17 +28,17 @@ ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
 CLONES = [CASA + p for p in ('/.t3/projects/*', '/.t3/projects/*/*', '/VSCODE/*', '/VSCODE/*/*', '/.local/share/personal-agent-orchestration')]
 # La sesión de Claude y lo de macOS tienen su propia limpieza. Los nombres propios de la máquina van en protegidos.txt.
 PROTEGIDOS = ['.*', 'claude-*', 'com.apple*']
-# En el JSON de la base, una ruta al inicio de una línea va precedida por las dos letras de `\n`.
-NOMBRE = re.compile(rb'(?:(?<![\w.])|(?<=\\[ntr]))(?:/private)?/tmp/([A-Za-z0-9._@+-]+)')
-LLAVE = re.compile(r"""^(
-    \.env.* | .*\.env | \.dev\.vars | \.netrc | \.pgpass | \.npmrc | \.pypirc | \.htpasswd | kubeconfig | auth\.json
-    | .*\.(pem|p8|p12|pfx|ppk|gpg|key|keystore|jks|mobileprovision) | id_(rsa|dsa|ed25519|ecdsa).*
-    | .*credentials?.* | .*service-?account.*\.json | .*cookies?(-?jar)?(\.(json|sqlite|db|txt))?
-    | .*(storage-?state|session)\.(json|sqlite|db)
-    | (.*[-_.]|.*(api|access|auth|refresh|account))?(tokens?|secreto?s?|passwords?|contrase.{1,2}as?|claves?|llaves?|keys?)
-      ([-_.][^.]*)?(\.(txt|json|env|ya?ml|sh))?
-    )$""", re.I | re.X)
+# Sin mirar qué hay antes: en los hilos una ruta viene pegada a un salto de línea, a un color de terminal o a una opción.
+NOMBRE = re.compile(rb'/tmp/+([A-Za-z0-9._@+-]+)')
+# Raíces en cualquier parte del nombre; las palabras cortas o comunes, sólo entre separadores.
+LLAVE = re.compile(r"""
+    secret | passw | pgpass | contrase | creden[ct]ial | cookie | jwt | storage[-_.]?state | adminsdk | service[-_.]?account
+    | netrc | npmrc | pypirc | kubeconfig | keystore | keychain | keyfile | dev\.vars | ^auth\.json$ | (^|[-_.])session.*\.(json|sqlite|db)$
+    | (api|access|auth|refresh|account|id|private|public|ssh|deploy)[-_.]?(key|token) | (^|[-_.])(tokens?|claves?|llaves?|keys?|creds?)([-_.]|$)
+    | (^|[-_.])env(rc)?([-_.]|$) | (^|[-_.])(rsa|dsa|ecdsa|ed25519)([-_.]|$) | \.(pem|p8|p12|pfx|ppk|gpg|kdbx|jks|mobileprovision)$
+""", re.I | re.X)
 NO_LLAVE = re.compile(r'\.(example|sample|template|plantilla)\b|\.(ts|tsx|js|mjs|cjs|py|go|rs|md|html|css|map|snap|svg|png)$', re.I)
+CODIGO = re.compile(r'\.(py|pyi|ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|sql|go|rs|swift|kt|kts|java|rb|c|h|cc|cpp|m|css|scss|vue|svelte|ya?ml|toml)$', re.I)
 
 
 class SinLectura(Exception):
@@ -56,13 +56,13 @@ def resta():
     return segundos
 
 
-def correr(argv, entrada=None, codigos=(0,)):
+def correr(argv, entrada=None, codigos=(0,), **entorno):
     try:
         r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=resta(),
-                           # launchd no trae la carpeta de Homebrew, donde está pueue. Un clon parcial pediría a la red, uno
+                           # launchd no trae las carpetas de pueue y de docker. Un clon parcial pediría a la red, uno
                            # por uno, los objetos que no tiene: sin red, cuentan como que Git no los tiene.
-                           env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin',
-                                'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1'})
+                           env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin:/usr/local/bin',
+                                'GIT_OPTIONAL_LOCKS': '0', 'GIT_NO_LAZY_FETCH': '1', **entorno})
     except subprocess.TimeoutExpired:
         raise SinTiempo(f'{argv[0]} no terminó en los {PASADA_S} s de la pasada')
     except OSError as error:
@@ -107,7 +107,7 @@ def medir(ruta, limite=None):
                 # Dentro de .git y de dependencias no hay copias ni llaves del usuario, pero sí tamaño y cambios.
                 interno = ajeno or nombre in ('.git', 'node_modules', 'site-packages')
                 pila.append((hijo, os.listdir(hijo) if interno else None, interno))
-            elif not ajeno and s.st_size and LLAVE.match(nombre) and not NO_LLAVE.search(nombre):
+            elif not ajeno and s.st_size and LLAVE.search(nombre) and not NO_LLAVE.search(nombre):
                 llaves.append(hijo)
     return dict(bytes=total, entradas=entradas, ultimo=ultimo, copias=copias, llaves=llaves)
 
@@ -116,8 +116,14 @@ def uso():
     """Rutas abiertas, con sus carpetas de arriba, y las órdenes de los procesos vivos."""
     # lsof sale con 1 cuando no pudo ver algún proceso ajeno.
     abiertas = {linea[1:] for linea in correr(['lsof', '-nP', '-w', '-Fn'], codigos=(0, 1)).split('\n') if linea.startswith('n/')}
+    creible = len(abiertas) >= 100
+    # Lo que monta un contenedor en marcha no sale en lsof. Con Docker apagado salen con 1 y no hay ninguno.
+    contenedores = correr(['docker', 'ps', '-q'], codigos=(0, 1)).split()
+    if contenedores:
+        montajes = correr(['docker', 'inspect', '--format', '{{range .Mounts}}{{println .Source}}{{end}}', *contenedores], codigos=(0, 1))
+        abiertas.update(ruta for ruta in montajes.split('\n') if ruta.startswith('/'))
     ordenes = correr(['ps', '-axwwo', 'command='])
-    if len(abiertas) < 100 or 'temporales' not in ordenes:
+    if not creible or 'temporales' not in ordenes:
         raise SinLectura('lsof o ps no dieron una lectura creíble')
     con_padres = set()
     for ruta in abiertas:
@@ -241,40 +247,45 @@ def copia_sin_guardar(copia):
     return ''
 
 
-def codigo_sin_guardar(ruta, repos, rutas):
-    """Un archivo con la ruta de uno nuestro cuyo contenido no está en ningún clon, o ''.
+def huella(ruta):
+    """El nombre que Git le da al contenido de un archivo."""
+    resta()
+    with open(ruta, 'rb') as f:
+        datos = f.read()
+    return hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest()
 
-    Los de la raíz de un repositorio (`package.json`) sólo cuentan junto a otro que sí traiga carpeta.
+
+def en_git(huellas, repos):
+    """Cuáles de esos contenidos tiene algún clon. Una sola consulta: los demás clones entran como almacenes alternos."""
+    if not huellas:
+        return set()
+    salida = git(repos[0], 'cat-file', '--batch-check=%(objectname) %(objecttype)', entrada='\n'.join(huellas).encode() + b'\n',
+                 GIT_ALTERNATE_OBJECT_DIRECTORIES=':'.join(repo + '/.git/objects' for repo in repos))
+    return {linea.split()[0] for linea in salida.split('\n') if linea.endswith(' blob')}
+
+
+def codigo_sin_guardar(ruta, repos, rutas):
+    """Un archivo de código de una copia nuestra cuyo contenido no está en ningún clon, o ''.
+
+    Es copia nuestra si trae un archivo con la ruta de uno nuestro o con el mismo contenido. Entonces cuenta todo su
+    código, también el nuevo y el que perdió el principio de su ruta. Un contenido muy corto lo tiene cualquiera.
     """
-    sospechosos, de_raiz, bases = [], {}, set()
-    for carpeta, hijas, archivos in os.walk(ruta):
+    archivos, nuestra = {}, False
+    for carpeta, hijas, nombres in os.walk(ruta):
         hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
-        for archivo in archivos:
-            resta()
-            hijo = os.path.join(carpeta, archivo)
+        for nombre in nombres:
+            hijo = os.path.join(carpeta, nombre)
             if not os.path.isfile(hijo) or os.path.islink(hijo):
                 continue
             partes = os.path.relpath(hijo, RAIZ).split('/')
-            suyas = [tuple(partes[:i]) for i in range(len(partes) - 1) if '/'.join(partes[i:]) in rutas]
-            bases.update(suyas)
-            if suyas:
-                sospechosos.append(hijo)
-            elif archivo in rutas:
-                de_raiz.setdefault(tuple(partes[:-1]), []).append(hijo)
-    contenidos = {}
-    for hijo in sospechosos + [h for base in bases for h in de_raiz.get(base, ())]:
-        resta()
-        with open(hijo, 'rb') as f:
-            datos = f.read()
-        contenidos.setdefault(hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest(), hijo)
-    for repo in repos:
-        if not contenidos:
-            break
-        salida = git(repo, 'cat-file', '--batch-check=%(objectname) %(objecttype)', entrada='\n'.join(contenidos).encode() + b'\n')
-        for linea in salida.split('\n'):
-            if linea.endswith(' blob'):
-                contenidos.pop(linea.split()[0], None)
-    return next(iter(contenidos.values()), '')
+            con_su_ruta = any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1))
+            if con_su_ruta or nombre in rutas or CODIGO.search(nombre):
+                nuestra |= con_su_ruta
+                archivos.setdefault(huella(hijo), hijo)
+    guardados = en_git(archivos, repos)
+    if nuestra or any(os.path.getsize(archivos[h]) > 200 for h in guardados):
+        return next((hijo for h, hijo in archivos.items() if h not in guardados), '')
+    return ''
 
 
 def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
@@ -289,8 +300,9 @@ def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
         return 'en uso'
     if nombre in citados and time.time() - medida['ultimo'] < HORAS_NOMBRADO * 3600:
         return 'lo nombra un hilo abierto o un encargo'
-    if medida['llaves']:
-        return 'posible llave: ' + os.path.relpath(medida['llaves'][0], RAIZ)
+    llaves = {huella(llave): llave for llave in medida['llaves']}
+    for solo_aqui in llaves.keys() - en_git(llaves, repos):
+        return 'posible llave: ' + os.path.relpath(llaves[solo_aqui], RAIZ)
     for copia in medida['copias']:
         motivo = copia_sin_guardar(copia)
         if motivo:
@@ -299,6 +311,9 @@ def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
         suelto = codigo_sin_guardar(ruta, repos, rutas)
         if suelto:
             return 'código que Git no tiene: ' + os.path.relpath(suelto, RAIZ)
+    # Se queda igual. Va aparte y al final para saber cuánto se borraría de más si esto dejara de protegerla.
+    for llave in llaves.values():
+        return 'posible llave que Git ya tiene: ' + os.path.relpath(llave, RAIZ)
     return ''
 
 
@@ -367,7 +382,7 @@ def pasada():
         return freno
     (citados, ilegibles), protegidos, (repos, rutas) = nombrados(), lista_de_protegidos(), clones()
     en_uso = uso()
-    ensayo, sigue, juicios, cuenta = leer_json(ESTADO + '/ensayo.json'), {}, [], collections.Counter()
+    ensayo, sigue, juicios = leer_json(ESTADO + '/ensayo.json'), {}, []
     limite = time.time() - HORAS * 3600
     entradas, corte, faltan = por_turno(), {}, 0
     for i, entrada in enumerate(entradas):
@@ -405,7 +420,6 @@ def pasada():
         except (OSError, SinLectura) as error:
             medida, motivo = dict(bytes=0), f'no se pudo comprobar: {error}'
         juicios.append((motivo or ('borrada' if encendido else 'borraría'), medida['bytes'], nombre))
-        cuenta[(motivo or 'borrar').split(':')[0]] += 1
         if motivo:
             continue
         if encendido:
@@ -419,7 +433,11 @@ def pasada():
     guardar_json(ESTADO + '/corte.json', corte)
     with open(ESTADO + '/ultima.tsv', 'w', errors='surrogateescape') as f:
         f.writelines(f'{motivo}\t{tamano / 2**30:.4f}\t{nombre}\n' for motivo, tamano, nombre in sorted(juicios, key=lambda j: -j[1]))
-    resumen = [f'{n} {m}' for m, n in cuenta.most_common()] + [f'{len(ilegibles)} encargos ilegibles'] * bool(ilegibles)
+    cuenta, bytes_de = collections.Counter(), collections.Counter()
+    for motivo, tamano, _ in juicios:
+        cuenta[motivo.split(':')[0]] += 1
+        bytes_de[motivo.split(':')[0]] += tamano
+    resumen = [f'{n} {m} ({bytes_de[m] / 2**30:.2f} GiB)' for m, n in cuenta.most_common()] + [f'{len(ilegibles)} encargos ilegibles'] * bool(ilegibles)
     resumen += [f'cortada a los {PASADA_S} s, faltan {faltan}'] * bool(faltan)
     anotar('pasada', motivo='; '.join(['encendido' if encendido else 'ensayo'] + resumen))
     return ''
