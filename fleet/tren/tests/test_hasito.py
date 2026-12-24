@@ -893,15 +893,21 @@ class HasitoTests(Aislado):
                 ("la ronda más lenta", 1124, {"0": {F.unidad: ["ejecutada", 70]},
                                              "1": {F.unidad: ["ejecutada", 90]}}, 90),
                 ("no pasa del check", 10, {"0": {F.unidad: ["ejecutada", 0.7]}}, 10),
-                ("check sin casos", 664, {"0": None}, 664),
-                ("caso ausente", 664, {"0": {otro: ["ejecutada", 1]}}, 664),
-                ("caso sin tiempo", 664, {"0": {F.unidad: ["ejecutada"]}}, 664),
-                ("tiempo ilegible", 664, {"0": {F.unidad: ["ejecutada", None]}}, 664),
-                ("testigos ausentes", 664, None, 664)):
+                ("check sin medidas", 664, {"0": None}, 60),
+                ("caso ausente", 664, {"0": {otro: ["ejecutada", 1]}}, 60),
+                ("caso sin tiempo", 664, {"0": {F.unidad: ["ejecutada"]}}, 60),
+                ("tiempo ilegible", 664, {"0": {F.unidad: ["ejecutada", None]}}, 60),
+                ("testigos ausentes", 664, None, 60)):
             with self.subTest(nombre):
                 resultado = leer_suite(suite_con_caso(check_s, testigos), C, B)
                 self.assertEqual(resultado.fallos[0].duracion_s, esperado)
                 self.assertEqual(resultado.costo_s, check_s)
+
+    def test_fallo_sin_caso_de_pytest_ni_medida_reserva_el_check(self):
+        for unidad in (F.check, "tests/test_producto.py", "tests/a.test.ts", "tests/a.test.ts::caso"):
+            with self.subTest(unidad=unidad):
+                r = suite_con_caso(664, {"0": None}, replace(F, unidad=unidad))
+                self.assertEqual(leer_suite(r, C, B).fallos[0].duracion_s, 664)
 
     def test_fallo_que_se_repite_con_el_check_entero_reserva_el_check(self):
         for unidad, motivo, esperado in (("tests/a.vitest.ts", "solo-en-completa", 635),
@@ -924,9 +930,46 @@ class HasitoTests(Aislado):
 
     def test_check_largo_sin_casos_agota_el_presupuesto_y_pausa(self):
         self.obs = replace(self.obs, costo_suite_sana_s=2000)
-        estado, efectos, _ = self.iniciar(suite=suite_con_caso(1124, {"0": None}))
-        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado:" + F.unidad)
+        estado, efectos, _ = self.iniciar(
+            suite=suite_con_caso(1124, {"0": None}, replace(F, unidad=F.check)))
+        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado:" + F.check)
         self.assertEqual(efectos, ())
+
+    def repetir_cortado(self, *duraciones):
+        """Repite un caso sin medida cuyos intentos corren `duraciones` y se cortan; devuelve el reintento."""
+        self.obs = replace(self.obs, costo_suite_sana_s=2000)
+        estado, efectos, _ = self.iniciar(suite=suite_con_caso(1124, {"0": None}))
+        self.assertEqual(estado.trenes[0].fase.pendiente.costo_s, 120)
+
+        def cortar(argv):
+            r = repeticion_fixture(Path(argv[argv.index("--repetir") + 1]), C)
+            r.update(veredicto=75, completa=False)
+            for intento, duracion in zip(r["unidades"][0]["intentos"], duraciones):
+                intento.update(veredicto="sin-observacion", motivo="vencida", firma="", duracion_s=duracion)
+            return r
+        self.runner.responder = cortar
+        obs = ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador).observacion
+        estado, efectos = paso(estado, obs)
+        self.assertEqual(efectos, ())
+        espera = estado.trenes[0].fase.esperar_hasta
+        return paso(estado, replace(self.obs, ahora=espera))
+
+    def test_caso_colgado_descuenta_lo_que_corrio_y_no_se_relanza(self):
+        estado, efectos = self.repetir_cortado(900, 0)
+        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado-en-reanudacion")
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 780)
+        self.assertEqual(efectos, ())
+
+    def test_corte_dentro_de_la_reserva_la_cobra_una_vez_y_reanuda(self):
+        estado, efectos = self.repetir_cortado(50, 0)
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 120)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
+
+    def test_corte_sobre_la_reserva_cobra_lo_gastado_una_vez_y_reanuda(self):
+        estado, efectos = self.repetir_cortado(300, 40)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 340)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
 
     def test_resultados_ajenos_no_cambian_estado(self):
         estado, _, obs = self.iniciar()

@@ -48,6 +48,11 @@ def numero(valor):
     return type(valor) in (int, float) and math.isfinite(valor) and valor >= 0
 
 
+def es_caso_pytest(unidad):
+    archivo, _, caso = unidad.partition("::")
+    return archivo.endswith(".py") and bool(caso)
+
+
 def segundos_por_caso(check):
     """Lo que duró cada caso en el candidato; vacío si el check no mide sus casos."""
     casos = {}
@@ -122,11 +127,12 @@ def leer_suite(r, commit, base):
             exigir(isinstance(firma, str))
             origen = (f["parte"], f["check"])
             duracion = tiempos.get(origen, 0)
-            caso = casos.get(origen, {}).get(f["unidad"])
-            # Fuera de pytest (`archivo::caso`), Hasito repite estos fallos con el check entero.
-            entero = f.get("motivo") == "solo-en-completa" and "::" not in f["unidad"]
-            if caso is not None and not entero:
-                duracion = min(duracion, max(caso, MINIMO_REPETICION_S))
+            medida = casos.get(origen, {}).get(f["unidad"])
+            # Hasito repite solo cada caso de pytest, lo haya medido o no. En bun y vitest repite
+            # sola la unidad medida, salvo `solo-en-completa`, que corre el check entero.
+            if es_caso_pytest(f["unidad"]) or (
+                    medida is not None and f.get("motivo") != "solo-en-completa"):
+                duracion = min(duracion, max(medida or 0, MINIMO_REPETICION_S))
             fallos.append(Fallo(f["unidad"], firma, clase, f["check"], f["etapa"],
                                 f["parte"], duracion))
     exigir(len({(f.parte, f.check, f.unidad) for f in fallos}) == len(fallos))
@@ -148,7 +154,9 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
     exigir(isinstance(r.get("unidades"), list))
     if r["veredicto"] == 75:
         exigir(not r["completa"] and isinstance(r.get("reanudar"), str) and r["reanudar"])
-        return Incompleto(75, r["reanudar"])
+        intentos = [i for u in r["unidades"] if isinstance(u, dict) for i in u.get("intentos") or ()]
+        exigir(all(isinstance(i, dict) and numero(i.get("duracion_s")) for i in intentos))
+        return Incompleto(75, r["reanudar"], sum(i["duracion_s"] for i in intentos))
     exigir(r["completa"], "repeticion-incompleta")
     unidades = []
     for u in r["unidades"]:
@@ -158,9 +166,8 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(isinstance(c.get("testigo"), str) and bool(c["testigo"]))
         exigir(all(isinstance(u.get(k), str) and u[k] for k in ("check", "unidad", "parte", "definicion")))
         exigir(isinstance(u.get("intentos"), list) and len(u["intentos"]) == 2)
-        archivo, _, caso = u["unidad"].partition("::")
         testigo_caso = (c.get("protocolo") == "pytest-fases" and c["testigo"] == "junit"
-                        and archivo.endswith(".py") and bool(caso))
+                        and es_caso_pytest(u["unidad"]))
         intentos = []
         for i in u["intentos"]:
             exigir(isinstance(i, dict) and type(i.get("n")) is int and i["n"] in (1, 2))

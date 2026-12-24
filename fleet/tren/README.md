@@ -1670,10 +1670,16 @@ subconjunto), aunque el host haya puesto las corridas en fila. El costo de
 infraestructura de cada reanudación se suma aparte.
 
 En Hasito, la duración de origen es la del caso que falló, con un mínimo de
-60 s por el arranque y sin pasar de los segundos de su check. Si el check no
-mide sus casos, como los de un solo comando, vale el check entero. También vale
-el check entero para un fallo `solo-en-completa` de bun o vitest, porque Hasito
-lo repite así.
+60 s por el arranque y sin pasar de los segundos de su check. Un caso de pytest
+(`archivo.py::caso`) sin medida reserva ese mínimo, porque Hasito lo repite
+solo. Reserva el check entero un fallo sin caso, como los de recolección o
+arranque, una unidad de bun o vitest sin medida y un `solo-en-completa` de bun
+o vitest, que Hasito repite con el check entero.
+
+La reserva no es un tope. A cada intento lo corta el `tiempo_max_s` que Hasito
+fija para su check. Si la repetición vuelve incompleta, el diagnóstico descuenta
+lo que corrieron sus intentos, o la reserva si es mayor. Sin saldo para otra
+reserva, pausa con `presupuesto-agotado-en-reanudacion` en vez de relanzar.
 
 Los culpables reciben `Entrada.terminal=Terminal("DEVUELTO")`; `devolver`
 es sólo un dato idempotente por PR, con lote, B, C, fallos, firmas, conjuntos
