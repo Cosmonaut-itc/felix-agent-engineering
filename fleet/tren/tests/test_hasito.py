@@ -935,8 +935,9 @@ class HasitoTests(Aislado):
         self.assertEqual(estado.pausa.detalle, "presupuesto-agotado:" + F.check)
         self.assertEqual(efectos, ())
 
-    def repetir_cortado(self, *duraciones):
-        """Repite un caso sin medida cuyos intentos corren `duraciones` y se cortan; devuelve el reintento."""
+    def repetir_cortado(self, *duraciones, observados=0):
+        """Repite un caso sin medida cuyos intentos corren `duraciones`; los primeros `observados` pasan
+        y los demás se cortan. Devuelve el reintento."""
         self.obs = replace(self.obs, costo_suite_sana_s=2000)
         estado, efectos, _ = self.iniciar(suite=suite_con_caso(1124, {"0": None}))
         self.assertEqual(estado.trenes[0].fase.pendiente.costo_s, 120)
@@ -946,6 +947,8 @@ class HasitoTests(Aislado):
             r.update(veredicto=75, completa=False)
             for intento, duracion in zip(r["unidades"][0]["intentos"], duraciones):
                 intento.update(veredicto="sin-observacion", motivo="vencida", firma="", duracion_s=duracion)
+            for intento in r["unidades"][0]["intentos"][:observados]:
+                intento.update(veredicto="pasa", motivo="")
             return r
         self.runner.responder = cortar
         obs = ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador).observacion
@@ -969,6 +972,11 @@ class HasitoTests(Aislado):
     def test_corte_sobre_la_reserva_cobra_lo_gastado_una_vez_y_reanuda(self):
         estado, efectos = self.repetir_cortado(300, 40)
         self.assertEqual(estado.trenes[0].fase.costo_infra_s, 340)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
+
+    def test_intento_observado_se_cobra_al_terminar_y_no_en_el_corte(self):
+        estado, efectos = self.repetir_cortado(300, 200, observados=1)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 200)
         self.assertEqual([e.tipo for e in efectos], ["repetir"])
 
     def test_resultados_ajenos_no_cambian_estado(self):

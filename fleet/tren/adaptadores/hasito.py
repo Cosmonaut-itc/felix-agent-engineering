@@ -156,7 +156,9 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(not r["completa"] and isinstance(r.get("reanudar"), str) and r["reanudar"])
         intentos = [i for u in r["unidades"] if isinstance(u, dict) for i in u.get("intentos") or ()]
         exigir(all(isinstance(i, dict) and numero(i.get("duracion_s")) for i in intentos))
-        return Incompleto(75, r["reanudar"], sum(i["duracion_s"] for i in intentos))
+        # Hasito conserva los intentos observados y los trae otra vez al reanudar: se cobran allí.
+        return Incompleto(75, r["reanudar"], sum(i["duracion_s"] for i in intentos
+                                                 if i.get("veredicto") == "sin-observacion"))
     exigir(r["completa"], "repeticion-incompleta")
     unidades = []
     for u in r["unidades"]:
