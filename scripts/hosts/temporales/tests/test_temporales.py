@@ -217,9 +217,11 @@ class SeQuedan(Base):
         self.encender()
         self.escribir('pt-montado/datos/a')
         self.escribir('pt-libre/a')
-        self.docker(self.raiz / 'pt-montado/datos')
+        self.escribir('pt-por-enlace/a')
+        os.symlink(self.raiz / 'pt-por-enlace', self.base / 'atajo')
+        self.docker(f"{self.raiz / 'pt-montado/datos'}\n{self.base / 'atajo'}")
         self.pasar()
-        self.assertEqual(self.motivos(), {'pt-montado': 'en uso', 'pt-libre': 'borrada'})
+        self.assertEqual(self.motivos(), {'pt-montado': 'en uso', 'pt-por-enlace': 'en uso', 'pt-libre': 'borrada'})
         self.assertTrue(self.queda('pt-montado/datos/a'))
 
     def test_git(self):
@@ -432,7 +434,8 @@ class SeQuedan(Base):
                   'prod.env.local', 'prod.env.bak', 'passwords.txt', 'contraseñas.txt', 'claves.txt', 'llave.txt', 'secrets.sh', 'token-prod.sh',
                   'credenciales.json', 'creds.json', 'keyfile.json', 'firma.keychain-db', 'keystore.properties',
                   'llave-privada.asc', '.env2', '.env~', '.envlocal', '.envrc~', 'id_rsa2', 'id_rsa~', 'id_ed25519bak', 'mysession.json',
-                  'authSession.json', 'chromesession.db']
+                  'authSession.json', 'chromesession.db',
+                  *(f'{a}{b}{c}.txt' for a in ('api', 'access', 'auth', 'refresh', 'account') for b in ('', '-') for c in ('key', 'token', 'claves', 'llave'))]
         for n, llave in enumerate(llaves):
             self.escribir(f'pt-llave-{n}/dentro/{llave}')
         self.escribir('pt-suelta.pem')
@@ -552,7 +555,8 @@ class Frenos(Base):
             self.assert_sin_lectura()
 
     def test_si_un_contenedor_monta_la_raiz_o_algo_de_arriba(self):
-        for montaje in (self.raiz, self.base, '/'):
+        os.symlink(self.raiz, self.base / 'atajo')
+        for montaje in (self.raiz, self.base, '/', self.base / 'atajo'):
             self.docker(montaje)
             self.assert_sin_lectura()
 

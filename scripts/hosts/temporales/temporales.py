@@ -34,7 +34,7 @@ NOMBRE = re.compile(rb'/tmp/+([A-Za-z0-9._@+-]+)')
 LLAVE = re.compile(r"""
     secret | passw | pgpass | contrase | creden[ct]ial | cookie | jwt | storage[-_.]?state | adminsdk | service[-_.]?account
     | netrc | npmrc | pypirc | kubeconfig | keystore | keychain | keyfile | dev\.vars | ^auth\.json$ | (^|[-_.])session.*\.(json|sqlite|db)$
-    | (api|access|auth|refresh|account|id|private|public|ssh|deploy)[-_.]?(key|token) | (^|[-_.])(tokens?|claves?|llaves?|keys?|creds?)([-_.]|$)
+    | (api|access|auth|refresh|account|id|private|public|ssh|deploy)[-_.]?(key|token|clave|llave) | (^|[-_.])(tokens?|claves?|llaves?|keys?|creds?)([-_.]|$)
     | ^\.env | ^id_(rsa|dsa|ecdsa|ed25519) | session\.(json|sqlite|db)$
     | (^|[-_.])env(rc)?([-_.]|$) | (^|[-_.])(rsa|dsa|ecdsa|ed25519)([-_.]|$) | \.(pem|p8|p12|pfx|ppk|gpg|kdbx|jks|mobileprovision)$
 """, re.I | re.X)
@@ -125,7 +125,6 @@ def uso():
         raise SinLectura('lsof o ps no dieron una lectura creíble')
     con_padres = set()
     for ruta in abiertas:
-        ruta = canonica(ruta)
         while ruta not in con_padres and ruta != '/':
             con_padres.add(ruta)
             ruta = os.path.dirname(ruta)
@@ -144,9 +143,10 @@ def montajes():
     if not contenedores:
         return set()
     salida = correr(['docker', 'inspect', '--format', '{{range .Mounts}}{{println .Source}}{{end}}', *contenedores])
-    rutas = {ruta for ruta in salida.split('\n') if ruta.startswith('/')}
+    # Docker da la ruta como se escribió al montar: con /tmp o con cualquier otro enlace.
+    rutas = {os.path.realpath(ruta) for ruta in salida.split('\n') if ruta.startswith('/')}
     for ruta in rutas:
-        if (RAIZ + '/').startswith(os.path.realpath(ruta).rstrip('/') + '/'):
+        if (RAIZ + '/').startswith(ruta.rstrip('/') + '/'):
             raise SinLectura(f'un contenedor monta {ruta} entero')
     return rutas
 
