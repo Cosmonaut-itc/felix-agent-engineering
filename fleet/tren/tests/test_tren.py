@@ -658,7 +658,16 @@ with p.open('a') as h:
 
 
 class CLITests(Aislado):
+    def inscribir(self):
+        inscritos = self.raiz / "config/pao-tren/inscritos"
+        inscritos.parent.mkdir(parents=True)
+        inscritos.write_text(REPO + "\n")
+        env = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.raiz / "config")})
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_entregar_estado_duplicado(self):
+        self.inscribir()
         args = ("entregar", "--repo", REPO, "--pr", "1", "--head", HEAD,
                 "--apto", "apto.json", "--dirigida", "dirigida.json")
         uno, dos = self.cli(*args), self.cli(*args)
@@ -671,6 +680,7 @@ class CLITests(Aislado):
         self.assertEqual(len(payload["estado"]["entradas"]), 1)
 
     def test_entregar_conserva_json_en_linea(self):
+        self.inscribir()
         apto = {"veredicto": "APTO", "head": HEAD}
         dirigida = {"head": HEAD, "resultado": "limpio"}
 
@@ -692,6 +702,7 @@ class CLITests(Aislado):
                          (apto, dirigida))
 
     def test_entregar_rechaza_json_en_linea_invalido(self):
+        self.inscribir()
         for malo in ('{"veredicto": ', "\u00a0{}", '{"a":' * 5000, ' {"a": 1} x'):
             proc = self.cli("entregar", "--repo", REPO, "--pr", "1", "--head", HEAD,
                             "--apto", malo, "--dirigida", "dirigida.json")

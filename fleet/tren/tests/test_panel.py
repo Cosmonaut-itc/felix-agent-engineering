@@ -302,6 +302,7 @@ class PanelTests(Aislado):
         args = cli.parser().parse_args([
             "entregar", "--repo", repo, "--pr", str(pr), "--head", HEAD,
             "--apto", "apto.json", "--dirigida", "dirigida.json"])
+        args.repo = repo  # como las filas anteriores a que `entregar` igualara el nombre
         codigo, resultado = cli.ejecutar(args, observador, self.ahora + segundos)
         self.assertEqual(codigo, 0, resultado)
 

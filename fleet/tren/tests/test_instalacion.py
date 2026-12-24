@@ -229,6 +229,9 @@ else:
         enlace = nuevo_home / ".local/bin/pao-tren"
         self.assertTrue(enlace.is_symlink())
         self.assertEqual(enlace.resolve(), RAIZ / "pao-tren")
+        inscritos = self.raiz / "config/pao-tren/inscritos"
+        inscritos.parent.mkdir(parents=True, exist_ok=True)
+        inscritos.write_text(REPO + "\n")
         for flags in ([], ["-I"]):
             resultado = subprocess.run([sys.executable, *flags, str(enlace), "estado", "--repo", REPO],
                                        cwd=self.raiz, env=env, capture_output=True, text=True, timeout=20)
