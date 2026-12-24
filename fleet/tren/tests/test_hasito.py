@@ -984,12 +984,17 @@ class HasitoTests(Aislado):
         with tempfile.TemporaryDirectory() as carpeta:
             origen = Path(carpeta) / "suite.json"
             origen.write_text("{}")
+
+            def leer(duracion):
+                r = repeticion_fixture(origen, C)
+                r.update(veredicto=75, completa=False, reanudar="--reanudar x")
+                r["unidades"][0]["intentos"][1]["duracion_s"] = duracion
+                return leer_repeticion(r, C, origen, C, B, F)
+
+            self.assertEqual(leer(30).codigo, 75)
             for duracion in (-1, float("nan"), float("inf"), "30", True, None):
                 with self.subTest(duracion=duracion), self.assertRaises(ResultadoInvalido):
-                    r = repeticion_fixture(origen, C)
-                    r.update(veredicto=75, completa=False, reanudar="--reanudar x")
-                    r["unidades"][0]["intentos"][1]["duracion_s"] = duracion
-                    leer_repeticion(r, C, origen, CANDIDATO, B, F)
+                    leer(duracion)
 
     def test_resultados_ajenos_no_cambian_estado(self):
         estado, _, obs = self.iniciar()

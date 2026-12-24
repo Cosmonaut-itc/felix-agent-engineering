@@ -1680,9 +1680,11 @@ La reserva no es un tope. A cada intento lo corta el `tiempo_max_s` que Hasito
 fija para su check. Si la repetición vuelve incompleta, el diagnóstico descuenta
 la duración que Hasito publica de los intentos `sin-observacion`, o la reserva si
 es mayor. Los ya observados se cobran al terminar, porque Hasito los conserva al
-reanudar. Un intento que se interrumpe por otra causa llega con duración 0 y sólo
-gasta la reserva. Sin saldo para otra reserva, pausa con
-`presupuesto-agotado-en-reanudacion` en vez de relanzar.
+reanudar en el mismo host. En Boat la evidencia es de cada corrida: la reanudación
+puede repetir un intento observado, y su primera vez no se cobra. Un intento que se
+interrumpe por otra causa llega con duración 0 y sólo gasta la reserva. Sin saldo
+para otra reserva, pausa con `presupuesto-agotado-en-reanudacion` en vez de
+relanzar.
 
 Los culpables reciben `Entrada.terminal=Terminal("DEVUELTO")`; `devolver`
 es sólo un dato idempotente por PR, con lote, B, C, fallos, firmas, conjuntos
