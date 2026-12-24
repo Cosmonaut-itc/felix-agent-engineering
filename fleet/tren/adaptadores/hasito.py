@@ -21,6 +21,7 @@ from operador import FalloSnapshot
 
 
 ESPERA_BOAT_S = 180
+SUITE_CANCELADA = 3
 # Leído al cargar: el tick lanza su versión aunque el checkout cambie mientras corre.
 COORDINADOR = {n: Path(__file__).with_name(n).read_bytes() for n in ("ejecucion_hasito.py", "ejecucion_jale.py")}
 
@@ -159,7 +160,8 @@ class Hasito:
     firma_distingue_fallo = False
 
     def __init__(self, lanzador, git, runner=None, estado=None, *, resolver_lanzador=True,
-                 prelanzar=False, reserva_boat=False, boat_esperar_s=ESPERA_BOAT_S):
+                 prelanzar=False, reserva_boat=False, boat_esperar_s=ESPERA_BOAT_S,
+                 suite_cancelable=True):
         if type(prelanzar) is not bool:
             raise ValueError("prelanzar-invalido")
         if type(reserva_boat) is not bool:
@@ -176,6 +178,7 @@ class Hasito:
         self.prelanzar_habilitado = prelanzar
         self.clases_boat = ("suite-linux",) if reserva_boat else ()
         self.boat_esperar_s = boat_esperar_s
+        self.suite_cancelable = suite_cancelable
         self.procesos = []
 
     @property
@@ -447,7 +450,7 @@ class Hasito:
             recibo = registro.with_name("intento-" + str(previo)) / "recibo.json"
             if recibo.is_file():
                 guardado = leer_json(recibo)
-                # Un rechazo 64 puede intercalarse sin cambiar el comando del 75.
+                # Un rechazo 64 o una cancelación puede intercalarse sin cambiar el comando del 75.
                 if isinstance(guardado, dict) and guardado.get("codigo") == 75:
                     return guardado.get("argv")
         raise ResultadoInvalido("reanudar-no-corresponde")
@@ -458,6 +461,7 @@ class Hasito:
         registro.mkdir(parents=True, exist_ok=True, mode=0o700)
         recibo = registro / "recibo.json"
         solicitud = registro / "solicitud.json"
+        rechazos = (SUITE_CANCELADA, 64) if self.suite_cancelable and not repeticion else (64,)
         guardado = leer_json(recibo) if recibo.exists() else None
         argv_guardado = guardado.get("argv") if isinstance(guardado, dict) else None
         if solicitud.exists():
@@ -482,7 +486,8 @@ class Hasito:
             argv = tuple(argv_guardado)
         if recibo.exists():
             exigir(isinstance(guardado, dict) and isinstance(guardado.get("ruta"), str) and
-                   type(guardado.get("codigo")) is int and guardado["codigo"] in (0, 1, 64, 75), "recibo-invalido")
+                   type(guardado.get("codigo")) is int and guardado["codigo"] in (0, 1, 75, *rechazos),
+                   "recibo-invalido")
             return Path(guardado["ruta"]), guardado["codigo"], argv
         # Recuperar evidencia ya producida no requiere permiso para trabajo nuevo.
         if not permitir_lanzar:
@@ -508,13 +513,13 @@ class Hasito:
                 resultado = self.runner(list(argv), **opciones)
         except (OSError, subprocess.SubprocessError):
             raise ResultadoInvalido("lanzador-no-disponible") from None
-        if resultado.returncode == 64:
+        if resultado.returncode in rechazos:
             # El rechazo no trae resultado de producto; conserva stdout/stderr
             # y un recibo durable para que otro tick no vuelva a lanzarlo.
             log = registro / "lanzador.log"
             log.write_text(resultado.stdout + resultado.stderr, encoding="utf-8")
-            guardar(recibo, {"argv": list(argv), "ruta": str(log), "codigo": 64})
-            return log, 64, argv
+            guardar(recibo, {"argv": list(argv), "ruta": str(log), "codigo": resultado.returncode})
+            return log, resultado.returncode, argv
         exigir(resultado.returncode in (0, 1, 75), "salida-no-utilizable")
         etiqueta = "REPETICION" if repeticion else "SUITE"
         campo = "repeticion" if repeticion else "resultado"
@@ -559,6 +564,8 @@ class Hasito:
             ruta, codigo, _ = recibo
             if codigo == 64:
                 return str(ruta), RechazoLanzador(str(ruta))
+            if codigo == SUITE_CANCELADA:
+                return str(ruta), RechazoLanzador(str(ruta), "suite-cancelada")
             r = leer_json(ruta)
             exigir(isinstance(r, dict) and r.get("veredicto") == codigo, "salida-no-corresponde")
             return str(ruta), leer_suite(r, candidato.C, candidato.B)

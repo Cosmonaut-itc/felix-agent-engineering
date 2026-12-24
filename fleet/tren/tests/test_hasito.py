@@ -2,6 +2,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+from itertools import chain, count
 import json
 import os
 from pathlib import Path
@@ -16,13 +17,14 @@ from adaptadores import seleccionar
 from adaptadores.hasito import (ErrorResultado, Hasito, ResultadoInvalido,
                                 leer_repeticion, leer_suite)
 from atribucion import planificar
-from dominio import (LIMITE_LOTE, Admitido, Candidato, Certificado, Completo, Congelado, Corriendo,
-                     Diagnosticando, Efecto, Entrada, Entrega, EsperandoCI, Estado,
+from dominio import (LIMITE_LOTE, PLAZO_CI, Admitido, Candidato, Certificado, Completo, Congelado, Corriendo,
+                     Decision, Diagnosticando, Efecto, Entrada, Entrega, EsperandoCI, Estado,
                      Evidencia, Fallo, Incompleto, Intento, Observacion, Repeticion,
                      Terminal, Tren, UnidadRepetida, VistaPR, clave, datos, desde_datos, paso,
-                     siguiente_lote)
+                     recibo_ci, siguiente_lote)
 from efectos import EfectoFallido, ejecutar
 from git_ops import Publicado
+from observador import Falso
 
 B, C, T = "b" * 40, "c" * 40, "d" * 40
 F = Fallo("tests/test_producto.py::test_caso[a, b=1]", "AssertionError: valor", "solo-candidato",
@@ -111,6 +113,8 @@ class RunnerFalso:
         r = self.responder(argv)
         if r["veredicto"] == 64:
             return subprocess.CompletedProcess(argv, 64, "rechazo de política\n", "detalle del rechazo\n")
+        if r["veredicto"] == 3:
+            return subprocess.CompletedProcess(argv, 3, "SUITE cancelada fuera del lanzador\n", "")
         rep = "--repetir" in argv
         carpeta = self.raiz / clave(argv[argv.index("--evidencia") + 1], rep)
         carpeta.mkdir(exist_ok=True)
@@ -344,8 +348,8 @@ class HasitoTests(Aislado):
             ci_candidato="verde", costo_suite_sana_s=10000, ci_recibo="recibo-ci")
 
     def configurar_rechazo(self, respuesta):
-        if respuesta == "64":
-            self.runner.responder = lambda argv: {"veredicto": 64}
+        if respuesta in ("3", "64"):
+            self.runner.responder = lambda argv: {"veredicto": int(respuesta)}
         elif respuesta == "75":
             self.runner.responder = lambda argv: suite_fixture(codigo=75, fallos=())
         elif respuesta == "rojo":
@@ -370,6 +374,95 @@ class HasitoTests(Aislado):
 
     def test_sen7030_abortar(self):
         verificar_rechazo(self, "iniciar-suite", self.configurar_rechazo, decision="abortar")
+
+    def tick_tras_cancelar(self, caso):
+        """Dos ticks sobre una suite que sale con 3; devuelve el siguiente tick y el ledger."""
+        from ledger import Ledger
+        from operativo import tick
+        obs = replace(self.obs, tren_id="lote", ci_recibo=recibo_ci(self.estado.trenes[0]))
+        estado, efectos = paso(self.estado, obs)
+        if caso == "tras-75":
+            self.configurar_rechazo("75")
+            llegada = ejecutar(efectos[0], estado, obs, self.git, self.adaptador)
+            estado, _ = paso(estado, llegada.observacion)
+            obs = replace(obs, ahora=estado.trenes[0].fase.esperar_hasta)
+            estado, efectos = paso(estado, obs)
+        self.configurar_rechazo("3")
+        self.runner.llamadas.clear()
+        ledger = Ledger(self.raiz / "ledger")
+        self.addCleanup(ledger.close)
+        for entrada in estado.entradas:
+            ledger.entregar(entrada.entrega, entrada.recibida)
+        ledger.guardar_paso(estado, efectos, obs.ahora)
+        # El primer tick lanza; con el plazo vencido, el segundo ya lee tarde el 3.
+        plazo = 2 * obs.costo_suite_sana_s + PLAZO_CI if caso == "plazo-vencido" else 0
+        instantes = chain([obs.ahora + 1], count(obs.ahora + plazo + 2))
+
+        def siguiente():
+            tick(ledger, estado.repo, Falso(obs), next(instantes), self.git, self.adaptador)
+            return ledger.estado(estado.repo, operativo=True)
+
+        siguiente()
+        siguiente()
+        return siguiente, ledger
+
+    def test_suite_cancelada_pausa_sin_relanzar_ni_relegar(self):
+        for caso in ("inicial", "tras-75", "plazo-vencido"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                siguiente, _ = self.tick_tras_cancelar(caso)
+                estado = siguiente()
+                self.assertEqual(len(self.runner.llamadas), 1)
+                pausa = estado.pausa
+                self.assertEqual((pausa.motivo, pausa.detalle, pausa.relegable),
+                                 ("infraestructura", "suite-cancelada", False))
+                self.assertIn("SUITE cancelada", Path(pausa.archivos[0]).read_text(encoding="utf-8"))
+                self.assertIsInstance(estado.trenes[0].fase, Corriendo)
+                self.assertTrue(all(e.tren == "lote" for e in estado.entradas))
+
+    def test_suite_cancelada_reanudar_lanza_un_intento_nuevo(self):
+        for caso in ("inicial", "tras-75", "plazo-vencido"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                siguiente, ledger = self.tick_tras_cancelar(caso)
+                pausado = ledger.estado("example/project", operativo=True)
+                cancelado, = (r for r in self.adaptador.estado.rglob("recibo.json")
+                              if json.loads(r.read_text())["codigo"] == 3)
+                ledger.registrar_decision(Decision(
+                    "reanudar-cancelada", pausado.repo, "lote", "reanudar", None, "se puede correr",
+                    self.obs.ahora, ledger.pausa_id(pausado.repo), pausado.pausa))
+                self.configurar_rechazo("verde")
+                for _ in range(2):
+                    estado = siguiente()
+                self.assertIsNone(estado.pausa)
+                self.assertIsInstance(estado.trenes[0].fase, Certificado)
+                self.assertEqual(len(self.runner.llamadas), 2)
+                self.assertEqual("--reanudar" in self.runner.llamadas[1], caso == "tras-75")
+                self.assertEqual(json.loads(cancelado.read_text())["codigo"], 3)
+
+    def test_suite_cancelada_abortar(self):
+        for tipo in ("iniciar-suite", "reanudar-suite"):
+            with self.subTest(tipo=tipo):
+                self.setUp()
+                verificar_rechazo(self, tipo, self.configurar_rechazo, decision="abortar", codigo=3,
+                                  detalle="suite-cancelada")
+
+    def test_repeticion_con_3_sigue_siendo_salida_no_utilizable(self):
+        estado, efectos, _ = self.iniciar()
+        self.assertEqual(efectos[0].tipo, "repetir")
+        self.configurar_rechazo("3")
+        for _ in range(2):
+            with self.assertRaises(EfectoFallido) as fallo:
+                ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador)
+            self.assertEqual(fallo.exception.resultado.codigo, "salida-no-utilizable")
+
+    def test_mitote_y_caja_no_leen_el_3_como_cancelacion(self):
+        for nombre in ("mitote", "caja"):
+            with self.subTest(adaptador=nombre):
+                adaptador = self.seleccionar_hasito(adaptador=nombre)
+                self.configurar_rechazo("3")
+                with self.assertRaisesRegex(ResultadoInvalido, "salida-no-utilizable"):
+                    adaptador.suite(CANDIDATO, "lote")
 
     def seleccionar_hasito(self, **config):
         adaptador = seleccionar(dict(lanzador=str(self.raiz / "run.sh"), **config), self.git)

@@ -24,7 +24,8 @@ def seleccionar(config, git):
                       prelanzar=config.get('prelanzar', False) if nombre == 'hasito' else False,
                       reserva_boat=config.get('reserva_boat', False) if nombre == 'hasito' else False,
                       boat_esperar_s=config.get('boat_esperar_s', ESPERA_BOAT_HASITO_S)
-                      if nombre == 'hasito' else ESPERA_BOAT_HASITO_S)
+                      if nombre == 'hasito' else ESPERA_BOAT_HASITO_S,
+                      suite_cancelable=nombre == 'hasito')
     from adaptadores.jale import ESPERA_BOAT_S, PLAZO_79_S, Jale, MODOS
     from adaptadores.salud_desk import GRUPOS_DESK
     return Jale(lanzador, git, host=config.get('host', 'auto'), modos=config.get('modos', MODOS),
