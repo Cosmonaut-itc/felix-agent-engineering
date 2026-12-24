@@ -307,6 +307,10 @@ class PoolFixture(unittest.TestCase):
         environment = patch.dict(os.environ, self.env)
         environment.start()
         self.addCleanup(environment.stop)
+        # Sólo test_espera_corte.py espera un corte que falta: en las demás, el pedido sale en el primer intento.
+        impatient = patch.multiple(pool, CUT_WAIT=0, CUT_WAIT_NO_QUEUE=0)
+        impatient.start()
+        self.addCleanup(impatient.stop)
         self.config = {
             'version': 1, 'org': 'org-prueba', 'llavero': 'servicio-prueba',
             'prohibidos': [],

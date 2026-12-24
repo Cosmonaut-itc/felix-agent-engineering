@@ -121,6 +121,7 @@ sys.path[:0] = [str(Path(command).resolve().parent), tests]
 import pool, boat_api, authority, budget, test_pool
 assert all(Path(m.__file__).parent == Path(command).resolve().parent
            for m in (pool, boat_api, authority, budget))
+pool.CUT_WAIT = pool.CUT_WAIT_NO_QUEUE = int(os.environ.get('PRUEBA_CUT_WAIT', 0))
 double = test_pool.Double(home / '.local/state/boat-pool')
 double.limits = json.loads((home / 'limits').read_text())
 double.stop_fails = (home / 'lost-stop').exists()

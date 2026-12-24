@@ -75,6 +75,10 @@ class Refresh(Denied):
     """El corte sigue íntegro, pero vencido o anterior a un efecto acotado. Pide otro corte, no bloquea."""
 
 
+class Behind(Refresh):
+    """Al corte le falta sólo la VM pedida. Otra del mismo proyecto puede servir sin esperar."""
+
+
 class Moved(Refresh):
     """Otro corte entró o se está asentando a mitad de la operación. Repetirla con él basta."""
 
@@ -339,7 +343,7 @@ def check_deadline(vm, row, limit):
     """Entre cortes, sólo el servicio publicado o un alargue pagado."""
     after = boat_deadline(vm)
     if after is None:
-        raise Refresh('sin archiveAfter legible en Boat')
+        raise Behind('sin archiveAfter legible en Boat')
     if row is None:
         if after <= limit:
             return after
@@ -347,7 +351,7 @@ def check_deadline(vm, row, limit):
         previous = amount(row['servicio_hasta'])
         if after == previous or previous < after <= limit:
             return after
-    raise Refresh('plazo fuera de la expansión del libro')
+    raise Behind('plazo fuera de la expansión del libro')
 
 
 def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
