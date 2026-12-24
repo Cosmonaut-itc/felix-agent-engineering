@@ -1426,7 +1426,7 @@ class Pool:
         parent = os.getppid()
         retried = started
         cut_until = started + (CUT_WAIT if args.esperar else CUT_WAIT_NO_QUEUE)
-        cut_missed = passed = False
+        cut_missed, own, kept = False, True, set()
         try:
             while candidates:
                 # `mas` y `reanudar` también sirven a los turnos que ya esperan.
@@ -1477,7 +1477,7 @@ class Pool:
                                     request = self.authority.request(args)
                                     funded = ('pedir:' + request.key, args.ttl + (probe.timeout if probe else 0),
                                               request)
-                                    args.funding, info = self.fund(vm, info, *funded, own=not passed)
+                                    args.funding, info = self.fund(vm, info, *funded, own=own)
                                 if (not can_grant and vm.name not in blocked
                                         and (pending_until is not None or vm.id in followed)
                                         and vm.fits(leases, turn['clase'])):
@@ -1491,12 +1491,10 @@ class Pool:
                                 if can_grant and args.clase != 'preparar':
                                     self.check_health(vm, leases, args, probed_until, lambda timeout: self.extend_turn(
                                         turn, path, self.now() + timeout + LOCK_WAIT, resuming))
-                            elif (cut_missed and vm.id not in followed
+                            elif (cut_missed and vm.id not in kept
                                     and time.monotonic() > deadline + CUT_WAIT_STOPPED):
                                 raise Denied('sin tiempo para encender la VM tras esperar un corte')
                             else:
-                                # Tras un arranque siempre falta un corte: su financiación conserva la pasada propia.
-                                passed = False
                                 ready_by.pop(vm.id, None)
                                 send = can_resume and (self.now() >= wait_before_resume or pending_until is not None)
                                 try:
@@ -1511,6 +1509,7 @@ class Pool:
                                     until = pending_until if (pending_until or 0) > self.now() else None
                                 if until is not None:
                                     if state in STARTING | STOPPED:
+                                        kept.add(vm.id)
                                         if pending_until is not None or state in STOPPED:
                                             followed[vm.id] = until
                                         else:
@@ -1592,11 +1591,13 @@ class Pool:
                         self.extend_turn(turn, path, turn_until, resuming)
                 if missing is not None:
                     # Sin el candado de ninguna VM: el siguiente intento repite todas las comprobaciones.
-                    self.wait_cut(registered, candidates, turn, path, limit - clock, parent)
-                    # La pasada de la espera vale por la propia del intento que sigue.
-                    passed, retried = True, time.monotonic()
+                    # La pasada de la espera, si la hizo este pedido, vale por la propia del intento que sigue.
+                    own = not self.wait_cut(registered, candidates, turn, path, limit - clock, parent)
+                    retried = time.monotonic()
                     rechecked = False
                     continue
+                # Tras hacer fila o encender una VM puede faltar otro corte: cada intento tiene su pasada.
+                own = True
                 if released:
                     # Las candidatas anteriores en esta vuelta aún lo veían siguiendo la VM cerrada.
                     continue
@@ -1645,7 +1646,10 @@ class Pool:
             return False
 
     def wait_cut(self, registered, candidates, turn, path, remaining, parent):
-        """Pausa y pasada propia de un pedido al que sólo le falta un corte. Sale en cuanto nadie lo aceptaría."""
+        """Pausa y pasada de un pedido al que sólo le falta un corte. Sale en cuanto nadie lo aceptaría.
+
+        :returns: Si la pasada fue propia, y no la que otro terminó durante la pausa.
+        """
         def check():
             if not any(vm.accepts(turn) for vm in candidates):
                 raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
@@ -1663,13 +1667,14 @@ class Pool:
         while (left := until - time.monotonic()) > 0:
             self.sleep(min(1, left))
             check()
-        self.refresh_coverage(seen)
+        own = self.refresh_coverage(seen)
         check()
         with lock(self.state / 'espera.lock'):
             del turn['sin_corte']
             # Igual que en `place`: el turno no vence por lo que tardó la pasada.
             turn['vence'] = stamp(max(epoch(turn['vence']), self.now() + LOCK_WAIT))
             atomic_json(path, turn)
+        return own
 
     def fund(self, vm, info, action, duration, request, *, own=True):
         """Reserva el plazo de un arriendo. Renueva el TTL y, si hace falta y `own`, pide otro corte."""
@@ -1718,11 +1723,13 @@ class Pool:
 
     def refresh_coverage(self, seen=None):
         # Mismo candado que el generador periódico: a lo sumo una pasada a la vez. Quien espera un corte da la
-        # última pasada que vio: si ya hay otra, vale por la propia, y así no se mueven el corte entre ellos.
+        # última pasada que vio: si ya hay otra, prueba antes con ella, y así no se mueven el corte entre ellos.
         from cobertura import attempt
         with lock(self.state / 'cobertura.lock'):
-            if seen is None or self.last_pass().get('en') == seen:
+            own = seen is None or self.last_pass().get('en') == seen
+            if own:
                 attempt(self, False)
+        return own
 
     @staticmethod
     def sick_or(registered, turn, error):

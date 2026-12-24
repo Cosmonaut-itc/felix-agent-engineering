@@ -22,6 +22,7 @@ CI, OTHER = 'bx_ci00001', 'bx_abcdefgh'
 
 class EsperaCorte(entre.Base):
     rate = 10
+    charged = False
 
     def setUp(self):
         super().setUp()
@@ -35,7 +36,10 @@ class EsperaCorte(entre.Base):
 
     def nap(self, seconds):
         self.slept += seconds
-        self.tick(self.h.api.now - NOW + seconds)
+        elapsed = self.h.api.now - NOW + seconds
+        self.tick(elapsed)
+        if self.charged:
+            self.clock(NOW + elapsed, consumed=int(self.rate * elapsed))
         for moment in [m for m in self.changes if m <= self.slept]:
             self.changes.pop(moment)()
 
@@ -335,6 +339,102 @@ class EsperaCorte(entre.Base):
         code, out, err = self.ask()
         self.assertEqual((code, out and out['vm']), (0, NAME), err)
         self.assertIn('expansión posterior al corte', self.waits()[0]['motivo'])
+
+    def test_tras_hacer_fila_conserva_su_pasada(self):
+        # Su pasada arregla el corte, otro pedido llena la VM y, al vaciarse, vuelve a faltar un corte pasado el tope.
+        self.charged = True
+        self.h.config['vms'][0]['lugares'] = 1
+        self.h.save()
+        self.cut_missing()
+        other, refresh = [], pool.Pool.refresh_coverage
+
+        def arrive(*args):
+            own = refresh(*args)
+            if self.slept and not other:
+                other.append(self.ask('otra'))
+            return own
+        self.at_nap(3, self.declare)
+        self.at_nap(200, lambda: self.h.api.sandbox('bx_ci00002', name='ci-job-2', type='large',
+                                                    billingMultiplier=2))
+        for moment in (210, 390):
+            self.at_nap(moment, lambda: self.inside('cobertura'))
+        self.at_nap(420, lambda: self.h.api.sandbox('bx_ci00002', state='archived',
+                                                    stoppedAt=pool.stamp(self.h.api.now - 1)))
+        self.at_nap(425, lambda: self.inside('soltar', other[0][1]['arriendo']))
+        with patch.object(pool.Pool, 'refresh_coverage', arrive):
+            code, out, err = self.ask('espera', '--esperar', '1800')
+        self.assertEqual([code for code, _, _ in other], [0], other)
+        self.assertEqual((code, out and out['vm']), (0, NAME), err)
+        self.assertTrue(425 <= self.slept <= 427, self.slept)
+
+    def two_vms(self):
+        """Dos VM del mismo proyecto, la segunda apagada, y Boat cobra durante la espera."""
+        self.charged = True
+        self.roomy()
+        self.h.config['vms'][0]['lugares'] = 1
+        self.h.save()
+        raw = self.with_policies(600000, ci=esc.CI)
+        self.add_other(state='archived', stoppedAt=pool.stamp(NOW - 5))
+        self.inaugurate(raw=raw)
+        self.tick(150)
+        self.h.api.sandbox(CI, name='ci-job-1', type='large', billingMultiplier=2)
+        self.passed(180)
+        self.at(230)
+
+    def ci_stops(self):
+        self.h.api.sandbox(CI, state='archived', stoppedAt=pool.stamp(NOW + 229))
+        self.operator_file.unlink()
+
+    def other_starts(self, sleep):
+        """Otra corrida enciende la segunda VM y la sigue con `sleep`."""
+        with patch.object(self.h.api, 'sleep', sleep):
+            return self.inside('encender', 'vm-dos')
+
+    def test_una_pasada_ajena_no_gasta_la_propia(self):
+        self.two_vms()
+        self.assertEqual(self.ask('ocupa')[0], 0)
+        self.ci_stops()
+
+        def publish():
+            self.declare()
+            self.inside('cobertura')
+        self.at_nap(3, publish)
+        self.at_nap(8, lambda: self.other_starts(lambda _: self.h.api.sandbox(OTHER, state='ready')))
+        code, out, err = self.ask('espera', '--esperar', '180')
+        self.assertEqual((code, out and out['vm']), (0, 'vm-dos'), err)
+        self.assertTrue(14 <= self.slept <= 16, self.slept)
+
+    def test_no_sigue_un_arranque_ajeno_pasado_el_tope(self):
+        # Quien enciende tiene el candado justo cuando este pedido reintenta.
+        class Cut(BaseException):
+            pass
+
+        def cut(_):
+            raise Cut
+        self.two_vms()
+        self.ci_stops()
+        held, waited = [], pool.Pool.wait_cut
+
+        def start():
+            self.declare()
+            self.assertEqual(self.ask('ocupa')[0], 0)
+            with self.assertRaises(Cut):
+                self.other_starts(cut)
+            held.append(pool.lock(self.h.state / 'vms/vm-dos/lock'))
+
+        def collide(*args):
+            own = waited(*args)
+            if held and not held[1:]:
+                held.append(held[0].__enter__())
+                self.at_nap(self.slept + 0.1, lambda: held[0].__exit__(None, None, None))
+            return own
+        self.at_nap(80, start)
+        with patch.object(pool.Pool, 'wait_cut', collide):
+            code, out, err = self.ask()
+        self.assert_rejected('puerta', code, out, err)
+        self.assertIn('sin tiempo para encender', err)
+        self.assertEqual(len(held), 2)
+        self.assertLess(self.slept, 110)
 
     def test_muere_quien_pidio_durante_la_pasada(self):
         self.addCleanup(patch.stopall)
