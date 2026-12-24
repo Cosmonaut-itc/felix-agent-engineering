@@ -125,6 +125,8 @@ def uso():
         raise SinLectura('lsof o ps no dieron una lectura creíble')
     con_padres = set()
     for ruta in abiertas:
+        # lsof da la ruta de un socket como la escribió el proceso: por /tmp o por cualquier otro enlace.
+        ruta = os.path.join(os.path.realpath(os.path.dirname(ruta)), os.path.basename(ruta))
         while ruta not in con_padres and ruta != '/':
             con_padres.add(ruta)
             ruta = os.path.dirname(ruta)

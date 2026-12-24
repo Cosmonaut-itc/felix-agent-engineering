@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -223,6 +224,20 @@ class SeQuedan(Base):
         self.pasar()
         self.assertEqual(self.motivos(), {'pt-montado': 'en uso', 'pt-por-enlace': 'en uso', 'pt-libre': 'borrada'})
         self.assertTrue(self.queda('pt-montado/datos/a'))
+
+    def test_sockets_creados_por_un_enlace(self):
+        # La ruta de un socket cabe en 104 bytes: la raíz va directo en /private/tmp.
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as corta:
+            self.raiz = Path(corta) / 'raiz'
+            self.encender()
+            for nombre in ('pt-tmp', 'pt-enlace', 'pt-libre'):
+                self.escribir(nombre + '/a')
+            (Path(corta) / 'l').symlink_to(self.raiz)
+            with socket.socket(socket.AF_UNIX) as uno, socket.socket(socket.AF_UNIX) as otro:
+                uno.bind(str(self.raiz / 'pt-tmp/s').replace('/private/tmp/', '/tmp/', 1))
+                otro.bind(corta + '/l/pt-enlace/s')
+                self.pasar()
+            self.assertEqual(self.motivos(), {'pt-tmp': 'en uso', 'pt-enlace': 'en uso', 'pt-libre': 'borrada'})
 
     def test_git(self):
         self.encender()
