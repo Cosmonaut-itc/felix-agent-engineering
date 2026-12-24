@@ -49,6 +49,14 @@ class NombreRepoTests(unittest.TestCase):
         self.inscritos.write_text("")
         self.assertEqual(self.entregas("Dueno/Proyecto"), [("Dueno/Proyecto", 7)])
 
+    def test_registro_ilegible_da_el_error_json_sin_su_ruta(self):
+        for contenido, clase in ((b"\xff\n", "UnicodeDecodeError"), (None, "IsADirectoryError")):
+            self.inscritos.unlink()
+            self.inscritos.mkdir() if contenido is None else self.inscritos.write_bytes(contenido)
+            for codigo, salida in (self.entregar("Dueno/Proyecto"), self.cli("estado", "--repo", "Dueno/Proyecto")):
+                self.assertEqual(codigo, 2)
+                self.assertEqual(salida, {"clase": clase, "error": "entrada u observación inválida"})
+
 
 if __name__ == "__main__":
     unittest.main()

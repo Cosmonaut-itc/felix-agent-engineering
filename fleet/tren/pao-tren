@@ -43,7 +43,10 @@ def repositorio(valor):
 def nombre_inscrito(valor):
     """El ledger distingue mayúsculas y el tick usa el nombre inscrito: con otro, nadie procesa la entrega."""
     repositorio(valor)
-    return next((nombre for nombre, _ in inscritos() if nombre.lower() == valor.lower()), valor)
+    try:
+        return next((nombre for nombre, _ in inscritos() if nombre.lower() == valor.lower()), valor)
+    except (OSError, UnicodeError):  # el comando vuelve a leer el registro y da su error JSON
+        return valor
 
 
 def head(valor):
