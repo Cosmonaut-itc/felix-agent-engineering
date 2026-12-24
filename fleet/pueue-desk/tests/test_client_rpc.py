@@ -340,9 +340,10 @@ def test_success_without_q_stays_retriable_until_cc2_reads_q(self):
 
 
 def test_cc2_relay_retains_on_deadline_and_retries_incompatible_q(self):
-    self.start_daemon('success')  # Q keeps showing Queued until the test moves it.
+    fake = self.start_daemon('stall-reply')  # Q keeps showing Queued until the test moves it.
     first = self.act_with(0)
     self.assertEqual((first['status'], first['reason']), ('unknown', 'rpc_unresolved'))
+    (fake / 'go').write_text('1')  # The seal cannot land before the first answer.
     self.assertTrue(until(lambda: (self.originals() / 'seal.json').exists()))
     self.evidence.slow = 1.0  # Beyond the .4 s the batch shares.
     self.assertEqual(self.reconcile(), 1)

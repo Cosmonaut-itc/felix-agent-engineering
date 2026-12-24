@@ -952,9 +952,13 @@ class DeskInstallTests(DeskFixture):
             state['reasons'][group] = ['pressure']
             with engine.connect(write=True) as db:
                 engine.store(db, state)
+        def docker(argv, **kwargs):  # The gate asks Docker; the host's own must not decide this test.
+            self.assertEqual(argv, ['/usr/bin/docker', 'info'])
+            return subprocess.CompletedProcess(argv, 0, '', '')
         def guard(engine, sample, ns):
             engine.boot_clock = lambda: (boot, ns)
-            with patch.dict(type(engine).guard.__globals__, pressure=lambda *a: sample), control.locked(engine.directory):
+            with patch.dict(type(engine).guard.__globals__, pressure=lambda *a: sample), \
+                 patch.object(subprocess, 'run', side_effect=docker), control.locked(engine.directory):
                 engine.guard(sample)
         def permit(engine):
             with engine.connect() as db:
