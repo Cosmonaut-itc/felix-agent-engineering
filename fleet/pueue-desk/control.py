@@ -3460,8 +3460,19 @@ class MiniControl:
             state = self.state(db)
         mark = self.fence_reason(group)
         reasons = set(state['reasons'].get(group, [])) | ({mark} if mark else set())
-        if 'manual' not in reasons or reasons - {'manual', 'pressure'}:
+        if 'manual' not in reasons or reasons - {'manual', 'pressure', 'startup'}:
             raise ValueError('Sólo suelta un grupo con pausa manual y sin otra retención')
+        if 'startup' in reasons:
+            startup = state['startup']
+            if startup['phase'] != 'ready':
+                raise ValueError('Arranque sin verificar; la guardia todavía no ha pasado')
+            hold = startup['holds'].get(group, 'pausa manual')
+            if hold != 'pausa manual':
+                raise ValueError(f'Retenido al reiniciar: {hold}')
+            try:
+                subprocess.run(['/usr/bin/docker', 'info'], check=True, capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ValueError('Docker no responde; el grupo sigue en pausa manual') from error
         if self.pueue.status()['groups'][group]['status'] != 'Paused':
             raise ValueError('El grupo no está en pausa')
         state.get('startup', {}).get('holds', {}).pop(group, None)
