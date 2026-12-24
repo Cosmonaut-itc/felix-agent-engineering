@@ -39,8 +39,11 @@ En sombra no edites `heads_autorizados`.
    pidas el OK a Felix: lo autorizó por evidencia, en Jale el 2026-11-27 y en
    Hasito el 2026-11-30, con producción incluida desde el 2026-12-01, y en
    Mitote el 2026-12-24. En Mitote ese permiso sólo cubre entrar a `main`, con
-   el PR solo en su lote. Pídele el OK para desplegar, encender agentes, tocar
-   producción o llaves, borrar datos o aceptar una falla. El APTO de
+   el PR solo en su lote. Ponle la etiqueta `alto-riesgo` antes de entregarlo:
+   el tren sólo conoce el alto riesgo por ella, y sin ella puede juntar con
+   otros el que no toca `sensibles` o sólo toca gobierno. Pídele el OK a Felix
+   para desplegar, encender agentes, tocar producción o llaves, borrar datos o
+   aceptar una falla. El APTO de
    la entrega debe ser un archivo local con ruta absoluta, no una URL de
    comentario, y traer `verificado` y una lista `revisores`. Esa lista lleva
    el veredicto del revisor GPT y el de Opus, los dos en `high` y sobre el mismo head:
