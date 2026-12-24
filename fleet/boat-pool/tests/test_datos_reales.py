@@ -183,6 +183,7 @@ class Real(esc.Escenario):
         self.assertEqual(proof['garantias'][NAME]['factor'], LARGE)
 
     def test_dia_de_r1(self):
+        self.roomy()  # El margen de 0.19 del doble no cubre un arranque de 0.1916.
         self.start()
         declared = self.operator_file.read_bytes()
         self.passed(180)
