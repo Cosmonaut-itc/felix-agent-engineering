@@ -492,6 +492,29 @@ def check_policies(data):
         multiplier(policy['factor'])
 
 
+def spent_row(book, owner, since, cycle_end):
+    """Lo que el libro ya vio gastar a las VM de un productor desde su `desde` y en el ciclo que acaba en `cycle_end`.
+
+    Otra declaración u otro ciclo empiezan de cero: ese gasto no bajó el saldo que la cota nueva acompaña.
+    Un libro sin el campo vale cero. `plazo` es la sesión más larga entre las contadas, con su cola.
+    """
+    row = (book or {}).get('consumido', {}).get(owner)
+    if row and (row['desde'], row['ciclo']) == (since, cycle_end):
+        return dict(row)
+    return dict(desde=since, ciclo=cycle_end, segundos=0, plazo=0)
+
+
+def check_discounts(data, book, cycle_end):
+    """Una cota rebajada sale de lo declarado y de lo que este libro ya asentó, nunca de otra cifra."""
+    for owner, bound in data['externos'].items():
+        if 'declarado' not in bound:
+            continue
+        spent = spent_row(book, owner, bound['desde'], cycle_end)['segundos']
+        require(owner in data.get('politicas', {}) and amount(bound['consumido']) == spent
+                and amount(bound['incluidos']) == max(amount(bound['minimo']), amount(bound['declarado']) - spent),
+                f'cota de {owner} distinta de lo declarado menos lo consumido')
+
+
 def separate_external(data, live, current):
     """El máximo externo es disjunto salvo tramos identificados exactamente."""
     assigned = {}

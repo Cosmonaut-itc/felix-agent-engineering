@@ -12,10 +12,11 @@ import sys
 from datetime import datetime, timezone
 
 import budget
-from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
+from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, spent_row
+from admission import weighted
 from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
-from pool import Unavailable, atomic_json, lock, stamp
+from pool import TTL_MAX, Unavailable, atomic_json, lock, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -100,6 +101,9 @@ def declaration_problems(auth, data, cutoff):
         tail = policy.get('cola_s')
         check(type(tail) is int and tail >= 0, 'cola_s de la política de ' + owner + ' inválida')
         check(isinstance(policy.get('tipo', ''), str), 'tipo de la política de ' + owner + ' inválido')
+        bound = data['externos'][owner]
+        least = bound.get('minimo', 0) if isinstance(bound, dict) else 0
+        check(type(least) is int and least >= 0, 'minimo de la cota de ' + owner + ' inválido')
     return found
 
 
@@ -291,8 +295,12 @@ def live_rows(pool, operator, observed, book, cutoff, valid, problems=None):
     return rows, sessions, owners, rotated
 
 
-def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=None):
-    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron o se partieron (`rotated`)."""
+def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=None, own=frozenset()):
+    """Prefijo hasta el corte de cada sesión viva y cierre de las que salieron o se partieron (`rotated`).
+
+    Una VM del pool (`own`) que paró después de su fin acreditado se cobra hasta su parada: la
+    autoridad comprueba esa parada en Boat antes de alargar la sesión.
+    """
     rotated = rotated or {}
     stopped = {vm.get('id'): vm for vm in observed if condition(vm.get('state')) == 'detenido'}
     listed = {vm.get('id') for vm in observed}
@@ -319,6 +327,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         closure = operator.get('cierres', {}).get(key)
         vm = stopped.get(session['vm'])
         name = book['inventory'].get(key, {}).get('nombre') if book else None
+        limit = min(session['end'], cutoff)
         if key in rotated:
             # Tramo de más de 31 días partido en este corte: se cierra donde empieza el siguiente.
             through = rotated[key]
@@ -336,6 +345,8 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
                 raise Rejected(f'{session["vm"]} paró en el segundo del corte ({vm["stoppedAt"]}); '
                                'la pasada siguiente la cierra', 'la siguiente pasada reintenta sola')
             proof = f'boat-parada-{session["vm"]}-{through}'
+            if name in own:
+                limit = cutoff
         elif session['vm'] not in listed and policy_of(operator, name):
             # VM de una política que Boat ya no lista: su coste real sale del
             # saldo vivo. El cierre declara sólo lo ya liquidado.
@@ -344,7 +355,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         else:
             raise Rejected(f'sesión {key[:12]} de {session["vm"]} sin cierre: ni parada en Boat ni cierre declarado')
         whole(through, f'cierre de {key[:12]} sin through entero')
-        need(start <= through <= min(session['end'], cutoff),
+        need(start <= through <= limit,
              f'cierre de {key[:12]} fuera de la sesión acreditada')
         rows.append(dict(id=f'cierre-{key[:24]}-{through}', session=key, through=through,
                          seconds=weighted(through - start, factor), closed=True, proof=proof))
@@ -372,7 +383,26 @@ def guarantees(pool, operator, cutoff):
     return result
 
 
-def externals(operator, live, owners, cutoff):
+def discounted(owner, policy, bound, sessions, spent):
+    """La cota de un productor con política: lo declarado desde `desde` menos lo que el libro ya le vio gastar.
+
+    El saldo vivo ya bajó por ese gasto. Nunca baja del mínimo: el declarado en `minimo` o, si falta, el peor
+    caso de `tope` VM a la vez con el plazo más largo visto. Tampoco de lo proyectado en `incluye` ni de lo
+    que `tope` VM gastan mientras vale un corte. Sólo un `minimo` declarado sube la cota sobre lo declarado.
+    """
+    declared = whole(bound.get('incluidos'), f'incluidos de la cota de {owner} inválido')
+    tail = policy['cola_s']
+
+    def worst(seconds):
+        return policy['tope'] * weighted(seconds, policy['factor'])
+    longest = max([TTL_MAX + tail, spent['plazo']] + [row['fin'] - row['inicio'] for row in sessions])
+    floor = max(worst(int(budget.FRESHNESS.total_seconds()) + tail), sum(row['segundos'] for row in bound['incluye']))
+    least = max(bound.get('minimo', min(declared, worst(longest))), min(declared, floor))
+    return dict(declarado=declared, consumido=spent['segundos'], minimo=least,
+                incluidos=max(least, declared - spent['segundos']))
+
+
+def externals(operator, live, owners, cutoff, book, cycle_end):
     result = {}
     for owner, bound in operator['externos'].items():
         need(isinstance(bound, dict), 'cota externa inválida: ' + str(owner))
@@ -385,6 +415,11 @@ def externals(operator, live, owners, cutoff):
                                      segundos=weighted(row['fin'] - cutoff, row['factor']))
                                 for key, (identifier, row) in live.items()
                                 if key in included or identifier in included or owners.get(key) == owner]
+        policy = operator.get('politicas', {}).get(owner)
+        if policy:
+            bound.update(discounted(owner, policy, bound, [row for key, (_, row) in live.items()
+                                                           if owners.get(key) == owner],
+                                    spent_row(book, owner, bound.get('desde'), cycle_end)))
         result[owner] = bound
     return result
 
@@ -423,10 +458,11 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
         data = dict(version=2, org=auth.org, moneda='USD', revision=book['revision'] if book else 0,
                     instalacion=generation, config=auth.config, corte=cutoff, vigente_hasta=valid,
                     completa=True, drenado=True, fuentes=operator['fuentes'], politica=dict(POLICY),
-                    limites=limits, externos=externals(operator, live, owners, cutoff), sesiones=rows,
+                    limites=limits, externos=externals(operator, live, owners, cutoff, book, cycle_end),
+                    sesiones=rows,
                     garantias=guarantees(pool, operator, cutoff),
                     liquidaciones=settlements(book, operator, observed, live, cutoff,
-                                              'boat-limites-' + digest(limits), rotated),
+                                              'boat-limites-' + digest(limits), rotated, pool.vms.keys()),
                     **{name: operator[name] for name in FIELDS})
     except Rejected as error:
         if problems is None:
@@ -501,7 +537,11 @@ def dry_run(pool):
                   **installed)
     if data:
         result.update(corte=data['corte'], vigente_hasta=data['vigente_hasta'], sesiones=sorted(
-            row['nombre'] for row in data['sesiones'].values()))
+            row['nombre'] for row in data['sesiones'].values()), externos={
+                owner: dict(declarado=bound.get('declarado', bound.get('incluidos')),
+                            consumido=bound.get('consumido', 0),
+                            minimo=bound['minimo'] if 'declarado' in bound else None,
+                            publicado=bound.get('incluidos')) for owner, bound in data['externos'].items()})
     print(json.dumps(result, ensure_ascii=False))
     for reason in problems:
         print('boat-pool: seco: ' + reason, file=sys.stderr)
