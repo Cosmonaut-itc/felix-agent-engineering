@@ -1293,13 +1293,17 @@ Guardia intenta **una candidatura global**, sin abrir el grupo: `pueue start
 <id>`. Sólo participan grupos administrados excepto `rapidas`, Paused y con
 razones efectivas exactamente `pressure` (un tombstone manual también bloquea).
 Una marca con bytes exactos `pressure\n` aporta la misma razón que SQLite;
-conserva la selección FIFO y los gates de la candidatura.
+conserva la selección y los gates de la candidatura.
 La Mini y la vía legacy no obtienen admisión incremental. Por debajo de los
 umbrales de reanudar se abren grupos como antes, sin consultar este permiso, salvo
 que espere una parte del tren (véase «El tren primero»).
 
-Se elige primero una parte del tren y después FIFO global por fecha `enqueued_at` UTC, id numérico y grupo; esto no
-reproduce las prioridades de Pueue. Sólo Queued, con identidad y dependencias
+El turno lo gana primero una parte del tren y después la tarea más antigua de toda la fila, por fecha `enqueued_at` UTC,
+id numérico y grupo. Dentro del grupo que lo gana entra la de mayor prioridad de Pueue y, a igual prioridad, la más
+antigua. Una prioridad no le da el turno a su grupo ni adelanta a una parte del tren. Sí puede retrasar un lugar a las tareas más
+nuevas de otros grupos: usa el turno de la más antigua de su grupo, que conserva su hora y gana también el siguiente,
+siempre dentro del cupo del grupo. `admision_una` anota entonces `por_prioridad_antes_de` con el id de la que cedió su
+lugar. Sólo Queued, con identidad y dependencias
 presentes Done/Success. Running, Paused y Locked cuentan contra el
 `parallel_tasks` vigente. No se alteran cuotas ni se mata trabajo. Pueue 4.0.4
 arranca por id aun en Paused y omite su cuota; el candado PAO sólo serializa
