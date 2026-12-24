@@ -1,0 +1,8 @@
+[Unit]
+Description=Borra imágenes de Docker viejas y sin uso
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/pao/imagenes/imagenes.py
+Nice=15
+IOSchedulingClass=idle
