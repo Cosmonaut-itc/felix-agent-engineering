@@ -16,11 +16,12 @@ Nunca borra:
 - un worktree de otro repositorio, un clon con otras copias, cambios sin
   guardar, commits o stashes que su origen no tiene, o un origen local que
   también es temporal o ya no existe;
-- copias de nuestros repositorios con código que Git no tiene. Una entrada es
+- copias de nuestros repositorios con algo que Git no tiene. Una entrada es
   copia nuestra si trae un archivo con la ruta de uno nuestro o con el mismo
-  contenido; entonces la protege cualquier archivo de código que ningún clon
-  tenga, aunque sea nuevo o esté en otra carpeta. Los repositorios son los
-  clones que encuentre en las carpetas de `CLONES`;
+  contenido (más de 200 bytes); entonces la protege cualquier archivo que
+  ningún clon tenga, sea código o no, y también los de más de 10 MiB, que no
+  se comparan. No cuentan los vacíos ni `node_modules` y `__pycache__`. Los
+  repositorios son los clones que encuentre en las carpetas de `CLONES`;
 - lo que contenga archivos cuyo nombre parezca de llave o contraseña (`.env`,
   `.pem`, `auth.json`, tokens, cookies y similares), también cuando Git ya
   tiene ese archivo. Ese caso lleva su propio motivo, `posible llave que Git
@@ -36,8 +37,10 @@ Lo que no puede saber: si una carpeta sin `.git` es la copia de un repositorio
 que no tiene clon en esas carpetas, no hay con qué compararla y se trata como
 cualquier temporal. Para conservarla más de 72 h, ponla en `protegidos.txt`.
 
-Si no puede leer hilos, encargos, procesos, los clones o `protegidos.txt`, no
-borra nada y anota `sin-lectura`. Un archivo o una carpeta sueltos sin permiso
+Si no puede leer hilos, encargos, procesos, contenedores, los clones o
+`protegidos.txt`, no borra nada y anota `sin-lectura`. Lo mismo si un
+contenedor en marcha monta todo `/tmp`. Con Docker apagado no hay contenedores
+y la pasada sigue. Un archivo o una carpeta sueltos sin permiso
 de lectura dentro de los encargos no la frenan: se saltan y la línea `pasada`
 los cuenta.
 

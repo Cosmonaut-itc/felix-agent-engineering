@@ -99,9 +99,12 @@ class Base(unittest.TestCase):
         falso.write_text(f"#!/bin/sh\ncat <<'E'\n{json.dumps(dato)}\nE\nexit {salida}\n")
         falso.chmod(0o755)
 
-    def docker(self, montaje, salida=0):
+    def docker(self, montaje, ps='', inspect=''):
+        """`ps` e `inspect` son el error con que contesta cada orden, si falla."""
         falso = self.falsos / 'docker'
-        falso.write_text(f'#!/bin/sh\n[ "$*" = "ps -q" ] && echo c1\n[ "$1 $4" = "inspect c1" ] && echo "{montaje}"\nexit {salida}\n')
+        falso.write_text('#!/bin/sh\nfalla() { [ -z "$1" ] || { echo "$1" >&2; exit 1; }; }\n'
+                         f'[ "$*" = "ps -q" ] && {{ falla "{ps}"; echo c1; }}\n'
+                         f'[ "$1 $4" = "inspect c1" ] && {{ falla "{inspect}"; echo "{montaje}"; }}\nexit 0\n')
         falso.chmod(0o755)
 
     def encender(self):
@@ -260,7 +263,7 @@ class SeQuedan(Base):
             'pt-origen-ido': 'Git: su origen ya no existe',
             'pt-worktree': 'Git: worktree de otro repositorio',
             'pt-con-copias': 'Git: otras copias dependen de ella',
-            'pt-codigo': 'código que Git no tiene: pt-codigo/copia/scripts/a.py',
+            'pt-codigo': 'copia nuestra con algo que Git no tiene: pt-codigo/copia/scripts/a.py',
             'pt-codigo-igual': 'borrada',
             'pt-limpio': 'borrada',
         }
@@ -279,7 +282,7 @@ class SeQuedan(Base):
             self.escribir(f'pt-{i}/src{i}/a.py', 'print("sólo aquí")\n')
             self.escribir(f'pt-igual-{i}/src{i}/a.py', f'print({i}, "nuestro")\n')
         self.pasar()
-        self.assertEqual(self.motivos(), {**{f'pt-{i}': f'código que Git no tiene: pt-{i}/src{i}/a.py' for i in range(4)},
+        self.assertEqual(self.motivos(), {**{f'pt-{i}': f'copia nuestra con algo que Git no tiene: pt-{i}/src{i}/a.py' for i in range(4)},
                                           **{f'pt-igual-{i}': 'borrada' for i in range(4)}})
 
     def test_codigo_suelto_en_la_raiz_del_repositorio_o_de_tmp(self):
@@ -292,8 +295,8 @@ class SeQuedan(Base):
         self.escribir('pt-raiz/copia/package.json', '{"a": 1}')
         self.escribir('pt-otra-cosa/package.json', '{"b": 1}')
         self.pasar()
-        self.assertEqual(self.motivos(), {'scripts': 'código que Git no tiene: scripts/a.py',
-                                          'pt-raiz': 'código que Git no tiene: pt-raiz/copia/package.json',
+        self.assertEqual(self.motivos(), {'scripts': 'copia nuestra con algo que Git no tiene: scripts/a.py',
+                                          'pt-raiz': 'copia nuestra con algo que Git no tiene: pt-raiz/copia/package.json',
                                           'pt-otra-cosa': 'borrada'})
 
     def test_codigo_nuevo_o_sin_el_principio_de_su_ruta_en_una_copia_nuestra(self):
@@ -309,14 +312,56 @@ class SeQuedan(Base):
         self.escribir('pt-paquete/caja/calculo.py', largo)
         self.escribir('pt-paquete/caja/semana.py', largo + 'sólo aquí')
         self.escribir('pt-paquete-igual/caja/calculo.py', largo)
-        self.escribir('pt-paquete-igual/salida.txt', 'no es código')
         self.escribir('pt-ajeno/caja/corto.py', '1\n')
         self.escribir('pt-ajeno/otro.py', 'print("de otro proyecto")\n')
         self.pasar()
         self.assertEqual(self.motivos(), {
-            'pt-nuevo': 'código que Git no tiene: pt-nuevo/head/scripts/otra/nuevo.py',
-            'pt-paquete': 'código que Git no tiene: pt-paquete/caja/semana.py',
+            'pt-nuevo': 'copia nuestra con algo que Git no tiene: pt-nuevo/head/scripts/otra/nuevo.py',
+            'pt-paquete': 'copia nuestra con algo que Git no tiene: pt-paquete/caja/semana.py',
             'pt-paquete-igual': 'borrada', 'pt-ajeno': 'borrada'})
+
+    def test_en_una_copia_nuestra_protege_cualquier_archivo(self):
+        self.encender()
+        largo = 'x = "un archivo nuestro"\n' * 20
+        self.escribir(self.nuestro / 'src/matriz.ts', largo)
+        self.escribir(self.nuestro / 'docs/base.json', largo + '1')
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'b')
+        esperados = {}
+        # Reconocida por un contenido que está en Git con otra extensión, o por una ruta nuestra.
+        for i, (nuestro, texto) in enumerate((('matriz.txt', largo), ('oficial.json', largo + '1'), ('scripts/a.py', 'print(1)\n'))):
+            for nuevo in ('lanzar', 'mapa.mjs', 'nuevo.ps1', 'Dockerfile', 'nota.txt', 'datos.sqlite3'):
+                nombre = f'pt-{i}-{nuevo}'
+                self.escribir(f'{nombre}/{nuestro}', texto)
+                self.escribir(f'{nombre}/otra/{nuevo}', 'sólo aquí')
+                esperados[nombre] = f'copia nuestra con algo que Git no tiene: {nombre}/otra/{nuevo}'
+        self.escribir('pt-grande/scripts/a.py', 'print(1)\n')
+        with open(self.escribir('pt-grande/video'), 'wb') as f:
+            f.truncate(2**24)
+        esperados['pt-grande'] = 'copia nuestra con algo que Git no tiene: pt-grande/video'
+        self.escribir('pt-limpia/matriz.txt', largo)
+        self.escribir('pt-limpia/vacio.txt', '')
+        self.escribir('pt-limpia/__pycache__/a.pyc', 'se rehace')
+        self.escribir('pt-limpia/node_modules/a/b.js', 'se rehace')
+        esperados['pt-limpia'] = 'borrada'
+        self.pasar()
+        self.assertEqual(self.motivos(), esperados)
+
+    def test_una_copia_nuestra_de_miles_de_archivos(self):
+        self.encender()
+        largo = 'x = "un archivo nuestro"\n' * 20
+        self.escribir(self.nuestro / 'src/matriz.ts', largo)
+        self.git('-C', self.nuestro, 'add', '.')
+        self.git('-C', self.nuestro, 'commit', '-qm', 'b')
+        # Lo que la hace nuestra y lo que Git no tiene caen en lotes distintos, en los dos órdenes.
+        for nombre, primero, ultimo in (('pt-uno', largo, 'sólo aquí'), ('pt-dos', 'sólo aquí', largo), ('pt-ajena', 'sólo aquí', 'print(1)\n')):
+            self.escribir(f'{nombre}/a', primero)
+            for i in range(2000):
+                self.escribir(f'{nombre}/b/{i}', 'print(1)\n')
+            self.escribir(f'{nombre}/b/c/z', ultimo)
+        self.pasar()
+        aviso = 'copia nuestra con algo que Git no tiene: '
+        self.assertEqual(self.motivos(), {'pt-uno': aviso + 'pt-uno/b/c/z', 'pt-dos': aviso + 'pt-dos/a', 'pt-ajena': 'borrada'})
 
     def test_las_llaves_que_git_ya_tiene_se_quedan_y_se_cuentan_aparte(self):
         self.encender()
@@ -357,7 +402,8 @@ class SeQuedan(Base):
 
     def test_un_clon_parcial_no_sale_a_la_red(self):
         self.encender()
-        parcial = self.casa / 'VSCODE/parcial'
+        # El primero de la lista es el que contesta la consulta.
+        parcial = self.casa / 'VSCODE/aparcial'
         self.git('-C', self.origen, 'config', 'uploadpack.allowFilter', 'true')
         self.git('clone', '-q', '--filter=blob:none', f'file://{self.origen}', parcial)
         sonda = self.falsos / 'sonda'
@@ -368,7 +414,7 @@ class SeQuedan(Base):
         self.pasar(80)
         self.assertFalse((self.base / 'red').exists())
         self.assertTrue(self.queda('pt-propio'))
-        self.assertIn('código que Git no tiene', self.motivos()['pt-propio'])
+        self.assertIn('copia nuestra con algo que Git no tiene', self.motivos()['pt-propio'])
 
     def test_posibles_llaves(self):
         self.encender()
@@ -385,7 +431,8 @@ class SeQuedan(Base):
                   'jwt-nube', 'passwd', 'cookies.jar', 'cookies-prod.txt', 'storageState-admin.json', 'session-admin.json',
                   'prod.env.local', 'prod.env.bak', 'passwords.txt', 'contraseñas.txt', 'claves.txt', 'llave.txt', 'secrets.sh', 'token-prod.sh',
                   'credenciales.json', 'creds.json', 'keyfile.json', 'firma.keychain-db', 'keystore.properties',
-                  'llave-privada.asc']
+                  'llave-privada.asc', '.env2', '.env~', '.envlocal', '.envrc~', 'id_rsa2', 'id_rsa~', 'id_ed25519bak', 'mysession.json',
+                  'authSession.json', 'chromesession.db']
         for n, llave in enumerate(llaves):
             self.escribir(f'pt-llave-{n}/dentro/{llave}')
         self.escribir('pt-suelta.pem')
@@ -491,9 +538,23 @@ class Frenos(Base):
         self.assert_sin_lectura()
 
     def test_con_docker_apagado_la_pasada_sigue(self):
-        self.docker('', salida=1)
-        self.pasar()
-        self.assertFalse(self.queda('pt-viejo'))
+        for i, error in enumerate(('failed to connect to the docker API at unix:///x.sock; check if the path is correct',
+                                   'Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon running?')):
+            self.escribir(f'pt-{i}/a')
+            self.docker('', ps=error)
+            self.pasar()
+            self.assertFalse(self.queda(f'pt-{i}'))
+
+    def test_si_docker_contesta_con_un_error(self):
+        for ordenes in (dict(ps='Error response from daemon: interno'), dict(inspect='Error response from daemon: interno'),
+                        dict(ps='permission denied while trying to connect to the docker API at unix:///x.sock')):
+            self.docker(self.raiz / 'pt-viejo', **ordenes)
+            self.assert_sin_lectura()
+
+    def test_si_un_contenedor_monta_la_raiz_o_algo_de_arriba(self):
+        for montaje in (self.raiz, self.base, '/'):
+            self.docker(montaje)
+            self.assert_sin_lectura()
 
     def test_sin_ningun_hilo_abierto(self):
         base = sqlite3.connect(self.hilos)
@@ -623,7 +684,8 @@ class Frenos(Base):
 
     def test_lo_que_cambia_entre_medir_y_borrar_se_queda(self):
         clon = self.clon(self.raiz / 'pt-cambia')
-        self.git_falso(f'"{clon}"', f'echo x > "{clon}/llegó"')
+        # Vacío, para que sólo lo vea la segunda medida.
+        self.git_falso(f'"{clon}"', f': > "{clon}/llegó"')
         self.pasar()
         self.assertTrue(self.queda('pt-cambia/llegó'))
         self.assertEqual(self.motivos()['pt-cambia'], 'cambió durante la pasada')

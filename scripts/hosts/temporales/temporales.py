@@ -35,10 +35,12 @@ LLAVE = re.compile(r"""
     secret | passw | pgpass | contrase | creden[ct]ial | cookie | jwt | storage[-_.]?state | adminsdk | service[-_.]?account
     | netrc | npmrc | pypirc | kubeconfig | keystore | keychain | keyfile | dev\.vars | ^auth\.json$ | (^|[-_.])session.*\.(json|sqlite|db)$
     | (api|access|auth|refresh|account|id|private|public|ssh|deploy)[-_.]?(key|token) | (^|[-_.])(tokens?|claves?|llaves?|keys?|creds?)([-_.]|$)
+    | ^\.env | ^id_(rsa|dsa|ecdsa|ed25519) | session\.(json|sqlite|db)$
     | (^|[-_.])env(rc)?([-_.]|$) | (^|[-_.])(rsa|dsa|ecdsa|ed25519)([-_.]|$) | \.(pem|p8|p12|pfx|ppk|gpg|kdbx|jks|mobileprovision)$
 """, re.I | re.X)
 NO_LLAVE = re.compile(r'\.(example|sample|template|plantilla)\b|\.(ts|tsx|js|mjs|cjs|py|go|rs|md|html|css|map|snap|svg|png)$', re.I)
-CODIGO = re.compile(r'\.(py|pyi|ts|tsx|mts|cts|js|jsx|mjs|cjs|sh|bash|zsh|sql|go|rs|swift|kt|kts|java|rb|c|h|cc|cpp|m|css|scss|vue|svelte|ya?ml|toml)$', re.I)
+HUELLA_MAXIMA = 10 * 2**20
+LOTE = 2000
 
 
 class SinLectura(Exception):
@@ -58,7 +60,7 @@ def resta():
 
 def correr(argv, entrada=None, codigos=(0,), **entorno):
     try:
-        r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=resta(),
+        r = subprocess.run(argv, input=entrada, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=resta(),
                            # launchd no trae las carpetas de pueue y de docker. Un clon parcial pediría a la red, uno
                            # por uno, los objetos que no tiene: sin red, cuentan como que Git no los tiene.
                            env={**os.environ, 'PATH': os.environ['PATH'] + ':/opt/homebrew/bin:/usr/local/bin',
@@ -68,7 +70,7 @@ def correr(argv, entrada=None, codigos=(0,), **entorno):
     except OSError as error:
         raise SinLectura(f'{argv[0]}: {type(error).__name__}')
     if r.returncode not in codigos:
-        raise SinLectura(f'{argv[0]} salió {r.returncode}')
+        raise SinLectura(f"{argv[0]} salió {r.returncode}: {' '.join(r.stderr.decode('utf-8', 'replace').split())[:200]}")
     return r.stdout.decode('utf-8', 'surrogateescape')
 
 
@@ -117,11 +119,7 @@ def uso():
     # lsof sale con 1 cuando no pudo ver algún proceso ajeno.
     abiertas = {linea[1:] for linea in correr(['lsof', '-nP', '-w', '-Fn'], codigos=(0, 1)).split('\n') if linea.startswith('n/')}
     creible = len(abiertas) >= 100
-    # Lo que monta un contenedor en marcha no sale en lsof. Con Docker apagado salen con 1 y no hay ninguno.
-    contenedores = correr(['docker', 'ps', '-q'], codigos=(0, 1)).split()
-    if contenedores:
-        montajes = correr(['docker', 'inspect', '--format', '{{range .Mounts}}{{println .Source}}{{end}}', *contenedores], codigos=(0, 1))
-        abiertas.update(ruta for ruta in montajes.split('\n') if ruta.startswith('/'))
+    abiertas |= montajes()
     ordenes = correr(['ps', '-axwwo', 'command='])
     if not creible or 'temporales' not in ordenes:
         raise SinLectura('lsof o ps no dieron una lectura creíble')
@@ -132,6 +130,25 @@ def uso():
             con_padres.add(ruta)
             ruta = os.path.dirname(ruta)
     return con_padres, {n.decode() for n in NOMBRE.findall(os.fsencode(ordenes))}
+
+
+def montajes():
+    """Lo que monta un contenedor en marcha, que no sale en lsof."""
+    try:
+        contenedores = correr(['docker', 'ps', '-q']).split()
+    except SinLectura as error:
+        # Con Docker apagado no hay ninguno. Cualquier otro fallo sí frena la pasada.
+        if not re.search('salió 1: (failed to|cannot) connect to the docker ', str(error), re.I):
+            raise
+        return set()
+    if not contenedores:
+        return set()
+    salida = correr(['docker', 'inspect', '--format', '{{range .Mounts}}{{println .Source}}{{end}}', *contenedores])
+    rutas = {ruta for ruta in salida.split('\n') if ruta.startswith('/')}
+    for ruta in rutas:
+        if (RAIZ + '/').startswith(os.path.realpath(ruta).rstrip('/') + '/'):
+            raise SinLectura(f'un contenedor monta {ruta} entero')
+    return rutas
 
 
 def canonica(ruta):
@@ -248,8 +265,10 @@ def copia_sin_guardar(copia):
 
 
 def huella(ruta):
-    """El nombre que Git le da al contenido de un archivo."""
+    """El nombre que Git le da al contenido de un archivo. Uno muy grande no se lee: lleva el nombre nulo, que ningún clon tiene."""
     resta()
+    if os.path.getsize(ruta) > HUELLA_MAXIMA:
+        return '0' * 40
     with open(ruta, 'rb') as f:
         datos = f.read()
     return hashlib.sha1(b'blob %d\0' % len(datos) + datos).hexdigest()
@@ -264,27 +283,30 @@ def en_git(huellas, repos):
     return {linea.split()[0] for linea in salida.split('\n') if linea.endswith(' blob')}
 
 
-def codigo_sin_guardar(ruta, repos, rutas):
-    """Un archivo de código de una copia nuestra cuyo contenido no está en ningún clon, o ''.
+def algo_sin_guardar(ruta, repos, rutas):
+    """Un archivo de una copia nuestra cuyo contenido no está en ningún clon, o ''.
 
-    Es copia nuestra si trae un archivo con la ruta de uno nuestro o con el mismo contenido. Entonces cuenta todo su
-    código, también el nuevo y el que perdió el principio de su ruta. Un contenido muy corto lo tiene cualquiera.
+    Es copia nuestra si trae un archivo con la ruta de uno nuestro o con el mismo contenido. Un contenido muy corto lo
+    tiene cualquiera. No intenta distinguir código de salidas: una lista de extensiones siempre deja fuera alguna.
     """
-    archivos, nuestra = {}, False
+    archivos, nuestra, suelto = [], False, ''
     for carpeta, hijas, nombres in os.walk(ruta):
-        hijas[:] = [h for h in hijas if h not in ('node_modules', '.git')]
+        resta()
+        hijas[:] = [h for h in hijas if h not in ('node_modules', '.git', '__pycache__')]
         for nombre in nombres:
             hijo = os.path.join(carpeta, nombre)
-            if not os.path.isfile(hijo) or os.path.islink(hijo):
-                continue
-            partes = os.path.relpath(hijo, RAIZ).split('/')
-            con_su_ruta = any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1))
-            if con_su_ruta or nombre in rutas or CODIGO.search(nombre):
-                nuestra |= con_su_ruta
-                archivos.setdefault(huella(hijo), hijo)
-    guardados = en_git(archivos, repos)
-    if nuestra or any(os.path.getsize(archivos[h]) > 200 for h in guardados):
-        return next((hijo for h, hijo in archivos.items() if h not in guardados), '')
+            if os.path.isfile(hijo) and not os.path.islink(hijo) and os.path.getsize(hijo):
+                partes = os.path.relpath(hijo, RAIZ).split('/')
+                nuestra |= any('/'.join(partes[i:]) in rutas for i in range(len(partes) - 1))
+                archivos.append(hijo)
+    # Por lotes: en una copia nuestra suele bastar el primero, y las hay con decenas de miles de archivos.
+    for i in range(0, len(archivos), LOTE):
+        lote = {huella(hijo): hijo for hijo in archivos[i:i + LOTE]}
+        guardados = en_git(lote, repos)
+        nuestra = nuestra or any(os.path.getsize(lote[h]) > 200 for h in guardados)
+        suelto = suelto or next((hijo for h, hijo in lote.items() if h not in guardados), '')
+        if nuestra and suelto:
+            return suelto
     return ''
 
 
@@ -308,9 +330,9 @@ def juzgar(nombre, medida, citados, en_uso, protegidos, repos, rutas):
         if motivo:
             return 'Git: ' + motivo
     if os.path.isdir(ruta):
-        suelto = codigo_sin_guardar(ruta, repos, rutas)
+        suelto = algo_sin_guardar(ruta, repos, rutas)
         if suelto:
-            return 'código que Git no tiene: ' + os.path.relpath(suelto, RAIZ)
+            return 'copia nuestra con algo que Git no tiene: ' + os.path.relpath(suelto, RAIZ)
     # Se queda igual. Va aparte y al final para saber cuánto se borraría de más si esto dejara de protegerla.
     for llave in llaves.values():
         return 'posible llave que Git ya tiene: ' + os.path.relpath(llave, RAIZ)
