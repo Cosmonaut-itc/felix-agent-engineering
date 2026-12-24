@@ -267,6 +267,7 @@ class Completo:
 class Incompleto:
     codigo: int = 75
     reanudar: str = ""
+    gastado_s: float = 0  # lo que corrieron sus intentos antes del corte
 
 
 @dataclass(frozen=True)
@@ -1238,6 +1239,10 @@ def esperar_infraestructura(estado, tren, fase, resultado, ahora):
     if resultado.codigo != 75 or not resultado.reanudar:
         return replace(estado, pausa=Pausa("necesita-juicio", detalle="incompleto-invalido")), ()
     fase = replace(fase, reanudar=resultado.reanudar, registro_absuelto="")
+    if isinstance(fase, Diagnosticando):
+        # Reanudar cobra la reserva; aquí se cobra lo que el intento cortado gastó por encima.
+        exceso = max(0, resultado.gastado_s - fase.pendiente.costo_s)
+        fase = replace(fase, costo_infra_s=fase.costo_infra_s + exceso)
     if fase.reanudaciones >= len(ESPERAS_SUITE):
         estado = cambiar_fase(estado, tren, fase)
         return replace(estado, pausa=Pausa("infraestructura", detalle="tres-reanudaciones-agotadas")), ()
