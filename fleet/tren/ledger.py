@@ -2,6 +2,7 @@
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
 import json
@@ -89,6 +90,10 @@ def observacion_ack(efecto, resultado, *, recibo=None):
         if not isinstance(desde_datos(obs["rama_ocupada"]), RamaOcupada):
             raise ValueError("rama discordante")
     return obs
+
+
+def fecha_utc(instante):
+    return datetime.fromtimestamp(instante, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def directorio_estado():
@@ -619,11 +624,15 @@ class Ledger:
             "AND json_extract(payload, '$.causa')=?",
             (repo, EVENTO_JUICIO_AUTOMATICO, desde, causa)).fetchone()[0]
 
+    def absoluciones(self, repo, ahora):
+        """Las absoluciones automáticas de los últimos siete días, de la más antigua a la más nueva."""
+        return tuple(dict(json.loads(payload), seq=seq, fecha=fecha_utc(instante))
+                     for seq, instante, payload in self.db.execute(
+            "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo=? AND instante BETWEEN ? AND ? "
+            "ORDER BY seq", (repo, EVENTO_ABSOLUCION, ahora - VENTANA_ABSOLUCION_S, ahora)))
+
     def absoluciones_recientes(self, repo, ahora):
-        filas = self.db.execute(
-            "SELECT payload FROM events WHERE repo=? AND tipo=? AND instante BETWEEN ? AND ?",
-            (repo, EVENTO_ABSOLUCION, ahora - VENTANA_ABSOLUCION_S, ahora))
-        conteo = Counter(json.loads(fila[0])["unidad"] for fila in filas)
+        conteo = Counter(a["unidad"] for a in self.absoluciones(repo, ahora))
         return tuple(sorted(conteo.items()))
 
     def estado(self, repo, sombra=False, doble_camino=False, operativo=False, *, historia=False):
