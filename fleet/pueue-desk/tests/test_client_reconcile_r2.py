@@ -24,12 +24,14 @@ class R2Tests(t.ReconcileTests):
         self.evidence.settled = slow
         self.evidence.effect_applied = slow
         self.evidence.slow = .6 if slow else 0
+        budget = t.PRODUCTION_SECONDS if slow else a.Reconciler.seconds
         gathers = []; original = a.Reconciler.bounded_gather
         def gather(rec, *args):
             gathers.append(True)
             return original(rec, *args)
         with patch.object(a.Reconciler, 'bounded_gather', gather):
-            for _ in range(3): self.tick()
+            with patch.object(a.Reconciler, 'seconds', budget):
+                for _ in range(3): self.tick()
             self.assertEqual(self.actions.record(self.r)['response']['status'], 'unknown')
             self.evidence.settled = True; self.evidence.effect_applied = True; self.evidence.slow = 0
             self.tick(); self.tick()

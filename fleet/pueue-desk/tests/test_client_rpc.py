@@ -340,12 +340,14 @@ def test_success_without_q_stays_retriable_until_cc2_reads_q(self):
 
 
 def test_cc2_relay_retains_on_deadline_and_retries_incompatible_q(self):
-    self.start_daemon('success')  # Q keeps showing Queued until the test moves it.
+    fake = self.start_daemon('stall-reply')  # Q keeps showing Queued until the test moves it.
     first = self.act_with(0)
     self.assertEqual((first['status'], first['reason']), ('unknown', 'rpc_unresolved'))
+    (fake / 'go').write_text('1')  # The seal cannot land before the first answer.
     self.assertTrue(until(lambda: (self.originals() / 'seal.json').exists()))
     self.evidence.slow = 1.0  # Beyond the .4 s the batch shares.
-    self.assertEqual(self.reconcile(), 1)
+    with patch.object(a.Reconciler, 'seconds', cc2.PRODUCTION_SECONDS):
+        self.assertEqual(self.reconcile(), 1)
     self.check_retained('evidence_missing', True)
     self.evidence.slow = 0  # N+1: an incompatible Q is not attributed and stays retriable.
     self.assertEqual(self.reconcile(), 1)
@@ -402,9 +404,10 @@ def test_retired_receipt_survives_reused_id_and_finish(self):
 
 
 def test_lost_claim_retains_a_success_seal(self):
-    self.start_daemon('success')
+    fake = self.start_daemon('stall-reply')
     self.evidence.moved = self.after
     self.act_with(0)
+    (fake / 'go').write_text('1')
     folder = self.originals()
     self.assertTrue(until(lambda: (folder / 'seal.json').exists()))
     (folder / 'claim.json').rename(folder / 'claim.restored-without')
