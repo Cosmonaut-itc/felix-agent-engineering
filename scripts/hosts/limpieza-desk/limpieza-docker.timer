@@ -2,9 +2,7 @@
 Description=Limpieza horaria de contenedores Docker detenidos
 
 [Timer]
-OnBootSec=25min
-OnUnitActiveSec=1h
-Persistent=true
+OnCalendar=*:35
 
 [Install]
 WantedBy=timers.target

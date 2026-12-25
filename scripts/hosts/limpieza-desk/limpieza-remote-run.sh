@@ -5,6 +5,8 @@
 # y las que son cwd de un proceso vivo. MODO=ensayo sólo cuenta.
 set -u
 MODO="${MODO:-borrar}"
+TANDA=500
+PAUSA=0.2
 LOG="$HOME/.local/state/limpieza-remote-run.log"
 exec 9>"$HOME/.local/state/limpieza-remote-run.lock"
 flock -n 9 || { echo "$(date -u +%FT%TZ) otra limpieza en curso" >> "$LOG"; exit 0; }
@@ -64,6 +66,9 @@ if [ "$MODO" = borrar ]; then
   for v in "$HOME"/remote-run/.borrando-2*; do
     [ -d "$v" ] || continue
     [[ "$v" == "$HOME"/remote-run/.borrando-2* ]] || exit 1
+    # En tandas con pausa: un rm -rf de cientos de miles de archivos frena los fsync de las
+    # suites que corren al lado. -depth da el contenido antes que su carpeta.
+    find "$v" -depth -print0 2>/dev/null | xargs -0 -r -n "$TANDA" sh -c 'rm -df -- "$@"; sleep '"$PAUSA" _ 2>/dev/null
     rm -rf -- "$v" 2>/dev/null
     [ -e "$v" ] && echo "$(date -u +%FT%TZ) rm incompleto: $v" >> "$LOG"
   done
