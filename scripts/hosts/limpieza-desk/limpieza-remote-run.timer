@@ -2,7 +2,9 @@
 Description=Limpieza horaria de ~/remote-run/work (SEN-6836)
 
 [Timer]
-OnCalendar=*:05
+OnBootSec=20min
+OnUnitActiveSec=1h
+Persistent=true
 
 [Install]
 WantedBy=timers.target

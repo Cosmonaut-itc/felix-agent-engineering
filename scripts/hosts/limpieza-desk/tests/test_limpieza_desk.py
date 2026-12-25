@@ -244,7 +244,7 @@ class Instalador(Base):
                     self.assertTrue(os.access(guion, os.X_OK), guion)
         guardado, = (self.casa / '.local/state/pao/limpieza-desk').glob('anterior-*/*')
         self.assertEqual((guardado.name, guardado.read_text()), (previo.name, 'anterior\n'))
-        self.assertIn('restart limpieza-remote-run.timer limpieza-docker.timer',
+        self.assertIn('enable --now limpieza-remote-run.timer limpieza-docker.timer',
                       (self.casa / 'ordenes').read_text())
 
     def test_se_niega_con_un_commit_sin_publicar(self):

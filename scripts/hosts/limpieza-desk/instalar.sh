@@ -25,7 +25,5 @@ for f in "${guiones[@]}"; do poner "$bin/$f"; done
 for f in "${units[@]}"; do poner "$unidades/$f"; done
 printf 'sha=%s\ninstalado=%s\n' "$sha" "$(date -u +%FT%TZ)" > "$estado/version"
 systemctl --user daemon-reload
-systemctl --user enable limpieza-remote-run.timer limpieza-docker.timer
-# restart: un timer que ya estaba activo no toma el horario nuevo con enable.
-systemctl --user restart limpieza-remote-run.timer limpieza-docker.timer
+systemctl --user enable --now limpieza-remote-run.timer limpieza-docker.timer
 echo "limpieza-desk: instalado $sha; lo anterior quedó en $anterior"
