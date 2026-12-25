@@ -199,6 +199,136 @@ class Errores(Base):
         self.assertEqual((self.mensajes(), self.estado.read_text()), ([], antes))
 
 
+SSH = '''#!/bin/sh
+echo "$*" >> "$HOME/ssh.log"
+[ -f "$HOME/df" ] || exit 255
+cat "$HOME/df"
+'''
+
+
+class Desk(Base):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.home / 'bin'
+        self.bin.mkdir()
+        (self.bin / 'ssh').write_text(SSH)
+        (self.bin / 'ssh').chmod(0o755)
+        self.configurar(host='pc', discos={'C:': '/mnt/c', 'F:': '/mnt/f'})
+        self.estado_desk = self.estado.with_name('estado-desk.json')
+
+    def configurar(self, **desk):
+        self.config.write_text(json.dumps(dict(hilos_t3=['hilo-1'], desk=desk)))
+
+    def correr(self, *argumentos):
+        return subprocess.run([sys.executable, '-IB', str(self.programa), *argumentos],
+                              env=dict(HOME=str(self.home), PATH=f'{self.bin}:{os.environ["PATH"]}'),
+                              capture_output=True, text=True, timeout=30)
+
+    def df(self, c=None, f=None):
+        if c is None:
+            (self.home / 'df').unlink()
+        else:
+            (self.home / 'df').write_text(
+                f'   Avail Mounted on\n{int(c * GIB)} /mnt/c\n' + (f'{int(f * GIB)} /mnt/f\n' if f else ''))
+
+    def leer(self, c=None, f=None, codigo=0, mini=30):
+        """Una pasada con la lectura anterior ya vencida."""
+        self.df(c, f)
+        if self.estado_desk.exists():
+            estado = json.loads(self.estado_desk.read_text())
+            estado['leido'] -= 601
+            self.estado_desk.write_text(json.dumps(estado))
+        self.medir(mini)
+        corrida = self.correr()
+        self.assertEqual(corrida.returncode, codigo, corrida.stderr)
+        return corrida
+
+    def lecturas(self):
+        return len((self.home / 'ssh.log').read_text().splitlines())
+
+    def test_cada_disco_avisa_por_su_cuenta_y_una_vez(self):
+        self.leer(39.9, 71)
+        self.assertEqual(self.mensajes(), [])
+        self.leer(39, 71)
+        aviso, = self.mensajes()
+        self.assertTrue(aviso.startswith('Aviso automático del disco C: del desk. No es respuesta'), aviso)
+        self.assertIn('bajó de 40 GiB', aviso)
+        self.assertIn('quedan 39.0 GiB', aviso)
+        self.leer(38, 39)
+        self.leer(38, 38)
+        self.assertIn('disco F: del desk', self.mensajes()[1])
+        self.leer(49, 38)
+        self.leer(39, 38)
+        self.leer(39, 38)
+        self.assertEqual(len(self.mensajes()), 2)
+        for c in (50, 39, 39):
+            self.leer(c, 38)
+        self.assertEqual(len(self.mensajes()), 3)
+
+    def test_cuarenta_exactos_no_avisa(self):
+        self.leer(40, 40)
+        self.leer(40, 40)
+        self.assertEqual(self.mensajes(), [])
+
+    def test_lee_cada_diez_minutos_y_en_cada_pasada_si_falta_entregar(self):
+        self.leer(39, 71)
+        for _ in range(2):
+            self.medir(30)
+            self.assertEqual(self.correr().returncode, 0)
+        self.assertEqual(self.lecturas(), 1)
+        self.hilo(turno='run-1')
+        self.leer(39, 71)
+        self.assertEqual((self.lecturas(), self.mensajes()), (2, []))
+        self.hilo()
+        self.medir(30)
+        self.assertEqual(self.correr().returncode, 0)
+        self.assertEqual((self.lecturas(), len(self.mensajes())), (3, 1))
+        self.medir(30)
+        self.correr()
+        self.assertEqual(self.lecturas(), 3)
+
+    def test_sin_respuesta_corta_la_racha_y_la_mini_sigue_avisando(self):
+        self.leer(39, 71, mini=19)
+        self.assertIn('desk: no pude leer', self.leer(mini=19, codigo=2).stderr)
+        self.assertIn('disco de la Mini', self.mensajes()[0])
+        self.leer(39, 71)
+        self.assertEqual(len(self.mensajes()), 1)
+
+    def test_falta_un_disco(self):
+        self.assertIn('desk: no pude leer', self.leer(39, codigo=2).stderr)
+
+    def test_una_medicion_invalida_de_la_mini_no_calla_al_desk(self):
+        self.leer(39, 71)
+        self.leer(39, 71, codigo=0)
+        self.assertEqual(len(self.mensajes()), 1)
+        self.muestra.unlink()
+        estado = json.loads(self.estado_desk.read_text())
+        estado['leido'] -= 601
+        self.estado_desk.write_text(json.dumps(estado))
+        self.df(39, 30)
+        self.assertEqual(self.correr().returncode, 2)
+        self.assertEqual(self.lecturas(), 3)
+
+    def test_configuracion_del_desk(self):
+        self.medir(30)
+        for desk in ({}, dict(host='pc'), dict(host='-x', discos={'C:': '/mnt/c'}), dict(host='pc', discos={}),
+                     dict(host='pc', discos={'C:': 'mnt'})):
+            with self.subTest(desk):
+                self.configurar(**desk)
+                corrida = self.correr()
+                self.assertEqual(corrida.returncode, 2)
+                self.assertIn('desk debe traer', corrida.stderr)
+        self.assertFalse((self.home / 'ssh.log').exists())
+
+    def test_seco_lee_sin_guardar(self):
+        self.df(39, 71)
+        self.medir(30)
+        corrida = self.correr('--seco')
+        self.assertEqual(corrida.returncode, 0, corrida.stderr)
+        self.assertEqual([json.loads(l).get('disco') for l in corrida.stdout.splitlines()], [None, 'C:', 'F:'])
+        self.assertFalse(self.estado_desk.exists())
+
+
 class Instalador(Base):
     def instalar(self, *argumentos):
         bin_ = self.home / 'bin'
