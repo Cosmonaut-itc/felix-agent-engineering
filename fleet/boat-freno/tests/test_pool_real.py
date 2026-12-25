@@ -113,12 +113,12 @@ class PoolReal(real.PoolFixture):
         self.frenar()
         self.assert_sale_sin_vm(proceso)
 
-    def test_una_vm_enferma_en_pausa_contesta_enferma(self):
-        # Estado actual del pool, que el freno no cambia: ningún lanzador lo toma como `sin_vm`.
+    def test_una_vm_enferma_en_pausa_contesta_sin_vm(self):
+        # La pausa manda sobre la marca de enferma (#407).
         self.enable_probe()
         self.sicken()
         self.frenar()
-        self.assert_unavailable('enferma', *self.args())
+        self.assert_unavailable('sin_vm', *self.args())
 
     def test_boat_sin_saldo_o_sin_responder(self):
         """`pedir` no llega a llamar a Boat. `estado --json` la consulta y contesta aunque falle."""
