@@ -1,0 +1,10 @@
+[Unit]
+Description=Limpieza horaria de contenedores Docker detenidos
+
+[Timer]
+OnBootSec=25min
+OnUnitActiveSec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

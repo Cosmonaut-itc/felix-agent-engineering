@@ -1,0 +1,8 @@
+[Unit]
+Description=Limpieza de contenedores Docker detenidos con más de 2 h
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/limpieza-docker.sh
