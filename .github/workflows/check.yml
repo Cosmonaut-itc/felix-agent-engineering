@@ -33,7 +33,7 @@ jobs:
               Windows) choco install shellcheck --yes --no-progress ;;
             esac
           fi
-      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/git-grep-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh fleet/git-memoria/instalar.sh bin/pao-worktree tests/pao-worktree-test.sh
+      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/git-grep-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh fleet/git-memoria/instalar.sh scripts/hosts/limpieza-desk/instalar.sh scripts/hosts/limpieza-desk/limpieza-docker.sh scripts/hosts/limpieza-desk/limpieza-remote-run.sh scripts/hosts/limpieza-desk/temporales-android.sh bin/pao-worktree tests/pao-worktree-test.sh
       - name: Reject test cases run as an if condition
         run: |
           if grep -rnE 'if[[:space:]]+!?[[:space:]]*\(set -e' tests fleet skills configs bin; then
@@ -65,6 +65,17 @@ jobs:
       - name: Test git-memoria
         if: runner.os == 'macOS'
         run: /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
+      - name: Test pueue-medidas
+        if: runner.os == 'Linux'
+        run: python3 -I -m unittest discover -s fleet/pueue-medidas/tests -v
+      - name: Test temporales and old images cleanup
+        if: runner.os != 'Windows'
+        run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/temporales/tests -v
+      - name: Test disk alert
+        if: runner.os == 'macOS'
+        run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/aviso-disco/tests -v
+      - name: Test desk cleanup
+        run: python3 -I -m unittest discover -s scripts/hosts/limpieza-desk/tests -v
       - name: Validate and test
         run: |
           export HOME="$RUNNER_TEMP/pao-check-home"
@@ -75,8 +86,27 @@ jobs:
           tests/pao-test.sh
           tests/felix-mode-scripts-test.sh
           tests/duplicate-session-guard-test.sh
+  guardia:
+    name: guardia, panel y vigía (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test pueue-desk
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/pueue-desk/tests -v
+      # Cada paso corre aunque otro falle, para ver todos los fallos en una corrida.
+      - name: Test rack
+        if: ${{ !cancelled() }}
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/rack/tests -v
+      - name: Test pao-vigia
+        if: ${{ !cancelled() }}
+        run: /usr/bin/python3 -B -I -m unittest discover -s fleet/vigia/tests -v
   tren:
-    name: tren (ubuntu-latest, python3, 1/1)
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [1, 2]
+    name: tren (ubuntu-latest, python3, ${{ matrix.parte }}/2)
     runs-on: ubuntu-latest
     # Un archivo colgado no tiene plazo propio: el job corta aquí y el log dice cuál arrancó sin terminar.
     timeout-minutes: 40
@@ -85,7 +115,7 @@ jobs:
       - name: Test tren
         run: |
           git version
-          python3 -I fleet/tren/probar_ci.py --parte 1 --partes 1 --procesos 1
+          python3 -I fleet/tren/probar_ci.py --parte ${{ matrix.parte }} --partes 2 --procesos 1
   tren-macos:
     if: github.event_name == 'push'
     strategy:

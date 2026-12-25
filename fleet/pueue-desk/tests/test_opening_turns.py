@@ -38,7 +38,7 @@ class OpeningTurnsTests(DeskFixture):
 
     def queue(self, ident, group):
         stamp = control.utc_at(self.now-100+ident)
-        self.tasks[str(ident)] = dict(id=ident, group=group, created_at=stamp, dependencies=[],
+        self.tasks[str(ident)] = dict(id=ident, group=group, priority=0, created_at=stamp, dependencies=[],
                                       status={'Queued':{'enqueued_at':stamp}})
 
     def tick(self, readings=None, after=0):

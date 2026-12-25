@@ -267,6 +267,7 @@ class Completo:
 class Incompleto:
     codigo: int = 75
     reanudar: str = ""
+    gastado_s: float = 0  # lo que corrieron sus intentos antes del corte
 
 
 @dataclass(frozen=True)
@@ -1175,6 +1176,8 @@ def pausar_lanzador(estado, resultado):
         pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     elif resultado.detalle == "cobertura-parcial-boat":
         pausa = Pausa("infraestructura", detalle="cobertura-parcial-boat", archivos=archivos)
+    elif resultado.detalle == "suite-cancelada":
+        pausa = Pausa("infraestructura", detalle="suite-cancelada", archivos=archivos)
     elif resultado.detalle == "recibo-malformado":
         pausa = Pausa("infraestructura", detalle="recibo-malformado", archivos=archivos)
     else:
@@ -1236,6 +1239,10 @@ def esperar_infraestructura(estado, tren, fase, resultado, ahora):
     if resultado.codigo != 75 or not resultado.reanudar:
         return replace(estado, pausa=Pausa("necesita-juicio", detalle="incompleto-invalido")), ()
     fase = replace(fase, reanudar=resultado.reanudar, registro_absuelto="")
+    if isinstance(fase, Diagnosticando):
+        # Reanudar cobra la reserva; aquí se cobra lo que el intento cortado gastó por encima.
+        exceso = max(0, resultado.gastado_s - fase.pendiente.costo_s)
+        fase = replace(fase, costo_infra_s=fase.costo_infra_s + exceso)
     if fase.reanudaciones >= len(ESPERAS_SUITE):
         estado = cambiar_fase(estado, tren, fase)
         return replace(estado, pausa=Pausa("infraestructura", detalle="tres-reanudaciones-agotadas")), ()
@@ -1867,7 +1874,9 @@ def reducir(estado, observacion):
                 para_certificar = replace(tren, fase=Corriendo(
                     fase.candidato, observacion.suite, observacion.ci_recibo))
             if isinstance(para_certificar.fase, (Corriendo, Diagnosticando)):
-                probado, avisos = avanzar_suite(estado, para_certificar, observacion,
+                # La pausa guarda Corriendo: sin esa fase, `reanudar` se rechaza.
+                probado, avisos = avanzar_suite(actualizar_tren(estado, para_certificar),
+                                                para_certificar, observacion,
                                                 despachar=False, al_vencer=True)
                 if probado.pausa and probado.pausa.motivo == "infraestructura":
                     return probado, tuple(efectos) + avisos

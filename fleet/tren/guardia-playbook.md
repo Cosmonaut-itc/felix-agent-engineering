@@ -65,6 +65,8 @@ ledger tiene un juicio registrado con esa decisión para esa causa.
 - `infraestructura:checkout-operador:` salvo `git-del-operador`: el tick recrea solo el
   checkout, así que una pausa que llega aquí es una recreación fallida. `checkout-ocupado`,
   `registro-bloqueado` y `recreacion-reincidente` los repara una persona.
+- `infraestructura:suite-cancelada`: alguien canceló la suite a propósito y decide si se
+  reanuda o se aborta.
 - `infraestructura:tres-reanudaciones-agotadas`, `recibo-malformado`,
   `pre-aterrizaje:ci-sin-resultado`, `cancelacion-pre-aterrizaje`. Sin precedente en el
   ledger.

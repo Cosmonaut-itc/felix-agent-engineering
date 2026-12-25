@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cache_github import CacheGitHub
 from dominio import (MAX_MINUTOS_PAUSA, Terminal, Admitido, Decision, Entrada, Entrega, Estado, Observacion,
                      admision_entrada, datos, reducir)
-from inscripcion import activacion, modo
+from inscripcion import activacion, inscritos, modo
 from ledger import (CandadoOcupado, Ledger, candado_programa, conectar_ledger, directorio_estado,
                     filas_medicion, lectura_medicion)
 from medicion import decision_json, instante_iso, medir
@@ -31,10 +31,22 @@ from observador import ERRORES_LECTURA, GitHubGit, LimiteGitHub, configuracion, 
 from sombra import paso_sombra
 
 
+SIN_INSCRIBIR = "{} no está inscrito en el tren: revisa el nombre o ~/.config/pao-tren/inscritos"
+
+
 def repositorio(valor):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", valor):
         raise argparse.ArgumentTypeError("repo debe ser owner/repo")
     return valor
+
+
+def nombre_inscrito(valor):
+    """El ledger distingue mayúsculas y el tick usa el nombre inscrito: con otro, nadie procesa la entrega."""
+    repositorio(valor)
+    try:
+        return next((nombre for nombre, _ in inscritos() if nombre.lower() == valor.lower()), valor)
+    except (OSError, UnicodeError):  # el comando vuelve a leer el registro y da su error JSON
+        return valor
 
 
 def head(valor):
@@ -81,14 +93,14 @@ def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     comandos = cli.add_subparsers(dest="comando", required=True)
     entregar = comandos.add_parser("entregar")
-    entregar.add_argument("--repo", required=True, type=repositorio)
+    entregar.add_argument("--repo", required=True, type=nombre_inscrito)
     entregar.add_argument("--pr", required=True, type=positivo)
     entregar.add_argument("--head", required=True, type=head)
     entregar.add_argument("--apto", required=True)
     entregar.add_argument("--dirigida", required=True)
     entregar.add_argument("--config", help="JSON privado por repo para observar la entrega en sombra")
     estado = comandos.add_parser("estado")
-    estado.add_argument("--repo", required=True, type=repositorio)
+    estado.add_argument("--repo", required=True, type=nombre_inscrito)
     estado.add_argument("--juicio", action="store_true")
     releer = comandos.add_parser("releer-main", help="reabrir una lectura agotada para el próximo tick")
     releer.add_argument("--repo", required=True, type=repositorio)
@@ -179,6 +191,7 @@ def parser():
     alcance.add_argument("--repo", type=repositorio)
     alcance.add_argument("--todos", action="store_true")
     candado = comandos.add_parser("candado")
+    candado.add_argument("--version", type=head, help="SHA que instala el comando; dice si puede convivir con ticks")
     candado.add_argument("orden", nargs="+", help="comando que corre sin ningún tick activo")
     return cli
 
@@ -252,12 +265,20 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         # Sin ledger no hay tick que excluir, y este comando no lo crea.
         if not (directorio_estado() / "ledger.sqlite3").exists():
             return 2, {"error": "ledger no disponible"}
-        with candado_programa(exclusivo=True) as libre:
+        from compatibilidad import exclusiva
+        extra = {}
+        with ExitStack() as pila:
+            libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("programa.lock",)))
+            if libre and args.version is not None:
+                # Con programa.lock tomado, otra instalación no mueve HEAD: la clase vale hasta el final.
+                extra["exclusiva"] = exclusiva(Path(__file__).resolve().parents[2], "HEAD", args.version)
+            if libre and extra != {"exclusiva": None}:
+                libre = pila.enter_context(candado_programa(exclusivo=True, archivos=("ticks.lock",)))
             if not libre:
-                return 75, {"candado": "ocupado"}
+                return 75, {"candado": "ocupado", **extra}
             codigo = subprocess.run(args.orden).returncode
             time.sleep(GRACIA_INSTALACION_S)
-        return codigo, {"candado": "tomado", "codigo": codigo}
+        return codigo, {"candado": "tomado", "codigo": codigo, **extra}
     plazo = plazo_candado() if decide else None
     if decide and plazo is None:
         return 2, {"error": "PAO_TREN_PLAZO_CANDADO_S inválido: segundos, número no negativo"}
@@ -316,6 +337,8 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                     refs.append(json.dumps(objeto, sort_keys=True, separators=(",", ":")))
                 else:
                     refs.append(str(Path(v).resolve()))
+            if modo(args.repo) is None:
+                return 2, {"error": SIN_INSCRIBIR.format(args.repo)}
             entrega = Entrega(args.repo, args.pr, args.head, *refs)
             if modo(args.repo) != "sombra":
                 recibo = ledger.entregar(entrega, ahora)
@@ -346,24 +369,29 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
                 return 0, {"recibo": recibo, "estado": "custodia",
                            "admision": decision_json(entrada.admision)}
         if args.comando == "estado":
+            from ledger import secuencia_repo
             from operativo import resumen_outbox
             from preaterrizaje import resumen_cancelaciones, resumen_envios
             # Snapshot SQLite consistente, legible incluso con IO bajo flock.
             with ledger.transaccion(escritura=False):
+                if modo(args.repo) is None and not secuencia_repo(ledger.db, args.repo):
+                    return 2, {"error": SIN_INSCRIBIR.format(args.repo)}
                 resultado = {"estado": datos(ledger.estado(args.repo, historia=True)),
                            "sombra": datos(ledger.estado(args.repo, sombra=True,
                                                          historia=True,
                                                          doble_camino=modo(args.repo) == "sombra")),
                            "outbox": resumen_outbox(ledger, args.repo),
                            "cancelaciones_pre_aterrizaje": resumen_cancelaciones(ledger, args.repo),
-                           "envios_retenidos": resumen_envios(ledger, args.repo)}
+                           "envios_retenidos": resumen_envios(ledger, args.repo),
+                           "absoluciones_automaticas": [
+                               {"fecha": a["fecha"], "unidad": a["unidad"], "lote": a["tren"], "C": a["C"]}
+                               for a in ledger.absoluciones(args.repo, ahora)]}
                 recuperacion = ledger.recuperacion_main(args.repo)
                 if recuperacion:
                     resultado["recuperacion_main"] = recuperacion
                 eventos = ledger.leer_ultimos_eventos(args.repo)
                 if args.juicio:
                     from juicios import capturar_expediente, expediente
-                    from ledger import secuencia_repo
                     estado_juicio = ledger.estado(args.repo, operativo=True)
                     lecturas = capturar_expediente(ledger, args.repo, estado_juicio)
                     techo = secuencia_repo(ledger.db, args.repo)
@@ -633,7 +661,7 @@ def intento(args, instalando=False):
         return 2, {"error": "ledger no disponible"}
 
 
-def ticks(args):
+def ticks(args, al_cargar=lambda: None):
     if args.seco:
         yield intento(args)
         return
@@ -641,6 +669,7 @@ def ticks(args):
     # Instalar durante un tick no debe mezclar versiones a medio paso.
     for modulo in PEREZOSOS:
         importlib.import_module(modulo)
+    al_cargar()
     limite = ARRANQUE + PLAZO_ESPERA_CI_S
     args.limite_cancelacion = ARRANQUE + PLAZO_TICK_CANCELACION_S
 
@@ -697,14 +726,15 @@ def main():
         return codigo if resultado is None else emitir([(codigo, resultado)])
     if args.comando != "tick":
         return emitir([intento(args)])
-    with ExitStack() as pila:
+    with ExitStack() as pila, ExitStack() as carga:
         try:
-            # El proceso de un tick conserva este candado hasta salir: instalar lo excluye entero.
-            libre = pila.enter_context(candado_programa(exclusivo=False))
+            # El tick conserva ticks.lock hasta salir y suelta programa.lock al terminar de cargar.
+            libre = (pila.enter_context(candado_programa(exclusivo=False, archivos=("ticks.lock",)))
+                     and carga.enter_context(candado_programa(exclusivo=False, archivos=("programa.lock",))))
         except OSError as exc:
             # Sin el candado no corre ningún tick.
             return emitir([error_entrada(exc)])
-        return emitir(ticks(args) if libre else [intento(args, instalando=True)])
+        return emitir(ticks(args, carga.close) if libre else [intento(args, instalando=True)])
 
 
 if __name__ == "__main__":

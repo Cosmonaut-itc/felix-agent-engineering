@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Avisa en macOS de problemas en el rack de pruebas."""
+"""Avisa en macOS de problemas en el rack de pruebas y en un workflow vigilado."""
 
 from collections import Counter
+from datetime import datetime
 from decimal import Decimal
 import fcntl
 from http.client import HTTPException
@@ -9,6 +10,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -25,14 +27,16 @@ ESQUEMA_ESTADO = 'pao-aviso-fila@1'
 UMBRAL_MINUTOS = 30
 GIB = 1024**3
 DISCO_MINIMO_BYTES = 25 * GIB
-EPISODIOS_REPETIBLES = {'disco': 'disco_bajo', 'interop': 'interop_caido'}
+EPISODIOS_REPETIBLES = {'disco': 'disco_bajo', 'interop': 'interop_caido',
+                        'chequeo': 'chequeo_detenido', 'sin_consulta': 'chequeo_sin_consulta'}
+RUTAS_GH = '/opt/homebrew/bin:/usr/local/bin'  # El PATH de un LaunchAgent no las trae.
 
 
 class Aviso(NamedTuple):
     host: str
     grupo: Optional[str]
     mensaje: str
-    tipo: Literal['fila', 'disco', 'interop'] = 'fila'
+    tipo: Literal['fila', 'disco', 'interop', 'chequeo', 'sin_consulta'] = 'fila'
 
 
 def grupos_con_fila(control, tareas, grupos):
@@ -115,7 +119,35 @@ def vence_repetible(episodio, ahora, umbral):
     return ultimo is None or ahora - ultimo >= umbral
 
 
-def decidir(estado, observacion, ahora, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES):
+def decidir_chequeo(anterior, chequeo, exito, ahora):
+    """Devuelve episodios y avisos; `exito` es None sin consulta y 0 sin corridas exitosas."""
+    umbral = chequeo['minutos'] * 60
+    nombre = f'{chequeo["workflow"]} de {chequeo["repo"]}'
+    detenido = anterior.get('chequeo_detenido')
+    sin_consulta = anterior.get('chequeo_sin_consulta')
+    avisos = []
+    if exito is None:
+        # No saber si corrió no cierra ni abre el episodio de detenido.
+        sin_consulta = sin_consulta or {'inicio': ahora, 'ultimo_aviso': None}
+        transcurrido = ahora - sin_consulta['inicio']
+        if transcurrido >= umbral and vence_repetible(sin_consulta, ahora, umbral):
+            mensaje = f'No pude consultar las corridas de {nombre} desde hace {transcurrido // 60} min.'
+            avisos.append(Aviso('mini', None, mensaje, tipo='sin_consulta'))
+    else:
+        sin_consulta = None
+        if ahora - exito <= umbral:
+            detenido = None
+        else:
+            detenido = detenido or {'ultimo_aviso': None}
+            if vence_repetible(detenido, ahora, umbral):
+                edad = f'desde hace {(ahora - exito) // 60} min' if exito else 'registrada'
+                mensaje = f'{nombre}: sin corrida exitosa {edad}.'
+                avisos.append(Aviso('mini', None, mensaje, tipo='chequeo'))
+    episodios = {'chequeo_detenido': detenido, 'chequeo_sin_consulta': sin_consulta}
+    return {clave: episodio for clave, episodio in episodios.items() if episodio}, avisos
+
+
+def decidir(estado, observacion, ahora, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES, chequeo=None):
     """Devuelve los episodios vigentes y los avisos pendientes de entrega."""
     lecturas, disco_mini, interop_desk = observacion
     siguiente, avisos = {}, []
@@ -171,6 +203,11 @@ def decidir(estado, observacion, ahora, umbral, disco_minimo_bytes=DISCO_MINIMO_
                 avisos.append(Aviso('desk', None, mensaje, tipo='interop'))
     if interop_desk is not None or 'interop_caido' in anterior_desk:
         siguiente['desk']['interop_caido'] = interop_caido
+
+    if chequeo is not None:
+        episodios, nuevos = decidir_chequeo(estado.get('mini', {}), *chequeo, ahora)
+        siguiente['mini'].update(episodios)
+        avisos.extend(nuevos)
     return siguiente, avisos
 
 
@@ -190,7 +227,11 @@ def cargar_estado(ruta):
             if (sin_lectura is not None and not episodio_valido(sin_lectura)
                     or not isinstance(grupos, dict) or any(not episodio_valido(e) for e in grupos.values())):
                 return {}
-        for host, clave in (('mini', 'disco_bajo'), ('desk', 'interop_caido')):
+        sin_consulta = estado['mini'].get('chequeo_sin_consulta')
+        if sin_consulta is not None and (type(sin_consulta['inicio']) is not int or sin_consulta['inicio'] < 0):
+            return {}
+        for host, clave in (('mini', 'disco_bajo'), ('desk', 'interop_caido'),
+                            ('mini', 'chequeo_detenido'), ('mini', 'chequeo_sin_consulta')):
             episodio = estado[host].get(clave)
             if episodio is not None:
                 ultimo_aviso = episodio['ultimo_aviso']
@@ -219,13 +260,37 @@ def leer_rack(url):
         return None
 
 
+def chequeo_valido(chequeo):
+    return (isinstance(chequeo, dict) and type(chequeo.get('minutos')) is int and chequeo['minutos'] > 0
+            and isinstance(chequeo.get('repo'), str)
+            and re.fullmatch(r'[\w.-]+/[\w.-]+', chequeo['repo']) is not None
+            and isinstance(chequeo.get('workflow'), str)
+            and re.fullmatch(r'[\w.-]+', chequeo['workflow']) is not None)
+
+
+def ultima_exitosa(chequeo):
+    """Devuelve la hora de la última corrida exitosa, 0 si no hay ninguna o None si no se pudo consultar."""
+    ruta = f'repos/{chequeo["repo"]}/actions/workflows/{chequeo["workflow"]}/runs?status=success&per_page=1'
+    entorno = dict(os.environ, PATH=f'{os.environ.get("PATH", os.defpath)}:{RUTAS_GH}')
+    try:
+        salida = subprocess.run(['gh', 'api', ruta], env=entorno, check=True, timeout=10,
+                                stdin=subprocess.DEVNULL, capture_output=True).stdout
+        corridas = json.loads(salida)['workflow_runs']
+        if corridas == []:
+            return 0
+        # El python3 de macOS no admite la Z en fromisoformat.
+        return int(datetime.fromisoformat(corridas[0]['updated_at'].replace('Z', '+00:00')).timestamp())
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+        return None
+
+
 def notificar(aviso):
     script = 'on run argv\ndisplay notification (item 1 of argv) with title "Pueue"\nend run'
     subprocess.run(['/usr/bin/osascript', '-e', script, aviso.mensaje], check=True, timeout=10,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def pasada(directorio, url, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES):
+def pasada(directorio, url, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES, chequeo=None):
     directorio.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (directorio / 'pasada.lock').open('a') as candado:
         try:
@@ -236,7 +301,9 @@ def pasada(directorio, url, umbral, disco_minimo_bytes=DISCO_MINIMO_BYTES):
         estado = cargar_estado(ruta)
         documento = leer_rack(url)
         ahora = int(time.time())
-        siguiente, avisos = decidir(estado, observar(documento, ahora), ahora, umbral, disco_minimo_bytes)
+        consulta = None if chequeo is None else (chequeo, ultima_exitosa(chequeo))
+        siguiente, avisos = decidir(estado, observar(documento, ahora), ahora, umbral,
+                                    disco_minimo_bytes, consulta)
         if siguiente != estado:
             guardar_estado(ruta, siguiente)
         resultado = 0
@@ -264,17 +331,20 @@ def main():
         url = config['rack_url']
         minutos = config.get('minutos', UMBRAL_MINUTOS)
         disco_minimo_bytes = config.get('disco_minimo_bytes', DISCO_MINIMO_BYTES)
+        chequeo = config.get('chequeo')
         parsed = urlsplit(url)
         if (not isinstance(url, str) or parsed.scheme not in ('http', 'https') or not parsed.hostname
                 or parsed.path != '/api/rack.json' or parsed.username is not None
                 or type(minutos) is not int or minutos <= 0
-                or type(disco_minimo_bytes) is not int or disco_minimo_bytes <= 0):
+                or type(disco_minimo_bytes) is not int or disco_minimo_bytes <= 0
+                or ('chequeo' in config and not chequeo_valido(chequeo))):
             raise ValueError('Configuración inválida')
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         print('Revisa ~/.config/pao/aviso-fila-cerrada.json.', file=sys.stderr)
         return 2
     try:
-        return pasada(home / '.local/state/pao/aviso-fila-cerrada', url, minutos * 60, disco_minimo_bytes)
+        return pasada(home / '.local/state/pao/aviso-fila-cerrada', url, minutos * 60,
+                      disco_minimo_bytes, chequeo)
     except OSError:
         print('No se pudo leer o guardar el estado local del vigía.', file=sys.stderr)
         return 1

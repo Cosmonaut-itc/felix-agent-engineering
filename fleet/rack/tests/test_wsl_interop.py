@@ -184,19 +184,19 @@ class InteropSnapshotTests(unittest.TestCase):
 
     def test_la_sonda_corre_en_paralelo_desde_el_inicio_de_la_foto(self):
         def lento(*args, **kwargs):
-            time.sleep(.5)
+            time.sleep(2)
             return self.sano
         controlador = self.home / '.local/lib/pao-pueue-desk/control.py'
         controlador.parent.mkdir(parents=True)
         controlador.touch()
         self.run.side_effect = lento
-        self.command.side_effect = lambda *args, **kwargs: time.sleep(.1) or '{}'
-        with patch.object(snapshot, 'read_control', side_effect=lambda *args: time.sleep(.4)):
+        self.command.side_effect = lambda *args, **kwargs: time.sleep(.4) or '{}'
+        with patch.object(snapshot, 'read_control', side_effect=lambda *args: time.sleep(1.6)):
             inicio = time.monotonic()
             dato = self.sonda()
-        self.assertLess(time.monotonic() - inicio, .75)
+        self.assertLess(time.monotonic() - inicio, 3.5)
         self.assertTrue(dato['ok'])
-        self.assertGreaterEqual(dato['ms'], 500)
+        self.assertGreaterEqual(dato['ms'], 2000)
 
     def test_rotacion_interrumpida_conserva_la_ultima_transicion(self):
         self.log.parent.mkdir(parents=True)

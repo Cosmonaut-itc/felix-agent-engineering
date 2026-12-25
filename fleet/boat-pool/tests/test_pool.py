@@ -1785,6 +1785,36 @@ class Harness(PoolFixture):
         self.assertEqual(process.returncode, 75, stderr)
         self.assertTrue(stderr.startswith('boat-pool: sin_vm: '), stderr)
 
+    def test_un_turno_que_vence_ya_en_pausa_sale_con_sin_vm(self):
+        # Otro comando tiene el candado de la VM hasta el final: el turno vence sin volver a leer su registro.
+        def pause(_):
+            pool.atomic_json(self.state / 'vms' / NAME / 'pausa.json', {'desde': pool.stamp(NOW)})
+            time.sleep(1.1)
+        with pool.lock(self.state / 'vms' / NAME / 'lock'), patch.object(self.api, 'sleep', pause):
+            self.assert_unavailable('sin_vm', *self.args('frenado', 'contract', '--esperar', '1'))
+
+    def test_una_vm_enferma_en_pausa_sale_con_sin_vm(self):
+        self.enable_probe()
+        self.sicken()
+        self.assert_unavailable('enferma', *self.args())
+        self.assertEqual(self.run_cli('pausar', REPO)[0], 0)
+        self.assert_unavailable('sin_vm', *self.args())
+
+    def test_estado_pregunta_una_vez_si_boat_no_contesta(self):
+        self.add_vm('vm-dos', fake_id('dos22222'))
+        self.assertEqual(self.run_cli('estado', '--json')[0], 0)
+        calls = []
+
+        def silent(*request):
+            calls.append(request[:2])
+            raise TimeoutError
+        with patch.object(self.api, 'transport', silent):
+            code, output, stderr = self.run_cli('estado', '--json')
+        self.assertEqual((code, calls), (0, [('GET', '/limits')]), stderr)
+        state = json.loads(output)
+        self.assertEqual([row['estado'] for row in state['vms']], ['desconocido'] * 2)
+        self.assertFalse(any(gate['abierta'] for gate in state['puertas'].values()))
+
     def test_menos_pausa_la_menos_ocupada_y_mas_abre_una(self):
         self.add_vm('vm-dos', fake_id('dos22222'))
         self.add_vm('vm-tres', fake_id('tres3333'), overrides={'repo': 'ejemplo/otro'})

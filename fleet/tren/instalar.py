@@ -75,12 +75,13 @@ def sello() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f") + "-" + uuid.uuid4().hex
 
 
-def atomico(ruta: Path, contenido: bytes) -> None:
+def atomico(ruta: Path, contenido: bytes, modo: int = 0o600) -> None:
     ruta.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporal = tempfile.mkstemp(prefix=ruta.name + ".", suffix=".tmp",
                                            dir=str(ruta.parent))
     # Si falla la escritura se conserva el temporal para inspección; no se borra nada.
     with os.fdopen(descriptor, "wb") as salida:
+        os.fchmod(salida.fileno(), modo)
         salida.write(contenido)
         salida.flush()
         os.fsync(salida.fileno())
@@ -272,6 +273,42 @@ def instalar_ventanas(retirar: bool = False, cargar: bool = False) -> None:
         instalar_unidad(unidad, ruta, dominio, cargar)
 
 
+MARCA_GANCHO = "# pao-tren: gancho del candado del programa".encode()
+# Con 2.43, un `pull --rebase` divergente llama al gancho cuando ya cambió los archivos. 2.51 llama antes.
+GIT_MINIMO = (2, 51)
+
+
+def version_git() -> tuple:
+    return tuple(int(n) for n in ejecutar(["git", "version"]).stdout.split()[2].split(".")[:2])
+
+
+def instalar_gancho(retirar: bool = False) -> None:
+    """Copia el gancho que exige el candado: un enlace moriría al volver a una versión sin él."""
+    checkout = (Path.home() / ".local/bin/pao-tren").resolve(strict=True).parents[2]
+    origen = checkout / "fleet/tren/ganchos/reference-transaction"
+    if not (checkout / ".git").is_dir():
+        raise ValueError("pao-tren no enlaza a un checkout principal: " + str(checkout))
+    ruta = checkout / ".git/hooks/reference-transaction"
+    efectiva = checkout / ejecutar(["git", "-C", str(checkout), "rev-parse", "--git-path",
+                                    "hooks/reference-transaction"]).stdout.strip()
+    if efectiva != ruta:
+        raise ValueError("core.hooksPath desvía los ganchos a " + str(efectiva.parent))
+    propio = ruta.is_file() and not ruta.is_symlink() and MARCA_GANCHO in ruta.read_bytes().splitlines()
+    if os.path.lexists(ruta) and not propio:
+        raise ValueError("ya hay otro gancho y no se toca: " + str(ruta))
+    if retirar:
+        if propio:
+            ruta.unlink()
+        print("gancho retirado: " + str(ruta))
+        return
+    if version_git() < GIT_MINIMO:
+        raise ValueError("el gancho necesita Git %d.%d o posterior" % GIT_MINIMO)
+    if not origen.is_file():
+        raise ValueError("el checkout instalado no trae el gancho: " + str(origen))
+    atomico(ruta, origen.read_bytes(), 0o755)
+    print("gancho: " + str(ruta))
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=repositorio)
@@ -289,7 +326,18 @@ def main(argv: Optional[list[str]] = None) -> int:
                         help="instalar el agente de ventanas de migración, común a todos los repos")
     parser.add_argument("--archivables", action="store_true",
                         help="instalar o retirar la pasada horaria (sin --repo)")
+    parser.add_argument("--gancho", action="store_true",
+                        help="exigir el candado para actualizar el checkout instalado (sin --repo)")
     args = parser.parse_args(argv)
+    if args.gancho:
+        if (args.repo or args.activo or args.vigia or args.resumen or args.ventanas or args.guardia
+                or args.archivables or args.cargar):
+            parser.error("--gancho sólo se combina con --retirar")
+        try:
+            instalar_gancho(args.retirar)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            parser.exit(2, "error de instalación: " + str(exc) + "\n")
+        return 0
     if args.archivables:
         if args.repo or args.activo or args.vigia or args.resumen or args.ventanas or args.guardia:
             parser.error("--archivables se instala por separado")
@@ -309,7 +357,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.ventanas and (args.repo or args.activo or args.vigia or args.resumen):
         parser.error("--ventanas no se combina con --repo, --activo, --vigia ni --resumen")
     if not args.ventanas and args.repo is None:
-        parser.error("--repo es obligatorio sin --guardia, --ventanas ni --archivables")
+        parser.error("--repo es obligatorio sin --guardia, --ventanas, --archivables ni --gancho")
     if args.activo and args.retirar:
         parser.error("--activo no se combina con --retirar")
     if args.vigia and not args.activo:

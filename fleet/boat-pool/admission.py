@@ -335,14 +335,29 @@ def project(cycles, bills, wallet, floor, authorized, starts, rate, sessions, se
                 wallet=cash, starts=remaining, allocations=allocations)
 
 
+def check_deadline(vm, row, limit):
+    """Entre cortes, sólo el servicio publicado o un alargue pagado."""
+    after = boat_deadline(vm)
+    if after is None:
+        raise Refresh('sin archiveAfter legible en Boat')
+    if row is None:
+        if after <= limit:
+            return after
+    else:
+        previous = amount(row['servicio_hasta'])
+        if after == previous or previous < after <= limit:
+            return after
+    raise Refresh('plazo fuera de la expansión del libro')
+
+
 def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
     """Una fila por VM viva del corte, antes de elegir un destino. Sólo incluidos.
 
     Al publicar, toda VM que factura está en el corte, en cualquier estado que
     no sea de parada. Entre cortes (`between`), un hecho físico que el corte no
-    explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva o
-    una ajena que cambió. Una VM nueva que reclama una política con plaza se
-    cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
+    explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva,
+    una ajena que cambió o un arranque con más plazo que su expansión. Una VM
+    nueva que reclama una política con plaza se cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
     (`ours`) que no cuadra con el corte, como un alargue sin expansión: sigue
     siendo Denied. `covered` da, por VM, el mayor archiveAfter que explica una
     expansión con reserva abierta.
@@ -362,6 +377,7 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         key = vm['id']
         if key not in data['sesiones']:
             if between and key in covered:
+                # La autoridad ya comprobó el plazo o retuvo el arranque íntegro sin fecha.
                 continue
             require(between, 'falta sesión viva')
             newcomers.append(vm)

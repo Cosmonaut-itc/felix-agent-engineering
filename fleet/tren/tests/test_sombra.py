@@ -27,7 +27,7 @@ class SombraTests(Aislado):
         self.addCleanup(env.stop)
         self.registry = self.raiz / "config/pao-tren/inscritos"
         self.registry.parent.mkdir(parents=True)
-        self.registry.write_text(REPO.upper() + " SoMbRa # piloto\n")
+        self.registry.write_text(REPO + " SoMbRa # piloto\n")
 
     def entregar(self, pr=1, ahora=100, **cambios):
         args = cli.parser().parse_args(["entregar", "--repo", REPO, "--pr", str(pr),

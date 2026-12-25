@@ -1,0 +1,31 @@
+#!/bin/sh
+# pao-tren: gancho del candado del programa
+# Rechaza un `git pull` o `git merge` en el checkout instalado del tren si nadie tiene
+# `programa.lock` en exclusiva. Su primera transacción (el `fetch` de `pull`, el ORIG_HEAD de
+# `merge`) llega antes de tocar archivos. `reset` pasa: llega con los archivos ya cambiados.
+[ "$1" = prepared ] || exit 0
+case "$GIT_REFLOG_ACTION" in pull*|merge*) ;; *) exit 0 ;; esac
+# Las demás copias de trabajo comparten este gancho, y otro clon puede pasar a ser el instalado.
+# Compara carpetas: una actualización cortada puede dejar el enlace sin su archivo.
+[ "$(dirname "$(readlink "$HOME/.local/bin/pao-tren")")" -ef "$(git rev-parse --show-toplevel)/fleet/tren" ] || exit 0
+
+candado="${XDG_STATE_HOME:-$HOME/.local/state}/pao-tren/programa.lock"
+motivo=$(python3 -I -c '
+import fcntl, sys
+try:
+    with open(sys.argv[1]) as candado:
+        fcntl.flock(candado, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("tomado")
+except OSError as error:
+    print("no se puede saber si el candado está tomado:", error)
+else:
+    print("nadie tiene el candado del programa")
+' "$candado" 2>&1) || motivo="no se puede saber si el candado está tomado: ${motivo:-python3 falló}"
+[ "$motivo" = tomado ] && exit 0
+cat >&2 <<FIN
+tren: actualización rechazada, $motivo.
+Este checkout es el motor instalado. Actualízalo con:
+  pao-tren candado -- git -C '$(git rev-parse --show-toplevel)' merge --ff-only <sha>
+FIN
+exit 1

@@ -67,8 +67,8 @@ Las partes y las skills de cada fase están en el
 |---|---|---|
 | **Grilling.** El agente me entrevista en rondas hasta que entendemos lo mismo. Yo decido y él busca los hechos. | **Probar en lo real.** Nada está hecho hasta probarlo sobre el artefacto real, con la skill `verify` del proyecto o, si falta, con sus docs de verificación. Que compile no basta. | **[Contrato de delegación](docs/orchestration.md).** Despachar → Recoger → Vetar → Cerrar, igual en Claude Code y en Codex. |
 | **Tickets en rebanadas.** Salvo en un refactor amplio, cada ticket cruza todas las capas, se puede probar por sí solo y cabe en una sesión. | **Restar antes de sumar.** El cambio más pequeño que resuelve el problema. Primero quito lo que sobra y después construyo sobre la base más simple. | **[Modelo por rol y costo](docs/agent-routing.md).** Para ejecutar, parto del modelo más barato que puede hacerlo y escalo si no basta. La review y el diseño usan el modelo que el routing fija por rol. |
-| **Retro.** Al cerrar una sesión, la retro propone mejoras al entorno del agente, no sólo al código. | **Evidencia etiquetada.** Cada afirmación dice si está medida, inferida o supuesta. | **Review independiente.** gpt-6.3-astra en `high` revisa con contexto nuevo, con gpt-6.2-sol de respaldo, sin el razonamiento del autor. En alto riesgo se suma Opus, y también en la entrega al tren, en Jale y en Hasito, de un PR que debe autorizarse por head. |
-| | **Lección en estructura.** Una instrucción que se repite se vuelve lint, script o check. | **[Pausas explícitas](docs/flujo-de-trabajo.md#pausas).** El merge APTO y verde y los efectos de su automatización están autorizados. Un push directo a `main`, un comando de deploy, un PR de gobernanza, CI o dependencias y las demás pausas siguen esperando mi OK. En Jale y en Hasito, un PR que el tren retiene hasta autorizar su head entra con el APTO del revisor GPT y de Opus, sin mi OK ([Entrega al tren](skills/felix-mode/references/merge.md#entrega-al-tren)). |
+| **Retro.** Al cerrar una sesión, la retro propone mejoras al entorno del agente, no sólo al código. | **Evidencia etiquetada.** Cada afirmación dice si está medida, inferida o supuesta. | **Review independiente.** gpt-6.3-astra en `high` revisa con contexto nuevo, con gpt-6.2-sol de respaldo, sin el razonamiento del autor. En alto riesgo se suma Opus, y también en la entrega al tren, en Jale, en Hasito y en Mitote, de un PR que debe autorizarse por head. |
+| | **Lección en estructura.** Una instrucción que se repite se vuelve lint, script o check. | **[Pausas explícitas](docs/flujo-de-trabajo.md#pausas).** El merge APTO y verde y los efectos de su automatización están autorizados. Un push directo a `main`, un comando de deploy, un PR de gobernanza, CI o dependencias y las demás pausas siguen esperando mi OK. En Jale, en Hasito y en Mitote, un PR que el tren retiene hasta autorizar su head entra con el APTO del revisor GPT y de Opus, sin mi OK ([Entrega al tren](skills/felix-mode/references/merge.md#entrega-al-tren)). |
 
 ## Agentic engineering
 
@@ -229,16 +229,19 @@ LaunchAgent en macOS, cron en Linux y el Programador de tareas en Windows.
 Hace `git fetch` y sólo avanza `main` con un fast-forward de `origin/main`.
 Un conflicto local o una rama divergente queda registrado como error.
 El checkout es también la instalación del tren (`pao-tren` enlaza a él), así
-que el fast-forward corre bajo `pao-tren candado`, el candado del programa
-que todo tick vivo conserva, y sólo si no hay un coordinador de Jale ni una
-espera del pool de Boat abiertos (las mismas comprobaciones de
-`instalar-paquete.sh`). Si algo lo ocupa, no espera: deja el checkout como
+que el fast-forward corre bajo `pao-tren candado --version`. Si la versión
+nueva puede convivir con ticks vivos, basta con que ninguno esté cargando. Si
+es exclusiva, o si no se pudo clasificar, pide que no haya ningún tick, ni un
+coordinador de Jale, ni una espera del pool de Boat abiertos (las mismas
+comprobaciones de `instalar-paquete.sh`). Si algo lo ocupa, no espera: deja el checkout como
 está, anota `aplazado: <motivo>` en `update.log` y en `status` (`warn git`) y
 lo reintenta en la pasada siguiente, a las 4 h. Sin nada que avanzar no toma
 el candado. Sin `pao-tren` en el checkout, sin `python3` o sin ledger del tren
 (nunca corrió aquí) avanza como antes y lo anota. Si el propio candado falla
 por otra causa también avanza, para no congelar las actualizaciones, y deja
-`warn git` en `status`. Variables
+`warn git` en `status`. Con el [gancho del candado](fleet/tren/README.md)
+instalado, esos avances sin candado se rechazan: el checkout conserva su versión
+y `status` queda en `error git`. Variables
 de prueba: `PAO_TREN`, `PAO_TREN_PS`, `PAO_TREN_ESPERA_POOL`.
 Después sincroniza enlaces y plugins. Si encuentra un archivo real durante
 la actualización, lo conserva y lo marca `held`. En macOS notifica los

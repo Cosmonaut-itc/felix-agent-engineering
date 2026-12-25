@@ -1,0 +1,9 @@
+[Unit]
+Description=Una pasada al día de imagenes-viejas
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target

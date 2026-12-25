@@ -2,11 +2,13 @@
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
+from itertools import chain, count
 import json
 import os
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -16,13 +18,14 @@ from adaptadores import seleccionar
 from adaptadores.hasito import (ErrorResultado, Hasito, ResultadoInvalido,
                                 leer_repeticion, leer_suite)
 from atribucion import planificar
-from dominio import (LIMITE_LOTE, Admitido, Candidato, Certificado, Completo, Congelado, Corriendo,
-                     Diagnosticando, Efecto, Entrada, Entrega, EsperandoCI, Estado,
+from dominio import (LIMITE_LOTE, PLAZO_CI, Admitido, Candidato, Certificado, Completo, Congelado, Corriendo,
+                     Decision, Diagnosticando, Efecto, Entrada, Entrega, EsperandoCI, Estado,
                      Evidencia, Fallo, Incompleto, Intento, Observacion, Repeticion,
                      Terminal, Tren, UnidadRepetida, VistaPR, clave, datos, desde_datos, paso,
-                     siguiente_lote)
+                     recibo_ci, siguiente_lote)
 from efectos import EfectoFallido, ejecutar
 from git_ops import Publicado
+from observador import Falso
 
 B, C, T = "b" * 40, "c" * 40, "d" * 40
 F = Fallo("tests/test_producto.py::test_caso[a, b=1]", "AssertionError: valor", "solo-candidato",
@@ -42,6 +45,14 @@ def suite_fixture(candidato=CANDIDATO, codigo=1, fallos=(F,), restantes=()):
     return dict(esquema="suite-resultado@1", sha=candidato.C, base=candidato.B,
         veredicto=codigo, partes=[parte], solo_candidato=parte["solo_candidato"],
         tambien_base=parte["tambien_base"], sospecha_arnes=[], restantes=list(restantes), reanudar=None)
+
+
+def suite_con_caso(check_s, testigos, fallo=F):
+    """El check entero dura `check_s`; `testigos` son sus rondas, como las publica el candidato."""
+    r = suite_fixture(fallos=(fallo,))
+    r["partes"][0]["etapas"][0]["checks"][0].update(
+        segundos=check_s, corridas=dict(candidato=dict(testigos=testigos)))
+    return r
 
 
 def suite_cortada_fixture():
@@ -111,6 +122,8 @@ class RunnerFalso:
         r = self.responder(argv)
         if r["veredicto"] == 64:
             return subprocess.CompletedProcess(argv, 64, "rechazo de política\n", "detalle del rechazo\n")
+        if r["veredicto"] == 3:
+            return subprocess.CompletedProcess(argv, 3, "SUITE cancelada fuera del lanzador\n", "")
         rep = "--repetir" in argv
         carpeta = self.raiz / clave(argv[argv.index("--evidencia") + 1], rep)
         carpeta.mkdir(exist_ok=True)
@@ -344,8 +357,8 @@ class HasitoTests(Aislado):
             ci_candidato="verde", costo_suite_sana_s=10000, ci_recibo="recibo-ci")
 
     def configurar_rechazo(self, respuesta):
-        if respuesta == "64":
-            self.runner.responder = lambda argv: {"veredicto": 64}
+        if respuesta in ("3", "64"):
+            self.runner.responder = lambda argv: {"veredicto": int(respuesta)}
         elif respuesta == "75":
             self.runner.responder = lambda argv: suite_fixture(codigo=75, fallos=())
         elif respuesta == "rojo":
@@ -370,6 +383,95 @@ class HasitoTests(Aislado):
 
     def test_sen7030_abortar(self):
         verificar_rechazo(self, "iniciar-suite", self.configurar_rechazo, decision="abortar")
+
+    def tick_tras_cancelar(self, caso):
+        """Dos ticks sobre una suite que sale con 3; devuelve el siguiente tick y el ledger."""
+        from ledger import Ledger
+        from operativo import tick
+        obs = replace(self.obs, tren_id="lote", ci_recibo=recibo_ci(self.estado.trenes[0]))
+        estado, efectos = paso(self.estado, obs)
+        if caso == "tras-75":
+            self.configurar_rechazo("75")
+            llegada = ejecutar(efectos[0], estado, obs, self.git, self.adaptador)
+            estado, _ = paso(estado, llegada.observacion)
+            obs = replace(obs, ahora=estado.trenes[0].fase.esperar_hasta)
+            estado, efectos = paso(estado, obs)
+        self.configurar_rechazo("3")
+        self.runner.llamadas.clear()
+        ledger = Ledger(self.raiz / "ledger")
+        self.addCleanup(ledger.close)
+        for entrada in estado.entradas:
+            ledger.entregar(entrada.entrega, entrada.recibida)
+        ledger.guardar_paso(estado, efectos, obs.ahora)
+        # El primer tick lanza; con el plazo vencido, el segundo ya lee tarde el 3.
+        plazo = 2 * obs.costo_suite_sana_s + PLAZO_CI if caso == "plazo-vencido" else 0
+        instantes = chain([obs.ahora + 1], count(obs.ahora + plazo + 2))
+
+        def siguiente():
+            tick(ledger, estado.repo, Falso(obs), next(instantes), self.git, self.adaptador)
+            return ledger.estado(estado.repo, operativo=True)
+
+        siguiente()
+        siguiente()
+        return siguiente, ledger
+
+    def test_suite_cancelada_pausa_sin_relanzar_ni_relegar(self):
+        for caso in ("inicial", "tras-75", "plazo-vencido"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                siguiente, _ = self.tick_tras_cancelar(caso)
+                estado = siguiente()
+                self.assertEqual(len(self.runner.llamadas), 1)
+                pausa = estado.pausa
+                self.assertEqual((pausa.motivo, pausa.detalle, pausa.relegable),
+                                 ("infraestructura", "suite-cancelada", False))
+                self.assertIn("SUITE cancelada", Path(pausa.archivos[0]).read_text(encoding="utf-8"))
+                self.assertIsInstance(estado.trenes[0].fase, Corriendo)
+                self.assertTrue(all(e.tren == "lote" for e in estado.entradas))
+
+    def test_suite_cancelada_reanudar_lanza_un_intento_nuevo(self):
+        for caso in ("inicial", "tras-75", "plazo-vencido"):
+            with self.subTest(caso=caso):
+                self.setUp()
+                siguiente, ledger = self.tick_tras_cancelar(caso)
+                pausado = ledger.estado("example/project", operativo=True)
+                cancelado, = (r for r in self.adaptador.estado.rglob("recibo.json")
+                              if json.loads(r.read_text())["codigo"] == 3)
+                ledger.registrar_decision(Decision(
+                    "reanudar-cancelada", pausado.repo, "lote", "reanudar", None, "se puede correr",
+                    self.obs.ahora, ledger.pausa_id(pausado.repo), pausado.pausa))
+                self.configurar_rechazo("verde")
+                for _ in range(2):
+                    estado = siguiente()
+                self.assertIsNone(estado.pausa)
+                self.assertIsInstance(estado.trenes[0].fase, Certificado)
+                self.assertEqual(len(self.runner.llamadas), 2)
+                self.assertEqual("--reanudar" in self.runner.llamadas[1], caso == "tras-75")
+                self.assertEqual(json.loads(cancelado.read_text())["codigo"], 3)
+
+    def test_suite_cancelada_abortar(self):
+        for tipo in ("iniciar-suite", "reanudar-suite"):
+            with self.subTest(tipo=tipo):
+                self.setUp()
+                verificar_rechazo(self, tipo, self.configurar_rechazo, decision="abortar", codigo=3,
+                                  detalle="suite-cancelada")
+
+    def test_repeticion_con_3_sigue_siendo_salida_no_utilizable(self):
+        estado, efectos, _ = self.iniciar()
+        self.assertEqual(efectos[0].tipo, "repetir")
+        self.configurar_rechazo("3")
+        for _ in range(2):
+            with self.assertRaises(EfectoFallido) as fallo:
+                ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador)
+            self.assertEqual(fallo.exception.resultado.codigo, "salida-no-utilizable")
+
+    def test_mitote_y_caja_no_leen_el_3_como_cancelacion(self):
+        for nombre in ("mitote", "caja"):
+            with self.subTest(adaptador=nombre):
+                adaptador = self.seleccionar_hasito(adaptador=nombre)
+                self.configurar_rechazo("3")
+                with self.assertRaisesRegex(ResultadoInvalido, "salida-no-utilizable"):
+                    adaptador.suite(CANDIDATO, "lote")
 
     def seleccionar_hasito(self, **config):
         adaptador = seleccionar(dict(lanzador=str(self.raiz / "run.sh"), **config), self.git)
@@ -782,6 +884,117 @@ class HasitoTests(Aislado):
                 fallo, = leer_suite(r, C, B).fallos
                 self.assertEqual(fallo.duracion_s, 10)
                 self.assertEqual(planificar((fallo,), (1, 2, 3), (), 3600).siguiente.objetivo, "C")
+
+    def test_duracion_del_fallo_es_la_de_su_caso_con_un_minimo_de_arranque(self):
+        otro = "tests/test_producto.py::test_otro"
+        for nombre, check_s, testigos, esperado in (
+                ("caso largo", 1124, {"0": {F.unidad: ["ejecutada", 200.5], otro: ["ejecutada", 900]}}, 200.5),
+                ("caso corto", 1124, {"0": {F.unidad: ["ejecutada", 0.699]}}, 60),
+                ("caso en cero", 1124, {"0": {F.unidad: ["ejecutada", 0]}}, 60),
+                ("la ronda más lenta", 1124, {"0": {F.unidad: ["ejecutada", 70]},
+                                             "1": {F.unidad: ["ejecutada", 90]}}, 90),
+                ("no pasa del check", 10, {"0": {F.unidad: ["ejecutada", 0.7]}}, 10),
+                ("check sin medidas", 664, {"0": None}, 60),
+                ("caso ausente", 664, {"0": {otro: ["ejecutada", 1]}}, 60),
+                ("caso sin tiempo", 664, {"0": {F.unidad: ["ejecutada"]}}, 60),
+                ("tiempo ilegible", 664, {"0": {F.unidad: ["ejecutada", None]}}, 60),
+                ("testigos ausentes", 664, None, 60)):
+            with self.subTest(nombre):
+                resultado = leer_suite(suite_con_caso(check_s, testigos), C, B)
+                self.assertEqual(resultado.fallos[0].duracion_s, esperado)
+                self.assertEqual(resultado.costo_s, check_s)
+
+    def test_fallo_sin_caso_de_pytest_ni_medida_reserva_el_check(self):
+        for unidad in (F.check, "tests/test_producto.py", "tests/a.test.ts", "tests/a.test.ts::caso"):
+            with self.subTest(unidad=unidad):
+                r = suite_con_caso(664, {"0": None}, replace(F, unidad=unidad))
+                self.assertEqual(leer_suite(r, C, B).fallos[0].duracion_s, 664)
+
+    def test_fallo_que_se_repite_con_el_check_entero_reserva_el_check(self):
+        for unidad, motivo, esperado in (("tests/a.vitest.ts", "solo-en-completa", 635),
+                                         ("tests/a.vitest.ts", "", 60),
+                                         (F.unidad, "solo-en-completa", 60)):
+            with self.subTest(unidad=unidad, motivo=motivo):
+                r = suite_con_caso(635, {"0": {unidad: ["ejecutada", 8.4]}}, replace(F, unidad=unidad))
+                r["solo_candidato"][0]["motivo"] = motivo
+                self.assertEqual(leer_suite(r, C, B).fallos[0].duracion_s, esperado)
+
+    def test_caso_corto_de_un_check_largo_se_repite_y_si_no_falla_pausa(self):
+        self.obs = replace(self.obs, costo_suite_sana_s=2000, archivos_lote=("producto.py",))
+        estado, efectos, solicitudes = self.diagnosticar(
+            lambda _: ("pasa", "pasa"),
+            suite=suite_con_caso(1124, {"0": {F.unidad: ["ejecutada", 0.699]}}))
+        self.assertEqual(solicitudes, ["C", "B"])
+        self.assertEqual(estado.pausa.detalle, "confirmacion-candidato:" + F.unidad)
+        self.assertIsInstance(estado.trenes[0].fase, Diagnosticando)
+        self.assertEqual(efectos, ())
+
+    def test_check_largo_sin_casos_agota_el_presupuesto_y_pausa(self):
+        self.obs = replace(self.obs, costo_suite_sana_s=2000)
+        estado, efectos, _ = self.iniciar(
+            suite=suite_con_caso(1124, {"0": None}, replace(F, unidad=F.check)))
+        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado:" + F.check)
+        self.assertEqual(efectos, ())
+
+    def repetir_cortado(self, *duraciones, observados=0):
+        """Repite un caso sin medida cuyos intentos corren `duraciones`; los primeros `observados` pasan
+        y los demás se cortan. Devuelve el reintento."""
+        self.obs = replace(self.obs, costo_suite_sana_s=2000)
+        estado, efectos, _ = self.iniciar(suite=suite_con_caso(1124, {"0": None}))
+        self.assertEqual(estado.trenes[0].fase.pendiente.costo_s, 120)
+
+        def cortar(argv):
+            r = repeticion_fixture(Path(argv[argv.index("--repetir") + 1]), C)
+            r.update(veredicto=75, completa=False)
+            for intento, duracion in zip(r["unidades"][0]["intentos"], duraciones):
+                intento.update(veredicto="sin-observacion", motivo="vencida", firma="", duracion_s=duracion)
+            for intento in r["unidades"][0]["intentos"][:observados]:
+                intento.update(veredicto="pasa", motivo="")
+            return r
+        self.runner.responder = cortar
+        obs = ejecutar(efectos[0], estado, self.obs, self.git, self.adaptador).observacion
+        estado, efectos = paso(estado, obs)
+        self.assertEqual(efectos, ())
+        espera = estado.trenes[0].fase.esperar_hasta
+        return paso(estado, replace(self.obs, ahora=espera))
+
+    def test_caso_colgado_descuenta_lo_que_corrio_y_no_se_relanza(self):
+        estado, efectos = self.repetir_cortado(900, 0)
+        self.assertEqual(estado.pausa.detalle, "presupuesto-agotado-en-reanudacion")
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 780)
+        self.assertEqual(efectos, ())
+
+    def test_corte_dentro_de_la_reserva_la_cobra_una_vez_y_reanuda(self):
+        estado, efectos = self.repetir_cortado(50, 0)
+        self.assertIsNone(estado.pausa)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 120)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
+
+    def test_corte_sobre_la_reserva_cobra_lo_gastado_una_vez_y_reanuda(self):
+        estado, efectos = self.repetir_cortado(300, 40)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 340)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
+
+    def test_intento_observado_se_cobra_al_terminar_y_no_en_el_corte(self):
+        estado, efectos = self.repetir_cortado(300, 200, observados=1)
+        self.assertEqual(estado.trenes[0].fase.costo_infra_s, 200)
+        self.assertEqual([e.tipo for e in efectos], ["repetir"])
+
+    def test_corte_con_duracion_imposible_no_es_un_recibo(self):
+        with tempfile.TemporaryDirectory() as carpeta:
+            origen = Path(carpeta) / "suite.json"
+            origen.write_text("{}")
+
+            def leer(duracion):
+                r = repeticion_fixture(origen, C)
+                r.update(veredicto=75, completa=False, reanudar="--reanudar x")
+                r["unidades"][0]["intentos"][1]["duracion_s"] = duracion
+                return leer_repeticion(r, C, origen, C, B, F)
+
+            self.assertEqual(leer(30).codigo, 75)
+            for duracion in (-1, float("nan"), float("inf"), "30", True, None):
+                with self.subTest(duracion=duracion), self.assertRaises(ResultadoInvalido):
+                    leer(duracion)
 
     def test_resultados_ajenos_no_cambian_estado(self):
         estado, _, obs = self.iniciar()

@@ -48,12 +48,16 @@ linger. Esto no acredita que Windows inicie WSL sin intervención tras Update.
 La entrega no promete reinicio desatendido de Windows.
 
 `control.py` guarda las tablas de cuotas en `DESK_TABLES` y `DESK_TABLE` nombra
-la activa. Hoy es `mitote-tren@1` (SEN-9774, día/noche): caja 1/2, hasito 3/2,
-jale 2/6, jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
+la activa. Hoy es `mitote-tren@2` (día/noche): caja 1/2, hasito 3/2, jale 2/2,
+jale-verify 1/1, otros 2/2, pesadas 2/3, rapidas 3/3 y mitote-tren 1/1.
+`mitote-tren@1` (SEN-9774) sigue conocida para revertir y sólo difiere en `jale`,
+2/6. Con ese tope entraron cinco corridas de noche y agotaron la memoria del desk.
+Para pasar de una a otra, en los dos sentidos, despliega primero un rack que
+conozca ambas y migra después el controlador.
 `caja@1` sigue conocida para revertir: caja 1/2, hasito 3/3, jale 3/6,
 jale-verify 1/1, otros 2/2, pesadas 2/3 y rapidas 3/3.
 Se cambia como indica «Cambiar GROUP_LIMITS después de adoptar».
-Noche: [05:00Z, 14:00Z). La suma es 15/20; Pueue no impone un máximo global.
+Noche: [05:00Z, 14:00Z). La suma es 15/16; Pueue no impone un máximo global.
 `rapidas` es el carril rápido que comparten Hasito, Jale y Bodega para la
 prueba dirigida; cada lanzador corta sus tareas a los 600 s. `pesadas` recibe
 las suites de horas (`contract` y `e2e` completas de Jale) para que no ocupen
@@ -86,7 +90,7 @@ El reparto inicial salió de la medición del 2026-11-13 sobre el historial de P
 
 El 2026-12-02 Felix ordenó dejar `hasito` y `jale` en 3 lugares cada uno de
 día para que las partes del tren de Hasito puedan correr en paralelo cuando
-caigan al desk. De noche, `hasito` queda en 3 y `jale` en 6. En la Mini,
+caigan al desk. De noche quedaron `hasito` en 3 y `jale` en 6; hoy manda la tabla activa. En la Mini,
 `suites` queda en 3 y `rapidas` en 3; ahí la tabla desk no aplica. Después
 de adoptar U3.1, los ajustes pasan exclusivamente por el panel/controlador
 durable descrito abajo; una llamada directa a `parallel` se considera deriva.
@@ -97,6 +101,13 @@ Pausar a mano, dejando terminar tareas:
 Reanudar en un desk adoptado:
 `ssh desk '/usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py reanudar hasito'`.
 Ese comando retira la razón manual/ambigua y comprueba cuotas, horario, generación, presión y Docker antes de abrir.
+Con presión no abre y conserva la pausa manual. Para devolver el grupo a la guardia sin esperar a que baje:
+`ssh desk '/usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py soltar hasito'`.
+Cambia la pausa manual por una de presión, no abre el grupo ni arranca tareas, y la guardia decide desde su
+vuelta siguiente. Se niega si el grupo no tiene pausa manual o tiene además otra retención.
+Tras reiniciar el equipo funciona igual, grupo por grupo, cuando la guardia ya hizo su primera pasada y Docker
+responde; si no, se niega y dice por qué. Tampoco suelta un grupo retenido por una pausa de origen desconocido o
+una tarea ambigua: ésos se revisan y se abren con `reanudar`.
 El guardia respeta grupos previamente pausados. **Si el guardia ya había
 pausado el grupo, usar siempre el comando `pausar` anterior**: Pueue no distingue
 una segunda pausa manual de la suya. Ese comando retira la propiedad del guardia
@@ -125,7 +136,9 @@ ShellCheck: `shellcheck --severity=warning fleet/pueue-desk/*-desk.sh`.
 
 Después de una guardia exitosa, en desk y Mini, `control.py` suelta
 `control.lock` y ejecuta una pasada independiente de poda. Sólo selecciona
-`Done` con `end` válido y anterior a 24 h; `Killed` se conserva 7 días,
+`Done` con `end` válido y anterior a 24 h, a 3 h en el grupo `rapidas`, o a 6 h
+en los demás grupos cuando el lanzador ya guardó su resultado en disco;
+`Killed` se conserva 7 días en cualquier grupo,
 incluidos los avisos de interrupción por reinicio del panel. Retiene cualquier
 dependencia de una tarea que aún no terminó. Si no puede leer las dependencias
 de una tarea no terminada, conserva todos los candidatos de esa lectura.
@@ -136,6 +149,20 @@ resultado sea `reserved` o `unknown`: esa tarea es la evidencia con la que la
 guardia y `resolver-admision` acreditan que el intento se ejecutó. Si no puede
 leer el permiso en `control.sqlite3`, la pasada no poda nada y registra
 `error: true`.
+
+`rapidas` tiene plazo propio porque aporta la mayor parte del historial y cada
+consulta a Pueue lo devuelve completo. Los demás grupos conservan 6 h si la
+carpeta de la corrida tiene su resultado (`exit` en `remote-run`, `result.json`
+en Jale) y 24 h si no lo tiene. La carpeta sale del comando de la tarea, que debe
+ser el del lanzador: una tarea ajena encolada desde ahí conserva 24 h.
+`remote-run` lee ese resultado sin Pueue. Jale no: si alguien reanuda una
+corrida cuya tarea ya se podó, su lanzador sale con 75 y «la tarea desapareció
+de Pueue», y no la vuelve a encolar. También conserva 24 h una `rapidas` de `remote-run` sin su archivo `exit`: el vigilante sólo
+encuentra esa corrida huérfana por su tarea en Pueue.
+
+El `remote-run` propio de Bodega da la corrida por desaparecida si falta su
+tarea, aunque exista `exit`. Por eso las tareas con su etiqueta exacta,
+`apotheca-remote-run`, conservan 24 h en cualquier grupo, también en `rapidas`.
 
 La política está en `PRUNE_*` dentro del controlador único. `poda.json` limita
 la lectura adicional a una por hora; si se seleccionaron 500 tareas, el próximo
@@ -323,8 +350,8 @@ protector contiene exactamente `pressure\n` sólo si la guardia leyó el estado 
 esa pasada y no había razones `manual` ni `ambiguous`; sin esa prueba escribe
 `manual\n`. Un fallo al soltar propiedad tras un arranque externo siempre escribe
 `manual\n`; también se sube una marca pressure si no pudo retirarse antes de
-soltar esa propiedad. Una marca previa distinta de los bytes exactos `pressure\n` nunca se
-rebaja a presión; contenido vacío, desconocido, ilegible o un enlace roto retiene
+soltar esa propiedad. La guardia nunca rebaja a presión una marca previa distinta de
+los bytes exactos `pressure\n`; contenido vacío, desconocido, ilegible o un enlace roto retiene
 como manual. La marca no asigna cuotas ni evita los gates de admisión.
 
 El preparador del reinicio incorpora la marca antes de inferir pausas sin dueño.
@@ -332,8 +359,9 @@ En la primera pasada sana, la guardia guarda `pressure` en SQLite y **después**
 borra su marca; la presión y los gates normales deciden cuándo reabrir.
 `pausar GRUPO` sube una marca existente a `manual\n` con fsync antes de guardar
 la pausa manual o enviar su RPC; sin marca no crea una. Las marcas manuales
-siguen reteniendo después de reparar SQLite y sólo `control.py reanudar GRUPO`
-(con `--host mini` en la Mini), con reconciliación y sensores frescos, las retira.
+siguen reteniendo después de reparar SQLite. Sólo las retiran `control.py reanudar GRUPO`
+(con `--host mini` en la Mini), con reconciliación y sensores frescos, y en el desk
+`control.py soltar GRUPO`, que las cambia por una pausa por presión sin abrir.
 No borrar marcas a mano para recuperar admisión.
 
 En la Mini, la generación se identifica con el `pid_path` configurado, su fecha y la identidad
@@ -416,7 +444,7 @@ persistencia tras una operación guardadora y reconciliación en ambos casos.
 El desk usa el mismo `rack-host-control@1`, recibos SQLite, undo y `control.lock`
 que la Mini. Su tabla vigente tiene **siete** grupos con las cuotas indicadas
 al inicio de este README.
-Suman **15/20**. `pg5434` fue retirado; `default` queda fuera del reparto y sin ±.
+Suman **15/16**. `pg5434` fue retirado; `default` queda fuera del reparto y sin ±.
 No se absorben grupos ajenos en el perfil; su propiedad de pausa se conserva
 por separado, incluso cuando el grupo ya no existe.
 Si aparece trabajo no terminal fuera del reparto (incluido `default`), se publica
@@ -678,7 +706,7 @@ cualquier instalación que contenga `mini_handoff`.
 
 La cabecera del desk permite elegir Día o Noche por el mismo canal
 `rack-host-control@1` (`op: "mode"`, `change: {"mode": "dia"|"noche"}`).
-Aplica la tabla completa del destino (15/20), retira los ajustes de lugares y
+Aplica la tabla completa del destino (15/16), retira los ajustes de lugares y
 verifica reducciones antes de aumentos. Reducir `parallel` deja seguir las tareas
 vivas. Pedir el modo vigente es `same_mode`, sin restablecer cuotas.
 La Mini conserva `fijo`, perfil 3/1/3, y rechaza `mode` sin mutar Pueue.
@@ -870,6 +898,10 @@ Felix revisa la causa y resuelve por el SSH existente, por ejemplo:
 /usr/bin/python3 -I ~/.local/lib/pao-pueue-desk/control.py reanudar jale --host desk
 ```
 
+`reanudar` exige presión baja en ese momento y abre el grupo entero. Con varios
+grupos en pausa manual, usar `control.py soltar GRUPO`: la guardia los abre por
+turnos y admite tareas de una en una con presión media.
+
 La reanudación solicita admisión por el mismo motor; si falla Docker, presión,
 cuotas, generación o mantenimiento, conserva el cierre. Relanzar una tarea
 interrumpida significa una **corrida nueva del cliente**, nunca `pueue restart`
@@ -1003,6 +1035,13 @@ es el arranque fijo del LaunchAgent `local.pao.pueue-mini.daemon`: toma el canda
 llama al mismo `prepare_start` de `control.py preparar --host mini` y hace `exec`
 del **pueued estándar 4.0.4 de Homebrew**. Tiene RunAtLoad, KeepAlive incondicional
 y ThrottleInterval=10; una salida correcta también vuelve a pasar por preparar.
+Declara `ProcessType` `Interactive`: sin él, launchd frena la CPU y el disco del
+daemon y de todas sus tareas (`ps -o pri` da 20 en lugar de 31). `Nice` 5 las deja
+por detrás de lo que alguien usa en la Mini. La guardia declara la misma clase, sin
+`Nice`, para no quedar por debajo de lo que vigila. launchd lee esas claves sólo al
+cargar el agente y `instalar --relevo` no reinicia un relevo ya terminado, así que en
+una Mini instalada se cambian con mantenimiento, como dice
+[Cambiar la clase de launchd](#cambiar-la-clase-de-launchd).
 Las rutas de entorno XDG/PUEUE de la consola no se propagan al cliente/daemon:
 ambos usan HOME, cwd HOME y configuración estándar previamente validada.
 
@@ -1172,6 +1211,64 @@ Tras un relevo abortado, mantenimiento/continuar conserva el gestor que retuvo
 el aborto; no completa el destino rechazado. Cambiar de gestor requiere de nuevo
 la petición explícita `instalar/desinstalar --relevo`.
 
+#### Cambiar la clase de launchd
+
+Cambia sólo `ProcessType` y `Nice` en los plists instalados. Conserva el `mini.py` y
+el `control.py` de la Mini. Mantenimiento detiene el daemon, así que avisa antes a
+quien tenga corridas o esperas en la Mini.
+
+1. Pausa `suites`, `rapidas` y `default` con `control.py pausar GRUPO --host mini`. Es
+   una pausa manual: la guardia no la levanta.
+2. Espera a que se cumpla todo esto:
+   - Pueue no tiene tareas en `Running` ni en `Paused`, tampoco las que alguien metió
+     sin `remote-run`. Ésas no tienen fila en el árbitro, y reiniciar `pueued` las
+     cortaría o dejaría su proceso suelto (SEN-10085). Este comando las lista y no
+     debe imprimir nada. No imprimas el JSON completo, porque trae el entorno de cada
+     tarea:
+
+     ```sh
+     pueue status --json | /usr/bin/python3 -I -c '
+     import json, sys
+     for numero, tarea in json.load(sys.stdin)["tasks"].items():
+         estado = tarea["status"]
+         estado = estado if isinstance(estado, str) else next(iter(estado))
+         if estado in ("Running", "Paused"):
+             print(numero, tarea["group"], estado)'
+     ```
+
+   - El árbitro no tiene filas en `claimed`, `running`, `draining` ni `unknown`. Las
+     filas en `waiting` y en `reserved` se conservan. El árbitro no mira la pausa: al
+     terminar la última corrida puede reservar la siguiente, que se queda en `Queued`
+     sin arrancar hasta el paso 6. No esperes a que esa fila desaparezca. Su límite de
+     espera (6 horas si nadie fijó otro) sigue contando durante la pausa.
+   - No existe `~/.local/state/pao/pueue-mini/table-migration.json`. Con él, la
+     recuperación de esa migración vuelve a escribir los plists anteriores.
+3. Guarda una copia de los cuatro plists y cambia la clase:
+
+   ```sh
+   /usr/bin/python3 -I ~/.local/lib/pao-pueue-mini/mini.py mantenimiento
+   for carpeta in ~/Library/LaunchAgents ~/.local/lib/pao-pueue-mini/launchagents; do
+     for etiqueta in local.pao.pueue-mini.daemon local.pao.pueue-mini.guard; do
+       plutil -replace ProcessType -string Interactive "$carpeta/$etiqueta.plist"
+     done
+     plutil -replace Nice -integer 5 "$carpeta/local.pao.pueue-mini.daemon.plist"
+   done
+   /usr/bin/python3 -I ~/.local/lib/pao-pueue-mini/mini.py continuar
+   ```
+
+4. Comprueba, con los grupos aún en pausa:
+   - `launchctl print gui/$(id -u)/local.pao.pueue-mini.daemon` dice
+     `spawn type = interactive`, y la guardia sigue cargada con la misma clase.
+   - La cola conserva ids, estados, grupos y dependencias.
+   - El árbitro publicó su estado hace menos de 30 segundos y conserva sus filas.
+5. Si `pueued` murió de golpe durante el cambio, confirma que no quedan procesos de sus
+   tareas antes de seguir.
+6. Reanuda cada grupo con `control.py reanudar GRUPO --host mini`. Se niega si hay
+   presión de CPU, memoria o disco: repítelo hasta que los tres queden reanudados.
+7. Comprueba que una tarea corre con prioridad 31 y `Nice` 5 (`ps -o pri,nice`).
+
+Para volver atrás, repite los pasos con los plists guardados.
+
 Para revertir el **gestor** desde la instalación sana:
 
 ```sh
@@ -1208,12 +1305,17 @@ Guardia intenta **una candidatura global**, sin abrir el grupo: `pueue start
 <id>`. Sólo participan grupos administrados excepto `rapidas`, Paused y con
 razones efectivas exactamente `pressure` (un tombstone manual también bloquea).
 Una marca con bytes exactos `pressure\n` aporta la misma razón que SQLite;
-conserva la selección FIFO y los gates de la candidatura.
+conserva la selección y los gates de la candidatura.
 La Mini y la vía legacy no obtienen admisión incremental. Por debajo de los
-umbrales de reanudar se abren grupos como antes, sin consultar este permiso.
+umbrales de reanudar se abren grupos como antes, sin consultar este permiso, salvo
+que espere una parte del tren (véase «El tren primero»).
 
-Se elige FIFO global por fecha `enqueued_at` UTC, id numérico y grupo; esto no
-reproduce las prioridades de Pueue. Sólo Queued, con identidad y dependencias
+El turno lo gana primero una parte del tren y después la tarea más antigua de toda la fila, por fecha `enqueued_at` UTC,
+id numérico y grupo. Dentro del grupo que lo gana entra la de mayor prioridad de Pueue y, a igual prioridad, la más
+antigua. Una prioridad no le da el turno a su grupo ni adelanta a una parte del tren. Sí puede retrasar un lugar a las tareas más
+nuevas de otros grupos: usa el turno de la más antigua de su grupo, que conserva su hora y gana también el siguiente,
+siempre dentro del cupo del grupo. Con varias, el retraso se repite por cada una. `admision_una` anota entonces `por_prioridad_antes_de` con el id de la que cedió su
+lugar. Sólo Queued, con identidad y dependencias
 presentes Done/Success. Running, Paused y Locked cuentan contra el
 `parallel_tasks` vigente. No se alteran cuotas ni se mata trabajo. Pueue 4.0.4
 arranca por id aun en Paused y omite su cuota; el candado PAO sólo serializa
@@ -1275,6 +1377,33 @@ pasada que pausa no lee ni escribe la marca, para que cerrar no dependa de ella.
 completa desde ese momento y el orden empieza de nuevo. Con el reloj ilegible, los
 grupos pesados siguen cerrados. La espera aparece como `cooldown` en `bloqueos`.
 Para revertir basta el controlador anterior, que ignora la marca.
+
+**El tren primero (sólo el desk).** Una parte del tren de merges que espera con lugar
+en su grupo toma el siguiente turno de la guardia. Con presión media, gana la
+candidatura de a una tarea. Entre partes del tren, y entre las demás, el turno es de
+la más antigua y dentro de su grupo decide la prioridad. Con presión baja, la parte
+que sale de esa misma elección arranca por id antes de abrir un grupo, con los mismos
+gates y los 60 s entre admisiones, y esa pasada no abre ninguno. No se abre su grupo porque
+Pueue tomaría la primera de la fila, que puede ser de una sesión.
+
+La reconoce la etiqueta completa, en los grupos de `TRAIN_GROUPS`: nombre
+`suite-`, `diag-` o `repro-` con el identificador del lote, `repo=` con un commit de 40
+hexadecimales y `sha=` igual al principio de ese commit. El motor trabaja en una
+copia sin `origin` cuya carpeta se llama como el commit, y `remote-run` escribe ese
+nombre; una sesión lleva el nombre de su repositorio. Evita accidentes, no es una
+credencial. Si la etiqueta falta o no cumple, la tarea espera como cualquiera.
+
+El lanzador de Jale no pone etiqueta. Sus partes se reconocen, en cualquier grupo menos
+`rapidas`, por el registro que él guarda en `~/.local/state/jale/pueue/claves/` al admitir una
+clave del tren, `pao-jale-` y 64 hexadecimales: el id y la carpeta del trabajo deben ser los de
+la orden en fila. Una parte que cae de Boat al desk con otra clave espera como cualquiera, igual
+que si el registro falta o no se puede leer.
+
+Los demás grupos conservan su turno: el tren ocupa como máximo los lugares de sus
+grupos y, con ellos llenos, deja de competir. Si una parte del tren no puede arrancar
+(espera entre admisiones, permiso incierto o error), la pasada abre un grupo como
+antes. No cambia umbrales, cupos ni prioridades de Pueue, y con presión alta no entra
+nadie. Para revertir basta el controlador anterior: no hay estado nuevo.
 
 **Recuperación operativa de unknown.** Primero mantener `maintenance`, detener
 los dos timers/oneshots y tomar el mismo `control.lock`. Inspeccionar una

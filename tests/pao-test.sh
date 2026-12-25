@@ -93,7 +93,7 @@ clean_install() {
                 count=$((count + 2)) ;;
         esac
     done < "$PAO_MANIFEST"
-    assert test "$count" = 88
+    assert test "$count" = 89
     assert test ! -e "$HOME/.agents/skills/animate-expo"
     assert test ! -e "$HOME/.codex/opencode.json"
     assert test ! -e "$HOME/Library/LaunchAgents/com.github.cosmonaut-itc.pao.plist"
@@ -677,11 +677,11 @@ STUB
     assert test "$(wc -l < "$HOME/refs-calls" | tr -d ' ')" = 3
 }
 
-# Train lock: a synthetic train state (ledger file) plus the real pao-tren from this checkout.
+# Train lock: a synthetic train state (ledger file) plus the real pao-tren of the installed clone.
 tren_fixture() {
     fixture
     install_pao
-    export PAO_TREN=$REPO/fleet/tren/pao-tren PYTHONDONTWRITEBYTECODE=1
+    export PAO_TREN=$PAO_ROOT/fleet/tren/pao-tren PYTHONDONTWRITEBYTECODE=1
     export PAO_TREN_PS=$HOME/ps-stub PAO_TREN_ESPERA_POOL=$HOME/pool-espera
     mkdir -p "$XDG_STATE_HOME/pao-tren"
     : > "$XDG_STATE_HOME/pao-tren/ledger.sqlite3"
@@ -689,9 +689,19 @@ tren_fixture() {
     chmod +x "$PAO_TREN_PS"
 }
 
-# Holds the shared program lock, as a live tick does, until $1 appears; $1.ready marks the hold.
+# An incoming version that cannot coexist with live ticks: it changes the stored types.
+incoming_exclusiva() {
+    incoming
+    local producer=$TEST_TMP/case-$CASE/producer
+    printf '\n# exclusive change\n' >> "$producer/fleet/tren/dominio.py"
+    git -C "$producer" -c core.hooksPath=/dev/null commit --quiet -am 'exclusive change'
+    git -C "$producer" push --quiet origin main
+}
+
+# Holds a shared train lock until $1 appears; $1.ready marks the hold. A tick holds programa.lock
+# only while it loads, and ticks.lock ($3) until it exits.
 hold_tick() {
-    python3 -I - "$XDG_STATE_HOME/pao-tren/programa.lock" "$1" "${2:-}" <<'PY' &
+    python3 -I - "$XDG_STATE_HOME/pao-tren/${3:-programa.lock}" "$1" "${2:-}" <<'PY' &
 import fcntl, os, sys, time
 handle = open(sys.argv[1], "a")
 fcntl.flock(handle, fcntl.LOCK_SH)
@@ -748,9 +758,9 @@ update_tren_envio_en_vuelo() {
     tren_fixture
     local before
     before=$(git -C "$PAO_ROOT" rev-parse HEAD)
-    incoming
-    # A tick is mid-send to main: it keeps the lock until the send lands ($HOME/sent).
-    hold_tick "$HOME/release" "$HOME/sent"
+    incoming_exclusiva
+    # A tick is mid-send to main: it keeps ticks.lock until the send lands ($HOME/sent).
+    hold_tick "$HOME/release" "$HOME/sent" ticks.lock
     pao update
     assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
     assert test ! -e "$HOME/sent"
@@ -764,7 +774,7 @@ update_tren_coordinador() {
     tren_fixture
     local before
     before=$(git -C "$PAO_ROOT" rev-parse HEAD)
-    incoming
+    incoming_exclusiva
     printf '#!/bin/bash\nprintf "4242 python3 /x/ejecucion_jale.py desc reg\\n"\n' > "$PAO_TREN_PS"
     pao update
     assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
@@ -778,6 +788,75 @@ update_tren_coordinador() {
     rm "$PAO_TREN_ESPERA_POOL/espera-1"
     pao update
     assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+}
+
+update_tren_convive() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    # A tick waiting for a suite, its Jale coordinator and its pool wait do not read the checkout.
+    hold_tick "$HOME/release" "" ticks.lock
+    printf '#!/bin/bash\nprintf "4242 python3 /x/ejecucion_jale.py desc reg\\n"\n' > "$PAO_TREN_PS"
+    mkdir -p "$PAO_TREN_ESPERA_POOL"
+    : > "$PAO_TREN_ESPERA_POOL/espera-1"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert_no grep -q aplazado "$STATE/update.log"
+    assert grep -q '^overall ok$' "$STATE/status"
+    release_tick "$HOME/release"
+}
+
+update_tren_exclusiva() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming_exclusiva
+    hold_tick "$HOME/release" "" ticks.lock
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: candado del tren ocupado' "$STATE/status"
+    release_tick "$HOME/release"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+}
+
+update_tren_sin_clasificar() {
+    tren_fixture
+    local before
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming_exclusiva
+    # The lock works, but it fails to classify the version, as when git cannot read an object.
+    # shellcheck disable=SC2016
+    printf '#!/bin/bash\n[ "$2" != --version ] || exit 2\nexec "%s" "$@"\n' "$PAO_TREN" > "$HOME/tren-sin-clase"
+    chmod +x "$HOME/tren-sin-clase"
+    hold_tick "$HOME/release" "" ticks.lock
+    PAO_TREN=$HOME/tren-sin-clase pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: candado del tren ocupado' "$STATE/status"
+    release_tick "$HOME/release"
+    PAO_TREN=$HOME/tren-sin-clase pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" != "$before"
+    assert grep -q '^overall ok$' "$STATE/status"
+}
+
+update_tren_clase_ilegible() {
+    local before real bin=$TEST_TMP/python-roto
+    real=$(command -v python3)
+    mkdir "$bin"
+    # shellcheck disable=SC2016
+    printf '#!/bin/bash\ncase "$*" in *"import exclusiva"*) exit 1 ;; esac\nexec "%s" "$@"\n' "$real" > "$bin/python3"
+    chmod +x "$bin/python3"
+    # `pao install` records PATH, and `pao update` runs with the recorded one.
+    export PATH=$bin:$PATH
+    tren_fixture
+    before=$(git -C "$PAO_ROOT" rev-parse HEAD)
+    incoming
+    # The version coexists, but the check made under the lock fails: the gap still counts.
+    printf '#!/bin/bash\nprintf "4242 python3 /x/ejecucion_jale.py desc reg\\n"\n' > "$PAO_TREN_PS"
+    pao update
+    assert test "$(git -C "$PAO_ROOT" rev-parse HEAD)" = "$before"
+    assert grep -F $'warn\tgit\taplazado: coordinador de Jale abierto' "$STATE/status"
 }
 
 update_tren_ausente() {
@@ -825,14 +904,16 @@ update_tren_al_dia() {
     release_tick "$HOME/release"
 }
 
+pao_ligero() { python3 -I "$REPO/tests/test_pao_ligero.py"; }
+
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup; do
+for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_convive update_tren_exclusiva update_tren_sin_clasificar update_tren_clase_ilegible update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup pao_ligero; do
     CASE=$((CASE + 1))
-    # The train's program lock needs fcntl, which Windows Python lacks; pao-tren never runs there.
+    # These locks need fcntl, which Windows Python lacks; pao-tren and pao-ligero never run there.
     case $test_case in
         update_tren_ausente) ;;
-        update_tren_*) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
+        update_tren_*|pao_ligero) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
     esac
     (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
     result=$?

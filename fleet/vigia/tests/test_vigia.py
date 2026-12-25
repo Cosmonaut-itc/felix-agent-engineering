@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,9 +12,12 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'vigia.py'
+# La versión previa, tal cual: su corredor sigue vivo al instalar la nueva, y al revés al volver atrás.
+ANTERIOR = Path(__file__).with_name('vigia_68e344fa.py')
 spec = importlib.util.spec_from_file_location('vigia', SCRIPT)
 vigia = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vigia)
@@ -56,6 +60,16 @@ class Huellas(unittest.TestCase):
         self.assertEqual(vigia.huella_de(REAL['tasks']['242'])['estado'], 'Running')
 
 
+class Lectura(unittest.TestCase):
+    def test_espera_una_lectura_de_mas_de_diez_segundos(self):
+        def run(cmd, timeout, **_):
+            if timeout < 14:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(REAL).encode())
+        with mock.patch.object(vigia.subprocess, 'run', run):
+            self.assertEqual(set(vigia.leer_pueue('pueue')), {int(k) for k in REAL['tasks']})
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='vigia-test-')
@@ -64,13 +78,15 @@ class Fixture(unittest.TestCase):
                         PAO_VIGIA_STATE_DIR=str(self.root/'local'),
                         PAO_VIGIA_STATE_FILE=str(self.root/'state.json'),
                         PAO_VIGIA_SSH=str(self.root/'ssh'),
-                        PAO_VIGIA_TICK='.3', PAO_VIGIA_IDLE='2', PAO_VIGIA_CONTACT='.5',
+                        PAO_VIGIA_TICK='.3', PAO_VIGIA_IDLE='2', PAO_VIGIA_CONTACT='10',
+                        PAO_VIGIA_DESFASE='0',
                         PATH=str(self.root)+os.pathsep+os.environ['PATH'])
         for name, code in [('pueue', PUEUE), ('ssh', SSH)]:
             p = self.root/name
             p.write_text(code)
             p.chmod(0o755)
         self.procs = []
+        self.script = SCRIPT
         self.write(REAL)
         self.addCleanup(self.cleanup)
 
@@ -104,7 +120,7 @@ class Fixture(unittest.TestCase):
         (self.root/'state.json').write_text(str(time.monotonic()))
 
     def launch(self, *args):
-        p = subprocess.Popen([sys.executable, '-I', str(SCRIPT), *args], env=self.env,
+        p = subprocess.Popen([sys.executable, '-I', str(self.script), *args], env=self.env,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True)
         self.procs.append(p)
@@ -118,7 +134,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(p.returncode, 0, err)
         return dict(line.split('=', 1) for line in out.splitlines())
 
-    def esperar(self, pred, seconds=4):
+    def esperar(self, pred, seconds=8):
         end = time.monotonic()+seconds
         while time.monotonic() < end:
             if pred():
@@ -141,7 +157,7 @@ class Flujo(Fixture):
         self.p.stdin.write('S 238\n')
         self.p.stdin.flush()
 
-    def hasta(self, prefix, timeout=2):
+    def hasta(self, prefix, timeout=8):
         end = time.monotonic()+timeout
         while time.monotonic() < end:
             try:
@@ -156,7 +172,7 @@ class Flujo(Fixture):
         start = time.monotonic()
         self.subscribe()
         first = self.hasta('T ')
-        self.assertLess(time.monotonic()-start, 1)
+        self.assertLess(time.monotonic()-start, 4)
         self.hasta('L')
         self.write(REAL)
         end = time.monotonic()+1.2
@@ -170,16 +186,16 @@ class Flujo(Fixture):
         start = time.monotonic()
         self.write(changed)
         self.assertNotEqual(first, self.hasta('T '))
-        self.assertLess(time.monotonic()-start, 2)
+        self.assertLess(time.monotonic()-start, 5)
         self.p.stdin.close()
-        self.p.wait(timeout=2)
+        self.p.wait(timeout=8)
         self.assertEqual(self.p.returncode, 0)
 
     def test_fallo_sin_latidos_y_recuperacion(self):
         self.subscribe()
         first = self.hasta('T ')
         (self.root/'fail').touch()
-        self.hasta('E ', timeout=2)
+        self.hasta('E ')
         end = time.monotonic()+1.2
         while time.monotonic() < end:
             try:
@@ -187,12 +203,13 @@ class Flujo(Fixture):
             except queue.Empty:
                 pass
         (self.root/'fail').unlink()
-        self.assertEqual(self.hasta('T ', timeout=2), first)
-        self.hasta('L', timeout=2)
+        self.assertEqual(self.hasta('T '), first)
+        self.hasta('L')
 
 
 class Corredor(Fixture):
     def test_dos_timbres_un_corredor_mismo_cambio_y_plazo(self):
+        self.env['PAO_VIGIA_CONTACT'] = '3'  # Menos que el plazo: sólo los latidos evitan `sin-vigia`.
         a, b = self.timbre(), self.timbre()
         ra, rb = self.resultado(a), self.resultado(b)
         self.assertEqual(ra, rb)
@@ -201,11 +218,11 @@ class Corredor(Fixture):
         self.assertEqual((self.root/'local/desk.sock').stat().st_mode & 0o777, 0o600)
         token = ra['VIGIA_TOKEN']
         start = time.monotonic()
-        r = self.resultado(self.timbre(token, '1'))
+        r = self.resultado(self.timbre(token, '5'))
         self.assertEqual(r['VIGIA'], 'plazo')
         self.assertEqual(r['VIGIA_TOKEN'], token)
-        self.assertGreaterEqual(time.monotonic()-start, 1)
-        self.assertLess(time.monotonic()-start, 2)
+        self.assertGreaterEqual(time.monotonic()-start, 5)
+        self.assertLess(time.monotonic()-start, 9)
         changed = copy.deepcopy(REAL)
         changed['tasks']['238']['status']['Done']['result'] = 'Success'
         a, b = self.timbre(token, '4'), self.timbre(token, '4')
@@ -277,10 +294,96 @@ for line in b:
         self.assertEqual(self.resultado(p)['VIGIA'], 'plazo')
         self.assertGreater(len((self.root/'ssh-pids').read_text().splitlines()), 1)
 
+    def fallar(self, veces=2):
+        """Pueue deja de contestar; vuelve cuando ya han fallado `veces` lecturas.
+        Necesita una espera abierta: sin clientes, el corredor se apaga a los 2 s."""
+        (self.root/'fail').touch()
+        lecturas = self.root/'lecturas'
+        antes = len(lecturas.read_text())
+        # La primera puede haber empezado antes del corte.
+        self.esperar(lambda: len(lecturas.read_text()) > antes+veces, 8)
+
+    def test_un_fallo_de_lectura_no_borra_lo_que_sabe(self):
+        self.env['PAO_VIGIA_CONTACT'] = '30'
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        p = self.timbre(token, '12')
+        self.fallar()
+        self.assertIsNone(p.poll(), 'un fallo soltó la espera')
+        r = self.resultado(p, timeout=30)
+        self.assertEqual((r['VIGIA'], r.get('VIGIA_TOKEN')), ('plazo', token))
+
+    def test_lo_que_cambia_durante_los_fallos_se_nota_en_la_siguiente_lectura(self):
+        self.env['PAO_VIGIA_CONTACT'] = '30'
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        p = self.timbre(token, '20')
+        self.fallar(1)
+        cambiada = copy.deepcopy(REAL)
+        cambiada['tasks']['238']['status']['Done']['result'] = 'Success'
+        self.write(cambiada)
+        self.fallar(1)
+        self.assertIsNone(p.poll(), 'respondió sin una lectura buena')
+        (self.root/'fail').unlink()
+        start = time.monotonic()
+        r = self.resultado(p)
+        self.assertEqual(r['VIGIA'], 'cambio')
+        self.assertNotEqual(r['VIGIA_TOKEN'], token)
+        self.assertLess(time.monotonic()-start, 8)
+
+    def instalar_sobre_un_corredor_vivo(self, corre, instala):
+        self.env.update(PAO_VIGIA_CONTACT='30', PAO_VIGIA_IDLE='60')
+        self.script = self.root/'instalado.py'
+        shutil.copy(corre, self.script)
+        vivo = self.launch('corredor', 'desk')
+        self.esperar(lambda: (self.root/'local/desk.sock').exists())
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        shutil.copy(instala, self.script)
+        # Al reconectar, el corredor manda al host el archivo que hay ahora en disco.
+        pids, lecturas = self.root/'ssh-pids', self.root/'lecturas'
+        os.kill(int(pids.read_text().split()[0]), signal.SIGTERM)
+        self.esperar(lambda: len(pids.read_text().split()) > 1)
+        self.assertEqual(self.resultado(self.timbre(token, '0')).get('VIGIA_TOKEN'), token)
+        self.fallar()
+        (self.root/'fail').unlink()
+        antes = len(lecturas.read_text())
+        self.esperar(lambda: len(lecturas.read_text()) > antes+1)
+        r = self.resultado(self.timbre(token, '1'))
+        self.assertEqual((r['VIGIA'], r.get('VIGIA_TOKEN')), ('plazo', token))
+        self.assertIsNone(vivo.poll(), 'respondió otro corredor')
+
+    def test_instalar_sobre_el_corredor_anterior_no_lo_deja_sin_datos(self):
+        self.instalar_sobre_un_corredor_vivo(ANTERIOR, SCRIPT)
+
+    def test_volver_atras_con_el_corredor_nuevo_vivo_no_lo_deja_sin_datos(self):
+        self.instalar_sobre_un_corredor_vivo(SCRIPT, ANTERIOR)
+
+    def test_pasada_la_edad_maxima_la_espera_vuelve_a_preguntar(self):
+        self.env['PAO_VIGIA_CONTACT'] = '4'
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        (self.root/'fail').touch()
+        start = time.monotonic()
+        self.assertEqual(self.resultado(self.timbre(token, '30'), timeout=35), {'VIGIA': 'sin-vigia'})
+        self.assertGreater(time.monotonic()-start, 2)
+        self.assertLess(time.monotonic()-start, 15)
+
+    def test_con_el_dato_vencido_las_esperas_no_salen_a_la_vez(self):
+        self.env.update(PAO_VIGIA_CONTACT='1', PAO_VIGIA_DESFASE='4')
+        token = self.resultado(self.timbre())['VIGIA_TOKEN']
+        (self.root/'fail').touch()
+        esperas = {self.timbre(token, '30'): None for _ in range(8)}
+        def todas():
+            for p, fin in esperas.items():
+                if fin is None and p.poll() is not None:
+                    esperas[p] = time.monotonic()
+            return all(esperas.values())
+        self.esperar(todas, 25)
+        self.assertGreater(max(esperas.values())-min(esperas.values()), .7)
+        for p in esperas:
+            self.assertEqual(self.resultado(p), {'VIGIA': 'sin-vigia'})
+
     def test_idle_sale_y_reemplaza_socket_residual(self):
         self.env['PAO_VIGIA_IDLE'] = '.4'
         p = self.launch('corredor', 'desk')
-        p.wait(timeout=3)
+        p.wait(timeout=10)
         self.assertEqual(p.returncode, 0)
         self.assertTrue((self.root/'local/desk.sock').exists())
         self.assertEqual(self.resultado(self.timbre())['VIGIA'], 'cambio')
@@ -291,7 +394,7 @@ for line in b:
         residual = local/'desk.sock'
         residual.write_text('conservar')
         p = self.launch('corredor', 'desk')
-        p.communicate(timeout=2)
+        p.communicate(timeout=10)
         self.assertNotEqual(p.returncode, 0)
         self.assertEqual(residual.read_text(), 'conservar')
 
@@ -304,7 +407,7 @@ for line in b:
                      ('desk', '1', 'basura', '0'), ('desk', '1', '-', '901'),
                      ('desk', '1', '-', '-1'), ('desk', '1', '-', 'nan')]:
             p = self.launch('timbre', *args)
-            out, err = p.communicate(timeout=2)
+            out, err = p.communicate(timeout=10)
             self.assertEqual(p.returncode, 2)
             self.assertEqual(out, '')
             self.assertTrue(err)

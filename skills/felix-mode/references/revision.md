@@ -245,15 +245,15 @@ antes de vetar, corregir o registrar un hallazgo. Los nombres en negrita que no 
   intención. La prueba dirigida del cambio queda en verde sobre el head nuevo.
   Un hallazgo de juicio sin comando, un comando que no reproduce lo que el
   hallazgo afirma o cualquier otra condición incumplida piden la ronda delta
-  de arriba. En alto riesgo y en la ronda 1 no rige. En Jale y Hasito no
-  sustituye el veredicto de ninguno de los dos revisores del **APTO doble**
+  de arriba. En alto riesgo y en la ronda 1 no rige. En Jale, Hasito y Mitote
+  no sustituye el veredicto de ninguno de los dos revisores del **APTO doble**
   sobre el SHA que se entrega. Fuera de ese par, donde este modo o el
   [procedimiento de merge](merge.md) piden APTO sobre un head, vale el
   cierre por comando que lo nombra. La ronda delta siguiente parte del último head
   que juzgó un revisor y lleva en su registro los ids cerrados así, para que
   los marque. Ningún revisor lee la corrección hasta la comprobación final,
   y ese es el riesgo que acepta la regla.
-- **APTO doble.** Rige en Jale y en Hasito. El paso 2 de
+- **APTO doble.** Rige en Jale, en Hasito y en Mitote. El paso 2 de
   [Entrega al tren](merge.md#entrega-al-tren) puede pedir, justo
   antes de entregar, el veredicto que falte del revisor GPT de **Normal** o de
   opus-5.6 en `high` sobre el SHA que entregas. Un asiento que no revisó el
