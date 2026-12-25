@@ -159,8 +159,11 @@ def revisar_mini(hilos, ahora, seco):
     entregar(estado, medicion, hilos, ahora, lambda: guardar(ESTADO, estado))
 
 
-def revisar_desk(desk, hilos, ahora, seco):
+def revisar_desk(hilos, ahora, seco):
     """Una lectura cada DESK_CADA_S, o en cada pasada si hay un aviso sin entregar."""
+    desk = leer_desk(CONFIG)
+    if not desk:
+        return
     todo = leer_estado(ESTADO_DESK)
     discos = todo.setdefault('discos', {})
     pendiente = any(d.get('entrega') and d['entrega'].get('estado') != 'entregado' for d in discos.values())
@@ -187,10 +190,10 @@ def revisar_desk(desk, hilos, ahora, seco):
                  disco=f'{nombre} del desk', aviso=DESK_AVISO, rearme=DESK_REARME)
 
 
-def revisar(desk, hilos, ahora, seco):
-    """Un equipo que no se deja leer no impide revisar el otro."""
+def revisar(hilos, ahora, seco):
+    """Un fallo al revisar un equipo no impide revisar el otro."""
     codigo = 0
-    for paso in [revisar_mini] + ([lambda *a: revisar_desk(desk, *a)] if desk else []):
+    for paso in (revisar_mini, revisar_desk):
         try:
             paso(hilos, ahora, seco)
         except ValueError as error:
@@ -205,19 +208,19 @@ def main(argv=None):
     seco = opciones.parse_args(argv).seco
     ahora = time.time()
     try:
-        hilos, desk = leer_hilos(CONFIG), leer_desk(CONFIG)
+        hilos = leer_hilos(CONFIG)
     except ValueError as error:
         print(f'aviso-disco: {error}', file=sys.stderr)
         return 2
     if seco:
-        return revisar(desk, hilos, ahora, seco)
+        return revisar(hilos, ahora, seco)
     ESTADO.parent.mkdir(parents=True, exist_ok=True)
     with ESTADO.with_name('candado').open('a') as candado:
         try:
             fcntl.flock(candado, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        return revisar(desk, hilos, ahora, seco)
+        return revisar(hilos, ahora, seco)
 
 
 if __name__ == '__main__':

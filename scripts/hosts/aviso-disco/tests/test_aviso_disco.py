@@ -309,16 +309,17 @@ class Desk(Base):
         self.assertEqual(self.correr().returncode, 2)
         self.assertEqual(self.lecturas(), 3)
 
-    def test_configuracion_del_desk(self):
-        self.medir(30)
+    def test_un_desk_mal_configurado_no_calla_a_la_mini(self):
         for desk in ({}, dict(host='pc'), dict(host='-x', discos={'C:': '/mnt/c'}), dict(host='pc', discos={}),
                      dict(host='pc', discos={'C:': 'mnt'})):
             with self.subTest(desk):
                 self.configurar(**desk)
+                self.medir(19)
                 corrida = self.correr()
                 self.assertEqual(corrida.returncode, 2)
                 self.assertIn('desk debe traer', corrida.stderr)
         self.assertFalse((self.home / 'ssh.log').exists())
+        self.assertIn('disco de la Mini', self.mensajes()[0])
 
     def test_seco_lee_sin_guardar(self):
         self.df(39, 71)
