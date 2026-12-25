@@ -1,4 +1,4 @@
-"""Los guiones reales en un HOME temporal, con pueue, sleep, systemctl y PowerShell falsos."""
+"""Los guiones reales en un HOME temporal, con pueue, systemctl y PowerShell falsos."""
 import base64
 import json
 import os
@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -46,7 +47,6 @@ class Copias(Base):
         self.work, self.runs = self.remoto / 'work', self.remoto / 'runs'
         self.work.mkdir(parents=True)
         self.runs.mkdir()
-        self.falso(self.falsos / 'sleep', 'echo "$1" >> "$HOME/pausas"\n')
         self.cola()
 
     def cola(self, *rutas):
@@ -98,11 +98,34 @@ class Copias(Base):
         self.assertEqual(list(self.remoto.glob('.borrando-*')), [])
         self.assertIn('modo=borrar borradas=3 conservadas=4', self.registro())
 
-    def test_borra_en_tandas_de_500_con_pausa(self):
+    def test_borra_en_tandas_con_pausa(self):
         self.copia('grande', archivos=1200)
-        self.limpiar()
+        inicio = time.monotonic()
+        self.limpiar(PAUSA='1')
+        self.assertGreaterEqual(time.monotonic() - inicio, 2)
         self.assertEqual(self.quedan(), [])
-        self.assertEqual((self.casa / 'pausas').read_text().split(), ['0.2'] * 3)
+
+    def test_no_sigue_una_carpeta_cambiada_por_un_enlace_a_mitad(self):
+        fuera = self.copia('fuera', archivos=1200, padre=self.casa) / 'src/hondo'
+        self.copia('vieja', archivos=1200)
+        self.env['PAUSA'] = '2'
+        limpieza = threading.Thread(target=self.limpiar)
+        limpieza.start()
+        self.addCleanup(limpieza.join)
+        limite = time.monotonic() + 30
+        hondo = None
+        while time.monotonic() < limite:
+            hondo = next(self.remoto.glob('.borrando-*/vieja/src/hondo'), None)
+            if hondo and len(list(hondo.iterdir())) == 700:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail('no vi la primera pausa')
+        hondo.rename(hondo.with_name('movida'))
+        hondo.symlink_to(fuera)
+        limpieza.join()
+        self.assertEqual(len(list(fuera.iterdir())), 1200)
+        self.assertEqual(list(self.remoto.glob('.borrando-*')), [])
 
     def test_no_sale_de_la_copia_por_un_enlace(self):
         fuera = self.copia('fuera', padre=self.casa)
@@ -224,7 +247,7 @@ class Instalador(Base):
         subprocess.run(['git', *map(str, args)], env=self.env, check=True, capture_output=True)
 
     def instalar(self):
-        return subprocess.run(['bash', str(self.carpeta / 'instalar.sh')], env=self.env,
+        return subprocess.run([str(self.carpeta / 'instalar.sh')], env=self.env,
                               capture_output=True, text=True, stdin=subprocess.DEVNULL)
 
     def test_instala_lo_del_commit_y_guarda_lo_anterior(self):

@@ -5,8 +5,8 @@
 # y las que son cwd de un proceso vivo. MODO=ensayo sólo cuenta.
 set -u
 MODO="${MODO:-borrar}"
-TANDA=500
-PAUSA=0.2
+TANDA="${TANDA:-500}"
+PAUSA="${PAUSA:-0.2}"
 LOG="$HOME/.local/state/limpieza-remote-run.log"
 exec 9>"$HOME/.local/state/limpieza-remote-run.lock"
 flock -n 9 || { echo "$(date -u +%FT%TZ) otra limpieza en curso" >> "$LOG"; exit 0; }
@@ -35,6 +35,26 @@ for l in "$W"/*/.remote-run.lock; do
 done
 for c in /proc/[0-9]*/cwd; do readlink "$c" 2>/dev/null; done | sed -n "s#^$HOME/remote-run/work/\([^/]*\).*#\1#p" >> "$P"
 sort -u -o "$P" "$P"
+# Borrar 100 mil archivos de golpe subió de 2 a 100-340 ms cada fsync de las suites que corren
+# al lado; en tandas quedó en 5 ms. fwalk entra por descriptor: si alguien cambia una carpeta
+# por un enlace a mitad de la pasada, no lo sigue, como tampoco lo sigue rm -rf.
+borrar_en_tandas() {
+  python3 -I - "$1" "$TANDA" "$PAUSA" <<'PY'
+import os, sys, time
+raiz, tanda, pausa = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+n = 0
+for _, carpetas, archivos, fd in os.fwalk(raiz, topdown=False):
+    for nombres, quitar in ((archivos, os.unlink), (carpetas, os.rmdir)):
+        for nombre in nombres:
+            try:
+                quitar(nombre, dir_fd=fd)
+            except OSError:
+                pass
+            n += 1
+            if n % tanda == 0:
+                time.sleep(pausa)
+PY
+}
 TS=$(date -u +%Y%m%dT%H%M%SZ)
 B="$HOME/remote-run/.borrando-$TS"
 n=0; k=0
@@ -66,9 +86,7 @@ if [ "$MODO" = borrar ]; then
   for v in "$HOME"/remote-run/.borrando-2*; do
     [ -d "$v" ] || continue
     [[ "$v" == "$HOME"/remote-run/.borrando-2* ]] || exit 1
-    # En tandas con pausa: un rm -rf de cientos de miles de archivos frena los fsync de las
-    # suites que corren al lado. -depth da el contenido antes que su carpeta.
-    find "$v" -depth -print0 2>/dev/null | xargs -0 -r -n "$TANDA" sh -c 'rm -df -- "$@"; sleep '"$PAUSA" _ 2>/dev/null
+    borrar_en_tandas "$v"
     rm -rf -- "$v" 2>/dev/null
     [ -e "$v" ] && echo "$(date -u +%FT%TZ) rm incompleto: $v" >> "$LOG"
   done
