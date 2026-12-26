@@ -158,7 +158,7 @@ class Cuenta(unittest.TestCase):
         self.exact(1049 - 526, NOW + 280, NOW + 285)
 
     def test_el_redondeo_del_instante_no_se_acumula(self):
-        """600 cortes medidos siempre en el mismo punto de la lectura exigen, sumados, lo gastado menos un segundo."""
+        """600 cortes medidos siempre en el mismo punto de la lectura exigen, sumados, todo lo gastado."""
         self.session('vm-a', 7, NOW)
         self.begin(NOW + 100, NOW + 105, took=1)
         for n in range(1, 601):
@@ -166,7 +166,80 @@ class Cuenta(unittest.TestCase):
             self.balance -= 76
             read = NOW + 101 + Fraction(76 * n, 7)
             self.cut(read - 1, math.ceil(read) + 1, took=2)
-        self.exact(7 * (6620 - 101) - 600 * 76 - 1, NOW + 6620, NOW + 6625)
+        self.exact(7 * (6620 - 101) - 600 * 76, NOW + 6620, NOW + 6625)
+
+    def origins(self):
+        """Desde qué instante (µs) se exige a cada VM."""
+        return {self.book['sessions'][key]['vm']: Fraction(at)
+                for key, at in self.book['cycle']['lectura']['vivas_us'].items()}
+
+    def paid(self, fall, *args, **kwargs):
+        """Un corte que acepta `fall`: los orígenes avanzan justo lo que se pagó, sin adelantar ni atrasar a nadie."""
+        before, factors = self.origins(), {s.vm: Fraction(repr(s.factor)) for s in self.sessions.values()}
+        self.balance -= fall
+        self.cut(*args, **kwargs)
+        after = self.origins()
+        self.assertEqual(sum((after[vm] - at) * factors[vm] for vm, at in before.items()), fall * 10**6)
+        self.assertTrue(all(after[vm] >= at for vm, at in before.items()), (before, after))
+        # Exacto no puede ser creciente: el libro se escribe entero en cada corte.
+        self.assertLess(max(len(str(at)) for at in after.values()), 50)
+
+    def test_el_resto_del_instante_se_exige(self):
+        """1081 a 6 por segundo caen entre dos microsegundos: quedan 1079, y un corte que baje 1078 cierra."""
+        for i in range(3):
+            self.session(f'vm-{i}', 2, NOW)
+        self.begin(NOW + 179.75, NOW + 180, took=0.25)
+        self.paid(1081, NOW + 360, NOW + 360, took=0.5)
+        self.exact(1079, NOW + 540, NOW + 540, took=0.25)
+        for n in range(1, 100):
+            self.exact(1080, NOW + 540 + 180 * n, NOW + 540 + 180 * n, took=0.25)
+
+    def test_el_resto_no_se_pierde_aunque_se_repita(self):
+        """Tres xlarge y cortes cada 6 s: el resto es casi un microsegundo cada vez y nunca se perdona."""
+        for i in range(3):
+            self.session(f'vm-{i}', 5.555555555555555, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        for n in range(1, 400):
+            self.paid(100, NOW + 100 + 6 * n, NOW + 101 + 6 * n, took=0.25)
+
+    def test_una_vm_nueva_no_recorta_lo_que_debia_otra(self):
+        """La lectura empieza justo cuando se vio a vm-b y a vm-a le faltaba medio segundo: los 402 se exigen."""
+        self.session('vm-a', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.session('vm-b', 2, NOW + 105)
+        self.exact(2 * 100, NOW + 200, NOW + 205, now=NOW + 299.75)
+        self.exact(199, NOW + 299.75, NOW + 300)
+        self.exact(402, NOW + 400.125, NOW + 401)
+        for n in range(1, 100):
+            self.exact(400, NOW + 400.125 + 100 * n, NOW + 401 + 100 * n)
+
+    def test_la_misma_vm_nueva_en_dos_cortes_seguidos(self):
+        """Dos lecturas a menos de un segundo de verla, con bajas de 2 y de 1: lo que vm-a debía se exige entero."""
+        self.session('vm-a', 0.5, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.session('vm-b', 0.5, NOW + 175)
+        self.exact(50, NOW + 200, NOW + 201, now=NOW + 205.8)
+        self.paid(2, NOW + 205.85, NOW + 206)
+        self.assertEqual(self.origins(), {'vm-a': (NOW + 204) * 10**6, 'vm-b': (NOW + 205.8) * 10**6})
+        self.exact(1, NOW + 206.15, NOW + 207)
+        self.assertEqual(self.origins(), dict.fromkeys(('vm-a', 'vm-b'), (NOW + 205.9) * 10**6))
+        self.exact(97, NOW + 302.9, NOW + 303)
+
+    def test_varias_altas_seguidas_no_suman_perdida(self):
+        """Cinco altas, cada una leída 50 ms después de verla y con la baja truncada: se exige todo lo gastado."""
+        self.session('vm-0', 0.5, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        reads, seen, spent = [NOW + 200], [], 0
+        for n in range(1, 6):
+            self.session(f'vm-{n}', 0.5, NOW + 190 + n)
+            seen.append(reads[-1] + Fraction(6 + n % 2, 1) + Fraction(150 + 7 * n, 1000))
+            owed = sum((reads[-1] - at) / 2 for at in [NOW + 200, *seen[:-1]])
+            fall = 50 if n == 1 else math.floor(owed) - spent
+            spent += fall if n > 1 else 0
+            self.exact(fall, reads[-1], math.floor(reads[-1]) + 1, now=seen[-1])
+            reads.append(seen[-1] + Fraction(1, 20))
+        owed = sum((reads[-1] - at) / 2 for at in [NOW + 200, *seen])
+        self.exact(math.floor(owed) - spent, reads[-1], math.floor(reads[-1]) + 1)
 
     def test_la_fraccion_que_falta_se_arrastra(self):
         """Medio segundo por corte: la baja truncada pasa siempre, y perderlo en cada corte no."""
@@ -352,6 +425,17 @@ class Cuenta(unittest.TestCase):
                                 proof='boat-parada-vm-b'))
         self.exact(2 * 100, NOW + 300, NOW + 305, stops={session.key: NOW + 205})
 
+    def test_un_tramo_que_no_duro_nada_no_es_su_propia_continuacion(self):
+        self.session('vm-a', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        session = self.session('vm-b', 3, NOW + 205)
+        self.exact(2 * 100, NOW + 200, NOW + 205)
+        self.closed.append(dict(id='vm-b-nada', session=session.key, through=NOW + 205, closed=True, seconds=0,
+                                proof=f'boat-tramo-vm-b-{NOW + 205}'))
+        self.balance -= 2 * 100
+        with self.assertRaisesRegex(rules.Denied, 'vm-b'):
+            self.cut(NOW + 300, NOW + 305, stops={session.key: NOW + 205})
+
     def covered(self):
         """Lo que el último corte dejó pasar con una no exigida de por medio: segundos que faltan, tope y VM."""
         row = self.book['cycle']['lectura'].get('tapado')
@@ -400,7 +484,7 @@ class Cuenta(unittest.TestCase):
                 self.exact(rest, NOW + 300, NOW + 305)
 
     def test_lo_tapado_acaba_donde_empieza_el_corte_siguiente(self):
-        """vm-b, vista mucho después, adelanta el instante: lo de vm-a tras él se exigirá, y no se da por tapado."""
+        """vm-a paga sola hasta NOW+305, porque vm-b se vio mucho después. Lo de vm-c hasta ahí es lo tapado."""
         self.session('vm-a', 2, NOW)
         self.session('vm-c', 1, NOW)
         self.begin(NOW + 100, NOW + 105)
@@ -408,7 +492,8 @@ class Cuenta(unittest.TestCase):
         self.exact(3 * 100, NOW + 200, NOW + 205, now=NOW + 700)
         self.balance -= 210
         self.cut(NOW + 300, NOW + 311, took=10, transit=('vm-c',))
-        self.assertEqual(self.covered(), (96, 102, ['vm-c']))
+        self.assertEqual(self.covered(), (105, 105, ['vm-c']))
+        self.exact(3 * 95, NOW + 400, NOW + 405)
 
     def test_lo_tapado_se_cuenta_una_sola_vez(self):
         """vm-b gasta de NOW+100 a NOW+402: dos cortes en tránsito y uno que para dentro de la lectura."""

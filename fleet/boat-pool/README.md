@@ -250,7 +250,8 @@ el último que la baja permite: el final de la lectura o, si es antes, el instan
 hasta el que la baja cubre el gasto de las sesiones exigidas. El cruce siguiente
 exige desde ahí, así que dos cortes no pueden repartirse el mismo rato de lo
 exigido. El saldo viene en segundos enteros: la fracción que la baja no cubrió se
-exige en el corte siguiente. Si hay una VM no exigida, su gasto puede tapar el rato
+exige en el corte siguiente, exacta y sólo a las que ya gastaban entonces, así que
+ningún redondeo perdona un segundo por muchos cortes que pasen. Si hay una VM no exigida, su gasto puede tapar el rato
 de la lectura, y eso sale en el evento de abajo.
 
 El saldo es uno para toda la cuenta, y de ahí sale un límite: lo que gastó una
@@ -276,7 +277,9 @@ no se sabe cuándo paró: se le cuenta hasta el corte que la cierra. Una que
 apareció y desapareció sin salir en ningún inventario no se puede contar: su
 gasto llega con el saldo siguiente. El libro guarda `lectura` dentro de `cycle`
 y le añade `vivas_us`: desde qué instante, en microsegundos, exigir gasto a cada
-sesión del inventario, viva o en tránsito, si en el corte siguiente está viva.
+sesión del inventario, viva o en tránsito, si en el corte siguiente está viva. La
+más antigua lleva el resto que no cabe en un microsegundo, como fracción exacta
+(`numerador/denominador`).
 También `cuenta_us`: hasta qué instante contó el gasto de las no exigidas. Los
 calcula la autoridad, no el comprobante. El primer corte sobre un libro que no
 trae `vivas_us` compara los dos cortes, como hacían las versiones anteriores, y

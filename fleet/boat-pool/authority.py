@@ -131,8 +131,29 @@ def cross(old, current, demanded, begin, end):
             f'sesiones conocidas gastaron al menos {demanded} s entre {begin} y {end}; faltan {demanded - fall} s')
 
 
+def covered(sessions, begins, fall, limit):
+    """Hasta qué instante (µs) paga una baja de `fall` s lo que gasta cada sesión desde su origen, y los nuevos orígenes.
+
+    Lo que la baja no pagó se conserva exacto, y sólo se le carga a quien ya gastaba entonces. Los orígenes quedan en
+    microsegundos enteros menos el de la más antigua, que lleva el resto del redondeo: así la fracción no crece.
+    """
+    left, rate, until, order = Fraction(fall * 10**6), Fraction(0), None, sorted(begins, key=lambda k: (begins[k], k))
+    for key in order:
+        ahead = (begins[key] - until) * rate if rate else 0
+        if rate and ahead >= left:
+            break
+        left, rate, until = left - ahead, rate + pace(sessions[key]), begins[key]
+    until += left / rate
+    if until >= limit:
+        return limit, {key: max(begin, limit) for key, begin in begins.items()}
+    mark = math.ceil(until)
+    origins = {key: begin if begin > until else mark for key, begin in begins.items()}
+    origins[order[0]] = mark - (mark - until) * rate / pace(sessions[order[0]])
+    return mark, origins
+
+
 def settle_reading(book, current, reading, sessions, known, since, billed, running):
-    """Cruza la baja del saldo con lo gastado entre las dos lecturas. Devuelve hasta qué instante (µs) la explica.
+    """Cruza la baja del saldo con lo gastado entre las dos lecturas. Devuelve desde cuándo (µs) exigir a las vivas.
 
     Sólo se exige a las sesiones del inventario anterior que ahora están vivas: Boat sigue listando una VM que se
     apaga cuando ya no la descuenta, y su `stoppedAt` puede ser posterior al último descuento.
@@ -146,14 +167,16 @@ def settle_reading(book, current, reading, sessions, known, since, billed, runni
     last = old['lectura']['cuenta_us']
     due = {key: (begin, end) for key, begin in since.items() if key in running}
     owed, fall = spent(sessions, due), old['saldo'] - current['saldo']
-    cross(old, current, math.floor(owed), min((begin for begin, _ in due.values()), default=last) / 10**6, end / 10**6)
+    first = float(min((begin for begin, _ in due.values()), default=last))
+    cross(old, current, math.floor(owed), first / 10**6, end / 10**6)
     # Boat midió el saldo en algún punto de la lectura, y no después de donde la baja deja de cubrir a las exigidas.
     # Exigirles siempre desde el final perdonaría ese rato en cada corte. Si a la baja le faltó una fracción de
     # segundo, el instante queda antes de la lectura y el corte siguiente la exige.
-    until = reading['hasta_ms'] * 1000
+    limit = reading['hasta_ms'] * 1000
+    until, origins = limit, {}
     if due:
-        until = min(until, end + math.ceil((fall - owed) * 10**6 / sum(pace(sessions[key]) for key in due)))
-    asked = min(fall, spent(sessions, {key: (begin, until) for key, (begin, _) in due.items()}))
+        until, origins = covered(sessions, {key: begin for key, (begin, _) in due.items()}, fall, limit)
+    asked = min(fall, spent(sessions, {key: (begin, limit) for key, (begin, _) in due.items()}))
     # Las no exigidas cuentan hasta ese mismo instante, pero no antes de la lectura: la fracción es de las exigidas.
     mark = reading['cuenta_us'] = max(until, end)
     off = {key: (max(sessions[key].start * 10**6, since.get(key, since.get(following, last))), min(through, mark))
@@ -164,7 +187,7 @@ def settle_reading(book, current, reading, sessions, known, since, billed, runni
         reading['tapado'] = dict(faltan=missing, tope=math.floor(extra), vms=[
             dict(id=sessions[key].vm, nombre=book['inventory'][key]['nombre'], nueva=key not in known)
             for key, (begin, through) in sorted(off.items()) if through > begin])
-    return until
+    return origins
 
 
 def reconcile(book, cut, budget_args, live, seen, now):
@@ -187,7 +210,7 @@ def reconcile(book, cut, budget_args, live, seen, now):
     old = book.get('cycle')
     before = (old or {}).get('lectura', {})
     # Desde qué instante (µs) exigir gasto a cada sesión del inventario anterior, si ahora está viva.
-    since = dict(before.get('vivas_us', {}))
+    since = {key: Fraction(begin) for key, begin in before.get('vivas_us', {}).items()}
     # Dónde empieza cada sesión, y hasta qué instante (µs) cuenta el libro lo que gastó y en cuál sigue.
     starts, billed = {(s.vm, s.start): key for key, s in sessions.items()}, {}
     total, unread, incorporated = Fraction(0), Fraction(0), 0
@@ -246,12 +269,13 @@ def reconcile(book, cut, budget_args, live, seen, now):
             f'faltan {counted - current["usados"]} s')
     # Una en tránsito no entra: Boat puede listarla sin descontarla.
     running = {key for key, session in live.items() if session.vm in seen}
-    until = reading['cuenta_us'] = reading['hasta_ms'] * 1000
+    mark = reading['cuenta_us'] = reading['hasta_ms'] * 1000
+    origins = {key: max(begin, mark) for key, begin in since.items() if key in running}
     if old and old['desde'] == current['desde']:
         require(old['hasta'] == current['hasta'],
                 f'cruce de saldo incompatible: el ciclo terminaba en {old["hasta"]} y ahora en {current["hasta"]}')
         if 'vivas_us' in before:
-            until = settle_reading(book, current, reading, sessions, known, since, billed, running)
+            origins = settle_reading(book, current, reading, sessions, known, since, billed, running)
         else:
             # Libro de una versión que no anotaba las vivas: sólo se pueden comparar los cortes.
             begin = max((row['through'] for row in book['settled'].values()), default=current['desde'])
@@ -261,8 +285,10 @@ def reconcile(book, cut, budget_args, live, seen, now):
     # Dentro de `cycle`, que cada corte reemplaza entero: una versión anterior no deja instantes viejos en el libro.
     # La que no venía en el inventario anterior sólo consta desde que la autoridad la vio.
     mark = reading['cuenta_us']
-    reading['vivas_us'] = {key: max(since[key], until if key in running else mark) if key in since
-                           else math.ceil(now * 10**6) for key in live}
+    begins = {key: origins[key] if key in origins else max(since[key], mark) if key in since
+              else math.ceil(now * 10**6) for key in live}
+    # Exacto: el que no cae en un microsegundo se escribe como «numerador/denominador».
+    reading['vivas_us'] = {key: int(begin) if begin == int(begin) else str(begin) for key, begin in begins.items()}
     current['lectura'] = reading
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}
