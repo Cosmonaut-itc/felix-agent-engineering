@@ -18,6 +18,7 @@ SECOND = 1_000_000_000
 GIB = 1024**3
 OTHERS = [g for g in control.GROUP_LIMITS if g != 'otros']
 SHA = '0af444a76ae905527a2e07e5898db96fa7732497'
+OTHER_BOOT = '9'*8+BOOT[8:]
 PART = 'run=suite-'+'3'*54+'-'+'a'*24+f'-candidato repo={SHA} sha={SHA[:7]}'
 
 
@@ -231,10 +232,15 @@ class PrestamoTests(DeskFixture):
         with self.engine.connect(write=True) as db:self.engine.store(db, state)
 
     def test_full_rapidas_lends_nothing(self):
-        for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
-        self.assertEqual(self.tick(), [])
-        self.done(6)
-        self.assertEqual(self.tick(), [4])
+        for places in (3,2):  # Lowering the quota does not stop the tasks above it.
+            with self.subTest(places=places):
+                self.set_desire(dict(self.state()['desired'], rapidas=places)); self.p.groups['rapidas']['parallel_tasks'] = places
+                for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
+                started = []
+                for ident in (6,7,8):
+                    started.append(self.tick()); self.done(ident)
+                self.assertEqual(started, [[],[4],[]] if places == 3 else [[],[],[4]])
+                self.done(4); self.queue(4, 'otros')
 
     def test_work_waiting_in_any_other_managed_group_keeps_the_place(self):
         for group in OTHERS:
@@ -290,7 +296,12 @@ class PrestamoTests(DeskFixture):
         self.assertEqual(self.tick(after=1), [4])
         self.assertEqual(self.durable(), before)
         self.done(4); self.queue(4, 'otros')
-        for outcome, boot in ((o,b) for o in ('reserved','unknown') for b in (BOOT,'9'*8+BOOT[8:])):
+        self.permit('confirmed', self.uptime+3600*SECOND, boot=OTHER_BOOT)  # after a restart only the uptime counts
+        self.uptime = 0
+        self.assertEqual(self.tick(after=60*SECOND-1), [])
+        self.assertEqual(self.tick(after=1), [4])
+        self.done(4); self.queue(4, 'otros')
+        for outcome, boot in ((o,b) for o in ('reserved','unknown') for b in (BOOT,OTHER_BOOT)):
             with self.subTest(outcome=outcome, boot=boot):
                 self.permit(outcome, boot=boot)
                 before = self.durable()
