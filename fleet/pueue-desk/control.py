@@ -22,8 +22,9 @@ import types
 from contextvars import ContextVar
 
 # Reparto medido el 2026-11-13, con cuotas de Hasito y Jale revisadas
-# el 2026-12-02 (README, «Reparto»). Cada tabla suma 15/20. Cambiar
-# DESK_TABLE migra la autoridad en los dos sentidos por el mismo camino
+# el 2026-12-02 (README, «Reparto»). El tope de cada modo es la suma de la
+# tabla, y el rack sólo acepta las sumas de su DESK_CAPS. Cambiar DESK_TABLE
+# migra la autoridad en los dos sentidos por el mismo camino
 # («Cambiar GROUP_LIMITS después de adoptar»).
 DESK_TABLES = {
     "caja@1": {
@@ -46,8 +47,19 @@ DESK_TABLES = {
         "caja": {"dia": 1, "noche": 2},
         "mitote-tren": {"dia": 1, "noche": 1},
     },
+    # De noche jale baja de 6 a 2: cinco corridas a la vez agotaron la memoria.
+    "mitote-tren@2": {
+        "hasito": {"dia": 3, "noche": 2},
+        "jale": {"dia": 2, "noche": 2},
+        "jale-verify": {"dia": 1, "noche": 1},
+        "otros": {"dia": 2, "noche": 2},
+        "pesadas": {"dia": 2, "noche": 3},
+        "rapidas": {"dia": 3, "noche": 3},
+        "caja": {"dia": 1, "noche": 2},
+        "mitote-tren": {"dia": 1, "noche": 1},
+    },
 }
-DESK_TABLE = "mitote-tren@1"
+DESK_TABLE = "mitote-tren@2"
 GROUP_LIMITS = DESK_TABLES[DESK_TABLE]
 # Sólo el desk: fleet/rack/snapshot.py lee pause y resume con su CPU.
 PRESSURE_THRESHOLDS = {
@@ -86,6 +98,9 @@ RETIRABLE_DESK_GROUPS = frozenset({"suites", "pg5434"}).union(*DESK_TABLES.value
 PERMIT_GROUPS = frozenset().union(*DESK_TABLES.values()) - {"rapidas"}
 HOST_SCHEMA = 'rack-host-control@1'
 ID = re.compile(r'[A-Za-z0-9-]{8,64}')
+REMOTE_RUN_COMMAND = re.compile(r'/\S+ (/\S+/remote-run/runs/\d{8}-\d{6}-[0-9a-f]{6})/pueue\.py exec')
+BODEGA_LABEL = 'apotheca-remote-run'
+JALE_JOB_COMMAND = re.compile(r'exec bash (/.+/\.local/state/jale/pueue/job-[A-Za-z0-9]{8})/task\.sh')
 LOG_MAX_BYTES = 1024 * 1024
 STATE_DIR = Path.home() / ".local/state/pao/pueue-desk"
 RACK_LOCK_SECONDS = 1.0
@@ -95,11 +110,15 @@ _CONTROL_HANDLES = ContextVar('control_handles', default=())
 # Historial: bloque independiente de cuotas y arranque. De la admisión sólo lee
 # qué tarea sigue siendo evidencia de un permiso incierto.
 PRUNE_RETENTION = 24 * 60 * 60
+PRUNE_RECEIPT_RETENTION = 6 * 60 * 60
+PRUNE_RAPIDAS_RETENTION = 3 * 60 * 60
 PRUNE_KILLED_RETENTION = 7 * 24 * 60 * 60
 PRUNE_INTERVAL = 60 * 60
 PRUNE_LIMIT = 500
 PRUNE_BATCH = 100
-PRUNE_POLICY = dict(retention=PRUNE_RETENTION, killed_retention=PRUNE_KILLED_RETENTION,
+PRUNE_POLICY = dict(retention=PRUNE_RETENTION, receipt_retention=PRUNE_RECEIPT_RETENTION,
+                    rapidas_retention=PRUNE_RAPIDAS_RETENTION,
+                    killed_retention=PRUNE_KILLED_RETENTION,
                     interval=PRUNE_INTERVAL, limit=PRUNE_LIMIT, batch=PRUNE_BATCH)
 
 
@@ -122,6 +141,32 @@ def admission_evidence(directory):
     if not client_support():
         raise ValueError('Diario cliente sin sus módulos; poda suspendida')
     return protected | client_module().protected_ids(MiniControl(None, directory))
+
+
+def run_closed(task):
+    """False while a remote-run folder lacks exit: the vigilante finds that orphan only through Pueue."""
+    path = task.get('path')
+    return isinstance(path, str) and ('/remote-run/runs/' not in path or os.path.exists(os.path.join(path, 'exit')))
+
+
+def has_receipt(task):
+    """True once the launcher's own folder holds the result: remote-run's exit or Jale's result.json."""
+    command = task.get('command')
+    for pattern, receipt in ((REMOTE_RUN_COMMAND, 'exit'), (JALE_JOB_COMMAND, 'result.json')):
+        folder = pattern.fullmatch(command) if isinstance(command, str) else None
+        if folder:
+            return os.path.isfile(os.path.join(folder[1], receipt))
+    return False
+
+
+def prune_retention(task, result):
+    if result == 'Killed':
+        return 'killed_retention'
+    if task.get('label') == BODEGA_LABEL:  # Its launcher reports the run as lost once the task is gone.
+        return 'retention'
+    if task.get('group') == 'rapidas':
+        return 'rapidas_retention' if run_closed(task) else 'retention'
+    return 'receipt_retention' if has_receipt(task) else 'retention'
 
 
 def select_prune(tasks, now, policy=None, protected=()):
@@ -172,7 +217,7 @@ def select_prune(tasks, now, policy=None, protected=()):
         except (KeyError, TypeError, ValueError, OverflowError, OSError):
             counts['omitidas'] += 1
             continue
-        cutoff = now - (policy['killed_retention'] if result == 'Killed' else policy['retention'])
+        cutoff = now - policy[prune_retention(task, result)]
         numerator, denominator = cutoff.as_integer_ratio()
         boundary = divmod(numerator * 1_000_000_000 // denominator, 1_000_000_000)
         if ident in protected:
@@ -1268,6 +1313,50 @@ def prepare_start(engine, queue_path=None, configuration=None, dry_run=False, bo
 ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)
 ADMISSION_GAP_NS = 60_000_000_000
 OPENING_GAP_NS = 120_000_000_000  # avg60 needs this long to show what the last opening cost
+# The merge train clones without `origin` into a folder named after the commit, so
+# its runs carry repo=<full sha>; a session's run carries the repository name.
+TRAIN_GROUPS = ('mitote-tren','hasito')
+TRAIN_LABEL = re.compile(r'run=(?:suite|diag|repro)-[0-9a-f]{54,64}-\S+ repo=([0-9a-f]{40}) sha=([0-9a-f]{7,40})')
+
+
+def is_train(task):
+    label = task.get('label')
+    match = TRAIN_LABEL.fullmatch(label) if task['group'] in TRAIN_GROUPS and type(label) is str else None
+    return match is not None and match[1].startswith(match[2])
+
+
+JALE_QUEUE = Path.home() / '.local/state/jale/pueue'
+JALE_TRAIN_CLAIM = re.compile(r'pao-jale-[0-9a-f]{64}\.(?:inicial|relevo)\.json')
+
+
+def jale_train_ids(tasks):
+    """Queued tasks Jale's launcher admitted under a merge-train key; it sets no Pueue label.
+
+    The claim must name both the task id and the job folder its command runs. Anything
+    unreadable or different is not a train part and waits its ordinary turn.
+    """
+    order = re.compile(re.escape(f'exec bash {JALE_QUEUE}/') + r'(job-[A-Za-z0-9]{8})/task\.sh')
+    waiting = {}
+    for ident, task in tasks.items():
+        match = order.fullmatch(task['command']) if type(task.get('command')) is str else None
+        if match and type(task.get('status')) is dict and 'Queued' in task['status']:
+            waiting[ident] = match[1]
+    found = set()
+    if not waiting:
+        return found
+    try:
+        names = os.listdir(JALE_QUEUE / 'claves')
+    except OSError:
+        return found
+    for name in filter(JALE_TRAIN_CLAIM.fullmatch, names):
+        try:
+            claim = json.loads((JALE_QUEUE / 'claves' / name).read_text())
+            if claim['id'] in waiting and waiting[claim['id']] == claim['ref']:
+                found.add(int(claim['id']))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return found
+
 GATE_SECONDS = 10
 ADMISSION_CAUSES = {'fresh_sample', 'docker', 'generation', 'desired', 'event', 'admission',
                     'startup', 'authority', 'maintenance', 'reason', 'pressure_high', 'dependency',
@@ -2756,6 +2845,7 @@ class MiniControl:
                     or type(task.get('id')) is not int or str(task['id']) != key
                     or not 0 <= task['id'] < 2**64):
                 raise ValueError('Identidad de cola inválida')
+        jale = jale_train_ids(tasks)
         for group in self.profile:
             if group == 'rapidas':
                 continue
@@ -2800,10 +2890,18 @@ class MiniControl:
                     if any(tasks.get(str(d),{}).get('status',{}).get('Done',{}).get('result') != 'Success' for d in dependencies):
                         block('dependency',group)
                         continue
-                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks']))
+                    if type(task['priority']) is not int:
+                        raise ValueError('Prioridad inválida')
+                    candidates.append((order,ident,group,task['created_at'],enqueue,occupied,row['parallel_tasks'],task['priority'],is_train(task) or ident in jale))
                 except ADMISSION_ERRORS:
                     block('task_changed',group)
-        return min(candidates) if candidates else None
+        if not candidates:
+            return None
+        # The oldest task wins the turn for its group; priority only decides who uses it.
+        turn = min(candidates,key=lambda c:(not c[-1],c))
+        peers = [c for c in candidates if (c[2],c[-1]) == (turn[2],turn[-1])]
+        chosen = min(peers,key=lambda c:(-c[-2],c))
+        return (*chosen[:-1], turn[1] if chosen != turn else None, chosen[-1])
 
     def _execution_confirmed(self, attempt, state):
         if self.generation(state) != attempt['generation']:
@@ -2870,13 +2968,14 @@ class MiniControl:
         log(self.directory,'admision_resuelta',grupo=attempt['grupo'],id=attempt['id'],resultado=outcome)
         return outcome
 
-    def _one(self, state, proc, block, tick, result):
-        cause,snapshot,sample,_ = self._admission_gate(state,proc=proc,operation='one')
+    def _one(self, state, proc, block, tick, result, operation='one'):
+        """Start one task by id. With `resume`, only a train part. True once the RPC was sent."""
+        cause,snapshot,sample,_ = self._admission_gate(state,proc=proc,operation=operation)
         if cause:
             block(cause)
             return
         candidate = self._candidate(snapshot,state,block)
-        if candidate is None:
+        if candidate is None or operation == 'resume' and not candidate[-1]:
             return
         with self.connect() as db:
             value = admission_state(db)
@@ -2909,13 +3008,13 @@ class MiniControl:
                 block('clock' if elapsed < 0 else 'cooldown')
                 result['evento'] = 'tope_alcanzado'
                 return
-        _,ident,group,created,enqueue,occupied,quota = candidate
+        _,ident,group,created,enqueue,occupied,quota,_,passed,_ = candidate
         attempt = dict(boot_id=boot,reserved_ns=ns,completed_ns=None,at=utc_at(self.clock()),
                        generation=state['generation'],grupo=group,id=ident,created_at=created,
                        enqueued_at=enqueue,outcome='reserved')
         value['last_attempt'] = attempt
         self._save_admission(value)  # FULL commit, no transaction held across RPC
-        cause,final,sample,started = self._admission_gate(state,group,proc,operation='one')
+        cause,final,sample,started = self._admission_gate(state,group,proc,operation=operation)
         if not cause:
             try:
                 final_candidate = self._candidate(final,state,lambda *args:None)
@@ -2952,8 +3051,27 @@ class MiniControl:
         if outcome == 'confirmed':
             result.update(evento='admision_una',grupo=group,id=ident,resultado='confirmed',
                           presion=sample,cuota=quota,ocupados_antes=occupied)
+            if passed is not None:
+                result['por_prioridad_antes_de'] = passed
         else:
             block('admission_unknown',group)
+        return True
+
+    def _train_first(self, snapshot, state, proc, block, tick, result):
+        """With low pressure, a waiting train part starts by id before any group opens.
+
+        True once sent. Any other outcome leaves this pass to open a group as usual,
+        so a train part that cannot start never holds the other groups.
+        """
+        def note(cause, group=None):block(cause,group,'one')
+        try:
+            candidate = self._candidate(snapshot,state,lambda *args:None)
+            if candidate and candidate[-1] and self._one(state,proc,note,tick,result,'resume'):
+                return True
+        except ADMISSION_ERRORS:
+            note('authority')
+        result['evento'] = 'guard_fin'
+        return False
 
     def _opening_wait(self, state, moment):
         """Cause that retains every heavy group in this pass, or None.
@@ -3042,7 +3160,9 @@ class MiniControl:
             if can_open and normal != 'pausar':
                 try:
                     wait = self._opening_wait(state,moment)
-                    if normal == 'reanudar' and not wait:order = self._opening_order(state,snapshot['tasks'])
+                    if normal == 'reanudar' and not wait:
+                        order = self._opening_order(state,snapshot['tasks'])
+                        if self._train_first(snapshot,state,proc,block,tick,result):wait = 'cooldown'
                 except ADMISSION_ERRORS as error:
                     can_open=False;failure=error;block('authority')
             for group in order:
@@ -3334,10 +3454,40 @@ class MiniControl:
         if resume and os.path.lexists(self.pause_fence(group)):
             self.pause_fence(group).unlink()
 
+    def release(self, group):
+        """Turn a manual pause into a pressure one without opening; the next pass decides."""
+        with self.connect() as db:
+            state = self.state(db)
+        mark = self.fence_reason(group)
+        reasons = set(state['reasons'].get(group, [])) | ({mark} if mark else set())
+        if 'manual' not in reasons or reasons - {'manual', 'pressure', 'startup'}:
+            raise ValueError('Sólo suelta un grupo con pausa manual y sin otra retención')
+        if 'startup' in reasons:
+            startup = state['startup']
+            if startup['phase'] != 'ready':
+                raise ValueError('Arranque sin verificar; la guardia todavía no ha pasado')
+            hold = startup['holds'].get(group, 'pausa manual')
+            if hold != 'pausa manual':
+                raise ValueError(f'Retenido al reiniciar: {hold}')
+            try:
+                subprocess.run(['/usr/bin/docker', 'info'], check=True, capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ValueError('Docker no responde; el grupo sigue en pausa manual') from error
+        if self.pueue.status()['groups'][group]['status'] != 'Paused':
+            raise ValueError('El grupo no está en pausa')
+        state.get('startup', {}).get('holds', {}).pop(group, None)
+        if mark:
+            self.recover_pressure_fence(state, group, set())
+        else:
+            state['reasons'][group] = ['pressure']
+            with self.connect(write=True) as db:
+                self.store(db, state)
+        log(self.directory, 'pausa_suelta', grupo=group)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["client", "aplicar", "guardia", "pausar", "reanudar", "adoptar", "rack", "preparar", "retirar", "parada", "resolver-admision"])
+    parser.add_argument("command", choices=["client", "aplicar", "guardia", "pausar", "soltar", "reanudar", "adoptar", "rack", "preparar", "retirar", "parada", "resolver-admision"])
     parser.add_argument("group", nargs="?")
     parser.add_argument("--host", choices=["desk", "mini"], default="desk")
     parser.add_argument('--pid-file', type=Path)
@@ -3371,6 +3521,8 @@ def main():
     if args.seco and args.command != 'preparar':
         parser.error('--seco sólo para preparar; rack usa dry_run')
     groups = MINI_GROUPS if args.host == "mini" else GROUP_LIMITS
+    if args.command == 'soltar' and (args.host != 'desk' or args.group is None):
+        parser.error('soltar necesita un grupo del desk')
     foreign_resume = args.command == 'reanudar'
     if args.group is not None and args.group not in groups and not foreign_resume and not (args.command == 'retirar' and args.group in RETIRABLE_DESK_GROUPS):
         parser.error("grupo desconocido para el host")
@@ -3432,6 +3584,10 @@ def main():
                 if args.group is None:
                     parser.error('reanudar necesita un grupo')
                 engine.manual(args.group, resume=True)
+            elif args.command == 'soltar':
+                if not has_authority(directory):
+                    raise ValueError('soltar necesita un desk adoptado')
+                engine.release(args.group)
             elif args.command == "aplicar":
                 for attempt in range(30):
                     try:

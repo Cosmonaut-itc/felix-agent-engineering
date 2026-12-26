@@ -1,4 +1,4 @@
-# Aviso de disco de la Mini
+# Aviso de disco de la Mini y del desk
 
 Manda un mensaje a un hilo de T3 Code cuando a la Mini le quedan menos de 20 GiB libres. No mide el disco ni borra nada: lee cada minuto la medición que publica [mini-vigilante](../mini-vigilante/README.md).
 
@@ -13,6 +13,18 @@ Manda un mensaje a un hilo de T3 Code cuando a la Mini le quedan menos de 20 GiB
 ```json
 {"hilos_t3": ["<hilo principal>", "<hilo de respaldo>"]}
 ```
+
+### Discos del desk
+
+Con `desk` en ese mismo archivo, también vigila los discos que se nombren. Sin esa clave, sólo la Mini.
+
+```json
+{"hilos_t3": ["<hilo>"], "desk": {"host": "<alias de ssh>", "discos": {"C:": "/mnt/c", "F:": "/mnt/f"}}}
+```
+
+- Los lee por ssh con `df` cada 10 minutos, o cada minuto si hay un aviso sin entregar.
+- Cada disco avisa por su cuenta con dos lecturas seguidas por debajo de 40 GiB, y se rearma al llegar a 50 GiB.
+- Si el desk no contesta, lo escribe en el registro, sale con 2 y **no manda aviso al hilo**. La Mini se revisa igual.
 
 ## Instalar
 

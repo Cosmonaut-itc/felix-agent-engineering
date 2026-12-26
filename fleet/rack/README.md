@@ -173,7 +173,9 @@ los 2 s, la sonda publica su medición sin escribir.
 El forense queda en el log local del desk.
 
 El desk añade `orphans` y `orphans_total`: procesos que siguen en el cgroup v2
-del MainPID de `pueued.service` sin ser el daemon ni descendientes suyos. Se
+del MainPID de `pueued.service`, o en un subgrupo suyo, sin ser el daemon ni
+descendientes suyos. Un subgrupo que desaparece durante la lectura cuenta como
+vacío; uno que no se puede leer es un fallo de la etapa. Se
 comprueba `pid` + `starttime` entre lecturas y se descartan procesos que
 desaparecen, cambian de identidad o abandonan el cgroup. No actúa sobre ellos,
 la cola ni la guardia. La lista incluye como máximo 64, ordenados por
@@ -932,7 +934,7 @@ sintético del canal sigue probándose por su ruta fija dentro de `/tmp`.
 # ± del desk y expiración (U3.2)
 
 El desk ofrece los mismos controles −/+ y «Deshacer» que la Mini. Cada grupo
-admite 1..8 lugares y el tope es 15 de día / 20 de noche. Con el tope lleno,
+admite 1..8 lugares y el tope es 15 de día / 16 de noche. Con el tope lleno,
 «+» explica que hay que quitar un lugar a otro grupo. Los grupos pausados
 consumen su cuota completa. El `default` del desk queda fuera del reparto.
 Cuando tiene trabajo, su fila explica «Reservado · fuera del reparto». Si hay trabajo no terminal
@@ -943,9 +945,10 @@ nombra el trabajo ajeno también con deriva o recuperación pendiente y conserva
 «−». El snapshot publica sólo un conteo saneado, sin identidades ni entornos.
 La tabla `caja@1` tiene siete grupos. `caja` tiene 1 lugar de día y 2 de noche.
 `otros` tiene 2 lugares en ambos horarios.
-El rack acepta también la tabla `mitote-tren@1` de `control.py` (SEN-9774), la
-activa, que añade `mitote-tren` con 1 lugar en ambos horarios y suma los mismos
-15/20. Cada
+El rack acepta también las tablas `mitote-tren@1` (SEN-9774) y `mitote-tren@2` de
+`control.py`. Las dos añaden `mitote-tren` con 1 lugar en ambos horarios. La
+primera suma 15/20 y la segunda, la activa, 15/16. El tope publicado debe ser la
+suma de la tabla del modo vigente. Cada
 vista se valida contra la tabla de su `desired`: un vector que mezcla grupos de
 las dos tablas se descarta. Por eso el rack se despliega antes que una migración
 de tabla y no necesita otro despliegue para revertirla.

@@ -37,11 +37,12 @@ Roles de pstack con modelo Claude, generados desde el routing:
 
 ## Máquinas
 
-La MacBook de Felix sólo edita código y sirve Metro. Gates, pruebas, builds,
-contenedores, bases de datos y servidores corren en la Mac Mini o en Felix
-DESKTOP. Antes de lanzar una corrida, lee `~/.agents/docs/ejecucion-remota.md`:
-elige el host por repositorio y trae colas, carril rápido, esperas y
-reanudación.
+La MacBook de Felix edita código, sirve Metro y comprueba tipos y lint, siempre
+con `pao-ligero COMANDO`, que los corre de uno en uno. Gates completos,
+pruebas, builds, contenedores, bases de datos y servidores corren en la Mac
+Mini o en Felix DESKTOP. Antes de lanzar una corrida, lee
+`~/.agents/docs/ejecucion-remota.md`: elige el host por repositorio y trae
+colas, carril rápido, esperas y reanudación.
 
 En la MacBook no se borra nada: ni `/tmp`, ni logs, guiones, briefs o
 evidencia. Vale para orquestadores, trabajadores y revisores. La excepción son

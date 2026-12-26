@@ -14,13 +14,18 @@ import sys
 
 from dominio import (Completo, Fallo, Incompleto, Intento, Repeticion,
                      UnidadRepetida, RechazoLanzador, clave)
-from adaptadores.ejecucion_jale import guardar
+from adaptadores.ejecucion_jale import escribir, guardar
 from git_ops import FalloGit, sha
 from ledger import directorio_estado
 from operador import FalloSnapshot
 
 
 ESPERA_BOAT_S = 180
+SUITE_CANCELADA = 3
+# Un caso que cae al arrancar marca milisegundos; repetirlo cuesta además levantar su entorno.
+MINIMO_REPETICION_S = 60
+# Leído al cargar: el tick lanza su versión aunque el checkout cambie mientras corre.
+COORDINADOR = {n: Path(__file__).with_name(n).read_bytes() for n in ("ejecucion_hasito.py", "ejecucion_jale.py")}
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,25 @@ def exigir(condicion, codigo="resultado-malformado"):
 
 def numero(valor):
     return type(valor) in (int, float) and math.isfinite(valor) and valor >= 0
+
+
+def es_caso_pytest(unidad):
+    archivo, _, caso = unidad.partition("::")
+    return archivo.endswith(".py") and bool(caso)
+
+
+def segundos_por_caso(check):
+    """Lo que duró cada caso en el candidato; vacío si el check no mide sus casos."""
+    casos = {}
+    try:
+        rondas = check["corridas"]["candidato"]["testigos"].values()
+        for ronda in rondas:
+            for unidad, medida in (ronda or {}).items():
+                if len(medida) > 1 and numero(medida[1]):
+                    casos[unidad] = max(casos.get(unidad, 0), medida[1])
+    except (KeyError, TypeError, AttributeError):
+        return {}
+    return casos
 
 
 def leer_json(ruta):
@@ -76,7 +100,7 @@ def leer_suite(r, commit, base):
     exigir(bool(r["solo_candidato"]) == (r["veredicto"] == 1), "veredicto-incoherente")
     exigir(not r["restantes"] or r["veredicto"] == 1, "suite-incompleta")
     exigir(bool(r["partes"]), "suite-sin-partes")
-    tiempos = {}
+    tiempos, casos = {}, {}
     for p in r["partes"]:
         exigir(isinstance(p, dict) and isinstance(p.get("etapas"), list))
         sobre(p, "suite-resultado@1", commit, base)
@@ -91,6 +115,7 @@ def leer_suite(r, commit, base):
                 exigir(isinstance(check, dict) and numero(check.get("segundos")))
                 exigir(isinstance(check.get("id"), str))
                 tiempos[(id_parte, check["id"])] = check["segundos"]
+                casos[(id_parte, check["id"])] = segundos_por_caso(check)
     # Una parte cortada sólo se lee si el corte quedó declarado como no acreditado.
     exigir(all(p["veredicto"] != 75 for p in r["partes"]) or r["sospecha_arnes"] or r["restantes"],
            "parte-incompleta")
@@ -100,8 +125,16 @@ def leer_suite(r, commit, base):
             exigir(all(isinstance(f.get(k), str) and f[k] for k in ("unidad", "check", "etapa", "parte")))
             firma = f.get("firma", f.get("detalle"))
             exigir(isinstance(firma, str))
+            origen = (f["parte"], f["check"])
+            duracion = tiempos.get(origen, 0)
+            medida = casos.get(origen, {}).get(f["unidad"])
+            # Hasito repite solo cada caso de pytest, lo haya medido o no. En bun y vitest repite
+            # sola la unidad medida, salvo `solo-en-completa`, que corre el check entero.
+            if es_caso_pytest(f["unidad"]) or (
+                    medida is not None and f.get("motivo") != "solo-en-completa"):
+                duracion = min(duracion, max(medida or 0, MINIMO_REPETICION_S))
             fallos.append(Fallo(f["unidad"], firma, clase, f["check"], f["etapa"],
-                                f["parte"], tiempos.get((f["parte"], f["check"]), 0)))
+                                f["parte"], duracion))
     exigir(len({(f.parte, f.check, f.unidad) for f in fallos}) == len(fallos))
     return Completo("verde-contra-base" if r["veredicto"] == 0 and fallos else
                     "verde" if r["veredicto"] == 0 else "rojo", tuple(fallos), sum(tiempos.values()),
@@ -121,7 +154,11 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
     exigir(isinstance(r.get("unidades"), list))
     if r["veredicto"] == 75:
         exigir(not r["completa"] and isinstance(r.get("reanudar"), str) and r["reanudar"])
-        return Incompleto(75, r["reanudar"])
+        intentos = [i for u in r["unidades"] if isinstance(u, dict) for i in u.get("intentos") or ()]
+        exigir(all(isinstance(i, dict) and numero(i.get("duracion_s")) for i in intentos))
+        # Hasito conserva los intentos observados y los trae otra vez al reanudar: se cobran allí.
+        return Incompleto(75, r["reanudar"], sum(i["duracion_s"] for i in intentos
+                                                 if i.get("veredicto") == "sin-observacion"))
     exigir(r["completa"], "repeticion-incompleta")
     unidades = []
     for u in r["unidades"]:
@@ -131,9 +168,8 @@ def leer_repeticion(r, commit, origen, origen_sha, base, fallo):
         exigir(isinstance(c.get("testigo"), str) and bool(c["testigo"]))
         exigir(all(isinstance(u.get(k), str) and u[k] for k in ("check", "unidad", "parte", "definicion")))
         exigir(isinstance(u.get("intentos"), list) and len(u["intentos"]) == 2)
-        archivo, _, caso = u["unidad"].partition("::")
         testigo_caso = (c.get("protocolo") == "pytest-fases" and c["testigo"] == "junit"
-                        and archivo.endswith(".py") and bool(caso))
+                        and es_caso_pytest(u["unidad"]))
         intentos = []
         for i in u["intentos"]:
             exigir(isinstance(i, dict) and type(i.get("n")) is int and i["n"] in (1, 2))
@@ -157,7 +193,8 @@ class Hasito:
     firma_distingue_fallo = False
 
     def __init__(self, lanzador, git, runner=None, estado=None, *, resolver_lanzador=True,
-                 prelanzar=False, reserva_boat=False, boat_esperar_s=ESPERA_BOAT_S):
+                 prelanzar=False, reserva_boat=False, boat_esperar_s=ESPERA_BOAT_S,
+                 suite_cancelable=True):
         if type(prelanzar) is not bool:
             raise ValueError("prelanzar-invalido")
         if type(reserva_boat) is not bool:
@@ -174,6 +211,7 @@ class Hasito:
         self.prelanzar_habilitado = prelanzar
         self.clases_boat = ("suite-linux",) if reserva_boat else ()
         self.boat_esperar_s = boat_esperar_s
+        self.suite_cancelable = suite_cancelable
         self.procesos = []
 
     @property
@@ -385,9 +423,10 @@ class Hasito:
             if self.operador is not None:
                 self.operador.validar_guardado(argv[1])
             opciones = self.opciones_lanzador(pila, argv, registro)
-            codigo = Path(__file__).with_name("ejecucion_hasito.py")
+            for nombre, texto in COORDINADOR.items():
+                escribir(registro / nombre, texto)
             descriptores = (*opciones.get("pass_fds", ()), vivo.fileno())
-            cancelar = (sys.executable, str(codigo), str(registro),
+            cancelar = (sys.executable, "-B", str(registro / "ejecucion_hasito.py"), str(registro),
                         ",".join(map(str, descriptores)),
                         *argv[:2], "--cancelar-suite", *argv[3:])
             self.proceso_duradero(pila, cancelar, opciones, vivo, registro / "cancelar.log")
@@ -444,7 +483,7 @@ class Hasito:
             recibo = registro.with_name("intento-" + str(previo)) / "recibo.json"
             if recibo.is_file():
                 guardado = leer_json(recibo)
-                # Un rechazo 64 puede intercalarse sin cambiar el comando del 75.
+                # Un rechazo 64 o una cancelación puede intercalarse sin cambiar el comando del 75.
                 if isinstance(guardado, dict) and guardado.get("codigo") == 75:
                     return guardado.get("argv")
         raise ResultadoInvalido("reanudar-no-corresponde")
@@ -455,6 +494,7 @@ class Hasito:
         registro.mkdir(parents=True, exist_ok=True, mode=0o700)
         recibo = registro / "recibo.json"
         solicitud = registro / "solicitud.json"
+        rechazos = (SUITE_CANCELADA, 64) if self.suite_cancelable and not repeticion else (64,)
         guardado = leer_json(recibo) if recibo.exists() else None
         argv_guardado = guardado.get("argv") if isinstance(guardado, dict) else None
         if solicitud.exists():
@@ -479,7 +519,8 @@ class Hasito:
             argv = tuple(argv_guardado)
         if recibo.exists():
             exigir(isinstance(guardado, dict) and isinstance(guardado.get("ruta"), str) and
-                   type(guardado.get("codigo")) is int and guardado["codigo"] in (0, 1, 64, 75), "recibo-invalido")
+                   type(guardado.get("codigo")) is int and guardado["codigo"] in (0, 1, 75, *rechazos),
+                   "recibo-invalido")
             return Path(guardado["ruta"]), guardado["codigo"], argv
         # Recuperar evidencia ya producida no requiere permiso para trabajo nuevo.
         if not permitir_lanzar:
@@ -505,13 +546,13 @@ class Hasito:
                 resultado = self.runner(list(argv), **opciones)
         except (OSError, subprocess.SubprocessError):
             raise ResultadoInvalido("lanzador-no-disponible") from None
-        if resultado.returncode == 64:
+        if resultado.returncode in rechazos:
             # El rechazo no trae resultado de producto; conserva stdout/stderr
             # y un recibo durable para que otro tick no vuelva a lanzarlo.
             log = registro / "lanzador.log"
             log.write_text(resultado.stdout + resultado.stderr, encoding="utf-8")
-            guardar(recibo, {"argv": list(argv), "ruta": str(log), "codigo": 64})
-            return log, 64, argv
+            guardar(recibo, {"argv": list(argv), "ruta": str(log), "codigo": resultado.returncode})
+            return log, resultado.returncode, argv
         exigir(resultado.returncode in (0, 1, 75), "salida-no-utilizable")
         etiqueta = "REPETICION" if repeticion else "SUITE"
         campo = "repeticion" if repeticion else "resultado"
@@ -556,6 +597,8 @@ class Hasito:
             ruta, codigo, _ = recibo
             if codigo == 64:
                 return str(ruta), RechazoLanzador(str(ruta))
+            if codigo == SUITE_CANCELADA:
+                return str(ruta), RechazoLanzador(str(ruta), "suite-cancelada")
             r = leer_json(ruta)
             exigir(isinstance(r, dict) and r.get("veredicto") == codigo, "salida-no-corresponde")
             return str(ruta), leer_suite(r, candidato.C, candidato.B)

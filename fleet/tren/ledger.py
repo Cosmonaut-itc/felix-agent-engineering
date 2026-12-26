@@ -1,7 +1,8 @@
 """Ledger local, transacciones atómicas y simulación de sombra separada."""
 from collections import Counter
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import datetime, timezone
 import fcntl
 from functools import lru_cache
 import json
@@ -91,6 +92,10 @@ def observacion_ack(efecto, resultado, *, recibo=None):
     return obs
 
 
+def fecha_utc(instante):
+    return datetime.fromtimestamp(instante, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def directorio_estado():
     return Path(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")) / "pao-tren"
 
@@ -100,18 +105,25 @@ def codificar(valor):
 
 
 @contextmanager
-def candado_programa(exclusivo, solo_lectura=False):
+def candado_programa(exclusivo, solo_lectura=False, archivos=("ticks.lock", "programa.lock")):
     """Candado entre instalar (exclusivo) y los ticks (compartido).
 
-    Nunca espera: rinde falso, sin tomar nada, si el candado está ocupado.
+    ticks.lock dura lo que un tick; programa.lock, lo que tarda en cargar o en instalarse.
+    Nunca espera: rinde falso si alguno está ocupado.
     """
+    with ExitStack() as pila:
+        yield all(pila.enter_context(candado_archivo(a, exclusivo, solo_lectura)) for a in archivos)
+
+
+@contextmanager
+def candado_archivo(nombre, exclusivo, solo_lectura=False):
     raiz = directorio_estado()
     if not exclusivo and not raiz.is_dir():
         # Sin directorio de estado no hay ledger, y nadie instala sin ledger.
         yield True
         return
     # Append/open preserves the inode; never retire lock files.
-    with abrir_candado(raiz / "programa.lock", solo_lectura) as handle:
+    with abrir_candado(raiz / nombre, solo_lectura) as handle:
         if handle is None:
             yield True
             return
@@ -612,11 +624,15 @@ class Ledger:
             "AND json_extract(payload, '$.causa')=?",
             (repo, EVENTO_JUICIO_AUTOMATICO, desde, causa)).fetchone()[0]
 
+    def absoluciones(self, repo, ahora):
+        """Las absoluciones automáticas de los últimos siete días, de la más antigua a la más nueva."""
+        return tuple(dict(json.loads(payload), seq=seq, fecha=fecha_utc(instante))
+                     for seq, instante, payload in self.db.execute(
+            "SELECT seq, instante, payload FROM events WHERE repo=? AND tipo=? AND instante BETWEEN ? AND ? "
+            "ORDER BY seq", (repo, EVENTO_ABSOLUCION, ahora - VENTANA_ABSOLUCION_S, ahora)))
+
     def absoluciones_recientes(self, repo, ahora):
-        filas = self.db.execute(
-            "SELECT payload FROM events WHERE repo=? AND tipo=? AND instante BETWEEN ? AND ?",
-            (repo, EVENTO_ABSOLUCION, ahora - VENTANA_ABSOLUCION_S, ahora))
-        conteo = Counter(json.loads(fila[0])["unidad"] for fila in filas)
+        conteo = Counter(a["unidad"] for a in self.absoluciones(repo, ahora))
         return tuple(sorted(conteo.items()))
 
     def estado(self, repo, sombra=False, doble_camino=False, operativo=False, *, historia=False):

@@ -198,7 +198,7 @@ class AvisoTests(unittest.TestCase):
             for datos, umbral, minimo in casos:
                 config.write_text(json.dumps(datos), encoding='utf-8')
                 self.assertEqual(aviso.main(), 0)
-                pasada.assert_called_with(Path(tmp) / '.local/state/pao/aviso-fila-cerrada', URL, umbral, minimo)
+                pasada.assert_called_with(Path(tmp) / '.local/state/pao/aviso-fila-cerrada', URL, umbral, minimo, None)
 
 
 class DiscoTests(unittest.TestCase):
@@ -393,3 +393,149 @@ class InteropTests(unittest.TestCase):
         self.assertEqual(estado['mini']['disco_bajo'], {'ultimo_aviso': INICIO + UMBRAL + 1})
         self.assertTrue(estado['desk']['grupos']['ejemplo']['avisado'])
         self.assertEqual(self.pasar(UMBRAL + 2, coexistencia=True), [])
+
+
+class ChequeoTests(unittest.TestCase):
+    CHEQUEO = {'repo': 'ejemplo/repo', 'workflow': 'salud.yml', 'minutos': 30}
+    NOMBRE = 'salud.yml de ejemplo/repo'
+
+    def setUp(self):
+        temporal = TemporaryDirectory()
+        self.addCleanup(temporal.cleanup)
+        self.directorio = Path(temporal.name)
+        self.ruta = self.directorio / 'estado.json'
+
+    def pasar(self, segundos, exito, *, chequeo=CHEQUEO, disco=DISCO_SANO, fallo_entrega=False):
+        ahora = INICIO + segundos
+        fotos = {nombre: foto(nombre, ahora, control({}), []) for nombre in ('desk', 'mini')}
+        fotos['mini']['snapshot']['disk'] = disco
+        with patch.object(aviso, 'leer_rack', return_value=rack(*fotos.values())), \
+                patch.object(aviso.time, 'time', return_value=ahora), \
+                patch.object(aviso, 'ultima_exitosa', return_value=exito) as consultar, \
+                patch.object(aviso, 'notificar') as enviar, patch('sys.stderr'):
+            if fallo_entrega:
+                enviar.side_effect = subprocess.TimeoutExpired('osascript', 10)
+            self.assertEqual(aviso.pasada(self.directorio, URL, 60, chequeo=chequeo), int(fallo_entrega))
+        self.assertEqual(consultar.call_count, 0 if chequeo is None else 1)
+        return [llamada.args[0].mensaje for llamada in enviar.call_args_list]
+
+    def detenido(self, minutos):
+        return [f'{self.NOMBRE}: sin corrida exitosa desde hace {minutos} min.']
+
+    def sin_consulta(self, minutos):
+        return [f'No pude consultar las corridas de {self.NOMBRE} desde hace {minutos} min.']
+
+    def mini(self):
+        return aviso.cargar_estado(self.ruta)['mini']
+
+    def test_corrida_reciente_no_avisa(self):
+        self.assertEqual(self.pasar(0, INICIO), [])
+        self.assertEqual(self.pasar(UMBRAL, INICIO), [])
+        self.assertEqual(self.mini(), {'sin_lectura': None, 'grupos': {}})
+
+    def test_corrida_vieja_avisa_repite_por_intervalo_y_se_rearma_al_recuperarse(self):
+        # El intervalo es el del chequeo (30 min), no el general de la pasada (60 s).
+        self.assertEqual(self.pasar(UMBRAL + 1, INICIO), self.detenido(30))
+        self.assertEqual(self.pasar(2 * UMBRAL, INICIO), [])
+        self.assertEqual(self.pasar(2 * UMBRAL + 1, INICIO), self.detenido(60))
+        self.assertEqual(self.pasar(2 * UMBRAL + 2, INICIO + 2 * UMBRAL), [])
+        self.assertNotIn('chequeo_detenido', self.mini())
+        self.assertEqual(self.pasar(3 * UMBRAL + 1, INICIO + 2 * UMBRAL), self.detenido(30))
+
+    def test_sin_ninguna_corrida_exitosa_avisa(self):
+        self.assertEqual(self.pasar(0, 0), [f'{self.NOMBRE}: sin corrida exitosa registrada.'])
+
+    def test_consulta_fallida_avisa_otra_cosa_solo_tras_el_umbral(self):
+        self.assertEqual(self.pasar(0, None), [])
+        self.assertEqual(self.pasar(UMBRAL - 1, None), [])
+        self.assertEqual(self.pasar(UMBRAL, None), self.sin_consulta(30))
+        self.assertEqual(self.pasar(UMBRAL + 1, None), [])
+        self.assertEqual(self.pasar(2 * UMBRAL, None), self.sin_consulta(60))
+        # Una consulta que responde cierra el episodio y el umbral vuelve a contar de cero.
+        self.assertEqual(self.pasar(2 * UMBRAL + 1, INICIO + 2 * UMBRAL), [])
+        self.assertNotIn('chequeo_sin_consulta', self.mini())
+        self.assertEqual(self.pasar(2 * UMBRAL + 2, None), [])
+        self.assertEqual(self.pasar(3 * UMBRAL + 1, None), [])
+
+    def test_consulta_fallida_conserva_el_episodio_detenido(self):
+        self.assertEqual(self.pasar(UMBRAL + 1, INICIO), self.detenido(30))
+        self.assertEqual(self.pasar(UMBRAL + 2, None), [])
+        self.assertEqual(self.pasar(UMBRAL + 3, INICIO), [])
+
+    def test_entrega_fallida_se_reintenta(self):
+        self.assertEqual(self.pasar(UMBRAL + 1, INICIO, fallo_entrega=True), self.detenido(30))
+        self.assertEqual(self.pasar(UMBRAL + 2, INICIO), self.detenido(30))
+        self.assertEqual(self.pasar(UMBRAL + 3, INICIO), [])
+
+    def test_sin_clave_no_consulta_y_olvida_episodios(self):
+        self.assertEqual(self.pasar(UMBRAL + 1, INICIO), self.detenido(30))
+        self.assertEqual(self.pasar(UMBRAL + 2, INICIO, chequeo=None), [])
+        self.assertEqual(self.mini(), {'sin_lectura': None, 'grupos': {}})
+
+    def test_estado_anterior_sigue_valido(self):
+        anterior = {'mini': dict(sin_lectura=None, grupos={}, disco_bajo={'ultimo_aviso': INICIO}),
+                    'desk': dict(sin_lectura=None, grupos={})}
+        aviso.guardar_estado(self.ruta, anterior)
+        self.assertEqual(aviso.cargar_estado(self.ruta), anterior)
+        self.assertEqual(self.pasar(1, INICIO - UMBRAL, disco=DISCO_BAJO),
+                         self.detenido(30))
+
+    def test_estado_del_chequeo_invalido_no_impide_los_demas_avisos(self):
+        malos = (('chequeo_detenido', {}), ('chequeo_detenido', {'ultimo_aviso': '0'}),
+                 ('chequeo_sin_consulta', {'ultimo_aviso': None}),
+                 ('chequeo_sin_consulta', {'inicio': True, 'ultimo_aviso': None}),
+                 ('chequeo_sin_consulta', []))
+        for clave, dato in malos:
+            with self.subTest(clave=clave, dato=dato):
+                aviso.guardar_estado(self.ruta, {'mini': {'sin_lectura': None, 'grupos': {}, clave: dato},
+                                                 'desk': {'sin_lectura': None, 'grupos': {}}})
+                self.assertEqual(aviso.cargar_estado(self.ruta), {})
+        self.assertEqual(len(self.pasar(0, None, disco=DISCO_BAJO)), 1)
+
+    def test_fallo_de_la_consulta_no_impide_el_aviso_de_disco(self):
+        self.assertEqual(self.pasar(0, None, disco=DISCO_BAJO),
+                         ['mini · disco bajo · 24.00 GiB libres · umbral 25.00 GiB'])
+
+    def test_configuracion_del_chequeo_se_valida(self):
+        config = self.directorio / '.config/pao/aviso-fila-cerrada.json'
+        config.parent.mkdir(parents=True)
+        invalidos = [None, [], {}, *(dict(self.CHEQUEO, minutos=v) for v in (0, -1, True, '1', 1.0, None)),
+                     *(dict(self.CHEQUEO, repo=v) for v in (None, '', 'sin-barra', 'a/b/c', 'a/b?x=1')),
+                     *(dict(self.CHEQUEO, workflow=v) for v in (None, '', '../x', 'a b'))]
+        with patch.object(aviso.Path, 'home', return_value=self.directorio), \
+                patch.object(aviso, 'pasada', return_value=0) as pasada, patch('sys.stderr'):
+            for valor in invalidos:
+                with self.subTest(valor=valor):
+                    config.write_text(json.dumps({'rack_url': URL, 'chequeo': valor}), encoding='utf-8')
+                    self.assertEqual(aviso.main(), 2)
+            pasada.assert_not_called()
+            config.write_text(json.dumps({'rack_url': URL, 'chequeo': self.CHEQUEO}), encoding='utf-8')
+            self.assertEqual(aviso.main(), 0)
+            self.assertEqual(pasada.call_args.args[-1], self.CHEQUEO)
+
+    def consultar_con_gh(self, cuerpo):
+        # PATH como el de launchd: sólo las rutas añadidas pueden resolver este gh.
+        gh = self.directorio / 'gh'
+        gh.write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" > "$(dirname "$0")/argv"\n' + cuerpo)
+        gh.chmod(0o755)
+        with patch.dict(aviso.os.environ, PATH='/usr/bin:/bin'), \
+                patch.object(aviso, 'RUTAS_GH', str(self.directorio)):
+            return aviso.ultima_exitosa(self.CHEQUEO)
+
+    def test_consulta_usa_updated_at_de_la_ultima_exitosa(self):
+        corrida = json.dumps({'workflow_runs': [{'created_at': '2026-01-01T00:00:00Z',
+                                                 'updated_at': '1970-01-02T03:46:40Z'}]})
+        self.assertEqual(self.consultar_con_gh(f"echo '{corrida}'\n"), INICIO)
+        self.assertEqual((self.directorio / 'argv').read_text(),
+                         'api repos/ejemplo/repo/actions/workflows/salud.yml/runs?status=success&per_page=1\n')
+        self.assertEqual(self.consultar_con_gh('echo \'{"workflow_runs": []}\'\n'), 0)
+
+    def test_consulta_fallida_devuelve_none(self):
+        for cuerpo in ('exit 1\n', 'echo no-es-json\n', "echo '{}'\n", "echo '[]'\n",
+                       'echo \'{"workflow_runs": null}\'\n', 'echo \'{"workflow_runs": [{}]}\'\n',
+                       'echo \'{"workflow_runs": [{"updated_at": 1}]}\'\n'):
+            with self.subTest(cuerpo=cuerpo):
+                self.assertIsNone(self.consultar_con_gh(cuerpo))
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired('gh', 10)):
+            with self.subTest(error=error), patch.object(aviso.subprocess, 'run', side_effect=error):
+                self.assertIsNone(aviso.ultima_exitosa(self.CHEQUEO))

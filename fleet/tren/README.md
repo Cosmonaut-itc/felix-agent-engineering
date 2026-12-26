@@ -95,6 +95,10 @@ pao-tren entregar --repo "$repo" --pr "$pr" --head "$head" \
   --apto "$directorio/$head.json" --dirigida "$dirigida"
 ```
 
+`--repo` no distingue mayúsculas: el comando usa el nombre tal como está inscrito.
+`entregar` rechaza con código 2 un repositorio sin inscribir. `estado` hace lo mismo,
+salvo que el ledger guarde historia suya.
+
 Al avanzar main vuelve a comprobar el dictamen y las aristas de cada head
 sobre la nueva base. Escribe el JSON completo en otro archivo del mismo
 directorio y reemplaza el original mediante rename atómico. El observador
@@ -767,15 +771,15 @@ pao-tren ledger compactar
 En seco se cuentan filas, payloads distintos y bytes lógicos de los
 payloads originales, únicos y comprimidos. El ahorro estimado por
 deduplicación excluye índices, metadatos y páginas de SQLite.
-En seco no se toma `programa.lock`, pero se lee el
+En seco no se toma ningún candado del programa, pero se lee el
 ledger entero en una sola transacción de lectura, con el candado de
 lectura de SQLite. Un tick que quiera confirmar mientras tanto espera,
 como mucho su plazo de 30 s.
 
-La conversión toma `programa.lock` en exclusivo y el candado exclusivo de
-SQLite. Si coincide con un tick o si SQLite está ocupado al tomar el
-candado, usa el código 75 para indicar que se puede reintentar. El
-ledger queda bloqueado durante toda la orden, no sólo durante la copia:
+La conversión toma `ticks.lock` y `programa.lock` en exclusivo y el candado
+exclusivo de SQLite. Si coincide con un tick o si SQLite está ocupado al tomar
+el candado, usa el código 75 para indicar que se puede reintentar. El ledger
+queda bloqueado durante toda la orden, no sólo durante la copia:
 
 - los ticks y `archivables` se omiten;
 - la vigía y la guardia registran una lectura fallida en las pasadas que
@@ -1230,23 +1234,111 @@ En una instalación del tren sin Boat, usa el comando de avance del checkout.
 pao-tren candado -- git -C <checkout instalado> merge --ff-only <sha>
 ```
 
-El candado del programa es `programa.lock`, en el directorio de estado. Cada
-proceso `pao-tren tick`, activo o `--seco` y de cualquier carril, lo toma
-compartido al arrancar y lo conserva hasta salir: mientras corre sus ticks,
-mientras espera el CI y mientras espera una suite.
+**Gancho del candado.** Un gancho de Git rechaza un `git pull` o un `git merge`
+en el checkout instalado cuando nadie tiene el candado del programa. Se instala
+una vez, desde el checkout:
 
-El coordinador de Jale prelanzado puede sobrevivir al tick y corre sin el
-candado del programa. Python lo ejecuta en modo aislado con importaciones
-de la biblioteca estándar. El tick espera hasta 5 s a que el coordinador
-tome el candado de la corrida o termine, para que cargue bajo el candado
-del programa. El coordinador ya podía sobrevivir sin ese candado cuando
-moría el tick que esperaba su resultado.
+```sh
+python3 -I fleet/tren/instalar.py --gancho
+```
 
-`candado` lo toma en exclusiva sin esperar y corre el comando. Después
-conserva el candado 5 s más, lo suelta y sale con el código del comando. Su
-última línea es `{"candado": "tomado", "codigo": N}`. Si hay algún proceso de
-tick vivo, sale con 75 y `{"candado": "ocupado"}` sin correr el comando. No
-crea el ledger: sin él sale con 2.
+`--gancho --retirar` lo quita. El instalador deja una copia en `.git/hooks`, así
+que el gancho sigue activo si vuelves a una versión que no lo trae. Si una
+versión nueva lo cambia, repite el comando. Se detiene con 2 y no toca nada si ya
+hay otro gancho `reference-transaction`, si `core.hooksPath` manda los ganchos a
+otro directorio o si Git es anterior a 2.51. Con Git 2.43, un `git pull --rebase`
+con divergencia se rechaza cuando ya cambió archivos. Si el equipo tiene varios
+Git, todos los que actualicen el checkout deben cumplir ese mínimo.
+
+- El rechazo llega antes de que Git cambie archivos o ramas, y su mensaje trae
+  el comando correcto. `git pull` se rechaza aunque no haya nada que traer. Si
+  no puede saber si el candado está tomado, también rechaza y dice por qué.
+- Sólo actúa en el checkout al que enlaza `~/.local/bin/pao-tren`. `git fetch`,
+  las demás copias de trabajo y un clon que ya no es el instalado siguen igual.
+- El gancho comprueba que alguien tenga el candado, no que sea quien actualiza.
+- `git reset`, `git checkout` y `git rebase` pasan sin comprobación. Para volver
+  a la versión anterior, toma el candado tú:
+  `pao-tren candado -- git -C <checkout instalado> reset --keep <sha anterior>`.
+- Si `pao update` no puede usar `pao-tren candado`, intenta avanzar sin él. Con
+  el gancho, ese avance se rechaza y el checkout se queda en su versión.
+
+Si una actualización se corta a la mitad, el checkout puede quedar con archivos
+de dos versiones y la rama en la anterior. Comprueba que ningún proceso de Git
+siga vivo en él y quita `.git/index.lock` si quedó. Después corre, bajo el
+candado, `git reset --hard` y otra vez el `merge --ff-only`. `reset --hard`
+descarta cambios locales, así que mira antes `git status`.
+
+**Convive o exclusiva.** Cada PR que cambia el motor (cualquier archivo de este
+directorio, salvo `tests/`, `convive/` y este README) dice si su versión puede
+convivir con un tick de la anterior.
+
+- **Convive:** el PR añade un archivo `convive/<tema>.md` con una frase que
+  dice por qué.
+- **Exclusiva:** todo lo demás. Un PR sin ese archivo cuenta como exclusivo.
+
+Es exclusivo un cambio de formato del ledger, de los tipos o campos guardados,
+del significado de un campo o de lo que el tick acuerda con sus coordinadores.
+Parte de eso no depende de la declaración. La instalación es exclusiva, diga lo
+que diga el PR, si algún commit entre la versión instalada y la nueva cambia
+cualquier línea de lo siguiente, aunque otro lo deshaga después:
+
+- `dominio.py`, que define los tipos guardados, u `operativo.py`, que elige qué
+  campos de un resultado se guardan;
+- un módulo que, en cualquiera de las dos versiones, contiene una orden SQL de
+  escritura o ejecuta algo que no es una lectura escrita a la vista. Si la orden se
+  arma por partes o llega de otro archivo, cuenta como escritura. También cuenta
+  un archivo que no se puede analizar, como `guardia-playbook.md`, que lee el agente
+  de la guardia.
+
+El resto no se ve en el código. El PR que se declara «convive» copia estas tres
+preguntas, y quien lo revisa contesta cada una:
+
+1. ¿Cambia el contenido de un evento u otro dato que este código entrega a otro
+   módulo para guardarlo?
+2. ¿Cambia el significado de un campo guardado, aunque sólo cambie quien lo lee?
+3. ¿Cambia algo de lo que el tick y sus coordinadores se pasan: archivos,
+   argumentos, descriptores, variables de entorno, señales o códigos de salida?
+
+Con un «sí», o sin respuesta, el PR es exclusivo.
+
+También es siempre exclusivo un cambio en `fleet/boat-pool`, salvo sus `tests/` y
+su documentación. Su instalador sustituye el paquete activo, y con eso niega la
+renovación de un arriendo del anterior aunque el código sea el mismo. Por eso una
+instalación que corre `install.sh` va sin `--version`. Si el tramo no cambia el
+pool, basta con avanzar el checkout.
+
+`pao-tren candado --version <sha> -- <comando>` revisa cada commit de la línea
+principal entre la versión instalada y `<sha>`, y pone en `exclusiva` el motivo,
+o `null` si todos conviven. En `main`, cada PR es un commit. El head de un PR
+todavía son varios: cada uno que toque el motor añade su propia declaración, o la
+instalación es exclusiva. Volver atrás, o avanzar desde una versión que no está
+en esa línea, es siempre exclusivo. Una instalación exclusiva no corre con ticks
+vivos. Una que convive sólo espera a que terminen de cargar.
+
+Hay dos candados en el directorio de estado. Cada proceso `pao-tren tick`,
+activo o `--seco` y de cualquier carril, los toma compartidos al arrancar:
+
+- `ticks.lock` lo conserva hasta salir: mientras corre sus ticks, mientras
+  espera el CI y mientras espera una suite.
+- `programa.lock` lo suelta en cuanto carga todos sus módulos. Desde ahí no
+  carga nada más del checkout. Entre ticks compara fechas y tamaños de sus
+  archivos: si cambiaron, deja de encadenar y el siguiente disparo de launchd
+  corre con el programa nuevo. Un tick `--seco` carga sobre la marcha y lo
+  conserva hasta salir.
+
+Los coordinadores de Jale y Hasito pueden sobrevivir al tick y corren sin
+candado. El tick lee su código al cargar, lo copia en la carpeta de cada
+corrida y lanza esa copia, así que no dependen del checkout.
+
+`candado` toma los dos en exclusiva, sin esperar, y corre el comando. Empieza
+por `programa.lock`, y con `--version` compara entonces la versión instalada, que
+ya no puede cambiar: si convive, no toma `ticks.lock`. Después
+los conserva 5 s más, los suelta y sale con el código del comando. Su
+última línea es `{"candado": "tomado", "codigo": N}`. Si alguno está tomado,
+sale con 75 y `{"candado": "ocupado"}` sin correr el comando; `exclusiva` falta
+si el ocupado era `programa.lock`. No crea el
+ledger: sin él sale con 2. Las órdenes que reescriben el ledger, como
+`ledger compactar`, toman siempre los dos.
 
 Un proceso de tick que arranca mientras alguien instala escribe
 `{"omitido": "instalacion-en-curso"}` y sale con 0. No abre el ledger, no
@@ -1263,8 +1355,8 @@ Cuándo sale 75:
   arranque. Si cierra el lote, espera sus candados hasta el segundo 110
   como máximo. Reintenta cada pocos segundos hasta caer en el hueco:
   `until pao-tren candado -- <comando>; [ $? -ne 75 ]; do sleep 2; done`.
-- Un tick activo puede impedir que `pao-tren candado` tome el candado de
-  instalación. Los coordinadores de Jale siguen entre ticks. Si la cola
+- Un tick activo impide una instalación exclusiva mientras vive. Una que
+  convive sólo espera su carga. Los coordinadores siguen entre ticks. Si la cola
   del host de pruebas está en pausa o retenida, la suite no termina sola.
 
 Límites conocidos:
@@ -1573,13 +1665,30 @@ Presupuesto: `min(3600 s, 0.5 * costo_suite_sana_s)`. La medida sana
 viene de `Observacion.costo_suite_sana_s` o de la última suite verde limpia
 guardada en `Estado`; si falta, pausa para juicio. No se estima una suite
 sana desde una suite roja cortada. Cada ensayo reserva dos veces el máximo
-entre segundos del check original y duraciones por intento ya observadas;
+entre la duración de origen del fallo y las de los intentos ya observados;
 el consumo es el máximo entre reserva y costo observado. Sin duración o sin
 saldo, no despacha la reproducción. En serie se suman los costos. Con
 `repeticiones_paralelas` mayor que 1 se suma el mayor costo de cada tanda
 presupuestaria (todas las confirmaciones juntas y un grupo por tamaño de
 subconjunto), aunque el host haya puesto las corridas en fila. El costo de
 infraestructura de cada reanudación se suma aparte.
+
+En Hasito, la duración de origen es la del caso que falló, con un mínimo de
+60 s por el arranque y sin pasar de los segundos de su check. Un caso de pytest
+(`archivo.py::caso`) sin medida reserva ese mínimo, porque Hasito lo repite
+solo. Reserva el check entero un fallo sin caso, como los de recolección o
+arranque, una unidad de bun o vitest sin medida y un `solo-en-completa` de bun
+o vitest, que Hasito repite con el check entero.
+
+La reserva no es un tope. A cada intento lo corta el `tiempo_max_s` que Hasito
+fija para su check. Si la repetición vuelve incompleta, el diagnóstico descuenta
+la duración que Hasito publica de los intentos `sin-observacion`, o la reserva si
+es mayor. Los ya observados se cobran al terminar, porque Hasito los conserva al
+reanudar en el mismo host. En Boat la evidencia es de cada corrida: la reanudación
+puede repetir un intento observado, y su primera vez no se cobra. Un intento que se
+interrumpe por otra causa llega con duración 0 y sólo gasta la reserva. Sin saldo
+para otra reserva, pausa con `presupuesto-agotado-en-reanudacion` en vez de
+relanzar.
 
 Los culpables reciben `Entrada.terminal=Terminal("DEVUELTO")`; `devolver`
 es sólo un dato idempotente por PR, con lote, B, C, fallos, firmas, conjuntos
@@ -1713,8 +1822,8 @@ ledger:**
 pao-tren ledger bajar-recuperacion
 ```
 
-La orden toma `programa.lock` en exclusivo. Rechaza la bajada con salida 2 y
-el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
+La orden toma `ticks.lock` y `programa.lock` en exclusivo. Rechaza la bajada
+con salida 2 y el motivo si un repo tiene una relectura de main pendiente o una pausa con tren
 dueño (`tren_pausa` con pausa vigente, o una pausa diferida): primero hay que
 resolverlas. También la rechaza si el ledger no está en el formato físico 4.
 Si puede, quita de cada foto `tren_pausa`, `pausa_diferida` y `aparicion`, que
@@ -1866,7 +1975,8 @@ bajar el ledger:**
 pao-tren ledger bajar-continuaciones
 ```
 
-La orden toma `programa.lock` en exclusivo y sale con 75 si está ocupado.
+La orden toma `ticks.lock` y `programa.lock` en exclusivo y sale con 75 si
+alguno está ocupado.
 Rechaza la bajada con salida 2 y el motivo si una continuación está en curso,
 si alguna ya abrió un lote o si una tabla o vista con `payload` guarda un lote
 `CONTINUADO` o un diagnóstico que continúa otro. Desde que una continuación
@@ -2189,6 +2299,7 @@ Para cortar una corrida del tren a propósito, pausa el tren antes de cortarla.
 | `infraestructura` | `salida-sin-recibo` | Jale guardó una salida entera distinta de 75 y 64 sin recibo, en cualquier host. La pausa conserva la ruta del log y cierra el efecto. `reanudar` reengancha el mismo registro con la misma clave y conserva la salida anterior. Usa `absolver` cuando el log de la pausa confirma que esa corrida terminó. Esa corrida vuelve a lanzarse con registro y clave nuevos. Las demás que puedan seguir vivas conservan sus claves. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `recibo-malformado` | La corrida de Jale terminó, pero su línea `RECIBO` no se puede leer: formato inválido, base64 inválido, JSON que no decodifica o bytes no UTF-8. La pausa conserva la ruta de `corrida.log` y cierra el efecto, así que el tick siguiente no vuelve a leer el mismo log. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
 | `infraestructura` | `cobertura-parcial-boat` | `corrida.log` acredita omisiones de cobertura. `reanudar` lanza otro intento con registro e identidad nuevos para el modo afectado. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. |
+| `infraestructura` | `suite-cancelada` | Alguien canceló la suite de Hasito desde fuera y su lanzador salió con 3. La pausa conserva la ruta de `lanzador.log` y cierra el efecto. No se relega sola. `reanudar` lanza otro intento con registro y clave nuevos. `abortar` termina el tren y devuelve las entregas a la fila sin feedback de producto. En una repetición, y en Mitote y Caja, el 3 sigue siendo `salida-no-utilizable`. |
 | `infraestructura` | `checkout-operador:<estado>` | El tick no pudo obtener el SHA, verificar su snapshot o recrear el checkout del operador (`checkout-ocupado`, `registro-bloqueado`, `repo-distinto`, `recreacion-reincidente` y los fallos de Git). `reanudar` permite reintentar, aunque con `recreacion-reincidente` vuelve a pausar mientras no venza la ventana de una hora ni se recree el checkout a mano; y `abortar` termina el tren. El tick conserva cualquier pausa vigente. |
 | `infraestructura` | `tres-reanudaciones-agotadas` | `reanudar`: un intento adicional del comando guardado, con contador/clave nuevos y sin certificado; otro 75 vuelve a pausar. `absolver`: abandonar el diagnóstico o reenganche anterior y exigir CI y suite completa nuevos sobre el mismo C, incluso si el diagnóstico agotó D5. `abortar`: liberar entregas sin rojo. |
 | `infraestructura` | `ci-sin-resultado` | Relega al vencer los 60 minutos. En una pausa histórica, `reanudar` solicita CI sobre el mismo C con ref y clave nuevas y reinicia el plazo, y `abortar` libera las entregas sin rojo. |
@@ -2244,6 +2355,12 @@ Al certificar C con la suite ya corrida, el ledger escribe un evento
 firma, caso y veredictos de C y B. Estos eventos fijan el límite de dos
 absoluciones de la misma unidad en siete días. El certificado sigue el camino
 habitual de pre-aterrizaje y promoción.
+
+`pao-tren estado` lista las de los últimos siete días en
+`absoluciones_automaticas`, con fecha, unidad, lote y C. La guardia avisa una
+vez por cada absolución nueva, en macOS y en los hilos de `hilos_t3`, aunque el
+tren no esté detenido. Si el aviso de macOS falla, lo repite en las pasadas
+siguientes, hasta cinco intentos. Su primera pasada sólo fija desde dónde avisar.
 
 Las decisiones admitidas se filtran también por la fase/evidencia guardada:
 no se reanuda infraestructura sin comando durable o fuera del presupuesto
@@ -2891,9 +3008,13 @@ Sol (`ASIENTO_SOL` en `ventanas.py`: hoy `gpt-6.3-astra`, `gpt-6.2-sol`,
 final, como `sonnet-5.5 (sustituye gpt-6.2-sol)`; `opus-5.5` no admite `opus-5.50` ni
 `opus-5.5-20261211`). Si los dos son Opus, cada entrada nombra en `reporte`
 el informe de su revisión y los dos difieren. Sin eso cuentan como un solo
-veredicto. La regla no vence. Con migración recibe ventana; sin migración entra
-como `{"head": SHA}`. La vieja preautorización por número de PR venció el
-2026-11-29 y ya no existe.
+veredicto. La regla no vence. Hasta el 2026-12-27 10:15Z el asiento de Sol
+acepta también `fable-5.2` (`ASIENTO_SOL_HASTA`): Felix decidió el 2026-12-23
+que, sin cuota de GPT, revisan «Opus y Fable» «En todos los proyectos». Desde
+esa hora una pasada ya no autoriza con ese par, aunque la entrega sea anterior,
+y lo autorizado antes conserva su permiso. Con migración recibe ventana; sin
+migración entra como `{"head": SHA}`. La vieja preautorización por número de PR
+venció el 2026-11-29 y ya no existe.
 
 **Escritura.** Cada repo tiene una pasada a la vez: toma
 `ventanas/<owner>__<repo>.lock` antes de planear y lo suelta después de guardar

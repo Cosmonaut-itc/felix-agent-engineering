@@ -23,6 +23,8 @@ POLITICA = {
          "automatica": "relegar"},
     ("infraestructura", "recibo-malformado"):
         {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
+    ("infraestructura", "suite-cancelada"):
+        {"reanudar": "lanzador-nuevo", "abortar": "abortar"},
     ("infraestructura", "lanzador-rechazo"):
         {"reanudar": "lanzador-nuevo", "abortar": "abortar", "automatica": "relegar"},
     ("infraestructura", "corrida-interrumpida"):

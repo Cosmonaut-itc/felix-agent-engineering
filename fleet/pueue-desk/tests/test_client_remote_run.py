@@ -113,6 +113,9 @@ class Fixture:
 class RemoteRunTests(unittest.TestCase):
     def setUp(self):
         test_slots.SlotsTests.setUp(self)
+        roomy = patch.object(a.Reconciler, 'seconds', 5)  # A paused CI runner must not spend the .4 s batch.
+        roomy.start()
+        self.addCleanup(roomy.stop)
         self.fixture = Fixture(self.root, self.gen)
         self.tasks = {'77': dict(id=77, created_at=CREATED, group='suites',
                                 status={'Queued': dict(enqueued_at=ATTEMPT)})}

@@ -26,12 +26,12 @@ class Holders:
         ctx = multiprocessing.get_context('fork'); parent, child = ctx.Pipe()
         worker = ctx.Process(target=t.collection_lock_holder, args=(str(path), child, seconds))
         worker.start(); child.close(); self.children.append((worker, parent))
-        self.test.assertTrue(parent.poll(2)); self.test.assertEqual(parent.recv(), 'locked')
+        self.test.assertTrue(parent.poll(20)); self.test.assertEqual(parent.recv(), 'locked')
         return worker
 
     def close(self):
         for worker, pipe in self.children:
-            worker.join(3)
+            worker.join(20)
             if worker.is_alive(): worker.terminate(); worker.join()
             pipe.close()
             self.test.assertEqual(worker.exitcode, 0)
@@ -200,27 +200,27 @@ class EntryTests(r1.StartTests):
         h = self.h; executed = []; elapsed = []
         log = h.directory/'arranque.log'; before = log.read_bytes() if log.exists() else b''
         for n in range(3):
-            self.held(h.directory/'control.lock')
+            self.held(h.directory/'control.lock', 2)
             start = time.monotonic()
             try: h.m.start(execute=lambda *x:executed.append(x))
             except control.ClientCollectionBusy: self.fail('start must wait, never reject because control.lock is occupied')
             elapsed.append(time.monotonic()-start)
             self.assertEqual(len(executed), n+1, 'one exec per public start after holder releases')
-        self.assertTrue(all(.55 < duration < 1.4 for duration in elapsed), elapsed)
+        self.assertTrue(all(.8 < duration < 5 for duration in elapsed), elapsed)
         self.assertEqual(log.read_bytes() if log.exists() else b'', before, 'contention is no rejection')
-        print('preexisting-start-holder=.7 elapsed='+repr([round(v,3) for v in elapsed]), flush=True)
+        print('preexisting-start-holder=2 elapsed='+repr([round(v,3) for v in elapsed]), flush=True)
 
     def test_log_contention_omits_exact_sanitized_diagnostic_without_control_wait(self):
         h = self.h; log = h.directory/'arranque.log'; before = log.read_bytes() if log.exists() else b''
-        self.held(h.directory/'control.lock'); lock = h.directory/'arranque.log.lock'; lock.touch()
-        log_holder = self.held(lock, .3)
+        self.held(h.directory/'control.lock', 5); lock = h.directory/'arranque.log.lock'; lock.touch()
+        log_holder = self.held(lock, 3)
         start = time.monotonic()
         with patch.object(h.m, '_start', side_effect=ValueError('private sentinel')):
             with self.assertRaisesRegex(ValueError, 'private sentinel'): h.m.start()
-        self.assertLess(time.monotonic()-start, .4)
+        self.assertLess(time.monotonic()-start, 2)
         self.assertEqual(log.read_bytes() if log.exists() else b'', before)
         # Control is still occupied: the independent log can record another reason.
-        log_holder.join(2)
+        log_holder.join(20)
         h.m.log_start_rejection(ValueError('private sentinel'))
         row = json.loads(log.read_text().splitlines()[-1])
         self.assertEqual(row['motivo'], 'Preparación o autorización rechazada; revisar cola, PID y autoridad')

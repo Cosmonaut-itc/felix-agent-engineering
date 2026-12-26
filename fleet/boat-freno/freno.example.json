@@ -1,0 +1,18 @@
+{
+  "piso_horas": 10,
+  "aviso_horas": 25,
+  "org": "org-ejemplo",
+  "gestor": {
+    "programa": "~/ruta/del/gestor-instalado.py",
+    "configuraciones": [
+      {
+        "archivo": "~/.config/gestor-ejemplo/config.json",
+        "guiones_en_main": {"org-ejemplo/proyecto": "scripts/gestor.py"}
+      }
+    ]
+  },
+  "workflows": [
+    {"repo": "org-ejemplo/proyecto", "archivo": "nocturno.yml"},
+    {"repo": "org-ejemplo/proyecto", "archivo": "pruebas.yml"}
+  ]
+}

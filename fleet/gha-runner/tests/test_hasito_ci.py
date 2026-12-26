@@ -203,7 +203,7 @@ cat "$FAKE_ROOT/bibliotecas"
 
     def test_papel_en_sistema_equivocado_nombra_host_correcto(self):
         self.preparar('Linux x86_64')
-        for papel in ('guard', 'datos', 'hasito-noche'):
+        for papel in ('guard', 'datos', 'hasito-noche', 'cuenta-salud'):
             for modo in ((), ('--seco',), ('--retirar',)):
                 with self.subTest(papel=papel, modo=modo):
                     resultado = self.correr(*modo, papel=papel)

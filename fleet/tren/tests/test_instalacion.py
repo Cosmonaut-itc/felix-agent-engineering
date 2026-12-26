@@ -229,6 +229,9 @@ else:
         enlace = nuevo_home / ".local/bin/pao-tren"
         self.assertTrue(enlace.is_symlink())
         self.assertEqual(enlace.resolve(), RAIZ / "pao-tren")
+        inscritos = self.raiz / "config/pao-tren/inscritos"
+        inscritos.parent.mkdir(parents=True, exist_ok=True)
+        inscritos.write_text(REPO + "\n")
         for flags in ([], ["-I"]):
             resultado = subprocess.run([sys.executable, *flags, str(enlace), "estado", "--repo", REPO],
                                        cwd=self.raiz, env=env, capture_output=True, text=True, timeout=20)
@@ -398,7 +401,7 @@ else:
         for argv, mensaje in ((["--guardia", "--repo", REPO], todas),
                               (["--guardia", "--activo"], todas), (["--guardia", "--vigia"], todas),
                               (["--guardia", "--resumen"], todas), (["--guardia", "--ventanas"], todas),
-                              ([], "--repo es obligatorio sin --guardia, --ventanas ni --archivables")):
+                              ([], "--repo es obligatorio sin --guardia, --ventanas, --archivables ni --gancho")):
             salida = io.StringIO()
             with patch("sys.stderr", salida), self.assertRaises(SystemExit) as error:
                 instalador.main(argv)

@@ -16,7 +16,7 @@ import time
 from adaptadores.ejecucion_jale import (ACUSE_CANCELACION, CANCELAR, DEDUPLICA, ESPERA_79,
                                        ESPERA_SOLTADA, PLAZO_79_MAX_S, SALIDA_ESPERA,
                                        cancelacion_acreditada, clave_iniciada,
-                                       clave_registro, guardar,
+                                       clave_registro, escribir, guardar,
                                        identidad_boat as identidad_publicada, pie, publicacion,
                                        recuperacion, tramo_final)
 from adaptadores.hasito import ResultadoInvalido, exigir, leer_json
@@ -29,6 +29,8 @@ from ledger import directorio_estado
 from operador import lanzamiento_activo
 
 
+# Leído al cargar: el tick lanza su versión aunque el checkout cambie mientras corre.
+COORDINADOR = Path(__file__).with_name('ejecucion_jale.py').read_bytes()
 MODOS = ('contract', 'e2e')
 HOSTS = ('auto', 'mini', 'desktop', 'boat')
 ESPERA_BOAT_S = 180
@@ -1065,8 +1067,9 @@ class Jale:
             # si este proceso muere antes de que el hijo ejecute Python.
             try:
                 descriptor = candado.fileno()
-                return subprocess.Popen([sys.executable, '-I', str(Path(__file__).with_name(
-                    'ejecucion_jale.py')), str(descriptor), str(registro)],
+                programa = registro / 'ejecucion_jale.py'
+                escribir(programa, COORDINADOR)
+                return subprocess.Popen([sys.executable, '-I', str(programa), str(descriptor), str(registro)],
                     start_new_session=True, pass_fds=(descriptor,),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     env=env)

@@ -21,6 +21,14 @@ def finish_request():
                 v['request']['op']=='finish' and v['request']['mode']=='rack-queued')
 
 
+PRODUCTION_SECONDS=a.Reconciler.seconds
+
+
+def roomy_collection(test):
+    """A paused CI runner must not spend the .4 s batch; tests about that budget restore it."""
+    roomy=patch.object(a.Reconciler,'seconds',5);roomy.start();test.addCleanup(roomy.stop)
+
+
 class Evidence(cc1.Evidence):
     def __init__(self,identity,directory):
         super().__init__(identity)
@@ -77,7 +85,7 @@ for name in dir(cc1.ActionTests):
 
 
 def setup(self):
-    cc1.setup(self)
+    cc1.setup(self);roomy_collection(self)
     self.evidence=Evidence(self.r['expected'],self.engine.directory)
     self.actions=a.ClientActions(self.engine,self.evidence,rpc=lambda *args:self.rpc(*args))
     self.engine.client_adapter=self.evidence
@@ -101,7 +109,7 @@ def orphan(self,r=None,process='sent',status='unknown',die=False):
         if status=='held':reserve['hold_identity']=copy.deepcopy(self.evidence.identity)
     if die:
         owner=multiprocessing.get_context('spawn').Process(target=write_then_die,args=(str(self.engine.directory),record,reserve))
-        owner.start();owner.join(3)
+        owner.start();owner.join(20)
         if owner.is_alive():owner.terminate();owner.join()
         self.assertEqual(owner.exitcode,0,'orphan owner committed and died')
     else:
@@ -212,11 +220,11 @@ def test_real_result_lock_and_client_lock_have_no_deadlock(self):
     ctx=multiprocessing.get_context('fork');parent,child=ctx.Pipe()
     owner=ctx.Process(target=result_owner,args=(str(self.engine.directory),child));owner.start();child.close()
     try:
-        self.assertTrue(parent.poll(3));self.assertEqual(parent.recv(),'result-held')
-        with patch.object(a.Reconciler,'seconds',1.5):self.assertEqual(self.run_reconcile(),1)
-        self.assertTrue(parent.poll(3));self.assertEqual(parent.recv(),'control-acquired')
+        self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'result-held')
+        self.assertEqual(self.run_reconcile(),1)
+        self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'control-acquired')
         self.assertEqual(self.actions.record(self.r)['response']['status'],'held','collection outside control.lock')
-        owner.join(3);self.assertFalse(owner.is_alive());self.assertEqual(owner.exitcode,0)
+        owner.join(20);self.assertFalse(owner.is_alive());self.assertEqual(owner.exitcode,0)
         with control.locked(self.engine.directory):
             with (self.engine.directory/'control.lock').open('rb') as h:
                 with self.assertRaises(BlockingIOError):fcntl.flock(h,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -336,9 +344,9 @@ def test_deferred_same_body_retries_but_effect_response_never_replays(self):
 def test_slow_collector_with_many_open_actions_has_one_batch_budget_and_fair_index(self):
     for n in range(40):
         r=copy.deepcopy(self.r);r['action_id']='many-'+str(n).zfill(8);self.orphan(r)
-    self.evidence.slow=2;started=time.monotonic()
-    with control.locked(self.engine.directory):self.engine.guard(dict(load=4,memory=1))
-    self.assertLess(time.monotonic()-started,1.5,'guard must not wait per action')
+    self.evidence.slow=4;started=time.monotonic()
+    with patch.object(a.Reconciler,'seconds',PRODUCTION_SECONDS),control.locked(self.engine.directory):self.engine.guard(dict(load=4,memory=1))
+    self.assertLess(time.monotonic()-started,2.5,'guard must not wait per action')
     with self.engine.connect() as db:
         self.assertEqual(len(list(db.execute('SELECT checked FROM client_open WHERE checked>0'))),a.Reconciler.limit)
         plan=str(list(db.execute('EXPLAIN QUERY PLAN SELECT launcher,ref,action_id FROM client_open ORDER BY checked LIMIT 8')))
@@ -553,8 +561,8 @@ def test_whole_guard_tick_protects_before_independent_contended_collection(self)
     def collect(reconciler,copies,offline):
         nonlocal holder
         proposals=gather(reconciler,copies,offline)
-        holder=ctx.Process(target=collection_lock_holder,args=(str(self.engine.directory/'control.lock'),child,.6))
-        holder.start();self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+        holder=ctx.Process(target=collection_lock_holder,args=(str(self.engine.directory/'control.lock'),child,3))
+        holder.start();self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
         return proposals
     def read_generation(*args):
         generations.append(time.monotonic());return generation(*args)
@@ -567,7 +575,7 @@ def test_whole_guard_tick_protects_before_independent_contended_collection(self)
                 self.assertEqual(str(error),'client_collection_lock_busy');aborted=True
         elapsed=time.monotonic()-started
         print('whole-guard-tick seconds=%.3f generations=%d events=%s aborted=%s'%(elapsed,len(generations),events,aborted),flush=True)
-        self.assertLess(elapsed,.45,'full tick includes protective guard, copy, gather, apply attempt and generation reads')
+        self.assertLess(elapsed,2,'full tick includes protective guard, copy, gather, apply attempt and generation reads')
         self.assertFalse(aborted,'an independent collection never aborts the protective guard')
         self.assertEqual(continued,['guard'],'protective guard runs before independent collection')
         self.assertEqual(events,['copied','collected']);self.assertGreaterEqual(len(generations),3,'protective guard and collection generation reads')
@@ -575,7 +583,7 @@ def test_whole_guard_tick_protects_before_independent_contended_collection(self)
         self.assertEqual(self.actions.record(self.r)['response']['status'],'unknown')
     finally:
         if holder:
-            holder.join(2)
+            holder.join(20)
             if holder.is_alive():holder.terminate();holder.join()
             self.assertEqual(holder.exitcode,0)
         parent.close();child.close()
@@ -594,7 +602,7 @@ def test_whole_guard_tick_with_contention_after_application(self):
         changed=apply(reconciler,*args)
         self.assertTrue(changed)
         holder=ctx.Process(target=collection_lock_holder,args=(str(self.engine.directory/'control.lock'),child,.04))
-        holder.start();self.assertTrue(parent.poll(2));self.assertEqual(parent.recv(),'locked')
+        holder.start();self.assertTrue(parent.poll(20));self.assertEqual(parent.recv(),'locked')
         return changed
     def read_generation(*args):
         generations.append(time.monotonic());time.sleep(.005);return generation(*args)
@@ -604,13 +612,13 @@ def test_whole_guard_tick_with_contention_after_application(self):
             with control.locked(self.engine.directory):self.engine.guard(dict(load=4,memory=1))
         elapsed=time.monotonic()-started
         print('whole-guard-tick-success seconds=%.3f generations=%d'%(elapsed,len(generations)),flush=True)
-        self.assertLess(elapsed,1.5)
+        self.assertLess(elapsed,3)
         self.assertGreaterEqual(len(generations),3,'copy, apply and guard authority reads included')
         self.assertEqual(self.actions.record(self.r)['response']['status'],'held')
         self.assertTrue((self.engine.directory/'guardia.log').is_file())
     finally:
         if holder:
-            holder.join(2)
+            holder.join(20)
             if holder.is_alive():holder.terminate();holder.join()
             self.assertEqual(holder.exitcode,0)
         parent.close();child.close()

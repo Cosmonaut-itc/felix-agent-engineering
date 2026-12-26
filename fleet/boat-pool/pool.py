@@ -1580,7 +1580,10 @@ class Pool:
                     break
                 self.sleep(min(1 if resume_remaining > 0 or waiting_to_restart else 0.25, remaining))
                 rechecked = False
-            # Sin candidatas, el último error explica la salida. Al vencer la espera, la reserva que frenó al turno.
+            # Sin candidatas, el último error explica la salida. Al vencer la espera, que ninguna reciba ya pruebas
+            # o la reserva que frenó al turno.
+            if candidates and not any(vm.accepts(turn) for vm in candidates):
+                raise self.sick_or(registered, turn, Unavailable('sin_vm', 'sin VM apta o registrada'))
             if candidates and reservation_delayed:
                 raise Unavailable('sin_lugar', 'sin lugar al vencer la espera (una reserva del tren frenó el turno)')
             if last_error is not None:
@@ -1636,7 +1639,7 @@ class Pool:
     @staticmethod
     def sick_or(registered, turn, error):
         causes = [f"{vm.name}: {mark['causa']}" for vm in registered
-                  if vm.apt and vm.name in turn.get('candidatas', (vm.name,))
+                  if vm.apt and not vm.paused and vm.name in turn.get('candidatas', (vm.name,))
                   for mark in (vm.sick(),) if mark is not None]
         return Unavailable('enferma', '; '.join(causes)) if causes else error
 
@@ -1934,6 +1937,14 @@ class Pool:
         return 0 if all(results) else 75
 
     def status(self):
+        # Si Boat no contesta los límites, no se le pregunta otra vez por cada VM: el resto del estado es local.
+        answers = True
+        try:
+            gates = self.gates()
+        except BoatError:
+            answers = False
+            gates = {name: {'valor': None, 'minimo': minimum, 'abierta': False}
+                     for name, minimum in self.thresholds.items()}
         candidates = {vm.name: vm for vm in self.candidates()}
         rows = []
         for vm in self.vms.values():
@@ -1950,8 +1961,9 @@ class Pool:
                         continue
                     row.update(apta=vm.apt, estado='desconocido', arriendos=vm.leases(self.now()))
                     try:
-                        self.check_identity(vm)
-                        row['estado'] = self.observe(vm)
+                        if answers:
+                            self.check_identity(vm)
+                            row['estado'] = self.observe(vm)
                     except (Unavailable, BoatError):
                         pass
                     mark = vm.sick()
@@ -1962,11 +1974,6 @@ class Pool:
                     elif vm.apt and all(lease['clase'] != 'preparar' for lease in row['arriendos']):
                         row['lugares_libres'] = max(0, vm.places - vm.used_places(row['arriendos']))
             rows.append(row)
-        try:
-            gates = self.gates()
-        except BoatError:
-            gates = {name: {'valor': None, 'minimo': minimum, 'abierta': False}
-                     for name, minimum in self.thresholds.items()}
         with lock(self.state / 'espera.lock'):
             reservations = [self.reservation_data(item) for item in self.reservations(self.now())]
         return {'vms': rows, 'puertas': gates, 'reservas': reservations}

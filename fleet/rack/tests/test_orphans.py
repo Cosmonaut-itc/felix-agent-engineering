@@ -1,6 +1,7 @@
 """Huérfanos: /proc y cgroup privados; ningún comando del host."""
 import safety
 import copy
+import errno
 import json
 from pathlib import Path
 import tempfile
@@ -41,6 +42,15 @@ class OrphanTests(unittest.TestCase):
         if fd:
             (folder/'fd').mkdir(exist_ok=True)
             (folder/'fd'/fd).symlink_to('/private/task_logs/7.log')
+
+    def subgroup(self, name, *pids):
+        folder = self.members.parent/name
+        folder.mkdir(parents=True)
+        (folder/'cgroup.procs').write_text(''.join(f'{pid}\n' for pid in pids))
+        # Como en cgroup v2: un proceso sólo figura en su grupo, no en los de arriba.
+        self.ids = [pid for pid in self.ids if pid not in pids]
+        self.members.write_text('\n'.join(map(str, self.ids)))
+        return folder
 
     def read(self):
         return snapshot.desk_orphans(self.data, self.proc, self.cgroup, 'private.service')
@@ -95,6 +105,76 @@ class OrphanTests(unittest.TestCase):
         with patch.object(snapshot.time, 'sleep', side_effect=lambda _: self.process(10, 1, start=999)):
             with self.assertRaises(ValueError):
                 self.read()
+
+    def test_subgroups_of_the_unit_count_like_the_unit(self):
+        self.process(20, 10)
+        for pid in (30, 31, 32):
+            self.process(pid, 1, rss=100-pid)
+        self.subgroup('load-a', 20, 31)
+        self.subgroup('load-a/nested', 32)
+        rows, total = self.read()
+        self.assertEqual(([row['pid'] for row in rows], total), ([30, 31, 32], 3))
+
+    def test_groups_outside_the_unit_are_not_read(self):
+        self.process(30, 1)
+        self.process(31, 1)
+        self.subgroup('load-a', 30)
+        outside = self.cgroup/'other.service'
+        self.subgroup('../other.service', 31)
+        (self.members.parent/'link').symlink_to(outside)
+        self.assertEqual([row['pid'] for row in self.read()[0]], [30])
+
+    def test_subgroup_removed_between_reads(self):
+        for pid in (30, 31, 32):
+            self.process(pid, 1, rss=100-pid)
+        gone = self.subgroup('load-a', 31)
+        self.subgroup('load-b', 32)
+        def remove(_):
+            (gone/'cgroup.procs').unlink()
+            gone.rmdir()
+        with patch.object(snapshot.time, 'sleep', side_effect=remove):
+            rows, total = self.read()
+        self.assertEqual(([row['pid'] for row in rows], total), ([30, 32], 2))
+
+    def test_subgroup_removed_during_a_read(self):
+        self.process(30, 1)
+        self.process(31, 1)
+        self.subgroup('load-a', 31)
+        original = Path.read_text
+        # El núcleo da ENOENT o ENODEV según en qué momento desaparezca.
+        for code in (errno.ENOENT, errno.ENODEV):
+            def vanishing(path, *args, **kwargs):
+                if path.parent.name == 'load-a':
+                    raise OSError(code, 'gone')
+                return original(path, *args, **kwargs)
+            with self.subTest(code=code), patch.object(Path, 'read_text', vanishing):
+                self.assertEqual([row['pid'] for row in self.read()[0]], [30])
+
+    def test_unreadable_subgroup_is_an_error_not_a_smaller_count(self):
+        self.process(30, 1)
+        self.process(31, 1)
+        self.subgroup('load-a', 31)
+        original = Path.read_text
+        def denied(path, *args, **kwargs):
+            if path.parent.name == 'load-a':
+                raise PermissionError('private path must not leak')
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'read_text', denied), self.assertRaises(PermissionError):
+            self.read()
+
+    def test_many_subgroups_stay_inside_the_budget(self):
+        for number in range(30):
+            self.subgroup(f'load-{number}')
+        clock = [0.0]
+        original = Path.read_text
+        def slow(path, *args, **kwargs):
+            if path.name == 'cgroup.procs':
+                clock[0] += .1
+            return original(path, *args, **kwargs)
+        with patch.object(Path, 'read_text', slow), patch.object(snapshot.time, 'monotonic', side_effect=lambda: clock[0]):
+            with self.assertRaises(TimeoutError):
+                self.read()
+        self.assertLess(clock[0], snapshot.ORPHANS_BUDGET + .15)
 
     def test_real_total_limit_and_rss_order(self):
         for pid in range(100, 170):
@@ -159,7 +239,7 @@ class OrphanTests(unittest.TestCase):
         self.addCleanup(release.set)
         def stuck(path, *args, **kwargs):
             if path == self.members:
-                release.wait(5)
+                release.wait(8)
             return original(path, *args, **kwargs)
         def commands(argv, **kwargs):
             return '10\n' if argv[0] == 'systemctl' else json.dumps(dict(groups={}, tasks={}))
@@ -171,7 +251,7 @@ class OrphanTests(unittest.TestCase):
                 patch.object(snapshot, 'desk_guard', return_value=None):
             result = snapshot.collect('linux', 'desk', pueue='/fake/pueue', home=self.root,
                                       proc=self.proc, cgroup=self.cgroup, pueue_unit='private.service')
-        self.assertLess(time.monotonic() - begin, snapshot.ORPHANS_BUDGET + .3)
+        self.assertLess(time.monotonic() - begin, snapshot.ORPHANS_BUDGET + 3)
         self.assertEqual((result['orphans'], result['orphans_total']), ([], 0))
         self.assertEqual(result['errors'], [dict(stage='orphans', message='Lectura fallida: TimeoutError')])
         self.assertEqual(serve.validate_snapshot(result, 'desk'), result)

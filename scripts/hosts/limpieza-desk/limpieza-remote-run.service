@@ -1,0 +1,10 @@
+[Unit]
+Description=Limpieza de copias viejas de ~/remote-run/work (SEN-6836)
+
+[Service]
+Type=oneshot
+Nice=15
+IOSchedulingClass=idle
+# El «-»: si Windows no responde, la limpieza de copias sigue.
+ExecStart=-%h/.local/bin/temporales-android.sh
+ExecStart=%h/.local/bin/limpieza-remote-run.sh

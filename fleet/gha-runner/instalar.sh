@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones. Token por stdin.
+# Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones|cuenta-salud. Token por stdin.
 set +x
 set -euo pipefail
 modo=instalar
 case "${1:-}" in --seco|--retirar) modo=$1; shift ;; esac
 papel=${1:-}
 fallo() { echo "gha-runner: $1" >&2; exit "${2:-1}"; }
-uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones' 2; }
+uso() { fallo 'Uso: instalar.sh [--seco|--retirar] guard|guard-2|tren|datos|hasito-noche|hasito-ci|migraciones|cuenta-salud' 2; }
 [ "$#" -eq 1 ] || uso
 
 encontrado=0
@@ -22,6 +22,7 @@ datos|Darwin arm64|https://github.com/SEN-HASO/Jale|mini-jale-datos|jale-datos|a
 hasito-noche|Darwin arm64|https://github.com/SEN-HASO/Hasito|mini-hasito-noche|hasito-noche|actions-runner-hasito-noche|local.pao.gha-runner-hasito-noche|.local/lib/pao-gha-runner/solo-main.sh
 hasito-ci|Darwin arm64,Linux x86_64|https://github.com/SEN-HASO/Hasito|@host@-hasito-ci|hasito-ci|actions-runner-hasito-ci|local.pao.gha-runner-hasito-ci|-
 migraciones|Linux x86_64|https://github.com/SEN-HASO/Jale|desk-jale-migraciones|jale-migraciones|actions-runner-jale-migraciones|local.pao.gha-runner-jale-migraciones|-
+cuenta-salud|Darwin arm64|https://github.com/SEN-HASO/sen-plataforma|mini-cuenta-salud|cuenta-salud|actions-runner-cuenta-salud|local.pao.gha-runner-cuenta-salud|.local/lib/pao-gha-runner/solo-main-cuenta-salud.sh
 PAPELES
 [ "$encontrado" -eq 1 ] || uso
 
@@ -160,7 +161,8 @@ cargar_servicio() {
         <key>ACTIONS_RUNNER_SVC</key><string>1</string>
         <key>PATH</key><string>$ruta</string>
     </dict>
-    <key>ProcessType</key><string>Standard</string>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>Nice</key><integer>5</integer>
     <key>SessionCreate</key><true/>
 </dict>
 </plist>

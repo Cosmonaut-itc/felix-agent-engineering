@@ -103,6 +103,32 @@ class DeskChannelTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             accion.host_channel.sanitize(request, receipt, 'slots')
 
+    def test_acepta_el_tope_de_noche_de_cada_tabla_y_rechaza_el_ajeno(self):
+        # mitote-tren@2 baja jale de noche: el rack se despliega antes y sigue leyendo la anterior.
+        self.assertEqual({(m, sum(row[m] for row in t.values())) for t in control.DESK_TABLES.values() for m in ('dia', 'noche')},
+                         set(accion.host_channel.DESK_CAPS))
+        views = {}
+        for name, cap in (('mitote-tren@1', 20), ('mitote-tren@2', 16)):
+            other = load_control('table_control', Path(control.__file__), name)
+            p = FakePueue(); p.groups = {g: dict(status='Running', parallel_tasks=n) for g, n in other.desk_profile(self.now).items()}
+            engine = other.MiniControl(p, self.root/name, clock=lambda: self.now,
+                                       generation=lambda: 'linux-proc-v1:' + '1'*64, host='desk')
+            with other.locked(engine.directory): engine.adopt()
+            views[cap] = view = engine.view()
+            safe = accion.host_channel.control(view, 'desk')
+            self.assertEqual((safe['mode'], safe['cap'], safe['tables']), ('noche', cap, view['tables']))
+            request = dict(schema=accion.SCHEMA, op='slots', host='desk', action_id='tope-noche-0001', dry_run=True,
+                           expected={k: view[k] for k in ('revision', 'policy_hash', 'generation', 'mode', 'slots')},
+                           change=dict(group='jale', delta=-1))
+            wire = {k: x for k, x in request.items() if k not in ('schema', 'host')}
+            receipt = engine.handle(dict(wire, schema=other.HOST_SCHEMA))
+            self.assertEqual(accion.host_channel.sanitize(request, receipt, 'slots')['result']['cap'], cap)
+        low, high = views[16], views[20]
+        for bad in (dict(low, cap=20), dict(high, cap=16), dict(low, tables=high['tables']), dict(low, cap=17),
+                    dict(low, tables=dict(low['tables'], dia=low['tables']['noche']))):
+            with self.subTest(cap=bad['cap']), self.assertRaises(ValueError):
+                accion.host_channel.control(bad, 'desk')
+
     def test_linux_generation_token_roundtrips_and_legacy_expected_is_stale(self):
         _, caps=self.actions.post(dict(schema=accion.SCHEMA,op='host_capabilities',host='desk'))
         token=caps['generation']
