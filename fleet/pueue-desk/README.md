@@ -1405,6 +1405,43 @@ grupos y, con ellos llenos, deja de competir. Si una parte del tren no puede arr
 antes. No cambia umbrales, cupos ni prioridades de Pueue, y con presión alta no entra
 nadie. Para revertir basta el controlador anterior: no hay estado nuevo.
 
+**Préstamo de un lugar a `otros` (sólo el desk; apagado de fábrica).** Con el desk tranquilo, la
+guardia arranca por id la siguiente tarea en espera de `otros` y ocupa así un lugar vacío de
+`rapidas`. La tarea conserva su grupo y su id, y `otros` queda en su cupo más uno. Es lo último de la
+pasada y hay a lo más un préstamo a la vez. Se presta si se cumple todo:
+
+- la presión permite reanudar al empezar la pasada y otra vez en los gates de reapertura, y esa
+  segunda muestra tiene al menos 20 GiB de memoria libre;
+- `otros` y `rapidas` están Running, sin razones, marca de pausa ni acción de cliente abierta;
+- `otros` ocupa exactamente su cupo vigente (Running y Paused). Con más ya hay un préstamo; con menos,
+  Pueue arranca sola la siguiente;
+- `rapidas` tiene un lugar libre;
+- ningún otro grupo administrado tiene tareas en fila, y ninguna tarea administrada está Locked;
+- pasaron 60 s desde la última admisión por id y su permiso no está `reserved` ni `unknown`.
+
+Las condiciones sobre la fila se leen otra vez después de la segunda muestra. Entra la que Pueue 4.0.4
+arrancaría: mayor prioridad y, a igual prioridad, menor id, con sus dependencias en Done/Success. La
+hora de encolado no cuenta. Queda la misma ventana no atómica con otros clientes que en la admisión de
+a una: una tarea que entra a `rapidas` después de esa lectura encuentra su lugar libre igual, porque
+el préstamo no cambia ningún cupo.
+
+El préstamo no escribe el permiso, las razones, el deseo ni el turno de apertura. La foto siguiente
+dice si sigue vivo, así que una respuesta perdida no retiene al tren ni a otra admisión; si el arranque
+no tuvo efecto, la pasada siguiente lo intenta de nuevo. Un fallo del préstamo no hace fallar la
+pasada. Si la presión sube después, la guardia pausa como siempre.
+
+El interruptor es el archivo `~/.local/state/pao/pueue-desk/prestamo`, que dice `sombra` o `activo`, con
+un salto final opcional. En `sombra` se evalúa todo y se registra lo que se habría prestado, sin
+arrancar nada. Para apagarlo, borrar el archivo: rige desde la pasada siguiente y la tarea ya
+prestada termina normal. Ausente, ilegible o con otro texto está apagado y no cuesta lecturas.
+
+En `guardia.log`, `prestamo_intento` se escribe antes del arranque y `prestamo` después, con
+`tick_id`, `grupo`, `id`, `modo`, `presion`, `cupos` y `ocupadas` de los dos grupos (antes del préstamo).
+`resultado` es `confirmed` si la tarea se vio en marcha o terminada, o `unknown`. Un intento sin su
+línea `prestamo` no llegó a arrancar o falló el registro. `sombra` escribe sólo `prestamo`, sin
+`resultado`, en cada pasada en que habría prestado: la misma tarea puede repetirse. Cuando no se
+presta no hay línea ni bloqueo.
+
 **Recuperación operativa de unknown.** Primero mantener `maintenance`, detener
 los dos timers/oneshots y tomar el mismo `control.lock`. Inspeccionar una
 proyección privada de la fila y de la tarea: generación, id, grupo,

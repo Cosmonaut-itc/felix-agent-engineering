@@ -57,6 +57,19 @@ class SnapshotTrickleTests(unittest.TestCase):
         self.assertEqual(guard['status'],'incomplete')
         self.assertIsNone(self.read_guard(NOW+121)['last_result'])
 
+    def test_loan_lines_of_the_guard_change_nothing(self):
+        before=self.guard()
+        self.assertEqual(before['status'],'fresh')
+        decision,summary=self.log.read_text().splitlines(keepends=True)
+        for mode in ('activo','sombra'):
+            loan=dict(utc=AT,tick_id=TICK,grupo='otros',id=7,modo=mode,presion=dict(io=0,cpu=0,memory=20*1024**3),
+                      cupos=dict(otros=3,rapidas=3),ocupadas=dict(otros=3,rapidas=0))
+            lines=json.dumps(dict(loan,evento='prestamo_intento'))+'\n'+json.dumps(dict(loan,evento='prestamo',resultado='confirmed'))+'\n'
+            for text in (decision+lines+summary,decision+summary+lines):
+                with self.subTest(mode=mode,text=text):
+                    self.log.write_text(text)
+                    self.assertEqual(self.guard(),before)
+
     def test_own_group_admission_and_blocker_are_published(self):
         for group in ('caja', 'mitote-tren'):
             with self.subTest(group=group):

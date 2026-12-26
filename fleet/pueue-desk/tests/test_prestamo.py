@@ -1,0 +1,343 @@
+"""A quiet desk lends one empty `rapidas` place to the next `otros` task, and nothing else changes."""
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+import unittest
+import test_desk_slots
+from test_desk_slots import BOOT, CONTROL_SOURCE, DeskFixture, load_source
+
+with tempfile.TemporaryDirectory(dir='/tmp') as folder:
+    control = load_source(Path(folder)/'control.py', 'shipped_control_prestamo', CONTROL_SOURCE)  # active table, not pinned
+SECOND = 1_000_000_000
+GIB = 1024**3
+OTHERS = [g for g in control.GROUP_LIMITS if g != 'otros']
+SHA = '0af444a76ae905527a2e07e5898db96fa7732497'
+PART = 'run=suite-'+'3'*54+'-'+'a'*24+f'-candidato repo={SHA} sha={SHA[:7]}'
+
+
+class PrestamoTests(DeskFixture):
+    def setUp(self):
+        shipped = patch.object(test_desk_slots, 'control', control)
+        shipped.start(); self.addCleanup(shipped.stop)
+        super().setUp()
+        self.now -= 3600  # leave schedule boundaries out
+        self.engine.reconcile()
+        self.low = dict(self.low, memory=20*GIB)
+        self.high = dict(self.low, cpu=90)
+        self.tasks, self.lost, self.silent, self.reads, self.statuses = {}, None, False, 0, 0
+        self.gate_sample = self.at_sample = self.at_photo = None
+        real_status, real_call = self.p.status, self.p.call
+        def status():
+            self.statuses += 1
+            if self.silent:raise subprocess.CalledProcessError(1, ['double'])
+            if self.reads == 2 and self.at_photo:  # the snapshot that follows the gate's sample
+                hook, self.at_photo = self.at_photo, None
+                hook()
+            return dict(real_status(), tasks=copy.deepcopy(self.tasks))
+        def call(*args):
+            if args[0] == 'start' and len(args) == 2:
+                self.p.calls.append(args)
+                if self.lost != 'sin efecto':self.run_task(args[1])
+                self.silent = self.lost == 'sin respuesta'
+                if self.lost:raise subprocess.CalledProcessError(1, ['double'], stderr='SECRET-SENTINEL')
+            else:real_call(*args)
+        def pressure(proc):
+            self.reads += 1
+            if self.reads == 1:return self.sample
+            if self.at_sample:self.at_sample()
+            return self.gate_sample or self.sample
+        self.p.status, self.p.call = status, call
+        sensor = patch.object(control, 'pressure', side_effect=pressure)
+        sensor.start(); self.addCleanup(sensor.stop)
+        self.quota(3)
+        for ident in (1,2,3):self.queue(ident, 'otros', run=True)
+        self.queue(4, 'otros'); self.queue(5, 'otros')
+        self.switch('activo')
+
+    def quota(self, places):
+        target = dict(control.desk_profile(self.now), otros=places)
+        self.set_desire(target)
+        self.p.groups['otros']['parallel_tasks'] = places
+
+    def switch(self, text):(self.engine.directory/'prestamo').write_text(text)
+
+    def queue(self, ident, group, run=False, **fields):
+        stamp = control.utc_at(self.now-1000+ident)
+        self.tasks[str(ident)] = dict(dict(id=ident, group=group, priority=0, created_at=stamp, dependencies=[], label=None,
+                                           envs={'PRIVATE':'SECRET-SENTINEL'}, command='SECRET-SENTINEL', path='SECRET-SENTINEL',
+                                           status={'Queued':{'enqueued_at':stamp}}), **fields)
+        if run:self.run_task(ident)
+
+    def run_task(self, ident):
+        task = self.tasks[str(ident)]
+        task['status'] = {'Running':dict(enqueued_at=task['status']['Queued']['enqueued_at'],start=control.utc_at(self.now))}
+
+    def done(self, ident, result='Success'):
+        self.tasks[str(ident)]['status'] = {'Done':dict(result=result)}
+
+    def tick(self, readings=None, after=60*SECOND):
+        """One guard process, which must not fail. Returns the ids it started."""
+        self.uptime += after; self.now += after/SECOND
+        self.sample, self.reads, self.silent = readings or self.low, 0, False
+        self.engine = control.MiniControl(self.p, self.engine.directory, clock=lambda:self.now,
+                                          generation=lambda:self.gen, host='desk')
+        self.engine.boot_clock = lambda:(BOOT, self.uptime)
+        before = len(self.p.calls)
+        with control.locked(self.engine.directory):self.engine.guard(None)
+        return [c[-1] for c in self.p.calls[before:] if c[0] == 'start']
+
+    def rows(self, *events):
+        path = self.engine.directory/'guardia.log'
+        return [r for r in map(json.loads, path.read_text().splitlines()) if r['evento'] in (events or ('prestamo_intento','prestamo'))]
+
+    def durable(self):return {k:v for k,v in self.fingerprint().items() if not k.endswith('guardia.log')}
+
+    def permit(self, outcome, completed=None):
+        stamp = control.utc_at(self.now-500)
+        row = dict(boot_id=BOOT, reserved_ns=self.uptime-SECOND, completed_ns=completed, at=stamp, generation=self.gen, grupo='hasito',
+                   id=90, created_at=stamp, enqueued_at=stamp, outcome=outcome)
+        confirmed = dict(at=stamp, grupo='hasito', id=90) if outcome == 'confirmed' else None
+        self.engine._save_admission(dict(version=1, last_attempt=row, last_confirmed=confirmed))
+
+    def test_quiet_desk_lends_one_place_and_records_it(self):
+        self.queue(6, 'rapidas', run=True)
+        before = self.durable()
+        self.assertEqual(self.tick(), [4])
+        self.assertEqual(self.durable(), before)
+        intent, loan = self.rows()
+        common = dict(tick_id=loan['tick_id'], grupo='otros', id=4, modo='activo', presion=self.low,
+                      cupos=dict(otros=3,rapidas=3), ocupadas=dict(otros=3,rapidas=1))
+        self.assertEqual(intent, dict(common, utc=intent['utc'], evento='prestamo_intento'))
+        self.assertEqual(loan, dict(common, utc=loan['utc'], evento='prestamo', resultado='confirmed'))
+        summary = self.rows('guard_fin')[-1]
+        self.assertEqual(summary, dict(utc=summary['utc'], evento='guard_fin', tick_id=loan['tick_id'], bloqueos=[]))
+        self.assertNotIn('SECRET-SENTINEL', (self.engine.directory/'guardia.log').read_text())
+
+    def test_live_loan_is_the_only_one_until_the_group_is_back_to_its_quota(self):
+        for places in (2,3):
+            with self.subTest(places=places):
+                self.tasks.clear(); self.quota(places)
+                for ident in range(places):self.queue(ident, 'otros', run=True)
+                for ident in (10,11,12):self.queue(ident, 'otros')
+                self.assertEqual([self.tick() for _ in range(3)], [[10],[],[]])
+                self.done(0)
+                self.assertEqual([self.tick() for _ in range(2)], [[11],[]])
+
+    def test_below_its_quota_pueue_starts_the_next_one_itself(self):
+        self.done(1)
+        self.assertEqual(self.tick(), [])
+
+    def test_paused_tasks_keep_their_place(self):
+        self.tasks['1']['status'] = {'Paused':self.tasks['1']['status']['Running']}
+        self.assertEqual(self.tick(), [4])
+        self.done(4)
+        for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
+        self.tasks['6']['status'] = {'Paused':self.tasks['6']['status']['Running']}
+        self.assertEqual(self.tick(), [])
+
+    def test_switch_accepts_one_final_newline(self):
+        for text in ('activo','activo\n'):
+            with self.subTest(text=text):
+                self.switch(text)
+                self.assertEqual(self.tick(), [4]); self.done(4); self.queue(4, 'otros')
+
+    def test_switch_off_reads_nothing_else(self):
+        state = self.state(); state['startup_version'] = 1
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        path = self.engine.directory/'prestamo'
+        with patch.object(control.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as run:
+            def cost():
+                self.statuses = 0; run.reset_mock()
+                started = self.tick()
+                return started, self.statuses, self.reads, run.call_count
+            with patch.object(control.MiniControl, '_lend'):plain = cost()
+            path.unlink()
+            self.assertEqual(cost(), plain)
+            path.mkdir()
+            self.assertEqual(cost(), plain)
+            path.rmdir()
+            for text in ('','\n','activo\n\n','activo ',' activo','Activo','activo\r\n','activosombra','si','\xff'):
+                with self.subTest(text=text):
+                    self.switch(text)
+                    self.assertEqual(cost(), plain)
+            self.switch('activo'); path.chmod(0)
+            if not os.access(path, os.R_OK):self.assertEqual(cost(), plain)
+            path.chmod(0o600)
+            self.assertEqual(self.rows(), [])
+            self.assertEqual(cost(), ([4], plain[1]+3, 2, plain[3]+1))
+            self.assertEqual(cost(), plain)  # with a live loan the pass's own snapshot is enough
+
+    def test_shadow_writes_one_line_and_starts_nothing(self):
+        self.switch('sombra\n')
+        before = self.durable()
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(self.durable(), before)
+        row, = self.rows()
+        self.assertEqual(row, dict(utc=row['utc'], evento='prestamo', tick_id=row['tick_id'], grupo='otros', id=4, modo='sombra', presion=self.low,
+                                   cupos=dict(otros=3,rapidas=3), ocupadas=dict(otros=3,rapidas=0)))
+        self.queue(6, 'hasito')
+        self.assertEqual(self.tick(), [])
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_pressure_must_allow_reopening_twice_with_room_to_spare(self):
+        for first, second in ((dict(self.low,cpu=22),None), (self.high,None), (self.low,dict(self.low,cpu=22)), (self.low,self.high),
+                              (self.low,dict(self.low,memory=20*GIB-1))):
+            with self.subTest(first=first, second=second):
+                self.gate_sample = second
+                self.assertEqual(self.tick(first), [])
+                self.gate_sample = None
+                for row in self.p.groups.values():row['status'] = 'Running'
+                self.tick(self.low); self.tasks['4']['status'] = {'Queued':{'enqueued_at':self.tasks['4']['created_at']}}
+        self.gate_sample = self.low
+        self.assertEqual(self.tick(dict(self.low,memory=8*GIB)), [4])  # only the gate's sample needs the 20 GiB
+
+    def test_both_groups_must_be_open_and_free_of_holds(self):
+        for group in ('otros','rapidas'):
+            with self.subTest(group=group, hold='paused'):
+                self.p.groups[group]['status'] = 'Paused'
+                self.assertEqual(self.tick(), [])
+                self.p.groups[group]['status'] = 'Running'
+                self.hold(group, [])
+            with self.subTest(group=group, hold='reason'):
+                self.hold(group, ['manual'])
+                self.assertEqual(self.tick(), [])
+                self.hold(group, [])
+            with self.subTest(group=group, hold='mark'):
+                self.engine.fence_pause(group)
+                self.assertEqual(self.tick(), [])
+                self.engine.pause_fence(group).unlink(); self.hold(group, [])
+            with self.subTest(group=group, hold='client'), \
+                    patch.object(control.MiniControl, 'client_blocked', lambda engine, name, opening=False:name == group):
+                self.assertEqual(self.tick(), [])
+        self.assertEqual(self.tick(), [4])
+
+    def hold(self, group, reasons):
+        state = self.state(); state['reasons'][group] = reasons
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+
+    def test_full_rapidas_lends_nothing(self):
+        for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
+        self.assertEqual(self.tick(), [])
+        self.done(6)
+        self.assertEqual(self.tick(), [4])
+
+    def test_work_waiting_in_any_other_managed_group_keeps_the_place(self):
+        for group in OTHERS:
+            with self.subTest(group=group):
+                self.queue(6, group, label=PART if group == 'mitote-tren' else None)
+                self.assertEqual(self.tick(), [])
+                self.tasks['6']['status'] = {'Locked':dict(previous_status=self.tasks['6']['status'])}
+                self.assertEqual(self.tick(), [])
+        self.queue(6, 'ajeno')
+        self.queue(7, 'hasito'); self.tasks['7']['status'] = {'Stashed':{'enqueue_at':None}}
+        self.assertEqual(self.tick(), [4])
+
+    def test_admission_permit_is_read_and_respected(self):
+        self.permit('confirmed', self.uptime)
+        self.assertEqual(self.tick(after=60*SECOND-1), [])
+        before = self.durable()
+        self.assertEqual(self.tick(after=1), [4])
+        self.assertEqual(self.durable(), before)
+        self.done(4); self.queue(4, 'otros')
+        for outcome in ('reserved','unknown'):
+            with self.subTest(outcome=outcome):
+                self.permit(outcome)
+                before = self.durable()
+                self.assertEqual(self.tick(after=600*SECOND), [])
+                self.assertEqual(self.durable(), before)
+
+    def test_pass_that_admitted_a_train_part_lends_nothing(self):
+        self.p.groups['mitote-tren']['status'] = 'Paused'; self.hold('mitote-tren', ['pressure'])
+        self.queue(6, 'mitote-tren', label=PART)
+        self.assertEqual(self.tick(), [6])
+        self.assertEqual(self.tick(after=60*SECOND-1), ['mitote-tren'])  # its empty group opens as usual
+        self.assertEqual(self.tick(after=1), [4])
+
+    def test_next_task_follows_pueue_order(self):
+        self.queue(6, 'otros', priority=5); self.queue(7, 'otros', priority=5); self.queue(8, 'otros', priority=9, dependencies=[1])
+        self.queue(9, 'otros', priority=-1); self.queue(10, 'otros', priority=10, dependencies=[99])
+        self.tasks['4']['status'] = {'Queued':{'enqueued_at':control.utc_at(self.now)}}  # the last one queued keeps its id order
+        order = []
+        for _ in range(5):
+            order += self.tick()
+            self.done(order[-1])
+        self.assertEqual(order, [6,7,4,5,9])
+        self.done(1, dict(Failed=1)); self.queue(11, 'otros', run=True)
+        self.assertEqual(self.tick(), [])
+        self.done(1)
+        self.assertEqual(self.tick(), [8])
+
+    def test_change_between_the_first_snapshot_and_the_start_cancels_the_loan(self):
+        def fill():
+            for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
+        def close():self.p.groups['otros']['status'] = 'Paused'
+        cases = {g:(lambda g=g:self.queue(6, g, label=PART if g == 'mitote-tren' else None)) for g in OTHERS}
+        cases.update(full=fill, finished=lambda:self.done(1), started=lambda:self.run_task(4), closed=close, empty=lambda:(self.tasks.pop('4'),self.tasks.pop('5')))
+        original = copy.deepcopy(self.tasks)
+        for moment in ('at_sample','at_photo'):
+            for name, change in cases.items():
+                with self.subTest(name=name, moment=moment):
+                    self.tasks = copy.deepcopy(original); self.p.groups['otros']['status'] = 'Running'; self.hold('otros', [])
+                    setattr(self, moment, change)
+                    self.assertEqual(self.tick(), [])
+                    self.at_sample = self.at_photo = None
+        self.assertEqual(self.rows(), [])
+
+    def test_schedule_change_in_the_middle_cancels_the_loan(self):
+        def cross():self.now += 3600
+        for moment, lines in (('at_sample',[]), ('at_photo',['prestamo_intento'])):
+            with self.subTest(moment=moment):
+                now = self.now
+                setattr(self, moment, cross)
+                self.assertEqual(self.tick(), [])
+                self.assertEqual([r['evento'] for r in self.rows()], lines)
+                self.at_sample, self.now = None, now
+
+    def test_slow_sequence_never_reaches_the_start(self):
+        slow = patch.object(control, 'GATE_SECONDS', -1); self.addCleanup(patch.stopall)
+        self.at_photo = slow.start
+        self.assertEqual(self.tick(), [])
+        self.assertEqual([r['evento'] for r in self.rows()], ['prestamo_intento'])
+
+    def test_lost_reply_makes_no_second_loan_and_never_holds_the_train(self):
+        self.lost = 'sin respuesta'  # the task runs, but neither the start nor the next status answers
+        self.assertEqual(self.tick(), [4])
+        self.assertEqual(self.rows('prestamo')[-1]['resultado'], 'unknown')
+        self.lost = None
+        self.assertEqual(self.tick(), [])
+        self.p.groups['mitote-tren']['status'] = 'Paused'; self.hold('mitote-tren', ['pressure'])
+        self.queue(6, 'mitote-tren', label=PART)
+        self.assertEqual(self.tick(after=SECOND), [6])
+
+    def test_start_without_effect_retries_the_same_task(self):
+        self.lost = 'sin efecto'
+        self.assertEqual([self.tick(), self.tick()], [[4],[4]])
+        self.assertEqual([r['resultado'] for r in self.rows('prestamo')], ['unknown','unknown'])
+        self.lost = None
+        self.assertEqual([self.tick(), self.tick()], [[4],[]])
+
+    def test_failure_of_the_loan_never_fails_the_pass(self):
+        real = control.log
+        def broken(directory, event, **fields):
+            if event == 'prestamo_intento':raise OSError('disk')
+            return real(directory, event, **fields)
+        with patch.object(control, 'log', broken):self.assertEqual(self.tick(), [])
+        def unreadable():raise RuntimeError('no snapshot')
+        self.at_photo = unreadable
+        self.assertEqual(self.tick(), [])
+        self.assertEqual({r['evento'] for r in self.rows('guard_fin','retenido')}, {'guard_fin'})
+
+    def test_pressure_after_a_loan_pauses_as_always(self):
+        self.assertEqual(self.tick(), [4])
+        self.assertEqual(self.tick(self.high), [])
+        self.assertEqual({g for g in control.GROUP_LIMITS if self.p.groups[g]['status'] == 'Paused'}, set(control.GROUP_LIMITS)-{'rapidas'})
+        self.assertEqual(self.state()['reasons']['otros'], ['pressure'])
+
+
+if __name__ == '__main__':
+    unittest.main()

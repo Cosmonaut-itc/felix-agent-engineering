@@ -1313,6 +1313,7 @@ def prepare_start(engine, queue_path=None, configuration=None, dry_run=False, bo
 ADMISSION_ERRORS = (OSError, sqlite3.Error, ValueError, KeyError, TypeError, ArithmeticError, subprocess.SubprocessError)
 ADMISSION_GAP_NS = 60_000_000_000
 OPENING_GAP_NS = 120_000_000_000  # avg60 needs this long to show what the last opening cost
+LOAN_MEMORY = 20 * 1024**3  # one place above a full `otros` needs far more room than reopening
 # The merge train clones without `origin` into a folder named after the commit, so
 # its runs carry repo=<full sha>; a session's run carries the repository name.
 TRAIN_GROUPS = ('mitote-tren','hasito')
@@ -1356,6 +1357,39 @@ def jale_train_ids(tasks):
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return found
+
+
+def loan_candidate(snapshot):
+    """The `otros` task Pueue would start next, when `rapidas` has a place to lend it; else None.
+
+    `otros` must fill its quota exactly: above it a loan is alive, below it Pueue starts the next
+    one itself. Only `otros` may have work waiting. A Locked task is being edited and may wait too.
+    """
+    groups, busy, waiting = snapshot['groups'], dict(otros=0,rapidas=0), []
+    for task in snapshot['tasks'].values():
+        group = task['group']
+        if group not in GROUP_LIMITS:
+            continue
+        status, = task['status']
+        if status not in ('Queued','Stashed','Locked','Running','Paused','Done'):
+            raise ValueError('Estado desconocido')
+        if status == 'Locked' or status == 'Queued' and group != 'otros':
+            return None
+        if status == 'Queued':
+            waiting.append(task)
+        elif group in busy:
+            busy[group] += status in ('Running','Paused')
+    quota = {g: groups[g]['parallel_tasks'] for g in busy}
+    if (any(groups[g]['status'] != 'Running' for g in busy)
+            or busy['otros'] != quota['otros'] or busy['rapidas'] >= quota['rapidas']):
+        return None
+    ready = [t for t in waiting if all(snapshot['tasks'].get(str(d),{}).get('status',{}).get('Done',{}).get('result') == 'Success'
+                                       for d in t['dependencies'])]
+    if not ready:
+        return None
+    # Pueue 4.0.4 order: priority, then id. The enqueue time does not count.
+    return min(ready,key=lambda t:(-t['priority'],t['id'])), quota, busy
+
 
 GATE_SECONDS = 10
 ADMISSION_CAUSES = {'fresh_sample', 'docker', 'generation', 'desired', 'event', 'admission',
@@ -3073,6 +3107,69 @@ class MiniControl:
         result['evento'] = 'guard_fin'
         return False
 
+    def _loan_mode(self):
+        try:
+            text = (self.directory/'prestamo').read_bytes()
+        except OSError:
+            return None
+        return {b'activo':'activo',b'sombra':'sombra'}.get(text[:-1] if text.endswith(b'\n') else text)
+
+    def _lend(self, snapshot, state, proc, tick):
+        """Start one `otros` task by id in an empty `rapidas` place, above the `otros` quota.
+
+        It writes no state: the next snapshot shows whether the loan is alive, so a lost reply
+        never holds the train or another admission.
+        """
+        mode = self._loan_mode()
+        if mode is None:
+            return
+        try:
+            # The pass's own snapshot saves the Docker check when there is nothing to lend.
+            if loan_candidate(snapshot) is None:
+                return
+            if any(state['reasons'].get(g) or self.fence_reason(g) or self.client_blocked(g) for g in ('otros','rapidas')):
+                return
+            with self.connect() as db:
+                permit = admission_state(db)
+            if permit is None:
+                return
+            attempt = permit['last_attempt']
+            if attempt:
+                # Also covers an admission sent earlier in this pass: it ended just now or is uncertain.
+                if attempt['completed_ns'] is None:
+                    return
+                boot, ns = self._boot_sample()
+                if (ns-attempt['completed_ns'] if boot == attempt['boot_id'] else ns) < ADMISSION_GAP_NS:
+                    return
+            cause, _, sample, started = self._admission_gate(state,proc=proc)
+            if cause or sample['memory'] < LOAN_MEMORY:
+                return
+            found = loan_candidate(self.pueue.status())  # the gate reads Pueue before its sample
+            if found is None:
+                return
+            task, quota, busy = found
+            ident = task['id']
+            fields = dict(tick_id=tick,grupo='otros',id=ident,modo=mode,presion=sample,cupos=quota,ocupadas=busy)
+            if mode == 'activo':
+                log(self.directory,'prestamo_intento',**fields)
+            if time.monotonic()-started > GATE_SECONDS or self._event_stale(state):
+                return
+            if mode == 'activo':
+                fields['resultado'] = 'unknown'
+                try:
+                    self.pueue.call('start',ident)
+                except ADMISSION_ERRORS:
+                    pass  # RPC failure never proves no effect
+                try:
+                    after = self.pueue.status()['tasks'][str(ident)]
+                    if after['created_at'] == task['created_at'] and set(after['status']) <= {'Running','Done'}:
+                        fields['resultado'] = 'confirmed'
+                except ADMISSION_ERRORS:
+                    pass
+            log(self.directory,'prestamo',**fields)
+        except Exception:
+            return  # optional work: no failure here may fail the pass
+
     def _opening_wait(self, state, moment):
         """Cause that retains every heavy group in this pass, or None.
 
@@ -3259,6 +3356,8 @@ class MiniControl:
             if normal == 'mantener' and can_open:
                 if wait:block(wait)
                 else:self._one(state,proc,block,tick,result)
+            if normal == 'reanudar' and can_open:
+                self._lend(snapshot,state,proc,tick)
         except ADMISSION_ERRORS as error:
             failure=error
             block(stage)
