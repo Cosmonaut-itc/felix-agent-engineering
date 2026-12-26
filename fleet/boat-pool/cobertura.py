@@ -7,15 +7,17 @@ Si algo falta, vence o no cuadra, no se publica y el comprobante anterior vence.
 """
 import copy
 import json
+import math
 import re
 import sys
 from datetime import datetime, timezone
 
 import budget
-from admission import POLICY, SESSION_MAX, Deficit, Denied, condition, digest, multiplier, same_factor, weighted
+from admission import POLICY, SESSION_MAX, Deficit, Denied, absence, condition, digest, multiplier
+from admission import partition, same_factor, weighted
 from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
-from pool import Unavailable, atomic_json, lock, stamp
+from pool import Unavailable, atomic_json, lock, missing_sessions, stamp
 
 OPERATOR = 'operador.json'
 STATUS = 'cobertura-estado.json'
@@ -327,7 +329,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         if key in rotated:
             # Tramo de más de 31 días partido en este corte: se cierra donde empieza el siguiente.
             through = rotated[key]
-            proof = f'boat-tramo-{session["vm"]}-{through}'
+            proof = partition(session['vm'], through)
         elif closure is not None:
             need(isinstance(closure, dict), 'cierre declarado inválido')
             through, proof = closure.get('through'), closure.get('prueba')
@@ -347,7 +349,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
             # VM de una política que Boat ya no lista: su coste real sale del
             # saldo vivo. El cierre declara sólo lo ya liquidado.
             through = previous['through'] if previous else start
-            proof = f'boat-ausente-{session["vm"]}-{cutoff}'
+            proof = absence(session['vm'], cutoff)
         else:
             raise Rejected(f'sesión {key[:12]} de {session["vm"]} sin cierre: ni parada en Boat ni cierre declarado')
         whole(through, f'cierre de {key[:12]} sin through entero')
@@ -405,7 +407,14 @@ def current_book(auth, initial):
         return auth.load()
 
 
-def assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until, problems=None):
+def read_limits(pool):
+    """Límites de Boat y los instantes locales entre los que contestó, en ms y hacia fuera."""
+    begin = math.floor(pool.now() * 1000)
+    limits = pool.boat.limits()
+    return limits, dict(desde_ms=begin, hasta_ms=math.ceil(pool.now() * 1000))
+
+
+def assemble(pool, book, generation, limits, reading, observed, cutoff, operator, operator_until, problems=None):
     """El candidato del corte. Con `problems`, anota cada rechazo y devuelve None si hubo alguno."""
     auth = pool.authority
     try:
@@ -440,6 +449,7 @@ def assemble(pool, book, generation, limits, observed, cutoff, operator, operato
             raise
         problems.append(error.reason)
         return None
+    data['lectura'] = reading
     if 'renovacion' in operator:
         data['renovacion'] = operator['renovacion']
     if operator.get('politicas'):
@@ -451,12 +461,12 @@ def build(pool, initial):
     auth = pool.authority
     book = current_book(auth, initial)
     generation = auth.installation()
-    limits = pool.boat.limits()
+    limits, reading = read_limits(pool)
     observed = list(pool.boat.org_inventory(max_pages=10)[0])
     cutoff = int(pool.now())
     need(not book or cutoff > book['cutoff'], 'corte no posterior al asentado; reintenta')
     operator, operator_until = operator_data(auth, cutoff)
-    data = assemble(pool, book, generation, limits, observed, cutoff, operator, operator_until)
+    data = assemble(pool, book, generation, limits, reading, observed, cutoff, operator, operator_until)
     return data, book, (limits, observed)
 
 
@@ -545,7 +555,7 @@ def checked_candidate(pool, problems, notes, generation):
     else:
         notes.append('autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)')
     try:
-        limits = pool.boat.limits()
+        limits, reading = read_limits(pool)
         observed = list(pool.boat.org_inventory(max_pages=10)[0])
     except (BoatError, Unavailable) + INVALID as error:
         problems.append(f'fuente no disponible: {type(error).__name__} {error}')
@@ -566,7 +576,7 @@ def checked_candidate(pool, problems, notes, generation):
     if type(until) is not int or until <= cutoff:
         until = cutoff + int(budget.FRESHNESS.total_seconds())
     known = len(problems)
-    data = assemble(pool, book, generation, limits, observed, cutoff, operator, until, problems)
+    data = assemble(pool, book, generation, limits, reading, observed, cutoff, operator, until, problems)
     if data is None or len(problems) > known:
         return None
     if problems:
@@ -611,7 +621,7 @@ def publish(pool, data, initial):
         raise
 
 
-def record(pool, result, reason, retry, data=None, attempts=0):
+def record(pool, result, reason, retry, data=None, attempts=0, **missing):
     path = pool.state / STATUS
     try:
         before = read(path)
@@ -619,7 +629,9 @@ def record(pool, result, reason, retry, data=None, attempts=0):
         before = {}
     status = dict(en=stamp(pool.now()), resultado=result, motivo=reason, reintento=retry, intentos=attempts,
                   corte=data and data['corte'], vigente_hasta=data and data['vigente_hasta'],
-                  revision=data and data['revision'])
+                  revision=data and data['revision'], **missing)
+    if missing:
+        pool.reject(reason, **missing)
     message = None if result == 'publicado' else f'Cobertura de Boat sin renovar: {reason}. {retry}'
     if message and before.get('aviso') != message:
         pool.deliver_notice(message)
@@ -647,7 +659,7 @@ def attempt(pool, initial):
             if number < ATTEMPTS:
                 continue
             return 75, record(pool, 'rechazado', 'la conciliación rechazó el corte: ' + str(error),
-                              'la siguiente pasada reintenta sola', data, number)
+                              'la siguiente pasada reintenta sola', data, number, **missing_sessions(error))
         if deficit is not None:
             return 75, record(pool, 'deficit', str(deficit), 'revisa la proyección', data, number)
         status = record(pool, 'publicado', None, None, data, number)

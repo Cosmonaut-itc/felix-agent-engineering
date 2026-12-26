@@ -22,6 +22,7 @@ import test_pool as fixture
 import admission as rules
 import authority
 import budget
+import cobertura
 
 pool = fixture.pool
 NOW, NAME, VM, DOS = real.NOW, real.NAME, real.VM, real.DOS
@@ -134,6 +135,87 @@ class SinPlazo(real.Real):
         self.at(7500)
         code, out, err = self.dry()
         self.assertEqual((code, out['resultado'], out['instalacion']), (0, 'publicaria', 'conforme'), err)
+
+    def burned(self, t, consumed):
+        self.clock(NOW + t, consumed=consumed)
+        code, status, _ = self.inside('cobertura')
+        return code, status['motivo'] or ''
+
+    def test_partida_a_los_31_dias_se_exige_entera(self):
+        """El corte que la parte y el siguiente, sin perder un segundo; también tras un hueco entre cortes."""
+        for split in (360, 180 + authority.HORIZON + 2000):
+            with self.subTest(parte=split):
+                self.setUp()
+                self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - rules.SESSION_MAX + authority.HORIZON + 1270))
+                self.start()
+                self.assertEqual(self.burned(180, 90)[0], 0)
+                self.assertEqual(len(keys_of(self.book(), IDLE)), 1)
+                last = 180
+                for t in (split, split + 180):
+                    spent = (t - last) // 2
+                    for fall in (0, spent - 1):
+                        code, reason = self.burned(t, last // 2 + fall)
+                        self.assertEqual(code, 75, (t, fall))
+                        self.assertIn('cruce de saldo incompatible', reason)
+                        self.assertIn(f'faltan {spent - fall} s', reason)
+                    self.assertEqual(self.burned(t, t // 2), (0, ''))
+                    self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
+                    last = t
+
+    def test_partida_con_otra_referencia_se_exige_igual(self):
+        """Que la VM sigue lo dicen los dos tramos contiguos, no el texto con que se cierra el primero."""
+        self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - rules.SESSION_MAX + authority.HORIZON + 1270))
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        before = self.book()
+        for consumed, code in ((90, 75), (179, 75), (180, 0)):
+            self.clock(NOW + 360, consumed=consumed)
+            data, _, _ = cobertura.build(self.authority_pool()[0], False)
+            old, = data['liquidaciones']
+            self.assertEqual(old['proof'], rules.partition(IDLE, NOW + 360))
+            old['proof'] = 'cierre-verificado'
+            pool.atomic_json(self.proof, data)
+            got, _, err = self.inside('conciliar')
+            self.assertEqual(got, code, err)
+            if code:
+                self.assertIn(f'faltan {180 - consumed} s', err)
+                self.assertEqual(self.book(), before)
+
+    def test_partida_de_una_vista_en_transito_se_exige_igual(self):
+        self.h.api.sandbox(IDLE, state='error',
+                           createdAt=pool.stamp(NOW - rules.SESSION_MAX + authority.HORIZON + 1270))
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        self.h.api.sandbox(IDLE, state='idle')
+        code, reason = self.burned(360, 179)
+        self.assertEqual(code, 75)
+        self.assertIn('faltan 1 s', reason)
+        self.assertEqual(self.burned(360, 180), (0, ''))
+        self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
+
+    def test_medio_segundo_por_corte_no_se_pierde(self):
+        """A 0.5 por segundo y con tramos impares, el saldo entero baja 90 o 91."""
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        for t, consumed in ((361, 180), (542, 271), (723, 361), (904, 452)):
+            code, reason = self.burned(t, consumed - 1)
+            self.assertEqual(code, 75, t)
+            self.assertIn('faltan 1 s', reason)
+            self.assertEqual(self.burned(t, consumed), (0, ''))
+
+    def test_parada_y_arranque_no_heredan(self):
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        self.h.api.sandbox(IDLE, state='archived', stoppedAt=pool.stamp(NOW + 300))
+        self.assertEqual(self.burned(360, 150), (0, ''))
+        self.h.api.sandbox(IDLE, state='idle', stoppedAt=None)
+        # Recién vista viva: hasta este corte no se le exige nada, y desde él sí.
+        self.assertEqual(self.burned(540, 150), (0, ''))
+        self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
+        code, reason = self.burned(720, 150 + 89)
+        self.assertEqual(code, 75)
+        self.assertIn('faltan 1 s', reason)
+        self.assertEqual(self.burned(720, 150 + 90), (0, ''))
 
     def test_p1b_creada_hace_mas_de_31_dias(self):
         self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - 40 * DAY))

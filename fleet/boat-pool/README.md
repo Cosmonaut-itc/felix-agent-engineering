@@ -218,10 +218,77 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   `seconds` ya descontado, `closed` y referencia `proof`. Acredita el prefijo
   hasta el corte o el cierre físico definitivo sin emisor pendiente. Repetir
   la fila conserva la liquidación. Desde el primer corte la suma de los
-  prefijos de todas las sesiones dentro del ciclo debe caber en la cuota
-  menos el saldo restante, en segundos ponderados. Al renovar se cuentan
+  prefijos de todas las sesiones dentro del ciclo, contados hasta la lectura
+  del saldo, debe caber en la cuota menos el saldo restante, en segundos
+  ponderados. Al renovar se cuentan
   sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
+- `lectura` da, en milisegundos enteros del reloj local, los instantes entre los
+  que Boat contestó el saldo (`desde_ms`, `hasta_ms`). Un corte sin ellos, o con
+  instantes invertidos, posteriores al corte o futuros, no se concilia. Tampoco
+  uno cuya lectura empieza antes del segundo del corte asentado, o cuando la
+  lectura de ese corte no había terminado: no mide lo gastado desde entonces.
+
+El saldo se lee antes que el inventario, así que siempre es anterior al `corte`,
+y no siempre por los mismos segundos. Por eso el cruce entre dos cortes no usa
+sus horas: exige que el saldo haya bajado al menos lo que gastaron, entre la
+lectura anterior y la nueva, las sesiones que ya estaban en el inventario del
+corte anterior, vivas o en tránsito, y que en el nuevo están vivas, sin margen.
+Quién está viva sale del inventario que la autoridad lee de Boat al publicar, no
+del comprobante. A una VM recién encendida, en tránsito, apagada o que falta no
+se le exige nada en ese cruce: Boat puede listarla sin descontarla. Una sesión
+recién vista se exige desde el instante en que la autoridad la vio, si en el
+corte siguiente está viva. Si una sesión se cierra y otra de la misma VM empieza
+justo donde acaba, la VM no paró: la nueva se exige desde donde se exigía la
+cerrada, diga lo que diga `proof`, y la autoridad comprueba que tenga la misma
+identidad y factor. Así se parte a los 31 días la de una VM ajena, y un cierre
+con esa referencia y sin ese tramo contiguo se rechaza. Si un corte vio la VM
+parada, el arranque siguiente es otra sesión y no hereda nada.
+
+Boat mide el saldo en algún punto de la lectura, y el libro no sabe en cuál. Guarda
+el último que la baja permite: el final de la lectura o, si es antes, el instante
+hasta el que la baja cubre el gasto de las sesiones exigidas. El cruce siguiente
+exige desde ahí, así que dos cortes no pueden repartirse el mismo rato de lo
+exigido. El saldo viene en segundos enteros: la fracción que la baja no cubrió se
+exige en el corte siguiente, sólo a las que ya gastaban entonces. Ese instante es
+exacto y el mismo para todas, sin redondear, así que nada se perdona por muchos
+cortes que pasen ni porque una de ellas se apague. Si hay una VM no exigida, su
+gasto puede tapar el rato de la lectura, y eso sale en el evento de abajo.
+
+El saldo es uno para toda la cuenta, y de ahí sale un límite: lo que gastó una
+VM no exigida puede tapar lo que Boat no descontó de otra que sigue viva. Si A
+sigue viva y gastó 200 segundos, B se apagó tras gastar 300 y el saldo baja 300,
+el corte pasa, aunque pueden faltar 200 de A. También es lo que se ve si Boat
+dejó de contar a B antes de su parada, y los datos no distinguen un caso del
+otro. Lo tapado nunca pasa de lo que gastaron las no exigidas en ese tramo, y no
+se arrastra: el corte siguiente exige entero lo de A. Cada corte asentado así
+deja un evento `baja_tapada` en `eventos.jsonl` del directorio de estado, con
+las VM recién encendidas, en tránsito o apagadas que gastaron en el tramo
+(`vms`), los segundos ponderados que faltaron (`faltan`) y lo que gastaron ellas
+(`tope`), los dos sin la fracción: lo que no llega a un segundo en un corte no se
+dice. Cada VM lleva `nueva`: `true` si su sesión no estaba en el corte
+anterior, para distinguir un encendido de un apagado. También lo producen un
+encendido o un apagado normal si Boat no los descuenta enteros, o si la lectura
+del saldo tarda. Si el evento no se puede escribir, el corte sigue publicado y
+se avisa.
+
+Lo que se cobra sigue contando hasta el corte o la parada. Lo que cada sesión
+del libro gastó entre la lectura y el corte, que el saldo leído aún no refleja,
+se resta del crédito disponible en ese corte. De una VM que Boat dejó de listar
+no se sabe cuándo paró: se le cuenta hasta el corte que la cierra. Una que
+apareció y desapareció sin salir en ningún inventario no se puede contar: su
+gasto llega con el saldo siguiente. El libro guarda `lectura` dentro de `cycle`
+y le añade `vivas_us`: desde qué instante, en microsegundos, exigir gasto a cada
+sesión del inventario, viva o en tránsito, si en el corte siguiente está viva.
+También `cuenta_us`: hasta qué instante contó el gasto de las no exigidas. Los
+calcula la autoridad, no el comprobante. El que no cae en un microsegundo se
+escribe como fracción exacta (`numerador/denominador`). Si su divisor pasa de
+12,000 bits, el corte se rechaza con ese motivo en vez de redondear, y el pool
+deja de conceder al vencer el anterior. Vuelve con un corte cuya baja cubra la
+lectura entera o con el ciclo siguiente. El primer corte sobre un libro que no
+trae `vivas_us` compara los dos cortes, como hacían las versiones anteriores, y
+si se rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto
+bajó el saldo, cuánto se exigía, en qué tramo y cuánto faltó.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un
 corte o una respuesta perdida, ni el paso del tiempo ni observar READY
@@ -363,6 +430,10 @@ La declaración del operador contiene:
   otro corte. Si no cabe o no casa, la autoridad pide otro corte (Refresh):
   `pedir` hace una pasada síncrona y reintenta una vez, y `vigilar` mantiene
   la VM cubierta. Nunca bloquea el libro.
+  Una VM ajena del corte que ya no está viva no pide otro corte: sigue contada
+  al máximo hasta el siguiente. Si Boat la muestra parada sin un `stoppedAt`
+  dentro de su fin acreditado, o ya no la lista y ese fin pasó, sí lo pide. Si la que falta es del pool, o su fila no deja
+  saber de quién es, sí lo pide. Al publicar, el inventario debe ser exacto.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política
   que Boat deja de listar se cierra sola con lo ya liquidado. Una sesión viva
@@ -394,7 +465,10 @@ rechaza el corte ya publicado, el generador restituye el anterior mientras
 siga asentado y reintenta hasta tres veces. Cada pasada deja el resultado,
 el motivo y la condición de reintento en
 `~/.local/state/boat-pool/cobertura-estado.json`. Cada motivo nuevo se avisa
-una vez en `avisos.log` y por notificación.
+una vez en `avisos.log` y por notificación. Cuando el rechazo es porque faltan
+sesiones en Boat, el motivo las cuenta y las nombra, y el estado y el evento
+`rechazo` llevan `faltantes`: `id`, `nombre`, `repo` y `pool` (`true`, `false` o
+`null` si no se sabe).
 
 El LaunchAgent `local.pao.boat-cobertura` ejecuta `boat-pool cobertura` al
 cargar y cada 180 s. El comprobante vale hasta 900 s y nunca pasa del fin del
@@ -411,7 +485,9 @@ bloquea el libro: espera a que se asiente y repite el paso sobre la misma VM,
 sin soltarla ni encender otra. Lo repite hasta tres veces y, si no basta, hace
 una pasada propia. Si aun así cambia, sale con 75. Encender una VM y renovar un
 arriendo siguen la misma regla, y `despertar` vuelve a comprobar su lote en cada
-intento. Repetir una corrida ya concedida también espera, y devuelve el mismo
+intento. Un arranque que encuentra un corte que ya no sirve hace también una sola
+pasada propia y un solo reintento, tras confirmar de nuevo la demanda y las
+reservas. Repetir una corrida ya concedida también espera, y devuelve el mismo
 arriendo. Justo antes de cada arranque y de cada concesión, `pedir` vuelve a
 mirar la fila y las reservas de lote, haya o no corte nuevo. Un latido que
 espera un corte no detiene la fila. El LaunchAgent nunca usa `--inicio`.

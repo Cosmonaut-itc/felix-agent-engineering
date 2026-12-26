@@ -75,6 +75,18 @@ class Refresh(Denied):
     """El corte sigue íntegro, pero vencido o anterior a un efecto acotado. Pide otro corte, no bloquea."""
 
 
+class Missing(Refresh):
+    """Faltan en Boat sesiones que el corte da por vivas. `rows` dice cuáles, para el evento."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        ours = sum(row['pool'] is True for row in rows)
+        unknown = sum(row['pool'] is None for row in rows)
+        names = ', '.join(f'{row["nombre"]} ({row["id"]})' for row in rows)
+        super().__init__(f'sesiones sin correspondencia física: faltan {len(rows)}, {ours} del pool y '
+                         f'{unknown} de dueño desconocido: {names}')
+
+
 class Moved(Refresh):
     """Otro corte entró o se está asentando a mitad de la operación. Repetirla con él basta."""
 
@@ -125,6 +137,16 @@ def condition(state):
 def billing(state):
     """La VM factura o puede facturar. Un estado desconocido cuenta como que factura."""
     return condition(state) != 'detenido'
+
+
+def absence(vm, cutoff):
+    """Prueba del cierre, en ese corte, de una VM de política que Boat ya no lista."""
+    return f'boat-ausente-{vm}-{cutoff}'
+
+
+def partition(vm, through):
+    """Prueba del cierre de un tramo de más de 31 días de una VM que sigue encendida: otro empieza ahí."""
+    return f'boat-tramo-{vm}-{through}'
 
 
 def multiplier(value):
@@ -350,11 +372,11 @@ def check_deadline(vm, row, limit):
     raise Refresh('plazo fuera de la expansión del libro')
 
 
-def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
+def physical_inventory(data, observed, covered=None, *, now=None, ours=frozenset()):
     """Una fila por VM viva del corte, antes de elegir un destino. Sólo incluidos.
 
     Al publicar, toda VM que factura está en el corte, en cualquier estado que
-    no sea de parada. Entre cortes (`between`), un hecho físico que el corte no
+    no sea de parada. Entre cortes (con `now`), un hecho físico que el corte no
     explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva,
     una ajena que cambió o un arranque con más plazo que su expansión. Una VM
     nueva que reclama una política con plaza se cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
@@ -363,6 +385,7 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
     expansión con reserva abierta.
     """
     covered = covered or {}
+    between = now is not None
     sessions = {}
     newcomers = []
     for vm in observed:
@@ -398,10 +421,44 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         sessions[s.key] = s
     if newcomers:
         claim(data, newcomers, observed)
-    if len(sessions) != len(data['sesiones']):
-        # Una VM del corte que ya no está viva sólo reduce gasto.
-        raise Refresh('sesiones sin correspondencia física')
+    missing = absent(data, {s.vm for s in sessions.values()}, ours)
+    # Entre cortes, una VM ajena que ya no está viva sólo reduce gasto: el libro la sigue
+    # contando al máximo hasta el corte siguiente. Una del pool, o de dueño dudoso, pide otro corte,
+    # y también la ajena de la que no consta que parara dentro de su fin.
+    if missing and not (between and all(row['pool'] is False for row in missing)):
+        raise Missing(missing)
+    stopped = {vm.get('id'): vm.get('stoppedAt') for vm in observed if condition(vm['state']) == 'detenido'}
+    for row in missing:
+        key = row['id']
+        end = amount(data['sesiones'][key]['fin'])
+        # De la que Boat ya no lista no se sabe cuándo paró: sólo consta mientras no llegue su fin.
+        if not (stopped_within(stopped[key], end) if key in stopped else now <= end):
+            raise Refresh(f'VM ajena sin parada dentro de su fin acreditado: {key} ({row["nombre"]}), fin {end}, '
+                          + (f'stoppedAt {stopped[key]!r}' if key in stopped else 'Boat no la lista'))
     return sessions
+
+
+def stopped_within(stop, end):
+    try:
+        return budget.boat_second(stop, True) <= amount(end)
+    except budget.INVALID:
+        return False
+
+
+def absent(data, present, ours):
+    """Las sesiones del corte sin VM viva en Boat. `pool`: si es nuestra, o None si la fila no deja saberlo."""
+    rows = []
+    for key, row in data['sesiones'].items():
+        if key in present:
+            continue
+        try:
+            owned = key in ours
+            budget.identifier(row['nombre'])
+            budget.identifier(row['repo'])
+        except budget.INVALID:
+            owned = owned or None
+        rows.append(dict(id=key, nombre=row.get('nombre'), repo=row.get('repo'), pool=owned))
+    return rows
 
 
 def boat_deadline(vm):
