@@ -114,6 +114,14 @@ class Boat:
             raise BoatError('vencimiento de llave sin comprobar')
         return matches[0]['expiresAt']
 
+    def org_machines(self, *, max_pages):
+        """Las máquinas con su costo. `deletedCost` sólo se pide si hay varias páginas que cotejar."""
+        inventory = (self._org_inventory(max_pages=max_pages, include='cost') or
+                     self._org_inventory(max_pages=max_pages, paged=True))
+        if inventory is None:
+            raise BoatError('el inventario cambió entre páginas')
+        return inventory[0]
+
     def org_inventory(self, *, max_pages=None):
         for _ in range(1 if max_pages else 2):
             inventory = self._org_inventory(max_pages=max_pages)
@@ -123,8 +131,8 @@ class Boat:
             raise BoatError('deletedCost cambió entre páginas')
         raise BoatError('deletedCost cambió entre páginas en dos lecturas')
 
-    def _org_inventory(self, *, max_pages=None, verify=True):
-        query = {'limit': 200, 'include': 'cost,deletedCost'}
+    def _org_inventory(self, *, max_pages=None, verify=True, include='cost,deletedCost', paged=False):
+        query = {'limit': 200, 'include': include}
         sandboxes = {}
         cursors = set()
         deleted = None
@@ -136,6 +144,8 @@ class Boat:
             if max_pages and (len(batch) > query['limit'] or
                               (page['hasMore'] and (not batch or len(cursors) + 1 >= max_pages))):
                 raise BoatError('inventario fuera del límite de lectura')
+            if page['hasMore'] and include == 'cost':
+                return None
             if not cursors:
                 deleted = response.get('deletedCost')
             elif response.get('deletedCost') != deleted:
@@ -146,6 +156,9 @@ class Boat:
                     raise BoatError('inventario de la organización inválido')
                 sandboxes[identifier] = sandbox
             if not page['hasMore']:
+                # Tenía varias páginas y ya cabe en una: cambió entre las dos lecturas.
+                if paged and not cursors:
+                    return None
                 if max_pages and cursors and verify:
                     again = self._org_inventory(max_pages=max_pages, verify=False)
                     if again is None or again[1] != deleted or {
