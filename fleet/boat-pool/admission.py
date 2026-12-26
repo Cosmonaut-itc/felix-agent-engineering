@@ -144,6 +144,11 @@ def absence(vm, cutoff):
     return f'boat-ausente-{vm}-{cutoff}'
 
 
+def partition(vm, through):
+    """Prueba del cierre de un tramo de más de 31 días de una VM que sigue encendida: otro empieza ahí."""
+    return f'boat-tramo-{vm}-{through}'
+
+
 def multiplier(value):
     """El multiplicador exacto de un dato de Boat o de la declaración, como Fraction."""
     if isinstance(value, float):
@@ -367,11 +372,11 @@ def check_deadline(vm, row, limit):
     raise Refresh('plazo fuera de la expansión del libro')
 
 
-def physical_inventory(data, observed, covered=None, *, between=False, ours=frozenset()):
+def physical_inventory(data, observed, covered=None, *, now=None, ours=frozenset()):
     """Una fila por VM viva del corte, antes de elegir un destino. Sólo incluidos.
 
     Al publicar, toda VM que factura está en el corte, en cualquier estado que
-    no sea de parada. Entre cortes (`between`), un hecho físico que el corte no
+    no sea de parada. Entre cortes (con `now`), un hecho físico que el corte no
     explica pide otro corte (Refresh) y nunca bloquea el libro: una VM nueva,
     una ajena que cambió o un arranque con más plazo que su expansión. Una VM
     nueva que reclama una política con plaza se cuenta dentro de su cota (`claim`). La única excepción es una VM del pool
@@ -380,6 +385,7 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
     expansión con reserva abierta.
     """
     covered = covered or {}
+    between = now is not None
     sessions = {}
     newcomers = []
     for vm in observed:
@@ -417,15 +423,18 @@ def physical_inventory(data, observed, covered=None, *, between=False, ours=froz
         claim(data, newcomers, observed)
     missing = absent(data, {s.vm for s in sessions.values()}, ours)
     # Entre cortes, una VM ajena que ya no está viva sólo reduce gasto: el libro la sigue
-    # contando al máximo hasta el corte siguiente. Una del pool, o de dueño dudoso, pide otro corte.
+    # contando al máximo hasta el corte siguiente. Una del pool, o de dueño dudoso, pide otro corte,
+    # y también la ajena de la que no consta que parara dentro de su fin.
     if missing and not (between and all(row['pool'] is False for row in missing)):
         raise Missing(missing)
     stopped = {vm.get('id'): vm.get('stoppedAt') for vm in observed if condition(vm['state']) == 'detenido'}
     for row in missing:
         key = row['id']
-        if key in stopped and not stopped_within(stopped[key], data['sesiones'][key]['fin']):
-            raise Refresh(f'VM ajena sin parada dentro de su fin acreditado: {key} ({row["nombre"]}), '
-                          f'stoppedAt {stopped[key]!r}')
+        end = amount(data['sesiones'][key]['fin'])
+        # De la que Boat ya no lista no se sabe cuándo paró: sólo consta mientras no llegue su fin.
+        if not (stopped_within(stopped[key], end) if key in stopped else now <= end):
+            raise Refresh(f'VM ajena sin parada dentro de su fin acreditado: {key} ({row["nombre"]}), fin {end}, '
+                          + (f'stoppedAt {stopped[key]!r}' if key in stopped else 'Boat no la lista'))
     return sessions
 
 

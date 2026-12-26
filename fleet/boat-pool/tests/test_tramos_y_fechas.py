@@ -135,6 +135,46 @@ class SinPlazo(real.Real):
         code, out, err = self.dry()
         self.assertEqual((code, out['resultado'], out['instalacion']), (0, 'publicaria', 'conforme'), err)
 
+    def burned(self, t, consumed):
+        self.clock(NOW + t, consumed=consumed)
+        code, status, _ = self.inside('cobertura')
+        return code, status['motivo'] or ''
+
+    def test_partida_a_los_31_dias_se_exige_entera(self):
+        """El corte que la parte y el siguiente, sin perder un segundo; también tras un hueco entre cortes."""
+        for split in (360, 180 + authority.HORIZON + 2000):
+            with self.subTest(parte=split):
+                self.setUp()
+                self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - rules.SESSION_MAX + authority.HORIZON + 1270))
+                self.start()
+                self.assertEqual(self.burned(180, 90)[0], 0)
+                self.assertEqual(len(keys_of(self.book(), IDLE)), 1)
+                last = 180
+                for t in (split, split + 180):
+                    spent = (t - last) // 2
+                    for fall in (0, spent - 1):
+                        code, reason = self.burned(t, last // 2 + fall)
+                        self.assertEqual(code, 75, (t, fall))
+                        self.assertIn('cruce de saldo incompatible', reason)
+                        self.assertIn(f'faltan {spent - fall} s', reason)
+                    self.assertEqual(self.burned(t, t // 2), (0, ''))
+                    self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
+                    last = t
+
+    def test_parada_y_arranque_no_heredan(self):
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        self.h.api.sandbox(IDLE, state='archived', stoppedAt=pool.stamp(NOW + 300))
+        self.assertEqual(self.burned(360, 150), (0, ''))
+        self.h.api.sandbox(IDLE, state='idle', stoppedAt=None)
+        # Recién vista viva: hasta este corte no se le exige nada, y desde él sí.
+        self.assertEqual(self.burned(540, 150), (0, ''))
+        self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
+        code, reason = self.burned(720, 150 + 88)
+        self.assertEqual(code, 75)
+        self.assertIn('faltan 1 s', reason)
+        self.assertEqual(self.burned(720, 150 + 89), (0, ''))
+
     def test_p1b_creada_hace_mas_de_31_dias(self):
         self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - 40 * DAY))
         self.clock(NOW, 600000)

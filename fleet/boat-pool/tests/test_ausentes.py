@@ -80,8 +80,8 @@ class EntreCortes(Base):
         code, _, err = self.pedir('tras-vencer')
         self.assertEqual((code, self.book()['cutoff'], self.book()['blocked']), (0, NOW + 180, False), err)
 
-    def test_ajena_que_paro_despues_de_su_fin_pide_otro_corte(self):
-        """Con el crédito justo para un arranque: gastó más de lo que se le contó al máximo."""
+    def tight(self):
+        """Tres ajenas con fin en NOW+400 y el crédito justo para un arranque. La VM del pool y la que arranca."""
         need, raw = 2 * (9000 + 100 + authority.RECOUNT), 600000
         for _ in range(2):
             self.setUp()
@@ -90,22 +90,55 @@ class EntreCortes(Base):
             raw -= min(self.book()['projection']['cycles'].values()) - need
         self.assertEqual(min(self.book()['projection']['cycles'].values()), need)
         self.assertEqual(self.published()['sesiones'][AJENA]['fin'], NOW + 400)
+        p, vm = self.authority_pool()
+        dos, = (vm for vm in p.candidates() if vm.id == DOS)
+        return p, vm, dos
+
+    def test_ajena_que_ya_no_se_lista_vale_hasta_su_fin(self):
+        """Después no consta que parara dentro de lo contado, y pide otro corte."""
+        p, vm, dos = self.tight()
+        self.gone(CI_1, CI_2, t=290)
+        self.gone(AJENA, listed=False)
+        before = self.book()
+        for t in (401, 500):
+            self.at(t)
+            for call in (lambda: p.authority.expansion(dos, 'resume', 9000),
+                         lambda: p.authority.reserve(vm, self.vm(), 'vigilar')):
+                with self.subTest(t=t), self.assertRaisesRegex(rules.Refresh, 'Boat no la lista'):
+                    call()
+        self.assertEqual(self.book(), before)
+        self.at(400)
+        p.authority.reserve(vm, self.vm(), 'vigilar')
+        p.authority.expansion(dos, 'resume', 9000)
+        self.assertEqual(len(self.book()['expansions']), 1)
+
+    def test_pedir_corta_otra_vez_si_la_ajena_vencio_sin_listarse(self):
+        self.tight()
+        self.gone(*AJENAS, listed=False)
+        self.at(500)
+        code, _, err = self.pedir('vencida')
+        self.assertEqual((code, self.book()['cutoff']), (0, NOW + 500), err)
+
+    def test_ajena_que_paro_despues_de_su_fin_pide_otro_corte(self):
+        """Con el crédito justo para un arranque: gastó más de lo que se le contó al máximo."""
+        p, vm, dos = self.tight()
         self.gone(CI_1, CI_2, t=290)
         self.gone(AJENA, t=450)
         self.at(500)
         code, _, err = self.pedir('tardia', repo='ejemplo/dos')
         self.assertEqual(code, 75, err)
         self.assertEqual([line for line in self.calls() if line.startswith('POST')], [])
-        p, _ = self.authority_pool()
-        dos, = (vm for vm in p.candidates() if vm.id == DOS)
         for stop in (pool.stamp(NOW + 450), pool.stamp(NOW + 401), None):
             with self.subTest(stop=stop):
                 self.h.api.sandbox(AJENA, state='archived', stoppedAt=stop)
                 with self.assertRaisesRegex(rules.Refresh, 'sin parada dentro de su fin acreditado'):
                     p.authority.expansion(dos, 'resume', 9000)
+                with self.assertRaisesRegex(rules.Refresh, 'sin parada dentro de su fin acreditado'):
+                    p.authority.reserve(vm, self.vm(), 'vigilar')
         book = self.book()
         self.assertEqual((book['cutoff'], book['blocked'], book['expansions']), (NOW + 180, False, {}))
         self.gone(AJENA, t=400)
+        p.authority.reserve(vm, self.vm(), 'vigilar')
         p.authority.expansion(dos, 'resume', 9000)
         self.assertEqual(len(self.book()['expansions']), 1)
 
@@ -144,18 +177,18 @@ class EntreCortes(Base):
         self.assertIn('faltan 2, 1 del pool y 0 de dueño desconocido', str(error))
 
     def test_dueno_ilegible_o_ausente(self):
-        row = dict(nombre='ajena', repo='otro/repo')
+        row = dict(nombre='ajena', repo='otro/repo', fin=NOW)
         data = dict(sesiones={AJENA: row})
-        self.assertEqual(rules.physical_inventory(data, [], between=True), {})
+        self.assertEqual(rules.physical_inventory(data, [], now=NOW), {})
         for change in (dict(repo=None), dict(repo=''), dict(repo=7), dict(nombre=None), dict(nombre='')):
             with self.subTest(change=change), self.assertRaises(rules.Missing) as caught:
-                rules.physical_inventory(dict(sesiones={AJENA: dict(row, **change)}), [], between=True)
+                rules.physical_inventory(dict(sesiones={AJENA: dict(row, **change)}), [], now=NOW)
             self.assertIsNone(caught.exception.rows[0]['pool'])
             self.assertIn('0 del pool y 1 de dueño desconocido', str(caught.exception))
-        for field in row:
+        for field in ('nombre', 'repo'):
             with self.subTest(sin=field), self.assertRaises(rules.Missing) as caught:
                 rules.physical_inventory(
-                    dict(sesiones={AJENA: {k: v for k, v in row.items() if k != field}}), [], between=True)
+                    dict(sesiones={AJENA: {k: v for k, v in row.items() if k != field}}), [], now=NOW)
             self.assertIsNone(caught.exception.rows[0]['pool'])
 
     def test_al_publicar_se_exige_exacto_y_se_dice_cual_falta(self):

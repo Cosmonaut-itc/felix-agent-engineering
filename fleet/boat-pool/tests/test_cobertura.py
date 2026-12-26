@@ -117,10 +117,7 @@ class Generator(unittest.TestCase):
     # -- comprobante válido, conciliado y con plaza -----------------------------
     def test_inaugura_el_contrato_de_referencia(self):
         status = self.inaugurate()
-        # El mismo comprobante que el ejemplo reproducible del contrato v1. De una sesión sin corte previo
-        # sólo consta que vive al cortar, y el corte trunca el segundo.
-        self.ledger.data['lectura']['vivas'] = {
-            rules.digest([key, row['generacion']]): (NOW + 1) * 1000 for key, row in self.ledger.data['sesiones'].items()}
+        # El mismo comprobante que el ejemplo reproducible del contrato v1.
         self.assertEqual(self.published(), self.ledger.data)
         book = self.book()
         self.assertEqual((book['revision'], book['proof'], book['blocked']),

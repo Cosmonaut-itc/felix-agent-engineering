@@ -202,6 +202,9 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   o detenidas salen del inventario vivo. Salir no liquida la generación.
   Por ID en `sesiones` acredita `fuente=incluidos`, generación, identidad, tipo, inicio más
   temprano, factor y `servicio_hasta` absoluto coincidente con `archiveAfter`.
+  `estado` es el que Boat informó al cortar. Dice si la sesión está viva (`ready`,
+  `idle` o `running`) o en tránsito; sin un estado de una de esas dos clases en
+  cada sesión, el corte no se concilia.
   `fin` cubre además `cola_s` hasta el cese de facturación. La prueba
   independiente debe excluir aplicaciones tardías y cubrir preparación,
   transferencia, espera, ejecución, recolección, cancelación y cierre incluso
@@ -224,10 +227,8 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   sólo los tramos posteriores al límite del ciclo. Con 19 400 s disponibles y 18 200 s
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
 - `lectura` da, en milisegundos enteros del reloj local, los instantes entre los
-  que Boat contestó el saldo (`desde_ms`, `hasta_ms`) y, en `vivas`, desde
-  cuándo exigir gasto en el corte siguiente a cada sesión cuya VM está `ready`,
-  `idle` o `running`. Un corte sin esos datos, o con instantes invertidos,
-  posteriores al corte o futuros, no se concilia.
+  que Boat contestó el saldo (`desde_ms`, `hasta_ms`). Un corte sin ellos, o con
+  instantes invertidos, posteriores al corte o futuros, no se concilia.
 
 El saldo se lee antes que el inventario, así que siempre es anterior al `corte`,
 y no siempre por los mismos segundos. Por eso el cruce entre dos cortes no usa
@@ -235,13 +236,18 @@ sus horas: exige que el saldo haya bajado al menos lo que gastaron, desde que
 terminó la lectura anterior hasta que empezó la nueva, las sesiones vivas en los
 dos inventarios, sin margen. A una VM que se enciende, se apaga, cierra o falta no
 se le exige nada en ese cruce: Boat puede listarla sin descontarla. Una sesión
-recién vista viva se exige desde ese corte. Lo que se cobra sigue contando hasta
+recién vista viva se exige desde ese corte. La de una VM ajena que se parte a los
+31 días sigue a la VM: el tramo nuevo se exige desde la lectura anterior, como si
+no se hubiera partido, y la autoridad comprueba que sea la misma VM, con la misma
+identidad y factor y sin hueco entre tramos. Si un corte vio la VM parada, el
+arranque siguiente es otra sesión y no hereda nada. Lo que se cobra sigue contando hasta
 el corte o la parada. Lo que cada sesión del libro gastó entre la lectura y el
 corte, que el saldo leído aún no refleja, se resta del crédito disponible en ese
 corte. De una VM que Boat dejó de listar no se sabe cuándo paró: se le cuenta hasta
 el corte que la cierra. Una que apareció y desapareció sin salir en ningún
 inventario no se puede contar: su gasto llega con el saldo siguiente. El libro
-guarda `lectura` dentro de `cycle`. El primer corte sobre un libro que no trae
+guarda `lectura` dentro de `cycle` y le añade `vivas`: desde qué instante exigir
+gasto a cada sesión viva. Lo calcula la autoridad, no el comprobante. El primer corte sobre un libro que no trae
 `vivas` compara los dos cortes, como hacían las versiones anteriores, y si se
 rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
 en qué tramo y cuánto faltó.
@@ -388,7 +394,7 @@ La declaración del operador contiene:
   la VM cubierta. Nunca bloquea el libro.
   Una VM ajena del corte que ya no está viva no pide otro corte: sigue contada
   al máximo hasta el siguiente. Si Boat la muestra parada sin un `stoppedAt`
-  dentro de su fin acreditado, sí lo pide. Si la que falta es del pool, o su fila no deja
+  dentro de su fin acreditado, o ya no la lista y ese fin pasó, sí lo pide. Si la que falta es del pool, o su fila no deja
   saber de quién es, sí lo pide. Al publicar, el inventario debe ser exacto.
 - `cierres` opcional por huella de sesión, con `through` y `prueba`. Sirve
   cuando una VM sin política ya no aparece en Boat. Una VM de una política

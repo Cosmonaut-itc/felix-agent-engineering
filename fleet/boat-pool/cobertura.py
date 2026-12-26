@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import budget
 from admission import POLICY, SESSION_MAX, Deficit, Denied, absence, condition, digest, multiplier
-from admission import same_factor, weighted
+from admission import partition, same_factor, weighted
 from authority import COLA_MAX, FACTOR_MAX, HORIZON, INVALID, Pending, new_book, read
 from boat_api import BoatError
 from pool import Unavailable, atomic_json, lock, missing_sessions, stamp
@@ -252,7 +252,7 @@ def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
          'una VM del pool no se parte en tramos; párala o renueva su sesión')
     row = dict(generacion=generation, nombre=name, repo=repo, creada=vm.get('createdAt'), tipo=kind,
                inicio=start, fin=end, servicio_hasta=deadline, cola_s=tail,
-               factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
+               factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'), estado=state)
     if open_ended:
         row['sin_plazo'] = True
     return identifier, row, owner, rotated
@@ -329,7 +329,7 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         if key in rotated:
             # Tramo de más de 31 días partido en este corte: se cierra donde empieza el siguiente.
             through = rotated[key]
-            proof = f'boat-tramo-{session["vm"]}-{through}'
+            proof = partition(session['vm'], through)
         elif closure is not None:
             need(isinstance(closure, dict), 'cierre declarado inválido')
             through, proof = closure.get('through'), closure.get('prueba')
@@ -358,18 +358,6 @@ def settlements(book, operator, observed, live, cutoff, limits_proof, rotated=No
         rows.append(dict(id=f'cierre-{key[:24]}-{through}', session=key, through=through,
                          seconds=weighted(through - start, factor), closed=True, proof=proof))
     return rows
-
-
-def alive_since(book, live, observed, reading, cutoff):
-    """Desde qué instante (ms) exigir gasto, en el corte siguiente, a cada sesión con la VM viva en éste.
-
-    Una VM en tránsito no entra: Boat puede listarla sin descontarla. De la que no venía viva del corte
-    anterior sólo consta que lo está al cortar, y `corte` trunca el segundo.
-    """
-    alive = {vm.get('id') for vm in observed if condition(vm.get('state')) == 'vivo'}
-    before = ((book or {}).get('cycle') or {}).get('lectura', {}).get('vivas', {})
-    return {key: reading['hasta_ms'] if key in before else (cutoff + 1) * 1000
-            for key, (identifier, _) in live.items() if identifier in alive}
 
 
 def guarantees(pool, operator, cutoff):
@@ -461,7 +449,7 @@ def assemble(pool, book, generation, limits, reading, observed, cutoff, operator
             raise
         problems.append(error.reason)
         return None
-    data['lectura'] = dict(reading, vivas=alive_since(book, live, observed, reading, cutoff))
+    data['lectura'] = reading
     if 'renovacion' in operator:
         data['renovacion'] = operator['renovacion']
     if operator.get('politicas'):
