@@ -1606,9 +1606,10 @@ HILOS = CASA + '/.t3/userdata/statev2.sqlite'
 ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
 NOMBRE = re.compile(rb'\d{4}-\d{2}-\d{2}_\d{6}')
 LARGO = 17
-LIMITE_NS = time.time_ns() - 3 * 86400 * 10**9
+INICIO_NS = time.time_ns()
+LIMITE_NS = INICIO_NS - 3 * 86400 * 10**9
 # Menor que el tope de acotado, para que un corte propio llegue al log y no parta un borrado.
-FIN = time.monotonic() + 300
+FIN = time.monotonic() + 450
 
 
 class SinLectura(Exception):
@@ -1624,8 +1625,28 @@ def a_tiempo():
         raise SinLectura('se acabó el tiempo de lectura')
 
 
-def reciente(datos):
-    return max(datos.st_mtime_ns, datos.st_ctime_ns) > LIMITE_NS
+def cambio(datos):
+    return max(datos.st_mtime_ns, datos.st_ctime_ns)
+
+
+def fijar_raiz():
+    """Entra en la carpeta de pruebas. Desde aquí todo va por nombre, así que cambiar la ruta no cambia lo que se borra."""
+    antes = os.lstat(RAIZ)
+    os.chdir(RAIZ)
+    ahora = os.stat('.')
+    if os.path.realpath(RAIZ) != RAIZ or (antes.st_dev, antes.st_ino) != (ahora.st_dev, ahora.st_ino):
+        raise SinLectura('la carpeta de pruebas es un enlace')
+
+
+def es_prueba(nombre):
+    if not NOMBRE.fullmatch(os.fsencode(nombre)):
+        return False
+    try:
+        datetime.datetime.strptime(nombre, '%Y-%m-%d_%H%M%S')
+    except ValueError:
+        return False
+    datos = os.lstat(nombre)
+    return stat.S_ISDIR(datos.st_mode) and datos.st_uid == os.getuid()
 
 
 def contenido(ruta, puede_faltar=False):
@@ -1648,23 +1669,12 @@ def bytes_si_quieta(ruta):
     try:
         total = 0
         for _, datos in contenido(ruta):
-            if reciente(datos):
+            if cambio(datos) > LIMITE_NS:
                 return None
             total += datos.st_blocks * 512
         return total
     except FileNotFoundError:
         return None
-
-
-def candidatas():
-    if not stat.S_ISDIR(os.lstat(RAIZ).st_mode) or os.path.realpath(RAIZ) != RAIZ:
-        raise SinLectura('la carpeta de pruebas es un enlace')
-    for nombre in sorted(os.listdir(RAIZ)):
-        if not NOMBRE.fullmatch(os.fsencode(nombre)):
-            continue
-        datos = os.lstat(RAIZ + '/' + nombre)
-        if stat.S_ISDIR(datos.st_mode) and datos.st_uid == os.getuid():
-            yield nombre
 
 
 def citadas_en_hilos():
@@ -1681,17 +1691,38 @@ def citadas_en_hilos():
             yield from NOMBRE.findall(texto.encode('utf-8', 'replace'))
 
 
-def citadas_en_encargos(fechas):
+def citadas_en_encargos(fechas, desde_ns):
+    """En el contenido, el nombre o el destino de enlace de lo que cambió desde esa hora, en encargos activos."""
     for raiz in ENCARGOS:
         for encargo in os.listdir(raiz):
-            archivos, activo = [], False
-            for ruta, datos in contenido(raiz + '/' + encargo, puede_faltar=True):
-                activo = activo or reciente(datos)
+            entradas = list(contenido(os.path.realpath(raiz + '/' + encargo), puede_faltar=True))
+            cambios = [c for c in (cambio(datos) for _, datos in entradas) if c > LIMITE_NS]
+            if not cambios:
+                continue
+            # Si antes de esa hora estaba parado, no se ha leído nunca: se lee entero.
+            desde = desde_ns if min(cambios) <= desde_ns else 0
+            for ruta, datos in entradas:
+                if stat.S_ISLNK(datos.st_mode):
+                    yield from NOMBRE.findall(destino_de(ruta))
+                    if os.path.isfile(ruta):
+                        yield from nombres_en(ruta, fechas)
+                elif cambio(datos) <= desde:
+                    continue
                 # En menos de 17 bytes no cabe un nombre.
-                if stat.S_ISREG(datos.st_mode) and datos.st_size >= LARGO:
-                    archivos.append(ruta)
-            for ruta in archivos if activo else ():
-                yield from nombres_en(ruta, fechas)
+                elif stat.S_ISREG(datos.st_mode) and datos.st_size >= LARGO:
+                    yield from nombres_en(ruta, fechas)
+                yield from NOMBRE.findall(os.fsencode(ruta))
+
+
+def destino_de(enlace):
+    try:
+        return os.fsencode(os.readlink(enlace))
+    except FileNotFoundError:
+        return b''
+
+
+def citadas(fechas, desde_ns):
+    return {os.fsdecode(n) for n in (*citadas_en_encargos(fechas, desde_ns), *citadas_en_hilos())}
 
 
 def nombres_en(ruta, fechas):
@@ -1708,42 +1739,50 @@ def nombres_en(ruta, fechas):
         pass
 
 
-def en_uso():
-    """Nombres en archivos abiertos, carpetas de trabajo y comandos. Falla si lsof no ve ni lo nuestro."""
-    propio = os.open(RAIZ, os.O_RDONLY)
-    try:
-        abiertos = subprocess.run(['lsof', '-nP', '-w', '-Fn'], capture_output=True, timeout=60)
-    finally:
-        os.close(propio)
+def en_comandos():
     comandos = subprocess.run(['ps', '-axww', '-o', 'command='], capture_output=True, timeout=60)
-    if abiertos.returncode or b'n' + os.fsencode(RAIZ) not in abiertos.stdout.splitlines():
-        raise SinLectura('lsof no dio una captura completa')
     if comandos.returncode or not comandos.stdout.strip():
         raise SinLectura('ps no dio los comandos')
-    return set(NOMBRE.findall(abiertos.stdout + comandos.stdout))
+    return {os.fsdecode(n) for n in NOMBRE.findall(comandos.stdout)}
+
+
+def abiertas():
+    """Nombres en archivos abiertos y carpetas de trabajo. Falla si lsof no ve la que abre aquí."""
+    propio = os.open('.', os.O_RDONLY)
+    try:
+        captura = subprocess.run(['lsof', '-nP', '-w', '-Fn'], capture_output=True, timeout=60)
+    finally:
+        os.close(propio)
+    if captura.returncode or b'n' + os.fsencode(RAIZ) not in captura.stdout.splitlines():
+        raise SinLectura('lsof no dio una captura completa')
+    return {os.fsdecode(n) for n in NOMBRE.findall(captura.stdout)}
+
+
+def quietas(nombres):
+    return {n: ocupa for n in nombres for ocupa in [bytes_si_quieta(n)] if ocupa is not None}
 
 
 def pasada():
-    viejas = {n: b for n in candidatas() for b in [bytes_si_quieta(RAIZ + '/' + n)] if b is not None}
+    fijar_raiz()
+    viejas = quietas(n for n in sorted(os.listdir('.')) if es_prueba(n))
     if not viejas:
         return log('regla 10: ninguna prueba con 3 días sin cambios')
     fechas = {os.fsencode(n[:LARGO - 6]) for n in viejas}
-    citadas = {os.fsdecode(c) for c in citadas_en_hilos()} | {os.fsdecode(c) for c in citadas_en_encargos(fechas)}
-    usadas = {os.fsdecode(u) for u in en_uso()}
-    libres = [n for n in viejas if n not in citadas and n not in usadas]
-    log(f'regla 10: {len(viejas)} pruebas con 3 días sin cambios; conservo {len(citadas & viejas.keys())} citadas'
-        f' y {len(usadas & viejas.keys())} en uso')
-    idas = []
+    con_cita = citadas(fechas, 0)
+    # Leer todas las citas tarda minutos: antes de borrar se vuelve a mirar todo, y lo abierto al final.
+    con_uso = en_comandos()
+    con_cita |= citadas(fechas, INICIO_NS)
+    libres = quietas(n for n in viejas if n not in con_cita and es_prueba(n))
+    con_uso |= abiertas()
+    libres = {n: ocupa for n, ocupa in libres.items() if n not in con_uso}
+    log(f'regla 10: {len(viejas)} pruebas con 3 días sin cambios; conservo {len(con_cita & viejas.keys())} citadas'
+        f' y {len(con_uso & viejas.keys())} en uso')
     for nombre in libres:
-        ruta = RAIZ + '/' + nombre
-        if bytes_si_quieta(ruta) is None:
-            continue
         if not ENSAYO:
-            shutil.rmtree(ruta)
-        idas.append(nombre)
-        log(f"{'[dry-run] borraría' if ENSAYO else 'borrado'} {ruta} (regla 10: prueba sin cambios en 3 días)")
-    if idas:
-        log(f'regla 10: {len(idas)} pruebas, de {idas[0][:10]} a {idas[-1][:10]}, {sum(viejas[n] for n in idas) / 2**20:.0f} MB')
+            shutil.rmtree(nombre)
+        log(f"{'[dry-run] borraría' if ENSAYO else 'borrado'} {RAIZ}/{nombre} (regla 10: prueba sin cambios en 3 días)")
+    if libres:
+        log(f'regla 10: {len(libres)} pruebas, de {min(libres)[:10]} a {max(libres)[:10]}, {sum(libres.values()) / 2**20:.0f} MB')
 
 
 try:
@@ -1753,7 +1792,7 @@ except (OSError, sqlite3.Error, subprocess.SubprocessError, SinLectura) as error
 PY_MAESTRO
 }
 if [ -e "$MAESTRO" ] && { [ "$DRY" = 1 ] || [ ! -e "$STAMP_MAESTRO" ] ||
-    [ -n "$(acotado "regla 10: sello" "$STAMP_MAESTRO" find "$STAMP_MAESTRO" -mmin +1380)" ]; }; then
+    [ -n "$(acotado "regla 10: sello" "$STAMP_MAESTRO" find "$STAMP_MAESTRO" -mmin +1440)" ]; }; then
   # El sello va antes: una pasada que no pudo leer algo tampoco repite el recorrido cada hora.
   [ "$DRY" = 1 ] || touch "$STAMP_MAESTRO"
   limpiar_maestro

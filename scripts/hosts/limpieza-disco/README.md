@@ -111,18 +111,20 @@ Conserva la carpeta que:
 
 - aparece en `lsof` o en el comando de un proceso;
 - cita un mensaje o una acción de un hilo de T3 sin archivar;
-- cita un archivo de un encargo (`~/.claude/encargos/*` y
-  `~/.claude/orchestrate/*`) en el que algo cambió en los últimos tres días.
-  No busca dentro de archivos comprimidos.
+- cita un encargo (`~/.claude/encargos/*` y `~/.claude/orchestrate/*`) en el
+  que algo cambió en los últimos tres días, sea en el contenido de un archivo,
+  en un nombre o en el destino de un enlace. No busca dentro de archivos
+  comprimidos ni de carpetas enlazadas más abajo del primer nivel.
 
-Juzga todas las carpetas antes de borrar la primera. Si no puede leer una
-carpeta, la base de hilos, un encargo, `lsof` o `ps`, esa pasada no borra
-ninguna y el log dice por qué. Para saber que `lsof` ve los archivos abiertos,
-abre la carpeta de pruebas y exige encontrarla en la captura.
+Juzga todas las carpetas antes de borrar la primera. Como leer las citas tarda,
+después vuelve a mirar los hilos, lo que cambió en los encargos, el contenido
+de cada carpeta y, al final, lo que está abierto. Si no puede leer algo de eso,
+la pasada no borra ninguna y el log dice por qué. Para saber que `lsof` ve los
+archivos abiertos, abre la carpeta de pruebas y exige encontrarla en la captura.
 
-Buscar las citas lee los encargos y la base de hilos enteros, unos dos minutos
-en la Mini. Por eso corre como mucho una vez al día (`maestro-stamp` en
-`$STATE`), también si la pasada falló. `--dry-run` no usa ese sello.
+Lee los encargos y la base de hilos enteros, unos minutos en la Mini. Por eso
+espera 24 horas entre pasadas (`maestro-stamp` en `$STATE`), también si la
+anterior falló. `--dry-run` no usa ese sello.
 
 ## ~/remote-run
 
