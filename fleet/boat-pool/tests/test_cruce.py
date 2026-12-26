@@ -161,14 +161,12 @@ class Cuenta(unittest.TestCase):
         """600 cortes medidos siempre en el mismo punto de la lectura exigen, sumados, lo gastado menos un segundo."""
         self.session('vm-a', 7, NOW)
         self.begin(NOW + 100, NOW + 105, took=1)
-        fallen = 0
         for n in range(1, 601):
-            fall = 707 * n // 10 - fallen
-            self.balance -= fall
-            fallen += fall
-            read = Fraction(1010 + 101 * n, 10)
-            self.cut(NOW + read - 1, NOW + math.ceil(read) + 1, took=2)
-        self.exact(7 * (6260 - 101) - fallen - 1, NOW + 6260, NOW + 6265)
+            # 76 s a factor 7 son 10.857142… s: redondear a milisegundos perdonaría 0.006 s en cada corte.
+            self.balance -= 76
+            read = NOW + 101 + Fraction(76 * n, 7)
+            self.cut(read - 1, math.ceil(read) + 1, took=2)
+        self.exact(7 * (6620 - 101) - 600 * 76 - 1, NOW + 6620, NOW + 6625)
 
     def test_la_fraccion_que_falta_se_arrastra(self):
         """Medio segundo por corte: la baja truncada pasa siempre, y perderlo en cada corte no."""
@@ -451,6 +449,21 @@ class Cuenta(unittest.TestCase):
         self.cut(NOW + 200, NOW + 205, stops={old.key: NOW + 150})
         self.assertEqual(self.covered(), (270, 270, ['vm-b', 'vm-b']))
         self.assertEqual(sorted(vm['nueva'] for vm in self.book['cycle']['lectura']['tapado']['vms']), [False, True])
+
+    def test_lo_tapado_de_la_recien_vista_cuenta_desde_que_se_vio(self):
+        """vm-b apareció en el corte anterior, visto en NOW+206, y ahora se apaga: antes de eso no se le exigía nada."""
+        for split in (False, True):
+            with self.subTest(split=split):
+                self.setUp()
+                self.session('vm-a', 2, NOW)
+                self.begin(NOW + 100, NOW + 105)
+                new = self.session('vm-b', 3, NOW + 150)
+                self.exact(200, NOW + 200, NOW + 205)
+                if split:
+                    self.session('vm-b', 3, NOW + 305, 'g2')
+                self.balance -= 200
+                self.cut(NOW + 300, NOW + 306, stops={new.key: NOW + 305} if split else {}, transit=('vm-b',))
+                self.assertEqual(self.covered(), (3 * 94, 3 * 94, ['vm-b']))
 
     def test_lo_que_tapa_una_recien_encendida(self):
         """vm-b no estaba en el corte anterior. Cuenta desde que nació o, si es posterior, desde la otra lectura."""
