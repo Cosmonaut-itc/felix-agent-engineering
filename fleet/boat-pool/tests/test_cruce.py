@@ -149,6 +149,39 @@ class Cuenta(unittest.TestCase):
         # Lo cobrado sí llega a la parada de Boat.
         self.assertEqual(self.book['settled'][session.key]['seconds'], 3 * 390)
 
+    def two_with_one_stopping(self, fall):
+        """vm-a sigue viva y gasta 200 s; Boat para vm-b en NOW+150, pero dejó de descontarla en NOW+143 (129 s)."""
+        self.session('vm-a', 2, NOW)
+        session = self.session('vm-b', 3, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.balance -= fall
+        self.cut(NOW + 200, NOW + 205, stops={session.key: NOW + 150})
+        return session
+
+    def test_una_se_apaga_con_desfase_y_la_otra_sigue(self):
+        session = self.two_with_one_stopping(200 + 129)
+        self.assertEqual(self.book['settled'][session.key]['through'], NOW + 150)
+        self.exact(2 * 100, NOW + 300, NOW + 305)
+
+    def test_a_las_vivas_se_les_sigue_exigiendo_todo(self):
+        def alive(*factors, fall):
+            for i, factor in enumerate(factors):
+                self.session(f'vm-{i}', factor, NOW)
+            self.begin(NOW + 100, NOW + 105)
+            self.balance -= fall
+            self.cut(NOW + 200, NOW + 205)
+
+        cases = dict(
+            una_viva_y_baja_menos=(lambda: alive(2, fall=199), 199, 200),
+            dos_vivas_y_solo_una_descontada=(lambda: alive(2, 3, fall=300), 300, 500),
+            una_se_apaga_y_la_viva_no_se_descuenta=(lambda: self.two_with_one_stopping(129), 129, 200))
+        for name, (run, fall, demanded) in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                with self.assertRaisesRegex(rules.Denied, f'cruce de saldo incompatible: el saldo bajó {fall} s .*'
+                                            f'al menos {demanded} s .*faltan {demanded - fall} s'):
+                    run()
+
     def test_la_que_vuelve_a_estar_viva_se_exige_desde_el_corte_que_la_vio(self):
         self.session('vm-a', 2, NOW)
         self.begin(NOW + 100, NOW + 105)
@@ -316,6 +349,19 @@ class Demoras(esc.Escenario):
         self.publish(540, 5)
         row, = self.published()['liquidaciones']
         self.assertEqual((row['through'], row['closed']), (NOW + 460, True))
+
+    def test_la_unica_vm_se_apaga_y_el_pool_sigue_publicando(self):
+        """Boat dejó de descontarla 7 s antes de su `stoppedAt`: ese gasto no llega nunca al saldo."""
+        self.publish(0, 5, '--inicio')
+        self.publish(180, 5)
+        self.stop = NOW + 293
+        self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 300))
+        balance = self.book()['cycle']['saldo']
+        for t in (360, 540, 720):
+            self.publish(t, 5)
+            self.assertEqual(balance - self.book()['cycle']['saldo'], 2 * (293 - 180))
+            row, = self.published()['liquidaciones']
+            self.assertEqual((row['through'], row['closed']), (NOW + 300, True))
 
     def test_lo_gastado_entre_la_lectura_y_el_corte_no_es_credito(self):
         """El saldo leído deja libre lo justo para un arranque, y 6 s × 2 ya se gastaron al cortar."""
