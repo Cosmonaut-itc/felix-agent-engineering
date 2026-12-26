@@ -78,8 +78,11 @@ class Inventario(esc.Escenario):
         def cost_changes(query):
             self.h.api.sandbox(base.VM, cost={'seconds': len(self.reads), 'dollars': 0})
 
+        def fits_in_one_page(query):
+            self.h.api.page_size = 2 if 'deletedCost' in query['include'] else 1
+
         before = self.proof.read_bytes(), self.book()
-        for change in (deleted_changes, cost_changes):
+        for change in (deleted_changes, cost_changes, fits_in_one_page):
             with self.subTest(change=change.__name__):
                 self.on_read = change
                 with self.assertRaisesRegex(Denied, 'faltan límites o comprobante'):
