@@ -3,7 +3,7 @@
 `limpieza-disco.sh` libera espacio regenerable en la Mini. El LaunchAgent
 `com.cosmonaut.limpieza-disco` lo ejecuta al cargar y cada hora, con Nice 10 y
 E/S de baja prioridad. Escribe en `~/Library/Logs/limpieza-disco.log`. La
-cabecera del script lista las nueve reglas y sus umbrales.
+cabecera del script lista las diez reglas y sus umbrales.
 
 ## Recorridos y exclusión mutua
 
@@ -100,6 +100,29 @@ registra el origen, el resultado y el motivo de conservar la candidata.
 Un directorio de evidencia que un guion cree con `mktemp -d` en el home
 y que cumpla estos criterios se borra tras siete días sin cambios
 (dos en emergencia).
+
+## Pruebas de móvil terminadas
+
+La regla 10 borra carpetas `AAAA-MM-DD_HHMMSS` de `~/.maestro/tests` con tres
+días sin cambios de mtime ni ctime en todo su contenido. En emergencia el plazo
+no se acorta. Otros nombres y los enlaces no se tocan.
+
+Conserva la carpeta que:
+
+- aparece en `lsof` o en el comando de un proceso;
+- cita un mensaje o una acción de un hilo de T3 sin archivar;
+- cita un archivo de un encargo (`~/.claude/encargos/*` y
+  `~/.claude/orchestrate/*`) en el que algo cambió en los últimos tres días.
+  No busca dentro de archivos comprimidos.
+
+Juzga todas las carpetas antes de borrar la primera. Si no puede leer una
+carpeta, la base de hilos, un encargo, `lsof` o `ps`, esa pasada no borra
+ninguna y el log dice por qué. Para saber que `lsof` ve los archivos abiertos,
+abre la carpeta de pruebas y exige encontrarla en la captura.
+
+Buscar las citas lee los encargos y la base de hilos enteros, unos dos minutos
+en la Mini. Por eso corre como mucho una vez al día (`maestro-stamp` en
+`$STATE`), también si la pasada falló. `--dry-run` no usa ese sello.
 
 ## ~/remote-run
 

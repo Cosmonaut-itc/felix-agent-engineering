@@ -74,6 +74,13 @@
 #                            o error. Se saltan árboles protegidos.
 #                            La evidencia de mktemp -d en el home también
 #                            caduca a los 7 días sin cambios.
+#  10. Pruebas de móvil      ~/.maestro/tests/AAAA-MM-DD_HHMMSS, como mucho una vez
+#                            al día y también igual en emergencia. Exige 3 días sin
+#                            cambios de mtime ni ctime en todo su contenido, que
+#                            ningún proceso la tenga abierta o en su comando y que
+#                            no la cite un hilo abierto de T3 ni un encargo con
+#                            cambios en los últimos 3 días. Si algo de eso no se
+#                            puede leer, esa pasada no borra ninguna.
 
 set -u
 export PATH="$HOME/.bun/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -1577,5 +1584,179 @@ limpiar_mktemp_home() (
   done
 )
 limpiar_mktemp_home
+
+# 10. Pruebas de móvil terminadas: diaria. Primero juzga todas y después borra.
+MAESTRO="$HOME/.maestro/tests"
+STAMP_MAESTRO="$STATE/maestro-stamp"
+limpiar_maestro() {
+  acotado "regla 10: pruebas de móvil" "$MAESTRO" /usr/bin/python3 -B - "$HOME" "$DRY" <<'PY_MAESTRO'
+import datetime
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+
+CASA, ENSAYO = os.path.realpath(sys.argv[1]), sys.argv[2] == '1'
+RAIZ = CASA + '/.maestro/tests'
+HILOS = CASA + '/.t3/userdata/statev2.sqlite'
+ENCARGOS = [CASA + '/.claude/encargos', CASA + '/.claude/orchestrate']
+NOMBRE = re.compile(rb'\d{4}-\d{2}-\d{2}_\d{6}')
+LARGO = 17
+LIMITE_NS = time.time_ns() - 3 * 86400 * 10**9
+# Menor que el tope de acotado, para que un corte propio llegue al log y no parta un borrado.
+FIN = time.monotonic() + 300
+
+
+class SinLectura(Exception):
+    pass
+
+
+def log(texto):
+    print(datetime.datetime.now().strftime('%F %T'), texto, flush=True)
+
+
+def a_tiempo():
+    if time.monotonic() > FIN:
+        raise SinLectura('se acabó el tiempo de lectura')
+
+
+def reciente(datos):
+    return max(datos.st_mtime_ns, datos.st_ctime_ns) > LIMITE_NS
+
+
+def contenido(ruta, puede_faltar=False):
+    """La entrada y todo lo que tiene dentro, sin seguir enlaces."""
+    a_tiempo()
+    try:
+        datos = os.lstat(ruta)
+        hijos = os.listdir(ruta) if stat.S_ISDIR(datos.st_mode) else ()
+    except FileNotFoundError:
+        if puede_faltar:
+            return
+        raise
+    yield ruta, datos
+    for nombre in hijos:
+        yield from contenido(ruta + '/' + nombre, puede_faltar)
+
+
+def bytes_si_quieta(ruta):
+    """Lo que ocupa, o None si algo cambió hace menos de 3 días o cambia mientras se mira."""
+    try:
+        total = 0
+        for _, datos in contenido(ruta):
+            if reciente(datos):
+                return None
+            total += datos.st_blocks * 512
+        return total
+    except FileNotFoundError:
+        return None
+
+
+def candidatas():
+    if not stat.S_ISDIR(os.lstat(RAIZ).st_mode) or os.path.realpath(RAIZ) != RAIZ:
+        raise SinLectura('la carpeta de pruebas es un enlace')
+    for nombre in sorted(os.listdir(RAIZ)):
+        if not NOMBRE.fullmatch(os.fsencode(nombre)):
+            continue
+        datos = os.lstat(RAIZ + '/' + nombre)
+        if stat.S_ISDIR(datos.st_mode) and datos.st_uid == os.getuid():
+            yield nombre
+
+
+def citadas_en_hilos():
+    forma = '*' + '-'.join(['[0-9]' * 4, '[0-9]' * 2, '[0-9]' * 2]) + '_' + '[0-9]' * 6 + '*'
+    base = sqlite3.connect(f'file:{HILOS}?mode=ro', uri=True, timeout=30)
+    base.set_progress_handler(lambda: time.monotonic() > FIN, 100000)
+    abiertos = ("select thread_id from orchestration_v2_projection_threads"
+                " where json_extract(payload_json,'$.archivedAt') is null and json_extract(payload_json,'$.deletedAt') is null")
+    if base.execute(abiertos + ' limit 1').fetchone() is None:
+        raise SinLectura('ningún hilo abierto')
+    for tabla in ('messages', 'turn_items'):
+        for (texto,) in base.execute(f"select payload_json from orchestration_v2_projection_{tabla}"
+                                     f" where thread_id in ({abiertos}) and payload_json glob ?", (forma,)):
+            yield from NOMBRE.findall(texto.encode('utf-8', 'replace'))
+
+
+def citadas_en_encargos(fechas):
+    for raiz in ENCARGOS:
+        for encargo in os.listdir(raiz):
+            archivos, activo = [], False
+            for ruta, datos in contenido(raiz + '/' + encargo, puede_faltar=True):
+                activo = activo or reciente(datos)
+                # En menos de 17 bytes no cabe un nombre.
+                if stat.S_ISREG(datos.st_mode) and datos.st_size >= LARGO:
+                    archivos.append(ruta)
+            for ruta in archivos if activo else ():
+                yield from nombres_en(ruta, fechas)
+
+
+def nombres_en(ruta, fechas):
+    try:
+        with open(ruta, 'rb') as archivo:
+            cola = b''
+            while bloque := archivo.read(1 << 20):
+                a_tiempo()
+                bloque = cola + bloque
+                cola = bloque[1 - LARGO:]
+                if any(fecha in bloque for fecha in fechas):
+                    yield from NOMBRE.findall(bloque)
+    except FileNotFoundError:
+        pass
+
+
+def en_uso():
+    """Nombres en archivos abiertos, carpetas de trabajo y comandos. Falla si lsof no ve ni lo nuestro."""
+    propio = os.open(RAIZ, os.O_RDONLY)
+    try:
+        abiertos = subprocess.run(['lsof', '-nP', '-w', '-Fn'], capture_output=True, timeout=60)
+    finally:
+        os.close(propio)
+    comandos = subprocess.run(['ps', '-axww', '-o', 'command='], capture_output=True, timeout=60)
+    if abiertos.returncode or b'n' + os.fsencode(RAIZ) not in abiertos.stdout.splitlines():
+        raise SinLectura('lsof no dio una captura completa')
+    if comandos.returncode or not comandos.stdout.strip():
+        raise SinLectura('ps no dio los comandos')
+    return set(NOMBRE.findall(abiertos.stdout + comandos.stdout))
+
+
+def pasada():
+    viejas = {n: b for n in candidatas() for b in [bytes_si_quieta(RAIZ + '/' + n)] if b is not None}
+    if not viejas:
+        return log('regla 10: ninguna prueba con 3 días sin cambios')
+    fechas = {os.fsencode(n[:LARGO - 6]) for n in viejas}
+    citadas = {os.fsdecode(c) for c in citadas_en_hilos()} | {os.fsdecode(c) for c in citadas_en_encargos(fechas)}
+    usadas = {os.fsdecode(u) for u in en_uso()}
+    libres = [n for n in viejas if n not in citadas and n not in usadas]
+    log(f'regla 10: {len(viejas)} pruebas con 3 días sin cambios; conservo {len(citadas & viejas.keys())} citadas'
+        f' y {len(usadas & viejas.keys())} en uso')
+    idas = []
+    for nombre in libres:
+        ruta = RAIZ + '/' + nombre
+        if bytes_si_quieta(ruta) is None:
+            continue
+        if not ENSAYO:
+            shutil.rmtree(ruta)
+        idas.append(nombre)
+        log(f"{'[dry-run] borraría' if ENSAYO else 'borrado'} {ruta} (regla 10: prueba sin cambios en 3 días)")
+    if idas:
+        log(f'regla 10: {len(idas)} pruebas, de {idas[0][:10]} a {idas[-1][:10]}, {sum(viejas[n] for n in idas) / 2**20:.0f} MB')
+
+
+try:
+    pasada()
+except (OSError, sqlite3.Error, subprocess.SubprocessError, SinLectura) as error:
+    log(f'regla 10: no sigo borrando: {type(error).__name__}: {error}')
+PY_MAESTRO
+}
+if [ -e "$MAESTRO" ] && { [ "$DRY" = 1 ] || [ ! -e "$STAMP_MAESTRO" ] ||
+    [ -n "$(acotado "regla 10: sello" "$STAMP_MAESTRO" find "$STAMP_MAESTRO" -mmin +1380)" ]; }; then
+  # El sello va antes: una pasada que no pudo leer algo tampoco repite el recorrido cada hora.
+  [ "$DRY" = 1 ] || touch "$STAMP_MAESTRO"
+  limpiar_maestro
+fi
 
 log "fin (libre: $(libre_gb) GB, antes: ${antes} GB)"
