@@ -757,7 +757,9 @@ class Demoras(esc.Escenario):
                 pool.atomic_json(self.root / 'book.json', book)
                 pool.atomic_json(self.root / 'head.json', [book['revision'], rules.digest(book)])
                 self.publish(180, 5)
-                self.assertEqual(self.book()['cycle']['lectura'].keys(), {'desde_ms', 'hasta_ms', 'vivas_us'})
+                reading = self.book()['cycle']['lectura']
+                self.assertEqual(reading.keys(), {'desde_ms', 'hasta_ms', 'cuenta_us', 'vivas_us'})
+                self.assertEqual(reading['cuenta_us'], reading['hasta_ms'] * 1000)
                 self.assertFalse(self.book()['blocked'])
                 self.publish(360, 6.5)
 
