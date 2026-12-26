@@ -33,7 +33,7 @@ jobs:
               Windows) choco install shellcheck --yes --no-progress ;;
             esac
           fi
-      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/git-grep-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh fleet/git-memoria/instalar.sh scripts/hosts/limpieza-desk/instalar.sh scripts/hosts/limpieza-desk/limpieza-docker.sh scripts/hosts/limpieza-desk/limpieza-remote-run.sh scripts/hosts/limpieza-desk/temporales-android.sh bin/pao-worktree tests/pao-worktree-test.sh
+      - run: shellcheck --severity=warning skills/felix-mode/scripts/pstack-refs tests/pstack-refs-test.sh bin/pao tests/pao-test.sh tests/check-ci.sh skills/felix-mode/scripts/codex-run skills/felix-mode/scripts/laptop-guard skills/felix-mode/scripts/merge-guard skills/felix-mode/scripts/rerun-guard skills/felix-mode/scripts/git-grep-guard skills/felix-mode/scripts/store-guard skills/felix-mode/scripts/risk-classify skills/felix-mode/scripts/apto-vigente tests/felix-mode-scripts-test.sh configs/claude/hooks/duplicate-session-guard tests/duplicate-session-guard-test.sh fleet/deskpolicy/deploy-desk.sh fleet/deskpolicy/withdraw-desk.sh fleet/gha-runner/instalar.sh fleet/gha-runner/git-desk.sh fleet/gha-runner/solo-main.sh fleet/git-memoria/instalar.sh scripts/hosts/limpieza-desk/instalar.sh scripts/hosts/limpieza-desk/limpieza-docker.sh scripts/hosts/limpieza-desk/limpieza-remote-run.sh scripts/hosts/limpieza-desk/temporales-android.sh bin/pao-worktree tests/pao-worktree-test.sh
       - name: Reject test cases run as an if condition
         run: |
           if grep -rnE 'if[[:space:]]+!?[[:space:]]*\(set -e' tests fleet skills configs bin; then
@@ -45,47 +45,16 @@ jobs:
         run: |
           python3 -I -m unittest discover -s tests -p 'test_datos_internos.py' -v
           python3 -I tests/datos_internos.py
-      - name: Test pao-worktree
-        if: runner.os != 'Windows'
-        run: tests/pao-worktree-test.sh
-      - name: Test deskpolicy retirement (MacBook/Linux transport)
-        if: runner.os != 'Windows'
-        run: python3 -I -m unittest discover -s fleet/deskpolicy/tests -v
-      - name: Test Mini GitHub Actions runner installer
-        if: runner.os != 'Windows'
-        run: python3 -I -m unittest discover -s fleet/gha-runner/tests -v
-      - name: Test pueue-vigilante
-        if: runner.os != 'Windows'
-        run: |
-          python3 -I -m unittest discover -s fleet/pueue-vigilante/tests -v
-          if [ "$RUNNER_OS" = macOS ]; then
-            /usr/bin/python3 --version
-            /usr/bin/python3 -I -m unittest discover -s fleet/pueue-vigilante/tests -v
-          fi
-      - name: Test git-memoria
-        if: runner.os == 'macOS'
-        run: /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
-      - name: Test pueue-medidas
-        if: runner.os == 'Linux'
-        run: python3 -I -m unittest discover -s fleet/pueue-medidas/tests -v
-      - name: Test temporales and old images cleanup
-        if: runner.os != 'Windows'
-        run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/temporales/tests -v
-      - name: Test disk alert
-        if: runner.os == 'macOS'
-        run: /usr/bin/python3 -I -m unittest discover -s scripts/hosts/aviso-disco/tests -v
-      - name: Test desk cleanup
-        run: python3 -I -m unittest discover -s scripts/hosts/limpieza-desk/tests -v
       - name: Validate and test
-        run: |
-          export HOME="$RUNNER_TEMP/pao-check-home"
-          export XDG_STATE_HOME="$HOME/state"
-          mkdir -p "$HOME"
-          bin/pao check
-          tests/pstack-refs-test.sh
-          PAO_TEST_JOBS=3 tests/pao-test.sh
-          tests/felix-mode-scripts-test.sh
-          tests/duplicate-session-guard-test.sh
+        run: bash tests/check-ci.sh
+  windows-felix:
+    name: check (windows-latest, felix)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test PAO install and Felix scripts
+        shell: bash
+        run: bash tests/check-ci.sh felix
   guardia:
     name: guardia, panel y vigía (ubuntu-latest)
     runs-on: ubuntu-latest
