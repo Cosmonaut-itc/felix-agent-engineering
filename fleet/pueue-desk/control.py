@@ -3123,11 +3123,14 @@ class MiniControl:
         """Start one `otros` task by id in an empty `rapidas` place, above the `otros` quota.
 
         It writes no state: the next snapshot shows whether the loan is alive, so a lost reply
-        never holds the train or another admission.
+        never holds the train or another admission. Its Pueue calls end within GATE_SECONDS, so a
+        client left without a reply cannot keep control.lock until the next pass.
         """
         mode = self._loan_mode()
         if mode is None:
             return
+        old_deadline = getattr(self.pueue,'deadline',None)
+        self.pueue.deadline = min(old_deadline or float('inf'),time.monotonic()+GATE_SECONDS)
         try:
             # The pass's own snapshot saves the Docker check when there is nothing to lend.
             if loan_candidate(snapshot,self.clock()) is None:
@@ -3177,6 +3180,8 @@ class MiniControl:
                 log(self.directory,'prestamo_fallo',tick_id=tick,modo=mode,error=type(error).__name__)
             except Exception:
                 pass
+        finally:
+            self.pueue.deadline = old_deadline
 
     def _opening_wait(self, state, moment):
         """Cause that retains every heavy group in this pass, or None.

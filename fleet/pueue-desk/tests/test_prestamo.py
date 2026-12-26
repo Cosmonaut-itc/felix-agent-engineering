@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
@@ -185,7 +186,7 @@ class PrestamoTests(DeskFixture):
         self.assertEqual(len(self.rows()), 1)
 
     def test_pressure_must_allow_reopening_twice_with_room_to_spare(self):
-        for first, second in ((dict(self.low,cpu=22),None), (self.high,None), (self.low,dict(self.low,cpu=22)), (self.low,self.high),
+        for first, second in ((dict(self.low,cpu=22),self.low), (self.high,self.low), (self.low,dict(self.low,cpu=22)), (self.low,self.high),
                               (self.low,dict(self.low,memory=20*GIB-1))):
             with self.subTest(first=first, second=second):
                 self.gate_sample = second
@@ -332,6 +333,30 @@ class PrestamoTests(DeskFixture):
         self.p.groups['mitote-tren']['status'] = 'Paused'; self.hold('mitote-tren', ['pressure'])
         self.queue(6, 'mitote-tren', label=PART)
         self.assertEqual(self.tick(after=SECOND), [6])
+
+    def test_pueue_that_never_answers_does_not_hold_the_pass(self):
+        stub = self.engine.directory/'pueue'
+        stub.write_text('#!/bin/sh\n[ "$1" != "$(cat "$0.hangs")" ] || exec sleep 60\n'); stub.chmod(0o755)
+        hangs = self.engine.directory/'pueue.hangs'
+        double, self.p = self.p, control.Pueue(stub)  # the real client: only its process limits end the call
+        self.p.groups, self.p.calls = double.groups, double.calls
+        def status():
+            control.Pueue.call(self.p, 'status')
+            return double.status()
+        self.p.status = status
+        for command, events in (('start',['prestamo_intento','prestamo']), ('status',['prestamo_fallo'])):
+            with self.subTest(command=command), patch.object(control, 'GATE_SECONDS', 1):
+                (self.engine.directory/'guardia.log').unlink(missing_ok=True)
+                hangs.write_text('')
+                self.at_sample = lambda:hangs.write_text(command)
+                began = time.monotonic()
+                self.tick()
+                self.assertLess(time.monotonic()-began, 10)
+                rows = self.rows('prestamo_intento','prestamo','prestamo_fallo')
+                self.assertEqual([r['evento'] for r in rows], events)
+                self.assertEqual(rows[-1].get('resultado', rows[-1].get('error')), 'unknown' if command == 'start' else 'TimeoutExpired')
+                self.assertEqual(self.rows('guard_fin')[-1]['bloqueos'], [])
+                self.assertIsNone(self.p.deadline)  # the rest of the guard keeps its own waits
 
     def test_start_without_effect_retries_the_same_task(self):
         self.lost = 'sin efecto'
