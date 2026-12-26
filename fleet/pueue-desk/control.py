@@ -2811,6 +2811,7 @@ class MiniControl:
 
         The caller owns control.lock. External Pueue writers remain outside it.
         No SQLite transaction spans Docker/Pueue. Returned status is private.
+        A cause that comes from an exception returns it in place of the status.
         """
         started = time.monotonic()
         stage = 'authority'
@@ -2847,8 +2848,8 @@ class MiniControl:
             if self._event_stale(state):
                 return 'event', None, None, started
             return None, snapshot, sample, started
-        except ADMISSION_ERRORS:
-            return stage, None, None, started
+        except ADMISSION_ERRORS as error:
+            return stage, error, None, started
 
     def _event_stale(self, state):
         try:
@@ -3150,7 +3151,9 @@ class MiniControl:
                 boot, ns = self._boot_sample()
                 if (ns-attempt['completed_ns'] if boot == attempt['boot_id'] else ns) < ADMISSION_GAP_NS:
                     return
-            cause, _, sample, started = self._admission_gate(state,proc=proc)
+            cause, error, sample, started = self._admission_gate(state,proc=proc)
+            if cause and error:
+                raise error  # a broken gate is a failed loan, not a denied one
             if cause or sample['memory'] < LOAN_MEMORY:
                 return
             found = loan_candidate(self.pueue.status(),self.clock())  # the gate reads Pueue before its sample
