@@ -3167,8 +3167,11 @@ class MiniControl:
                 except ADMISSION_ERRORS:
                     pass
             log(self.directory,'prestamo',**fields)
-        except Exception:
-            return  # optional work: no failure here may fail the pass
+        except Exception as error:  # optional work: no failure here may fail the pass
+            try:
+                log(self.directory,'prestamo_fallo',tick_id=tick,modo=mode,error=type(error).__name__)
+            except Exception:
+                pass
 
     def _opening_wait(self, state, moment):
         """Cause that retains every heavy group in this pass, or None.

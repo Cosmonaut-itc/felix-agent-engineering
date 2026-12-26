@@ -330,6 +330,11 @@ class PrestamoTests(DeskFixture):
         def unreadable():raise RuntimeError('no snapshot')
         self.at_photo = unreadable
         self.assertEqual(self.tick(), [])
+        self.assertEqual([(r['modo'],r['error']) for r in self.rows('prestamo_fallo')], [('activo','OSError'),('activo','RuntimeError')])
+        with patch.object(control, 'loan_candidate', side_effect=KeyError('SECRET-SENTINEL')), \
+                patch.object(control, 'log', lambda directory, event, **fields:broken(directory, event.replace('fallo','intento'), **fields)):
+            self.assertEqual(self.tick(), [])  # not even its own failure line
+        self.assertNotIn('SECRET-SENTINEL', (self.engine.directory/'guardia.log').read_text())
         self.assertEqual({r['evento'] for r in self.rows('guard_fin','retenido')}, {'guard_fin'})
 
     def test_pressure_after_a_loan_pauses_as_always(self):

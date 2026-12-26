@@ -65,6 +65,7 @@ class SnapshotTrickleTests(unittest.TestCase):
             loan=dict(utc=AT,tick_id=TICK,grupo='otros',id=7,modo=mode,presion=dict(io=0,cpu=0,memory=20*1024**3),
                       cupos=dict(otros=3,rapidas=3),ocupadas=dict(otros=3,rapidas=0))
             lines=json.dumps(dict(loan,evento='prestamo_intento'))+'\n'+json.dumps(dict(loan,evento='prestamo',resultado='confirmed'))+'\n'
+            lines+=json.dumps(dict(utc=AT,tick_id=TICK,modo=mode,evento='prestamo_fallo',error='OSError'))+'\n'
             for text in (decision+lines+summary,decision+summary+lines):
                 with self.subTest(mode=mode,text=text):
                     self.log.write_text(text)

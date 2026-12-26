@@ -1428,7 +1428,8 @@ el préstamo no cambia ningún cupo.
 El préstamo no escribe el permiso, las razones, el deseo ni el turno de apertura. La foto siguiente
 dice si sigue vivo, así que una respuesta perdida no retiene al tren ni a otra admisión; si el arranque
 no tuvo efecto, la pasada siguiente lo intenta de nuevo. Un fallo del préstamo no hace fallar la
-pasada. Si la presión sube después, la guardia pausa como siempre.
+pasada: deja una línea `prestamo_fallo` con la clase del error, para que un préstamo roto no parezca
+una fila sin nada que prestar. Si la presión sube después, la guardia pausa como siempre.
 
 El interruptor es el archivo `~/.local/state/pao/pueue-desk/prestamo`, que dice `sombra` o `activo`, con
 un salto final opcional. En `sombra` se evalúa todo y se registra lo que se habría prestado, sin
