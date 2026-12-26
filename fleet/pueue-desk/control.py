@@ -1359,11 +1359,12 @@ def jale_train_ids(tasks):
     return found
 
 
-def loan_candidate(snapshot):
+def loan_candidate(snapshot, now):
     """The `otros` task Pueue would start next, when `rapidas` has a place to lend it; else None.
 
     `otros` must fill its quota exactly: above it a loan is alive, below it Pueue starts the next
     one itself. Only `otros` may have work waiting. A Locked task is being edited and may wait too.
+    A heavy task that just started has not reached avg60 yet, whether or not its group was opened.
     """
     groups, busy, waiting = snapshot['groups'], dict(otros=0,rapidas=0), []
     for task in snapshot['tasks'].values():
@@ -1375,6 +1376,10 @@ def loan_candidate(snapshot):
             raise ValueError('Estado desconocido')
         if status == 'Locked' or status == 'Queued' and group != 'otros':
             return None
+        if status == 'Running' and group not in busy:
+            seconds, ns = timestamp_key(task['status'][status]['start'])
+            if now-seconds-ns/1e9 < OPENING_GAP_NS/1e9:
+                return None
         if status == 'Queued':
             waiting.append(task)
         elif group in busy:
@@ -3125,7 +3130,7 @@ class MiniControl:
             return
         try:
             # The pass's own snapshot saves the Docker check when there is nothing to lend.
-            if loan_candidate(snapshot) is None:
+            if loan_candidate(snapshot,self.clock()) is None:
                 return
             if any(state['reasons'].get(g) or self.fence_reason(g) or self.client_blocked(g) for g in ('otros','rapidas')):
                 return
@@ -3144,7 +3149,7 @@ class MiniControl:
             cause, _, sample, started = self._admission_gate(state,proc=proc)
             if cause or sample['memory'] < LOAN_MEMORY:
                 return
-            found = loan_candidate(self.pueue.status())  # the gate reads Pueue before its sample
+            found = loan_candidate(self.pueue.status(),self.clock())  # the gate reads Pueue before its sample
             if found is None:
                 return
             task, quota, busy = found

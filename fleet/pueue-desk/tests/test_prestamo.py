@@ -237,6 +237,23 @@ class PrestamoTests(DeskFixture):
         self.queue(7, 'hasito'); self.tasks['7']['status'] = {'Stashed':{'enqueue_at':None}}
         self.assertEqual(self.tick(), [4])
 
+    def test_heavy_task_that_just_started_keeps_the_place(self):
+        for group in OTHERS:
+            with self.subTest(group=group):
+                self.queue(6, group, run=True)
+                self.assertEqual(self.tick(after=119*SECOND), [4] if group == 'rapidas' else [])
+                self.assertEqual(self.tick(after=SECOND), [] if group == 'rapidas' else [4])
+                self.done(4); self.queue(4, 'otros')
+        for start, failures in ((control.utc_at(self.now+600),0), ('ayer',1)):
+            with self.subTest(start=start):
+                self.queue(6, 'hasito', run=True); self.tasks['6']['status']['Running']['start'] = start
+                self.assertEqual(self.tick(), [])
+                self.assertEqual(len(self.rows('prestamo_fallo')), failures)
+
+    def test_opening_an_empty_group_does_not_keep_the_place(self):
+        self.p.groups['hasito']['status'] = 'Paused'; self.hold('hasito', ['pressure'])
+        self.assertEqual(self.tick(), ['hasito',4])
+
     def test_admission_permit_is_read_and_respected(self):
         self.permit('confirmed', self.uptime)
         self.assertEqual(self.tick(after=60*SECOND-1), [])
@@ -256,7 +273,8 @@ class PrestamoTests(DeskFixture):
         self.queue(6, 'mitote-tren', label=PART)
         self.assertEqual(self.tick(), [6])
         self.assertEqual(self.tick(after=60*SECOND-1), ['mitote-tren'])  # its empty group opens as usual
-        self.assertEqual(self.tick(after=1), [4])
+        self.assertEqual(self.tick(after=1), [])  # the permit is free, but the part is still recent
+        self.assertEqual(self.tick(), [4])
 
     def test_next_task_follows_pueue_order(self):
         self.queue(6, 'otros', priority=5); self.queue(7, 'otros', priority=5); self.queue(8, 'otros', priority=9, dependencies=[1])
@@ -277,6 +295,7 @@ class PrestamoTests(DeskFixture):
             for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
         def close():self.p.groups['otros']['status'] = 'Paused'
         cases = {g:(lambda g=g:self.queue(6, g, label=PART if g == 'mitote-tren' else None)) for g in OTHERS}
+        cases.update({f'{g} started':(lambda g=g:self.queue(6, g, run=True)) for g in OTHERS if g != 'rapidas'})
         cases.update(full=fill, finished=lambda:self.done(1), started=lambda:self.run_task(4), closed=close, empty=lambda:(self.tasks.pop('4'),self.tasks.pop('5')))
         original = copy.deepcopy(self.tasks)
         for moment in ('at_sample','at_photo'):
