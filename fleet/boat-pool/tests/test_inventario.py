@@ -91,5 +91,10 @@ class Inventario(esc.Escenario):
                 self.assertEqual((self.proof.read_bytes(), self.book()), before)
 
 
+def load_tests(loader, tests, pattern):
+    """Sólo las pruebas propias: las del generador ya corren en test_cobertura."""
+    return unittest.TestSuite(Inventario(name) for name in loader.getTestCaseNames(Inventario) if name in vars(Inventario))
+
+
 if __name__ == '__main__':
     unittest.main()
