@@ -910,7 +910,7 @@ pao_ligero() { python3 -I "$REPO/tests/test_pao_ligero.py"; }
 # guards are shared. Wait by pid (also works on macOS Bash 3) and count every failure.
 jobs=${PAO_TEST_JOBS:-1}
 case $jobs in 1|2|3) ;; *) echo 'PAO_TEST_JOBS must be 1, 2 or 3' >&2; exit 2 ;; esac
-pids=() names=()
+pids=() names=() next=0
 record_case() {
     if [ "$2" = 0 ]; then
         printf 'PASS %s\n' "$1"
@@ -920,13 +920,14 @@ record_case() {
         FAILURES=$((FAILURES + 1))
     fi
 }
+# Refill one slot at a time, without waiting for all three cases to finish.
+wait_next() {
+    wait "${pids[$next]}"
+    record_case "${names[$next]}" "$?"
+    next=$((next + 1))
+}
 wait_cases() {
-    local i
-    for i in "${!pids[@]}"; do
-        wait "${pids[$i]}"
-        record_case "${names[$i]}" "$?"
-    done
-    pids=() names=()
+    while (( next < ${#pids[@]} )); do wait_next; done
 }
 
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
@@ -944,10 +945,10 @@ for test_case in pstack_refs_status clean_install file_if_present idempotent_ins
         (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
         record_case "$test_case" "$?"
     else
+        if (( ${#pids[@]} - next >= jobs )); then wait_next; fi
         (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1 &
         pids+=("$!")
         names+=("$test_case")
-        if [ "${#pids[@]}" = "$jobs" ]; then wait_cases; fi
     fi
 done
 wait_cases
