@@ -26,7 +26,7 @@ import time
 from uuid import uuid4
 
 from boat_api import Boat, BoatError
-from admission import LIVE, OFF, Denied, Moved, Refresh
+from admission import LIVE, OFF, Denied, Missing, Moved, Refresh
 
 
 POOL_TYPES = ('default', 'large', 'xlarge')
@@ -100,6 +100,11 @@ class JournalError(Unavailable):
 def print_unavailable(error):
     cause = error.cause if isinstance(error, (Unavailable, Denied)) else 'api'
     print(f'boat-pool: {cause}: {error}', file=sys.stderr)
+
+
+def missing_sessions(error):
+    """Para el evento de un rechazo: las sesiones que faltaban en Boat, si fue por eso."""
+    return {'faltantes': error.rows} if isinstance(error, Missing) else {}
 
 
 def launch_wake(repo, state):
@@ -806,9 +811,11 @@ class Pool:
         if vm is not None:
             append_event(vm.journal, vm.event('rechazo', self.now(), motivo=reason, **fields))
             return
+        self.record('rechazo', motivo=reason, **fields)
+
+    def record(self, kind, **fields):
         with lock(self.state / 'eventos.lock'):
-            append_event(self.state / 'eventos.jsonl',
-                         {'evento': 'rechazo', 'en': stamp(self.now()), 'motivo': reason, **fields})
+            append_event(self.state / 'eventos.jsonl', {'evento': kind, 'en': stamp(self.now()), **fields})
 
     def gates(self):
         values = self.boat.limits()
@@ -982,7 +989,7 @@ class Pool:
                     self.authority.forget(ticket.key)
                     raise
                 return ticket
-            ticket = self.recut(reserve, Moved)
+            ticket = self.recut(reserve)
 
         def submit():
             # La marca va pegada al envío: un boleto vencido no deja constancia de un arranque que nadie pidió.
@@ -1516,7 +1523,8 @@ class Pool:
                         except Moved:
                             raise  # El corte es de la organización: otra VM no lo evita, sólo gastaría un arranque.
                         except (Unavailable, BoatError, Denied) as rejected:
-                            self.reject(str(rejected), vm, repo=args.repo, corrida=args.corrida)
+                            self.reject(str(rejected), vm, repo=args.repo, corrida=args.corrida,
+                                        **missing_sessions(rejected))
                             error = rejected
                         else:
                             eligible = True
@@ -1796,7 +1804,7 @@ class Pool:
                     raise BoatError('VM con arriendos vivos fuera de servicio')
                 self.start(vm, state, info, before_resume=before_resume)
         except (Unavailable, BoatError, Denied) as error:
-            self.reject(str(error), vm)
+            self.reject(str(error), vm, **missing_sessions(error))
             print_unavailable(error)
             return False
         return True
@@ -2137,10 +2145,11 @@ class Pool:
                     if self.watch_vm(vm, notices, floor_open=floor_open):
                         wake_repos.add(vm.repo)
                 except (Unavailable, BoatError, Denied, ValueError, TypeError, OverflowError) as error:
-                    detail = str(error) if isinstance(error, (Unavailable, BoatError)) else 'datos de Boat inválidos'
+                    known = isinstance(error, (Unavailable, BoatError, Missing))
+                    detail = str(error) if known else 'datos de Boat inválidos'
                     with lock(self.state / 'eventos.lock'):
                         append_event(self.state / 'eventos.jsonl',
-                                     vm.event('rechazo', self.now(), motivo=detail))
+                                     vm.event('rechazo', self.now(), motivo=detail, **missing_sessions(error)))
             for repo in sorted(wake_repos):
                 self.wake_launcher(repo, self.state)
             try:
@@ -2653,7 +2662,7 @@ def main(argv=None, **pool_options):
         return 64
     except (Unavailable, BoatError, Denied) as error:
         print_unavailable(error)
-        pool.reject(str(error))
+        pool.reject(str(error), **missing_sessions(error))
         return 75
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         print_unavailable(Unavailable('apagado', 'estado del pool inválido o no disponible'))

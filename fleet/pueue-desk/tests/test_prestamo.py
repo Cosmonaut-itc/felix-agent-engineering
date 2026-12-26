@@ -434,6 +434,35 @@ class PrestamoTests(DeskFixture):
         self.assertNotIn('SECRET-SENTINEL', (self.engine.directory/'guardia.log').read_text())
         self.assertEqual({r['evento'] for r in self.rows('guard_fin','retenido')}, {'guard_fin'})
 
+    def test_a_gate_that_breaks_is_not_a_quiet_queue(self):
+        state = self.state(); state['startup_version'] = 1  # the installed guard also asks Docker
+        with self.engine.connect(write=True) as db:self.engine.store(db, state)
+        status, self.breaks, broken = self.p.status, True, None
+        def expired(where):  # only the loan's calls carry a deadline, and its gate asks before the second sample
+            if broken == where and getattr(self.p, 'deadline', None) and self.reads == 1:raise subprocess.TimeoutExpired(['SECRET-SENTINEL'], 5)
+        def answer():
+            expired('pueue'); return status()
+        def docker(argv, **limits):
+            self.assertEqual(argv, ['/usr/bin/docker','info']); expired('docker')
+        self.p.status = answer
+        with patch.object(control.subprocess, 'run', side_effect=docker):
+            for mode in ('sombra','activo'):
+                self.switch(mode)
+                for broken in ('docker','pueue'):
+                    with self.subTest(mode=mode, broken=broken):
+                        (self.engine.directory/'guardia.log').unlink(missing_ok=True)
+                        before = self.durable()
+                        self.assertEqual(self.tick(), [])
+                        self.assertEqual([(r['modo'],r['error']) for r in self.rows('prestamo_fallo')], [(mode,'TimeoutExpired')])
+                        self.assertEqual([r['bloqueos'] for r in self.rows('guard_fin')], [[]])
+                        self.assertNotIn('SECRET-SENTINEL', (self.engine.directory/'guardia.log').read_text())
+                        self.assertEqual((self.rows(), self.durable()), ([], before))
+            broken = None
+            self.breaks = False
+            self.assertEqual(self.tick(), [4])
+            self.done(4); self.gate_sample = self.high  # a denial leaves no line
+            self.assertEqual(self.tick(), [])
+
     def test_pressure_after_a_loan_pauses_as_always(self):
         self.assertEqual(self.tick(), [4])
         self.assertEqual(self.tick(self.high), [])

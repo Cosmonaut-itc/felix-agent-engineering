@@ -1,16 +1,19 @@
 """Último candado del pool. Sólo transacciones locales, nunca transporte."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from fractions import Fraction
 from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
+import sys
 from uuid import uuid4
 
 import budget
-from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, amount, canonical, check_cut, digest
+from admission import MICRO, Deficit, Denied, Moved, Refresh, Session, Settlement, absence, amount, canonical
+from admission import check_cut, condition, digest, partition
 from admission import billing, boat_deadline, month, multiplier, physical_inventory, project, quantity, require
 from admission import check_deadline, same_factor, separate_external, utc, weighted
 from pool import READY, RESUME_TIMEOUT, STOPPED, TOKEN, TTL_MAX, Unavailable, atomic_json, epoch, lock, pid_alive
@@ -27,6 +30,9 @@ RETENTION = 6 * 3600
 # FACTOR_MAX × (RECOUNT + TTL_MAX + COLA_MAX) segundos ponderados.
 COLA_MAX = 600
 FACTOR_MAX = 4
+# Lo que puede ocupar el divisor de un instante exacto del cruce. Con factores 0.5, 1 y 2 un mes de altas y bajas no
+# llega a 200 bits. Python no pasa a texto un entero de más de 4,300 dígitos, unos 14,000 bits.
+EXACT_BITS = 12_000
 # Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
 # pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
 APPLY_MARGIN = 600
@@ -94,7 +100,102 @@ class Effect:
         return self
 
 
-def reconcile(book, cut, budget_args, live):
+def check_reading(cut, now, book):
+    """Los instantes locales (ms) entre los que Boat contestó el saldo del corte, posteriores a los del asentado."""
+    reading = cut.get('lectura')
+    begin, end = (reading.get('desde_ms'), reading.get('hasta_ms')) if isinstance(reading, dict) else (None, None)
+    require(type(begin) is int and type(end) is int, 'corte sin los instantes de la lectura del saldo')
+    require(0 < begin <= end, f'lectura del saldo invertida: empieza en {begin} ms y termina en {end} ms')
+    # `corte` es el segundo truncado: la lectura puede caer dentro de él.
+    require(end <= (amount(cut['corte']) + 1) * 1000,
+            f'lectura del saldo posterior al corte: termina en {end} ms, corte {cut["corte"]}')
+    require(end <= math.ceil(now * 1000), f'lectura del saldo en el futuro: termina en {end} ms, ahora {now}')
+    # Una lectura repetida no mide lo gastado desde el corte asentado, y ese corte acaba después de la suya.
+    last = ((book.get('cycle') or {}).get('lectura') or {}).get('hasta_ms', 0)
+    require(begin >= book['cutoff'] * 1000 and begin > last,
+            f'lectura del saldo anterior a la del corte previo: empieza en {begin} ms, corte {book["cutoff"]}, '
+            f'lectura hasta {last} ms')
+
+
+def pace(session):
+    """El factor exacto: el de cobro redondea hacia arriba."""
+    return Fraction(repr(session.factor))
+
+
+def spent(sessions, spans):
+    """Segundos ponderados exactos que gastó cada sesión de `spans` entre sus dos instantes (µs)."""
+    return sum((max(0, end - begin) * pace(sessions[key]) for key, (begin, end) in spans.items()), Fraction(0)) / 10**6
+
+
+def cross(old, current, demanded, begin, end):
+    fall = old['saldo'] - current['saldo']
+    require(demanded <= fall,
+            f'cruce de saldo incompatible: el saldo bajó {fall} s (de {old["saldo"]} a {current["saldo"]}) y las '
+            f'sesiones conocidas gastaron al menos {demanded} s entre {begin} y {end}; faltan {demanded - fall} s')
+
+
+def covered(sessions, begins, fall, limit):
+    """Hasta qué instante (µs) paga una baja de `fall` s lo que gasta cada sesión desde su origen, como mucho `limit`.
+
+    Es exacto y uno para todas: repartirlo entre las sesiones, o redondearlo en alguna, perdona lo que falta cuando
+    esa sesión deja de exigirse.
+    """
+    left, rate, until = Fraction(fall * 10**6), Fraction(0), None
+    for key in sorted(begins, key=begins.get):
+        ahead = (begins[key] - until) * rate if rate else 0
+        if rate and ahead >= left:
+            break
+        left, rate, until = left - ahead, rate + pace(sessions[key]), begins[key]
+    return min(limit, until + left / rate)
+
+
+def written(instant, what):
+    """Un instante exacto para el libro: entero, o «numerador/denominador» si no cae en un microsegundo."""
+    size = instant.denominator.bit_length()
+    require(size <= EXACT_BITS, f'cruce de saldo sin publicar: el instante exacto de {what} ocupa {size} bits y el '
+                                f'máximo es {EXACT_BITS}; no se redondea')
+    return int(instant) if instant.denominator == 1 else str(instant)
+
+
+def settle_reading(book, current, reading, sessions, known, since, billed, running):
+    """Cruza la baja del saldo con lo gastado entre las dos lecturas. Devuelve desde cuándo (µs) exigir a las vivas.
+
+    Sólo se exige a las sesiones del inventario anterior que ahora están vivas: Boat sigue listando una VM que se
+    apaga cuando ya no la descuenta, y su `stoppedAt` puede ser posterior al último descuento.
+
+    Límite: el saldo es uno para todas, así que lo que gastó una VM no exigida (recién encendida, en tránsito o
+    apagada) puede tapar lo que Boat no descontó de una viva. Si A sigue viva y gastó 200, B se apaga tras gastar 300
+    y el saldo baja 300, pueden faltar 200 de A, o Boat pudo dejar de contar a B antes de su parada: los datos son los
+    mismos. Lo tapado nunca pasa de lo que gastaron las no exigidas, tampoco sumando cortes, y queda en `tapado`,
+    en segundos enteros: lo que no llega a uno en ese corte no se dice.
+    """
+    old, end = book['cycle'], reading['desde_ms'] * 1000
+    last = Fraction(old['lectura']['cuenta_us'])
+    due = {key: (begin, end) for key, begin in since.items() if key in running}
+    owed, fall = spent(sessions, due), old['saldo'] - current['saldo']
+    first = float(min((begin for begin, _ in due.values()), default=last))
+    cross(old, current, math.floor(owed), first / 10**6, end / 10**6)
+    # Boat midió el saldo en algún punto de la lectura, y no después de donde la baja deja de cubrir a las exigidas.
+    # Exigirles siempre desde el final perdonaría ese rato en cada corte. Si a la baja le faltó una fracción de
+    # segundo, el instante queda antes de la lectura y el corte siguiente la exige.
+    limit = reading['hasta_ms'] * 1000
+    until = covered(sessions, {key: begin for key, (begin, _) in due.items()}, fall, limit) if due else limit
+    asked = min(fall, spent(sessions, {key: (begin, limit) for key, (begin, _) in due.items()}))
+    # Las no exigidas cuentan hasta ese mismo instante, pero no antes de la lectura: la fracción es de las exigidas.
+    mark = reading['cuenta_us'] = max(until, end)
+    off = {key: (max(sessions[key].start * 10**6, since.get(key, since.get(following, last))), min(through, mark))
+           for key, (through, following) in billed.items() if key not in due and following not in due}
+    extra = spent(sessions, off)
+    missing = math.floor(asked + extra) - fall
+    if missing > 0:
+        reading['tapado'] = dict(faltan=missing, tope=math.floor(extra), vms=[
+            dict(id=sessions[key].vm, nombre=book['inventory'][key]['nombre'], nueva=key not in known)
+            for key, (begin, through) in sorted(off.items()) if through > begin])
+    return {key: max(begin, until) for key, (begin, _) in due.items()}
+
+
+def reconcile(book, cut, budget_args, live, seen, now):
+    """Asienta el corte en el libro. `seen` son las VM que la autoridad vio vivas al leer Boat, antes de `now` (s)."""
     sessions = {k: Session(**v) for k, v in book['sessions'].items()}
     known = set(sessions)
     for key, session in live.items():
@@ -109,7 +210,14 @@ def reconcile(book, cut, budget_args, live):
     book['sessions'] = {k: asdict(v) for k, v in sessions.items()}
     settlements = {}
     current, = budget_args['cycles']
-    total = incorporated = 0
+    reading = {name: cut['lectura'][name] for name in ('desde_ms', 'hasta_ms')}
+    old = book.get('cycle')
+    before = (old or {}).get('lectura', {})
+    # Desde qué instante (µs) exigir gasto a cada sesión del inventario anterior, si ahora está viva.
+    since = {key: Fraction(begin) for key, begin in before.get('vivas_us', {}).items()}
+    # Dónde empieza cada sesión, y hasta qué instante (µs) cuenta el libro lo que gastó y en cuál sigue.
+    starts, billed = {(s.vm, s.start): key for key, s in sessions.items()}, {}
+    total, unread, incorporated = Fraction(0), Fraction(0), 0
     for row in cut['liquidaciones']:
         item = Settlement(**row)
         session = sessions[item.session]
@@ -119,9 +227,19 @@ def reconcile(book, cut, budget_args, live):
         if previous:
             require(row == previous or (not previous['closed'] and item.through >= previous['through']))
         # El prefijo es acumulado desde el encendido. Sólo su intersección
-        # con el ciclo figura en el consumo de los límites actuales.
+        # con el ciclo figura en el consumo de los límites actuales, y sólo
+        # hasta la lectura del saldo, que es anterior al corte.
         start = max(session.start, current['desde'])
-        total += weighted(max(0, item.through - start), session.factor)
+        begin, through = start * 1000, item.through * 1000
+        total += max(0, min(through, reading['desde_ms']) - begin) * pace(session) / 1000
+        # Lo gastado después de esa lectura no está en el saldo. La que Boat deja de listar en este corte se
+        # cierra con lo ya liquidado, y pudo gastar hasta el corte.
+        spent_until = cut['corte'] * 1000 if item.proof == absence(session.vm, cut['corte']) else through
+        unread += max(0, spent_until - max(begin, reading['desde_ms'])) * multiplier(session.factor) / 1000
+        following = starts.get((session.vm, item.through)) if item.closed else None
+        if following == item.session:
+            following = None
+        billed[item.session] = spent_until * 1000, following
         if previous:
             start = max(start, previous['through'])
         # Una sesión nueva tiene inicio conservador: su prefijo sólo cuenta en
@@ -132,6 +250,12 @@ def reconcile(book, cut, budget_args, live):
         settlements[item.session] = item
         if item.closed:
             require(item.session not in live, 'cierre incompatible con inventario')
+            if item.session in since and (following or item.proof == partition(session.vm, item.through)):
+                # Una VM viva cuya sesión sigue en otra que empieza justo donde acaba: no paró, y se exige entera.
+                require(following and same_factor(sessions[following].factor, session.factor)
+                        and book['inventory'][following] == book['inventory'][item.session],
+                        f'tramo de {session.vm} partido sin otro contiguo de la misma identidad y factor')
+                since[following] = since.pop(item.session)
             for op in book['operations'].values():
                 if op['session'] == item.session:
                     require(op['state'] == 'released' or epoch(op['lease']['vence']) <= cut['corte'])
@@ -142,13 +266,34 @@ def reconcile(book, cut, budget_args, live):
     pruned = book['pruned']
     if pruned['ciclo'] == current['desde']:
         total += pruned['segundos']
-    require(total <= current['usados'], 'liquidaciones superiores al consumo del ciclo')
-    old = book.get('cycle')
+    counted = math.floor(total)
+    require(counted <= current['usados'],
+            f'liquidaciones superiores al consumo del ciclo: suman {counted} s entre {current["desde"]} y '
+            f'{reading["desde_ms"] / 1000} y Boat informa {current["usados"]} s usados; '
+            f'faltan {counted - current["usados"]} s')
+    # Una en tránsito no entra: Boat puede listarla sin descontarla.
+    running = {key for key, session in live.items() if session.vm in seen}
+    mark = reading['cuenta_us'] = reading['hasta_ms'] * 1000
+    origins = {key: max(begin, mark) for key, begin in since.items() if key in running}
     if old and old['desde'] == current['desde']:
-        require(old['hasta'] == current['hasta']
-                and current['saldo'] + incorporated <= old['saldo'], 'cruce de saldo incompatible')
+        require(old['hasta'] == current['hasta'],
+                f'cruce de saldo incompatible: el ciclo terminaba en {old["hasta"]} y ahora en {current["hasta"]}')
+        if 'vivas_us' in before:
+            origins = settle_reading(book, current, reading, sessions, known, since, billed, running)
+        else:
+            # Libro de una versión que no anotaba las vivas: sólo se pueden comparar los cortes.
+            begin = max((row['through'] for row in book['settled'].values()), default=current['desde'])
+            cross(old, current, incorporated, begin, cut['corte'])
     elif old:
         require(old['hasta'] <= current['desde'], 'ciclos solapados')
+    # Dentro de `cycle`, que cada corte reemplaza entero: una versión anterior no deja instantes viejos en el libro.
+    # La que no venía en el inventario anterior sólo consta desde que la autoridad la vio.
+    mark = reading['cuenta_us']
+    begins = {key: origins[key] if key in origins else max(since[key], mark) if key in since
+              else math.ceil(now * 10**6) for key in live}
+    reading['cuenta_us'] = written(Fraction(mark), 'lo contado')
+    reading['vivas_us'] = {key: written(Fraction(begin), sessions[key].vm) for key, begin in begins.items()}
+    current['lectura'] = reading
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}
     for key, session in sessions.items():
@@ -163,6 +308,7 @@ def reconcile(book, cut, budget_args, live):
     require(all(new.start >= pruned['cerradas'].get(new.vm, new.start) for new in live.values()),
             'generaciones solapadas')
     book['external'] = separate_external(cut, live, current)
+    current['externo'] += math.ceil(unread)
     book['projection'] = project(**budget_args, sessions=sessions, settled=settlements)
 
 
@@ -284,6 +430,8 @@ class Accounts:
     seconds: int = 0
     micro: int = 0
     starts: int = 0
+    # Las VM del corte que Boat ya no muestra vivas.
+    gone: frozenset = frozenset()
 
     def add(self, item, row):
         """Suma lo que falta por pagar y devuelve la fila alargada hasta donde esta expansión ya paga."""
@@ -513,7 +661,7 @@ class Authority:
         ours = {row['id'] for row in data['garantias'].values()}
         ours |= {key for key, row in data['sesiones'].items() if row.get('nombre') in self.pool.vms}
         live = physical_inventory(data, observed, None if publish else accounts.limits,
-                                  between=not publish, ours=ours)
+                                  now=None if publish else now, ours=ours)
         for key, row in data['sesiones'].items():
             # Una VM sin plazo se proyecta hasta donde puede llegar una expansión de este corte.
             if row.get('sin_plazo') is True:
@@ -522,14 +670,16 @@ class Authority:
                         f'VM sin plazo {key} ({row["nombre"]}) proyectada hasta {row["fin"]}, antes del horizonte '
                         f'de expansión {need} (vigente_hasta + HORIZON {HORIZON} s + cola_s)')
         if publish:
+            check_reading(data, now, book)
             self.apply_releases(book)
             book.update(charges=charges, cutoff=data['corte'], generation=generation,
                         proof=digest(data), policy=digest(data['politica']), blocked=False)
             self.check_renewals(book, data, accounts.limits)
             self.extend_late_stops(book, data, observed, opened)
-            reconcile(book, data, args, live)
+            seen = {vm['id'] for vm in observed if condition(vm['state']) == 'vivo'}
+            reconcile(book, data, args, live, seen, now)
             prune(book, data['corte'], observed)
-
+        accounts.gone = data['sesiones'].keys() - {s.vm for s in live.values()}
         return accounts
 
     def check_renewals(self, book, data, covered):
@@ -813,6 +963,7 @@ class Authority:
                     # siguiente, queda la vía ordinaria sobre esa revisión.
                     atomic_json(self.marker, dict(org=self.org))
                 self.commit(book)
+                self.record_covered(book)
             if initial:
                 atomic_json(self.marker, dict(org=self.org))
             if deficit:
@@ -820,6 +971,18 @@ class Authority:
             # Repetir el inicio puede completar la marca, nunca abrir saldo.
             require(not book['blocked'], 'conciliación pendiente')
             return dict(revision=book['revision'], **book['projection'])
+
+    def record_covered(self, book):
+        """Deja en el diario del pool lo que unas VM no exigidas pudieron tapar en el corte ya asentado."""
+        covered = book['cycle']['lectura'].get('tapado')
+        if covered:
+            try:
+                self.pool.record('baja_tapada', corte=book['cutoff'], **covered)
+            except INVALID as error:
+                message = f'corte {book["cutoff"]} publicado sin su evento baja_tapada {covered}: {error}'
+                print('boat-pool: ' + message, file=sys.stderr)
+                with suppress(*INVALID):
+                    self.pool.deliver_notice(message)
 
     def released(self, op):
         marker = self.pool.state / 'vms' / op['vm'] / 'sueltos' / (op['lease']['arriendo'] + '.json')
@@ -861,7 +1024,7 @@ class Authority:
             row = data['sesiones'][vm.id]
             covered = self.settle_expansions(book, data, [info], only=vm.id).limits
             live = physical_inventory(dict(corte=data['corte'], sesiones={vm.id: row}, externos={}), [info],
-                                      covered, between=True, ours={vm.id})
+                                      covered, now=self.pool.now(), ours={vm.id})
             after = boat_deadline(info)
             require(row['repo'] == vm.repo and row['tipo'] == vm.tipo
                     and after is not None and self.pool.now() < after,
@@ -913,7 +1076,8 @@ class Authority:
         with self.transaction() as book:
             try:
                 require(not book.get('blocked'), 'conciliación pendiente')
-                covered = self.validate(book, sample, info=info).limits
+                accounts = self.validate(book, sample, info=info)
+                covered = accounts.limits
                 data = sample[0]
                 if action == 'vigilar' and info['state'] in STOPPED:
                     require(vm.id not in data['sesiones'], 'estado de archivo contradictorio')
@@ -937,6 +1101,8 @@ class Authority:
                 proof = budget.identifier(bound['prueba'])
                 overdue = {raw['vm'] for key, raw in book['sessions'].items()
                            if raw['end'] <= self.pool.now() and not book['settled'].get(key, {}).get('closed')}
+                # Una ajena que terminó dentro de su plazo ya está contada entera; la cierra el corte siguiente.
+                overdue -= accounts.gone
                 if overdue and overdue <= covered.keys():
                     raise Refresh('sesión renovada después del corte')
                 require(not overdue, 'cierre pendiente')
