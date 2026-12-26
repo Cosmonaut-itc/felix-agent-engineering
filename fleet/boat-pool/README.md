@@ -200,6 +200,9 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
 - El inventario de la organización debe coincidir con todas las sesiones vivas
   del comprobante, aunque nadie haya pedido una plaza. Las máquinas archivadas
   o detenidas salen del inventario vivo. Salir no liquida la generación.
+  La puerta y el generador no usan el agregado de eliminadas y leen con
+  `include=cost`. Si hay varias páginas, releen con `include=cost,deletedCost`
+  y repiten la lectura para exigir los mismos ID, costes y agregado.
   Por ID en `sesiones` acredita `fuente=incluidos`, generación, identidad, tipo, inicio más
   temprano, factor y `servicio_hasta` absoluto coincidente con `archiveAfter`.
   `fin` cubre además `cola_s` hasta el cese de facturación. La prueba

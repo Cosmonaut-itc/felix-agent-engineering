@@ -462,7 +462,7 @@ def build(pool, initial):
     book = current_book(auth, initial)
     generation = auth.installation()
     limits, reading = read_limits(pool)
-    observed = list(pool.boat.org_inventory(max_pages=10)[0])
+    observed = list(pool.boat.org_machines(max_pages=10))
     cutoff = int(pool.now())
     need(not book or cutoff > book['cutoff'], 'corte no posterior al asentado; reintenta')
     operator, operator_until = operator_data(auth, cutoff)
@@ -556,7 +556,7 @@ def checked_candidate(pool, problems, notes, generation):
         notes.append('autoridad sin inaugurar: se valida como la primera publicación (`cobertura --inicio`)')
     try:
         limits, reading = read_limits(pool)
-        observed = list(pool.boat.org_inventory(max_pages=10)[0])
+        observed = list(pool.boat.org_machines(max_pages=10))
     except (BoatError, Unavailable) + INVALID as error:
         problems.append(f'fuente no disponible: {type(error).__name__} {error}')
         return None
