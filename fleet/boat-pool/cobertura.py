@@ -252,7 +252,7 @@ def live_row(pool, operator, vm, book, open_sessions, cutoff, valid):
          'una VM del pool no se parte en tramos; párala o renueva su sesión')
     row = dict(generacion=generation, nombre=name, repo=repo, creada=vm.get('createdAt'), tipo=kind,
                inicio=start, fin=end, servicio_hasta=deadline, cola_s=tail,
-               factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'), estado=state)
+               factor=factor, fuente='incluidos', sin_pendientes=True, prueba=declared.get('prueba'))
     if open_ended:
         row['sin_plazo'] = True
     return identifier, row, owner, rotated

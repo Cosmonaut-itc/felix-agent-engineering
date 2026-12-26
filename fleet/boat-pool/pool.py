@@ -811,9 +811,11 @@ class Pool:
         if vm is not None:
             append_event(vm.journal, vm.event('rechazo', self.now(), motivo=reason, **fields))
             return
+        self.record('rechazo', motivo=reason, **fields)
+
+    def record(self, kind, **fields):
         with lock(self.state / 'eventos.lock'):
-            append_event(self.state / 'eventos.jsonl',
-                         {'evento': 'rechazo', 'en': stamp(self.now()), 'motivo': reason, **fields})
+            append_event(self.state / 'eventos.jsonl', {'evento': kind, 'en': stamp(self.now()), **fields})
 
     def gates(self):
         values = self.boat.limits()

@@ -22,6 +22,7 @@ import test_pool as fixture
 import admission as rules
 import authority
 import budget
+import cobertura
 
 pool = fixture.pool
 NOW, NAME, VM, DOS = real.NOW, real.NAME, real.VM, real.DOS
@@ -161,6 +162,25 @@ class SinPlazo(real.Real):
                     self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
                     last = t
 
+    def test_partida_con_otra_referencia_se_exige_igual(self):
+        """Que la VM sigue lo dicen los dos tramos contiguos, no el texto con que se cierra el primero."""
+        self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - rules.SESSION_MAX + authority.HORIZON + 1270))
+        self.start()
+        self.assertEqual(self.burned(180, 90)[0], 0)
+        before = self.book()
+        for consumed, code in ((90, 75), (179, 75), (180, 0)):
+            self.clock(NOW + 360, consumed=consumed)
+            data, _, _ = cobertura.build(self.authority_pool()[0], False)
+            old, = data['liquidaciones']
+            self.assertEqual(old['proof'], rules.partition(IDLE, NOW + 360))
+            old['proof'] = 'cierre-verificado'
+            pool.atomic_json(self.proof, data)
+            got, _, err = self.inside('conciliar')
+            self.assertEqual(got, code, err)
+            if code:
+                self.assertIn(f'faltan {180 - consumed} s', err)
+                self.assertEqual(self.book(), before)
+
     def test_parada_y_arranque_no_heredan(self):
         self.start()
         self.assertEqual(self.burned(180, 90)[0], 0)
@@ -170,10 +190,10 @@ class SinPlazo(real.Real):
         # Recién vista viva: hasta este corte no se le exige nada, y desde él sí.
         self.assertEqual(self.burned(540, 150), (0, ''))
         self.assertEqual(len(keys_of(self.book(), IDLE)), 2)
-        code, reason = self.burned(720, 150 + 88)
+        code, reason = self.burned(720, 150 + 89)
         self.assertEqual(code, 75)
         self.assertIn('faltan 1 s', reason)
-        self.assertEqual(self.burned(720, 150 + 89), (0, ''))
+        self.assertEqual(self.burned(720, 150 + 90), (0, ''))
 
     def test_p1b_creada_hace_mas_de_31_dias(self):
         self.h.api.sandbox(IDLE, createdAt=pool.stamp(NOW - 40 * DAY))

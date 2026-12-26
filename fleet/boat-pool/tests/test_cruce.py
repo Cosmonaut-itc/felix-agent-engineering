@@ -1,7 +1,11 @@
 """El cruce de saldo compara el tramo entre las dos lecturas de Boat, no entre los dos cortes."""
 import copy
 import json
+import math
+import random
 import unittest
+from fractions import Fraction
+from unittest.mock import patch
 
 import test_escenarios as esc
 import test_pool as fixture
@@ -38,10 +42,11 @@ class Cuenta(unittest.TestCase):
         self.sessions[session.key] = session
         return session
 
-    def cut(self, read, cutoff, *, took=0, stops=None, transit=(), proof='uso', created=NOW):
+    def cut(self, read, cutoff, *, took=0, stops=None, transit=(), proof='uso', created=NOW, now=None):
         """Un corte con el saldo leído en `read` (s) durante `took` y cerrado en `cutoff`.
 
-        `stops` da la parada de cada sesión que cierra, `proof` su prueba y `transit` las VM que se apagan.
+        `stops` da la parada de cada sesión que cierra, `proof` su prueba y `transit` las VM que la autoridad
+        ve apagarse en `now`, un segundo después del corte si no se dice otra cosa.
         """
         stops = stops or {}
         rows = list(self.closed)
@@ -53,15 +58,15 @@ class Cuenta(unittest.TestCase):
                                  proof=proof if key in stops else 'uso'))
         live = {key: s for key, s in self.sessions.items() if key not in stops}
         data = dict(corte=cutoff, externos={}, liquidaciones=rows, sesiones={
-            s.vm: dict(nombre=s.vm, repo='ejemplo/uno', tipo='large', creada=pool.stamp(created),
-                        estado='archiving' if s.vm in transit else 'idle')
+            s.vm: dict(nombre=s.vm, repo='ejemplo/uno', tipo='large', creada=pool.stamp(created))
             for s in live.values()})
         data['lectura'] = dict(desde_ms=round(read * 1000), hasta_ms=round((read + took) * 1000))
         cycle = dict(desde=DAY, hasta=DAY + 5 * 86400, saldo=self.balance, usados=self.QUOTA - self.balance,
                      piso=0, externo=0)
         book = copy.deepcopy(self.book)
         authority.reconcile(book, data, dict(cycles=[cycle], bills={rules.month(NOW): 0}, wallet=10**8, floor=0,
-                                             authorized=0, starts=9, rate=100000), live)
+                                             authorized=0, starts=9, rate=100000), live,
+                            {s.vm for s in live.values()} - set(transit), cutoff + 1 if now is None else now)
         self.book = json.loads(json.dumps(book))
         self.closed += [row for row in rows if row['closed'] and row not in self.closed]
         for key in stops:
@@ -132,7 +137,98 @@ class Cuenta(unittest.TestCase):
         self.session('vm-a', 2, NOW)
         self.begin(NOW + 100, NOW + 105, took=2)
         self.exact(2 * 98, NOW + 200, NOW + 205, took=3)
-        self.exact(2 * 97, NOW + 300, NOW + 305)
+
+    def test_la_lectura_acaba_donde_la_baja_deja_de_cubrir(self):
+        """Dos cortes no pueden repartirse el mismo rato de lectura, y el fin de la lectura es lo más que se espera."""
+        for fall, start in ((2 * 98, 200), (2 * 99, 201), (2 * 98 + 1, 200.5), (2 * 101, 203), (2 * 150, 203)):
+            with self.subTest(fall=fall):
+                self.setUp()
+                self.session('vm-a', 2, NOW)
+                self.begin(NOW + 100, NOW + 105, took=2)
+                self.balance -= fall
+                self.cut(NOW + 200, NOW + 205, took=3)
+                self.exact(math.floor(2 * (300 - start)), NOW + 300, NOW + 305)
+
+    def test_el_instante_no_exige_de_mas_por_redondeo(self):
+        """A 35/6 por segundo casi ningún instante cae en un microsegundo, y el gasto exacto roza el entero."""
+        self.session('vm-a', 5.833333333333333, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.balance -= 526
+        self.cut(NOW + 190, NOW + 195, took=3)
+        self.exact(1049 - 526, NOW + 280, NOW + 285)
+
+    def test_el_redondeo_del_instante_no_se_acumula(self):
+        """600 cortes medidos siempre en el mismo punto de la lectura exigen, sumados, lo gastado menos un segundo."""
+        self.session('vm-a', 7, NOW)
+        self.begin(NOW + 100, NOW + 105, took=1)
+        fallen = 0
+        for n in range(1, 601):
+            fall = 707 * n // 10 - fallen
+            self.balance -= fall
+            fallen += fall
+            read = Fraction(1010 + 101 * n, 10)
+            self.cut(NOW + read - 1, NOW + math.ceil(read) + 1, took=2)
+        self.exact(7 * (6260 - 101) - fallen - 1, NOW + 6260, NOW + 6265)
+
+    def test_lo_que_se_vio_vivo_mas_tarde_no_se_adelanta(self):
+        """La autoridad vio viva a vm-b mucho después del corte: una lectura previa a eso no le exige antes."""
+        self.session('vm-a', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.session('vm-b', 3, NOW + 105)
+        self.exact(2 * 100, NOW + 200, NOW + 205, now=NOW + 700)
+        self.exact(2 * 100, NOW + 300, NOW + 305)
+        self.exact(2 * 500 + 3 * 100, NOW + 800, NOW + 805)
+
+    def serie(self, seed, *, lost=0, cuts=250):
+        """Cortes con el saldo exacto de Boat truncado a segundos, medido en un punto al azar de cada lectura.
+
+        Factores distintos y sesiones que nacen y se apagan por el camino. Con `lost`, segundos sin descontar en
+        cada corte, la lectura dura 2 s y la medida es la de su mitad. Devuelve en qué corte se rechaza, o None.
+        """
+        self.setUp()
+        self.QUOTA, balance = 10**8, 9 * 10**7
+        r, t = random.Random(seed), NOW + 100
+        rows = [(self.session(f'vm-{i}', factor, NOW), NOW, None)
+                for i, factor in enumerate(r.sample((0.5, 1.3, 2, 5.555555555555555, 0.1, 7), 3))]
+
+        def real(at):
+            return sum(Fraction(repr(s.factor)) * max(0, min(at, end or at) - begin) for s, begin, end in rows)
+        for n in range(cuts):
+            took = 2 if lost else r.choice((0, Fraction(r.randrange(1, 2000), 1000)))
+            measured = t + took * Fraction(500 if lost else r.randrange(0, 1001), 1000)
+            self.balance = math.floor(balance + Fraction(1, 3) - real(measured)) + lost * n
+            cutoff = math.floor(t + took) + r.randrange(1, 6)
+            stops, transit = {}, ()
+            if not lost:
+                gone = next((row for row in rows if row[2] and row[0].key in self.sessions), None)
+                if gone:
+                    # El libro ya la contó hasta el corte que la vio apagarse, y no la cierra antes.
+                    stops = {gone[0].key: last - 1}
+                elif n % 7 == 3 and len(self.sessions) > 1:
+                    # Deja de descontarse tras la lectura anterior, y Boat da la parada al segundo siguiente.
+                    k = r.randrange(len(rows))
+                    s, begin, end = rows[k]
+                    if s.key in self.sessions and not end and begin < last:
+                        rows[k] = s, begin, last + 3
+                        self.balance = math.floor(balance + Fraction(1, 3) - real(measured))
+                        transit = (s.vm,)
+                if n % 9 == 2:
+                    born = cutoff - 1
+                    rows.append((self.session(f'vm-n{n}', r.choice((0.5, 2, 5.555555555555555)), born), born, None))
+            try:
+                self.cut(t, cutoff, took=took, stops=stops, transit=transit)
+            except rules.Denied as error:
+                self.assertIn('cruce de saldo incompatible', str(error))
+                return n
+            last, t = cutoff + 1, cutoff + 1 + Fraction(r.randrange(1, 180_000), 1000)
+        return None
+
+    def test_serie_larga_de_saldo_truncado(self):
+        """Truncar el saldo no se acumula: ningún corte honesto se rechaza, y perder un segundo en cada uno, sí."""
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                self.assertIsNone(self.serie(seed))
+                self.assertIsNotNone(self.serie(seed, lost=1, cuts=200))
 
     def test_la_que_se_apaga_no_se_exige(self):
         """Sigue en el inventario sin que Boat la descuente, y su parada es posterior al último descuento."""
@@ -209,11 +305,89 @@ class Cuenta(unittest.TestCase):
             self.followed(199)
         self.followed(200)
         self.exact(2 * 100, NOW + 300, NOW + 306)
-        # Paró y arrancó en el mismo segundo: es otra sesión, y se exige desde el corte que la vio viva.
-        self.followed(0, proof='boat-parada-vm-a-')
+        # Lo dicen los hechos y no la referencia del cierre.
+        with self.assertRaisesRegex(rules.Denied, 'cruce de saldo incompatible.*faltan 1 s'):
+            self.followed(199, proof='cierre-')
+        self.followed(200, proof='cierre-')
+        self.exact(2 * 100, NOW + 300, NOW + 306)
+        # Si no empieza donde acaba la otra, es otra sesión, y se exige desde que la autoridad la vio viva.
+        self.followed(0, proof='boat-parada-vm-a-', start=NOW + 206)
         self.exact(2 * 93, NOW + 300, NOW + 306)
+        # Tampoco sigue en la de otra VM que empieza en ese segundo.
+        self.followed(0, vm='vm-b', proof='cierre-')
         # Un tramo cuya VM se apaga no exige nada, como cualquier otra en tránsito.
         self.followed(0, transit=('vm-a',))
+
+    def test_la_que_cierra_sin_durar_nada_no_se_sigue_a_si_misma(self):
+        self.session('vm-a', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        session = self.session('vm-b', 3, NOW + 205)
+        self.exact(2 * 100, NOW + 200, NOW + 205)
+        self.closed.append(dict(id='vm-b-nada', session=session.key, through=NOW + 205, closed=True, seconds=0,
+                                proof='boat-parada-vm-b'))
+        self.exact(2 * 100, NOW + 300, NOW + 305, stops={session.key: NOW + 205})
+
+    def covered(self):
+        """Lo que el último corte dejó pasar con una apagada de por medio: segundos que faltan, tope y VM."""
+        row = self.book['cycle']['lectura'].get('tapado')
+        return row and (row['faltan'], row['tope'], [vm['id'] for vm in row['vms']])
+
+    def test_lo_tapado_no_pasa_de_lo_que_gasto_la_apagada(self):
+        """vm-a gasta 200 s y sigue; vm-b, 3 × 50 = 150 s hasta su parada."""
+        for fall, covered in ((349, (1, 150, ['vm-b'])), (350, None), (351, None), (200, (150, 150, ['vm-b']))):
+            with self.subTest(fall=fall):
+                self.setUp()
+                self.two_with_one_stopping(fall)
+                self.assertEqual(self.covered(), covered)
+        self.setUp()
+        with self.assertRaisesRegex(rules.Denied, 'faltan 1 s'):
+            self.two_with_one_stopping(199)
+
+    def test_lo_tapado_en_transito_y_al_partirse(self):
+        self.session('vm-a', 2, NOW)
+        self.session('vm-b', 3, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.exact(200, NOW + 200, NOW + 205, transit=('vm-b',))
+        self.assertEqual(self.covered(), (300, 300, ['vm-b']))
+        self.balance -= 500
+        self.cut(NOW + 300, NOW + 305, transit=('vm-b',))
+        self.assertIsNone(self.covered())
+        # Se parte mientras se apaga: cuenta el tramo entero. Si sigue viva, se exige y no hay nada tapado.
+        self.followed(0, transit=('vm-a',))
+        self.assertEqual(self.covered(), (200, 200, ['vm-a']))
+        self.followed(200)
+        self.assertIsNone(self.covered())
+        self.exact(200, NOW + 300, NOW + 306)
+        self.assertIsNone(self.covered())
+
+    def test_lo_tapado_cuenta_desde_donde_se_exigia(self):
+        """La lectura anterior duró 2 s y su baja sólo llegó al principio: desde ahí gastó la que se apaga."""
+        for split in (False, True):
+            with self.subTest(split=split):
+                self.setUp()
+                old = self.session('vm-a', 2, NOW)
+                self.begin(NOW + 100, NOW + 105)
+                self.exact(200, NOW + 200, NOW + 205, took=2)
+                if split:
+                    self.session('vm-a', 2, NOW + 305, 'g2')
+                self.cut(NOW + 300, NOW + 306, stops={old.key: NOW + 305} if split else {}, transit=('vm-a',))
+                self.assertEqual(self.covered(), (200, 200, ['vm-a']))
+
+    def test_lo_tapado_no_se_acumula(self):
+        """El tramo siguiente se exige entero, y entre los dos la baja cubre al menos todo lo de la viva."""
+        for took, fall in ((0, 200), (0, 349), (2, 200), (2, 202), (2, 204), (2, 300)):
+            with self.subTest(took=took, fall=fall):
+                self.setUp()
+                self.session('vm-a', 2, NOW)
+                session = self.session('vm-b', 3, NOW)
+                self.begin(NOW + 100, NOW + 105)
+                self.balance -= fall
+                self.cut(NOW + 200, NOW + 205, took=took, stops={session.key: NOW + 150})
+                self.assertIsNotNone(self.covered())
+                rest = 2 * 100 - min(2 * took, fall - 200)
+                self.assertGreaterEqual(fall + rest, 2 * 200)
+                self.exact(rest, NOW + 300, NOW + 305)
+                self.assertIsNone(self.covered())
 
     def test_se_parte_una_de_dos_vivas(self):
         self.session('vm-b', 3, NOW)
@@ -265,9 +439,8 @@ class Cuenta(unittest.TestCase):
         self.begin(NOW + 100, NOW + 100)
         self.balance -= 5 * 9000 + 5000 - 1
         self.cut(NOW + 9100, NOW + 9100)
-        self.assertEqual(authority.spent(
-            {'k': rules.Session('vm', 'g', 0, 900000, 5.555555555555555)},
-            {'k': 0}, {'k': 900000000}, 900000000), 4999999)
+        self.assertEqual(math.floor(authority.spent(
+            {'k': rules.Session('vm', 'g', 0, 900000, 5.555555555555555)}, {'k': (0, 900000 * 10**6)})), 4999999)
 
     def test_primer_corte_con_libro_anterior(self):
         """Un libro sin las vivas usa la cuenta entre cortes, una sola vez."""
@@ -285,17 +458,23 @@ class Cuenta(unittest.TestCase):
                     with self.assertRaisesRegex(rules.Denied, f'entre {NOW + 105} y {NOW + 211}; faltan 1 s'):
                         self.cut(NOW + 205, NOW + 211)
 
-    def test_lectura_anterior_a_la_previa(self):
-        self.session('vm-a', 2, NOW)
-        self.begin(NOW + 100, NOW + 105)
-        self.balance -= 10
-        with self.assertRaisesRegex(rules.Denied, 'anterior a la del corte previo'):
-            self.cut(NOW + 99, NOW + 205)
+    def test_lectura_anterior_a_la_del_corte_previo(self):
+        begin = NOW * 1000
+        for cutoff, last, passes in ((NOW, None, True), (NOW, begin - 1, True), (NOW, begin, False),
+                                     (NOW, begin + 5, False), (NOW + 1, begin - 1, False), (NOW + 1, None, False)):
+            with self.subTest(cutoff=cutoff - NOW, last=last):
+                book = dict(cutoff=cutoff, cycle=dict(lectura=dict(hasta_ms=last)) if last else dict())
+                cut = dict(corte=NOW + 9, lectura=dict(desde_ms=begin, hasta_ms=begin + 5))
+                if passes:
+                    authority.check_reading(cut, NOW + 9, book)
+                else:
+                    with self.assertRaisesRegex(rules.Denied, 'anterior a la del corte previo'):
+                        authority.check_reading(cut, NOW + 9, book)
 
     def test_instantes_invalidos(self):
-        cut = dict(corte=NOW, sesiones=dict(a=dict(nombre='vm-a', estado='idle'), b=dict(nombre='vm-b', estado='init')))
+        cut, book = dict(corte=NOW), authority.new_book('org')
         good = dict(desde_ms=NOW * 1000 - 10, hasta_ms=NOW * 1000 + 200)
-        authority.check_reading(dict(cut, lectura=good), NOW + 0.2)
+        authority.check_reading(dict(cut, lectura=good), NOW + 0.2, book)
         cases = (
             (None, NOW + 1, 'sin los instantes'), ({}, NOW + 1, 'sin los instantes'),
             (dict(good, desde_ms=None), NOW + 1, 'sin los instantes'),
@@ -306,11 +485,7 @@ class Cuenta(unittest.TestCase):
             (good, NOW + 0.1, 'en el futuro'))
         for reading, now, reason in cases:
             with self.subTest(reading=reading, now=now), self.assertRaisesRegex(rules.Denied, reason):
-                authority.check_reading(dict(cut, lectura=reading), now)
-        for row in (dict(), dict(estado=None), dict(estado='misterio'), dict(estado='archived')):
-            bad = dict(cut['sesiones'], b=dict(row, nombre='vm-b'))
-            with self.subTest(row=row), self.assertRaisesRegex(rules.Denied, 'sin decir si vm-b está viva'):
-                authority.check_reading(dict(cut, lectura=good, sesiones=bad), NOW + 1)
+                authority.check_reading(dict(cut, lectura=reading), now, book)
 
 
 class Demoras(esc.Escenario):
@@ -318,7 +493,7 @@ class Demoras(esc.Escenario):
 
     def setUp(self):
         super().setUp()
-        self.delay, self.stop, self.spare = 5, None, 0
+        self.delay, self.took, self.stop, self.spare = 5, 0, None, 0
         self.after_reading = lambda: None
         self.h.api.limits = copy.deepcopy(self.ledger.data['limites'])
         transport = self.h.api.transport
@@ -329,6 +504,7 @@ class Demoras(esc.Escenario):
                 fixture.at_remaining(self.h.api.limits, self.raw - int(2 * (until - NOW)) + self.spare)
                 limits = copy.deepcopy(transport(method, path, headers, body, timeout))
                 self.after_reading()
+                self.h.api.now += self.took
                 return limits
             result = transport(method, path, headers, body, timeout)
             if path.startswith('/sandboxes?'):
@@ -351,7 +527,8 @@ class Demoras(esc.Escenario):
         self.assertEqual(self.publish(180, 6.5)['corte'], NOW + 186)
         key, = self.book()['sessions']
         self.assertEqual(self.book()['cycle']['lectura'], dict(
-            desde_ms=(NOW + 180) * 1000, hasta_ms=(NOW + 180) * 1000, vivas={key: (NOW + 180) * 1000}))
+            desde_ms=(NOW + 180) * 1000, hasta_ms=(NOW + 180) * 1000,
+            vivas_us={key: (NOW + 180) * 10**6}))
         self.publish(360, 8.5)
 
     def test_demora_menor_y_dos_cortes_seguidos(self):
@@ -366,7 +543,7 @@ class Demoras(esc.Escenario):
         self.h.api.sandbox(VM, state='archiving')
         self.publish(180, 5)
         self.publish(360, 5)
-        self.assertEqual(self.book()['cycle']['lectura']['vivas'], {})
+        self.assertEqual(self.book()['cycle']['lectura']['vivas_us'], {})
         self.h.api.sandbox(VM, state='archived', stoppedAt=pool.stamp(NOW + 460))
         self.publish(540, 5)
         row, = self.published()['liquidaciones']
@@ -457,7 +634,7 @@ class Demoras(esc.Escenario):
                 pool.atomic_json(self.root / 'book.json', book)
                 pool.atomic_json(self.root / 'head.json', [book['revision'], rules.digest(book)])
                 self.publish(180, 5)
-                self.assertEqual(self.book()['cycle']['lectura'].keys(), {'desde_ms', 'hasta_ms', 'vivas'})
+                self.assertEqual(self.book()['cycle']['lectura'].keys(), {'desde_ms', 'hasta_ms', 'vivas_us'})
                 self.assertFalse(self.book()['blocked'])
                 self.publish(360, 6.5)
 
@@ -476,26 +653,24 @@ class Demoras(esc.Escenario):
     def test_un_comprobante_que_calla_una_viva_se_rechaza(self):
         """Con el saldo que sólo cuadraría si las calladas no gastaran."""
         for silent, fall in (((VM, CI), 0), ((CI,), 2 * 180)):
-            for field in ('estado', 'vivas'):
+            for field in ('estado', 'vivas_us'):
                 with self.subTest(calla=silent, campo=field):
                     self.setUp()
                     self.with_ci()
                     self.fallen(fall)
                     self.h.api.now, self.delay, before = NOW + 360, 0, self.book()
                     data, _, _ = cobertura.build(self.authority_pool()[0], False)
+                    # El comprobante no fija a quién se exige: Boat las sigue dando por vivas.
                     if field == 'estado':
                         for vm in silent:
-                            data['sesiones'][vm].pop('estado', None)
-                        reason = 'sin decir si .* está viva'
+                            data['sesiones'][vm]['estado'] = 'archiving'
                     else:
-                        # El comprobante no fija a quién se exige.
-                        data['lectura']['vivas'] = {key: (NOW + 360) * 1000 for key, row in before['sessions'].items()
-                                                    if row['vm'] not in silent}
-                        reason = f'cruce de saldo incompatible.*faltan {4 * 180 - fall} s'
+                        data['lectura']['vivas_us'] = {
+                            key: (NOW + 360) * 10**6 for key, row in before['sessions'].items() if row['vm'] not in silent}
                     pool.atomic_json(self.proof, data)
                     code, _, err = self.inside('conciliar')
                     self.assertEqual(code, 75, err)
-                    self.assertRegex(err, reason)
+                    self.assertRegex(err, f'cruce de saldo incompatible.*faltan {4 * 180 - fall} s')
                     self.assertEqual(self.book(), before)
 
     def test_dos_vivas_se_exigen_enteras(self):
@@ -514,10 +689,111 @@ class Demoras(esc.Escenario):
         self.assertEqual(self.run_at(360, 0)[0], 75)
         self.fallen(2 * 180)
         self.publish(360, 0)
-        rows = self.published()['sesiones']
-        self.assertEqual((rows[CI]['estado'], rows[VM]['estado']), ('archiving', self.vm()['state']))
-        alive, = self.book()['cycle']['lectura']['vivas']
+        alive, = self.book()['cycle']['lectura']['vivas_us']
         self.assertEqual(self.book()['sessions'][alive]['vm'], VM)
+
+    def test_dos_cortes_no_comparten_el_rato_de_una_lectura(self):
+        """Cada lectura dura 2 s. La tercera sólo cuadra con la primera si la segunda midió en dos instantes."""
+        for last, code in ((4, 75), (3, 75), (0, 0), (-4, 0)):
+            with self.subTest(sin_descontar=last):
+                self.setUp()
+                self.took = 2
+                self.publish(0, 0, '--inicio')
+                self.spare = -4
+                self.publish(180, 0)
+                self.spare = 0
+                self.publish(360, 0)
+                self.spare = last
+                got, status, _ = self.run_at(540, 0)
+                self.assertEqual(got, code, status['motivo'])
+                if code:
+                    self.assertIn(f'faltan {last} s', status['motivo'])
+
+    def by_hand(self, t, change=lambda data: None, when=None):
+        """Un candidato del generador en `t`, cambiado a mano y conciliado en `when`."""
+        self.h.api.now = NOW + t
+        data, _, _ = cobertura.build(self.authority_pool()[0], False)
+        change(data)
+        pool.atomic_json(self.proof, data)
+        if when:
+            self.h.api.now = NOW + when
+        return self.inside('conciliar')
+
+    def test_una_lectura_de_antes_del_corte_asentado_no_sirve(self):
+        self.publish(0, 5, '--inicio')
+        self.publish(180, 5)
+        before, reading = self.book(), self.published()['lectura']
+        self.spare = 2 * 180
+        code, _, err = self.by_hand(360, lambda data: data.update(lectura=reading))
+        self.assertEqual(code, 75)
+        self.assertIn('lectura del saldo anterior a la del corte previo', err)
+        self.assertEqual(self.book(), before)
+
+    def test_la_nueva_se_exige_desde_que_la_autoridad_la_vio(self):
+        """Un corte a medias que se concilia mucho después no dice desde cuándo estaba viva la nueva."""
+        self.raw = self.with_policies(600000, ci=esc.CI)
+        self.publish(0, 0, '--inicio')
+        self.publish(180, 0)
+        self.h.api.sandbox(CI, name='ci-job-1', type='large', billingMultiplier=2)
+        self.delay = 0
+        code, _, err = self.by_hand(360, when=700)
+        self.assertEqual(code, 0, err)
+        before = self.book()
+        for missing, code in ((1, 75), (0, 0)):
+            self.spare = missing - 2 * 200
+            self.assertEqual(self.run_at(900, 0)[0], code)
+        since = {before['sessions'][key]['vm']: at for key, at in before['cycle']['lectura']['vivas_us'].items()}
+        self.assertEqual(since, {VM: (NOW + 360) * 10**6, CI: (NOW + 700) * 10**6})
+
+    def journal(self):
+        return [row for row in pool.events(self.h.state / 'eventos.jsonl') if row['evento'] == 'baja_tapada']
+
+    def stopping(self, fall):
+        """La de CI para en NOW+300, a 2 por segundo; el saldo baja `fall` hasta NOW+360."""
+        self.with_ci()
+        self.h.api.sandbox(CI, state='archived', stoppedAt=pool.stamp(NOW + 300))
+        self.fallen(fall)
+
+    def test_lo_tapado_deja_un_solo_evento_por_corte(self):
+        self.stopping(2 * 180 - 1)
+        self.assertEqual(self.run_at(360, 0)[0], 75)
+        self.assertEqual(self.journal(), [])
+        self.fallen(2 * 180 + 200)
+        self.publish(360, 0)
+        event, = self.journal()
+        self.assertEqual(event, dict(evento='baja_tapada', en=pool.stamp(NOW + 360), corte=NOW + 360, faltan=40, tope=240,
+                                     vms=[dict(id=CI, nombre='ci-job-1')]))
+        self.publish(540, 0)
+        self.assertEqual(len(self.journal()), 1)
+
+    def test_sin_faltante_no_hay_evento(self):
+        self.stopping(2 * 180 + 2 * 120)
+        self.publish(360, 0)
+        self.assertEqual(self.journal(), [])
+
+    def test_lo_tapado_con_deficit_tambien_se_ve(self):
+        self.stopping(2 * 180)
+        with patch.object(authority, 'project', side_effect=rules.Deficit('crédito insuficiente')):
+            code, status, _ = self.run_at(360, 0)
+        self.assertEqual((code, status['resultado']), (75, 'deficit'))
+        self.assertEqual([row['faltan'] for row in self.journal()], [240])
+
+    def test_sin_poder_escribir_el_evento_el_corte_sigue_publicado(self):
+        self.stopping(2 * 180)
+        with patch.object(pool.Pool, 'record', side_effect=OSError('disco lleno')):
+            code, status, err = self.run_at(360, 0)
+        self.assertEqual((code, status['resultado'], self.book()['cutoff']), (0, 'publicado', NOW + 360))
+        self.assertEqual(self.book()['proof'], rules.digest(self.published()))
+        for said in (err, self.h.notices[-1]):
+            self.assertIn(f'corte {NOW + 360} publicado sin su evento baja_tapada', said)
+            self.assertIn('disco lleno', said)
+        self.assertEqual(self.journal(), [])
+
+    def test_un_corte_que_no_se_asienta_no_deja_evento(self):
+        self.stopping(2 * 180)
+        with patch.object(authority.Authority, 'commit', side_effect=OSError('disco lleno')):
+            self.assertEqual(self.run_at(360, 0)[0], 75)
+        self.assertEqual(self.journal(), [])
 
     def test_corte_a_mano_sin_instantes(self):
         self.publish(0, 5, '--inicio')

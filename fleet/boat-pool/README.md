@@ -202,9 +202,6 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   o detenidas salen del inventario vivo. Salir no liquida la generación.
   Por ID en `sesiones` acredita `fuente=incluidos`, generación, identidad, tipo, inicio más
   temprano, factor y `servicio_hasta` absoluto coincidente con `archiveAfter`.
-  `estado` es el que Boat informó al cortar. Dice si la sesión está viva (`ready`,
-  `idle` o `running`) o en tránsito; sin un estado de una de esas dos clases en
-  cada sesión, el corte no se concilia.
   `fin` cubre además `cola_s` hasta el cese de facturación. La prueba
   independiente debe excluir aplicaciones tardías y cubrir preparación,
   transferencia, espera, ejecución, recolección, cancelación y cierre incluso
@@ -228,29 +225,53 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   reservados quedan 1 200 s. Tras acreditar 4 000 quedan 15 400 menos 14 200.
 - `lectura` da, en milisegundos enteros del reloj local, los instantes entre los
   que Boat contestó el saldo (`desde_ms`, `hasta_ms`). Un corte sin ellos, o con
-  instantes invertidos, posteriores al corte o futuros, no se concilia.
+  instantes invertidos, posteriores al corte o futuros, no se concilia. Tampoco
+  uno cuya lectura empieza antes del segundo del corte asentado, o cuando la
+  lectura de ese corte no había terminado: no mide lo gastado desde entonces.
 
 El saldo se lee antes que el inventario, así que siempre es anterior al `corte`,
 y no siempre por los mismos segundos. Por eso el cruce entre dos cortes no usa
-sus horas: exige que el saldo haya bajado al menos lo que gastaron, desde que
-terminó la lectura anterior hasta que empezó la nueva, las sesiones vivas en los
-dos inventarios, sin margen. A una VM que se enciende, se apaga, cierra o falta no
-se le exige nada en ese cruce: Boat puede listarla sin descontarla. Una sesión
-recién vista viva se exige desde ese corte. La de una VM ajena que se parte a los
-31 días sigue a la VM: el tramo nuevo se exige desde la lectura anterior, como si
-no se hubiera partido, y la autoridad comprueba que sea la misma VM, con la misma
-identidad y factor y sin hueco entre tramos. Si un corte vio la VM parada, el
-arranque siguiente es otra sesión y no hereda nada. Lo que se cobra sigue contando hasta
-el corte o la parada. Lo que cada sesión del libro gastó entre la lectura y el
-corte, que el saldo leído aún no refleja, se resta del crédito disponible en ese
-corte. De una VM que Boat dejó de listar no se sabe cuándo paró: se le cuenta hasta
-el corte que la cierra. Una que apareció y desapareció sin salir en ningún
-inventario no se puede contar: su gasto llega con el saldo siguiente. El libro
-guarda `lectura` dentro de `cycle` y le añade `vivas`: desde qué instante exigir
-gasto a cada sesión viva. Lo calcula la autoridad, no el comprobante. El primer corte sobre un libro que no trae
-`vivas` compara los dos cortes, como hacían las versiones anteriores, y si se
-rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto bajó el saldo, cuánto se exigía,
-en qué tramo y cuánto faltó.
+sus horas: exige que el saldo haya bajado al menos lo que gastaron, entre la
+lectura anterior y la nueva, las sesiones vivas en los dos cortes, sin margen.
+Quién está viva sale del inventario que la autoridad lee de Boat al publicar, no
+del comprobante. A una VM que se enciende, se apaga, cierra o falta no se le exige
+nada en ese cruce: Boat puede listarla sin descontarla. Una sesión recién vista
+viva se exige desde el instante en que la autoridad la vio. Si una sesión viva se
+cierra y otra de la misma VM empieza justo donde acaba, la VM no paró: la nueva se
+exige desde donde se exigía la cerrada, diga lo que diga `proof`, y la autoridad
+comprueba que tenga la misma identidad y factor. Así se parte a los 31 días la de
+una VM ajena, y un cierre con esa referencia y sin ese tramo contiguo se rechaza.
+Si un corte vio la VM parada, el arranque siguiente es otra sesión y no hereda
+nada.
+
+Boat mide el saldo en algún punto de la lectura, y el libro no sabe en cuál. Guarda
+el último que la baja permite: el final de la lectura o, si es antes, el instante
+hasta el que la baja cubre el gasto de las sesiones exigidas. El cruce siguiente
+exige desde ahí, así que dos cortes no pueden repartirse el mismo rato.
+
+El saldo es uno para toda la cuenta, y de ahí sale un límite: lo que gastó una VM
+que se apaga puede tapar lo que Boat no descontó de otra que sigue viva. Si A sigue
+viva y gastó 200 segundos, B se apagó tras gastar 300 y el saldo baja 300, el corte
+pasa, aunque pueden faltar 200 de A. También es lo que se ve si Boat dejó de contar
+a B antes de su parada, y los datos no distinguen un caso del otro. Lo tapado nunca
+pasa de lo que gastaron las apagadas en ese tramo, y no se arrastra: el corte
+siguiente exige entero lo de A. Cada corte asentado así deja un evento
+`baja_tapada` en `eventos.jsonl` del directorio de estado, con las VM apagadas o en
+tránsito (`vms`), los segundos ponderados que faltaron (`faltan`) y lo que gastaron
+ellas (`tope`). Un apagado normal que Boat no descuenta entero también lo produce.
+Si el evento no se puede escribir, el corte sigue publicado y se avisa.
+
+Lo que se cobra sigue contando hasta el corte o la parada. Lo que cada sesión del
+libro gastó entre la lectura y el corte, que el saldo leído aún no refleja, se
+resta del crédito disponible en ese corte. De una VM que Boat dejó de listar no se
+sabe cuándo paró: se le cuenta hasta el corte que la cierra. Una que apareció y
+desapareció sin salir en ningún inventario no se puede contar: su gasto llega con
+el saldo siguiente. El libro guarda `lectura` dentro de `cycle` y le añade
+`vivas_us`: desde qué instante, en microsegundos, exigir gasto a cada sesión viva.
+Lo calcula la autoridad, no el comprobante. El primer corte sobre un libro que no
+trae `vivas_us` compara los dos cortes, como hacían las versiones anteriores, y si
+se rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto bajó
+el saldo, cuánto se exigía, en qué tramo y cuánto faltó.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un
 corte o una respuesta perdida, ni el paso del tiempo ni observar READY

@@ -106,7 +106,7 @@ def proof(config, generation):
         data['sesiones'][key] = dict(generacion='g1', nombre=vm['nombre'], repo=vm['repo'],
                                     creada=pool.stamp(NOW), tipo='large', inicio=NOW, fin=NOW + 9100,
                                     servicio_hasta=NOW + 9000, cola_s=100, factor=2,
-                                    fuente='incluidos', sin_pendientes=True, prueba='fin-externo', estado='ready')
+                                    fuente='incluidos', sin_pendientes=True, prueba='fin-externo')
     return data
 
 
@@ -1220,7 +1220,7 @@ class Pricing(unittest.TestCase):
         cutoff, renewal = start+1000, start+900
         row = dict(id='uso', session=session.key, through=cutoff, seconds=2000, closed=False, proof='uso')
         cut = dict(corte=cutoff, sesiones={VM: dict(nombre=NAME, repo=fixture.REPO, tipo='large',
-                   creada=pool.stamp(start), servicio_hasta=start+1700, estado='idle')},
+                   creada=pool.stamp(start), servicio_hasta=start+1700)},
                    liquidaciones=[row], externos={}, lectura=dict(desde_ms=cutoff*1000, hasta_ms=cutoff*1000))
         actual = sum(2 for t in range(start, cutoff) if t >= renewal)
         for used in (actual-1, actual, actual+100):
@@ -1231,9 +1231,9 @@ class Pricing(unittest.TestCase):
                         authorized=0, starts=0, rate=100000)
             if used < actual:
                 with self.assertRaises(rules.Denied):
-                    authority.reconcile(book, cut, args, {session.key: session})
+                    authority.reconcile(book, cut, args, {session.key: session}, {VM}, cutoff)
             else:
-                authority.reconcile(book, cut, args, {session.key: session})
+                authority.reconcile(book, cut, args, {session.key: session}, {VM}, cutoff)
                 self.assertEqual(book['projection']['cycles'][str(renewal)], 2000-used-1600)
 
     def test_ciclo_y_mes_independientes(self):
