@@ -30,7 +30,7 @@ class PrestamoTests(DeskFixture):
         self.engine.reconcile()
         self.low = dict(self.low, memory=20*GIB)
         self.high = dict(self.low, cpu=90)
-        self.tasks, self.lost, self.silent, self.reads, self.statuses = {}, None, False, 0, 0
+        self.tasks, self.lost, self.silent, self.reads, self.statuses, self.breaks = {}, None, False, 0, 0, False
         self.gate_sample = self.at_sample = self.at_photo = None
         real_status, real_call = self.p.status, self.p.call
         def status():
@@ -78,29 +78,38 @@ class PrestamoTests(DeskFixture):
         task = self.tasks[str(ident)]
         task['status'] = {'Running':dict(enqueued_at=task['status']['Queued']['enqueued_at'],start=control.utc_at(self.now))}
 
+    def pause(self, ident):
+        self.tasks[str(ident)]['status'] = {'Paused':self.tasks[str(ident)]['status']['Running']}
+
     def done(self, ident, result='Success'):
-        self.tasks[str(ident)]['status'] = {'Done':dict(result=result)}
+        detail, = self.tasks[str(ident)]['status'].values()
+        now = control.utc_at(self.now)
+        self.tasks[str(ident)]['status'] = {'Done':{'start':now, **detail, 'end':now, 'result':result}}
 
     def tick(self, readings=None, after=60*SECOND):
-        """One guard process, which must not fail. Returns the ids it started."""
+        """One guard process, which must not fail. Returns the ids it started.
+
+        A swallowed error lends nothing either, so only a test that `breaks` the loan may leave one.
+        """
         self.uptime += after; self.now += after/SECOND
         self.sample, self.reads, self.silent = readings or self.low, 0, False
         self.engine = control.MiniControl(self.p, self.engine.directory, clock=lambda:self.now,
                                           generation=lambda:self.gen, host='desk')
         self.engine.boot_clock = lambda:(BOOT, self.uptime)
-        before = len(self.p.calls)
+        before, failed = len(self.p.calls), len(self.rows('prestamo_fallo'))
         with control.locked(self.engine.directory):self.engine.guard(None)
+        if not self.breaks:self.assertEqual(len(self.rows('prestamo_fallo')), failed)
         return [c[-1] for c in self.p.calls[before:] if c[0] == 'start']
 
     def rows(self, *events):
         path = self.engine.directory/'guardia.log'
-        return [r for r in map(json.loads, path.read_text().splitlines()) if r['evento'] in (events or ('prestamo_intento','prestamo'))]
+        return [r for r in map(json.loads, path.read_text().splitlines() if path.exists() else ()) if r['evento'] in (events or ('prestamo_intento','prestamo'))]
 
     def durable(self):return {k:v for k,v in self.fingerprint().items() if not k.endswith('guardia.log')}
 
-    def permit(self, outcome, completed=None):
+    def permit(self, outcome, completed=None, boot=BOOT):
         stamp = control.utc_at(self.now-500)
-        row = dict(boot_id=BOOT, reserved_ns=self.uptime-SECOND, completed_ns=completed, at=stamp, generation=self.gen, grupo='hasito',
+        row = dict(boot_id=boot, reserved_ns=self.uptime-SECOND, completed_ns=completed, at=stamp, generation=self.gen, grupo='hasito',
                    id=90, created_at=stamp, enqueued_at=stamp, outcome=outcome)
         confirmed = dict(at=stamp, grupo='hasito', id=90) if outcome == 'confirmed' else None
         self.engine._save_admission(dict(version=1, last_attempt=row, last_confirmed=confirmed))
@@ -134,11 +143,11 @@ class PrestamoTests(DeskFixture):
         self.assertEqual(self.tick(), [])
 
     def test_paused_tasks_keep_their_place(self):
-        self.tasks['1']['status'] = {'Paused':self.tasks['1']['status']['Running']}
+        self.pause(1)
         self.assertEqual(self.tick(), [4])
         self.done(4)
         for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
-        self.tasks['6']['status'] = {'Paused':self.tasks['6']['status']['Running']}
+        self.pause(6)
         self.assertEqual(self.tick(), [])
 
     def test_switch_accepts_one_final_newline(self):
@@ -245,11 +254,30 @@ class PrestamoTests(DeskFixture):
                 self.assertEqual(self.tick(after=119*SECOND), [4] if group == 'rapidas' else [])
                 self.assertEqual(self.tick(after=SECOND), [] if group == 'rapidas' else [4])
                 self.done(4); self.queue(4, 'otros')
-        for start, failures in ((control.utc_at(self.now+600),0), ('ayer',1)):
-            with self.subTest(start=start):
-                self.queue(6, 'hasito', run=True); self.tasks['6']['status']['Running']['start'] = start
+        for end in (self.done, self.pause):
+            with self.subTest(end=end.__name__):
+                self.queue(6, 'hasito', run=True); end(6)
+                self.assertEqual(self.tick(after=119*SECOND), [])
+                self.assertEqual(self.tick(after=SECOND), [4] if end == self.done else [])  # on pause it goes first
+                self.done(4); self.queue(4, 'otros')
+        self.queue(6, 'hasito', run=True); self.tasks['6']['status']['Running']['start'] = control.utc_at(self.now+600)
+        self.assertEqual(self.tick(), [])
+        self.breaks = True
+        for failures, status in enumerate(({'Running':dict(start='ayer')}, {'Nuevo':{}}), 1):
+            with self.subTest(status=status):
+                self.tasks['6']['status'] = status
                 self.assertEqual(self.tick(), [])
                 self.assertEqual(len(self.rows('prestamo_fallo')), failures)
+
+    def test_train_on_pause_resumes_before_any_loan(self):
+        self.queue(6, 'mitote-tren', run=True, label=PART); self.now += 600; self.uptime += 600*SECOND; self.pause(6)
+        self.p.groups['mitote-tren']['status'] = 'Paused'; self.hold('mitote-tren', ['pressure'])
+        self.p.groups['jale']['status'] = 'Paused'; self.hold('jale', ['pressure'])
+        self.engine._mark_opening(self.state(), 'jale', finished=True)
+        self.assertEqual(self.tick(), [])  # its group still waits for its turn
+        self.assertEqual(self.tick(), ['mitote-tren'])
+        self.tasks['6']['status'] = {'Running':self.tasks['6']['status']['Paused']}
+        self.assertEqual(self.tick(), [4])
 
     def test_opening_an_empty_group_does_not_keep_the_place(self):
         self.p.groups['hasito']['status'] = 'Paused'; self.hold('hasito', ['pressure'])
@@ -262,12 +290,16 @@ class PrestamoTests(DeskFixture):
         self.assertEqual(self.tick(after=1), [4])
         self.assertEqual(self.durable(), before)
         self.done(4); self.queue(4, 'otros')
-        for outcome in ('reserved','unknown'):
-            with self.subTest(outcome=outcome):
-                self.permit(outcome)
+        for outcome, boot in ((o,b) for o in ('reserved','unknown') for b in (BOOT,'9'*8+BOOT[8:])):
+            with self.subTest(outcome=outcome, boot=boot):
+                self.permit(outcome, boot=boot)
                 before = self.durable()
                 self.assertEqual(self.tick(after=600*SECOND), [])
                 self.assertEqual(self.durable(), before)
+
+    def test_store_without_a_permit_lends_nothing(self):
+        with self.engine.connect(write=True) as db:db.execute('DROP TABLE guard_admission')
+        self.assertEqual(self.tick(), [])
 
     def test_pass_that_admitted_a_train_part_lends_nothing(self):
         self.p.groups['mitote-tren']['status'] = 'Paused'; self.hold('mitote-tren', ['pressure'])
@@ -294,15 +326,16 @@ class PrestamoTests(DeskFixture):
     def test_change_between_the_first_snapshot_and_the_start_cancels_the_loan(self):
         def fill():
             for ident in (6,7,8):self.queue(ident, 'rapidas', run=True)
-        def close():self.p.groups['otros']['status'] = 'Paused'
         cases = {g:(lambda g=g:self.queue(6, g, label=PART if g == 'mitote-tren' else None)) for g in OTHERS}
         cases.update({f'{g} started':(lambda g=g:self.queue(6, g, run=True)) for g in OTHERS if g != 'rapidas'})
-        cases.update(full=fill, finished=lambda:self.done(1), started=lambda:self.run_task(4), closed=close, empty=lambda:(self.tasks.pop('4'),self.tasks.pop('5')))
+        cases.update({f'{g} closed':(lambda g=g:self.p.groups[g].update(status='Paused')) for g in ('otros','rapidas')})
+        cases.update(full=fill, finished=lambda:self.done(1), started=lambda:self.run_task(4), empty=lambda:(self.tasks.pop('4'),self.tasks.pop('5')))
         original = copy.deepcopy(self.tasks)
         for moment in ('at_sample','at_photo'):
             for name, change in cases.items():
                 with self.subTest(name=name, moment=moment):
-                    self.tasks = copy.deepcopy(original); self.p.groups['otros']['status'] = 'Running'; self.hold('otros', [])
+                    self.tasks = copy.deepcopy(original)
+                    for group in ('otros','rapidas'):self.p.groups[group]['status'] = 'Running'; self.hold(group, [])
                     setattr(self, moment, change)
                     self.assertEqual(self.tick(), [])
                     self.at_sample = self.at_photo = None
@@ -348,7 +381,7 @@ class PrestamoTests(DeskFixture):
             with self.subTest(command=command), patch.object(control, 'GATE_SECONDS', 1):
                 (self.engine.directory/'guardia.log').unlink(missing_ok=True)
                 hangs.write_text('')
-                self.at_sample = lambda:hangs.write_text(command)
+                self.at_sample, self.breaks = (lambda:hangs.write_text(command)), command == 'status'
                 began = time.monotonic()
                 self.tick()
                 self.assertLess(time.monotonic()-began, 10)
@@ -357,6 +390,14 @@ class PrestamoTests(DeskFixture):
                 self.assertEqual(rows[-1].get('resultado', rows[-1].get('error')), 'unknown' if command == 'start' else 'TimeoutExpired')
                 self.assertEqual(self.rows('guard_fin')[-1]['bloqueos'], [])
                 self.assertIsNone(self.p.deadline)  # the rest of the guard keeps its own waits
+
+    def test_reused_id_is_not_a_confirmed_loan(self):
+        def another(ident):
+            now = control.utc_at(self.now)
+            self.tasks[str(ident)].update(created_at=now, status={'Running':dict(enqueued_at=now,start=now)})
+        self.run_task = another
+        self.assertEqual(self.tick(), [4])
+        self.assertEqual(self.rows('prestamo')[-1]['resultado'], 'unknown')
 
     def test_start_without_effect_retries_the_same_task(self):
         self.lost = 'sin efecto'
@@ -370,6 +411,7 @@ class PrestamoTests(DeskFixture):
         def broken(directory, event, **fields):
             if event == 'prestamo_intento':raise OSError('disk')
             return real(directory, event, **fields)
+        self.breaks = True
         with patch.object(control, 'log', broken):self.assertEqual(self.tick(), [])
         def unreadable():raise RuntimeError('no snapshot')
         self.at_photo = unreadable

@@ -1364,7 +1364,8 @@ def loan_candidate(snapshot, now):
 
     `otros` must fill its quota exactly: above it a loan is alive, below it Pueue starts the next
     one itself. Only `otros` may have work waiting. A Locked task is being edited and may wait too.
-    A heavy task that just started has not reached avg60 yet, whether or not its group was opened.
+    A heavy task that just started has not reached avg60 yet, even if it already ended or its group was
+    not opened. One on pause waits for its group's turn, and the loan must not take that room first.
     """
     groups, busy, waiting = snapshot['groups'], dict(otros=0,rapidas=0), []
     for task in snapshot['tasks'].values():
@@ -1376,9 +1377,9 @@ def loan_candidate(snapshot, now):
             raise ValueError('Estado desconocido')
         if status == 'Locked' or status == 'Queued' and group != 'otros':
             return None
-        if status == 'Running' and group not in busy:
+        if status in ('Running','Paused','Done') and group not in busy:
             seconds, ns = timestamp_key(task['status'][status]['start'])
-            if now-seconds-ns/1e9 < OPENING_GAP_NS/1e9:
+            if status == 'Paused' or now-seconds-ns/1e9 < OPENING_GAP_NS/1e9:
                 return None
         if status == 'Queued':
             waiting.append(task)
@@ -3130,7 +3131,7 @@ class MiniControl:
         if mode is None:
             return
         old_deadline = getattr(self.pueue,'deadline',None)
-        self.pueue.deadline = min(old_deadline or float('inf'),time.monotonic()+GATE_SECONDS)
+        self.pueue.deadline = time.monotonic()+GATE_SECONDS
         try:
             # The pass's own snapshot saves the Docker check when there is nothing to lend.
             if loan_candidate(snapshot,self.clock()) is None:

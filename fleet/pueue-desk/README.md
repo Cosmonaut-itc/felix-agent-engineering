@@ -1417,8 +1417,9 @@ pasada y hay a lo más un préstamo a la vez. Se presta si se cumple todo:
   Pueue arranca sola la siguiente;
 - `rapidas` tiene un lugar libre;
 - ningún otro grupo administrado tiene tareas en fila, y ninguna tarea administrada está Locked;
-- fuera de `otros` y `rapidas`, ninguna tarea en marcha arrancó hace menos de 120 s: la presión aún no
-  la muestra. Abrir un grupo vacío no cuenta;
+- fuera de `otros` y `rapidas`, ninguna tarea arrancó hace menos de 120 s, aunque ya haya terminado: la
+  presión aún no la muestra. Abrir un grupo vacío no cuenta;
+- fuera de `otros` y `rapidas`, ninguna tarea está en pausa: espera el turno de su grupo y va primero;
 - pasaron 60 s desde la última admisión por id y su permiso no está `reserved` ni `unknown`.
 
 Las condiciones sobre la fila se leen otra vez después de la segunda muestra. Entra la que Pueue 4.0.4
