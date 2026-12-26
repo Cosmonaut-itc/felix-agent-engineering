@@ -131,7 +131,7 @@ def cross(old, current, demanded, begin, end):
             f'sesiones conocidas gastaron al menos {demanded} s entre {begin} y {end}; faltan {demanded - fall} s')
 
 
-def settle_reading(book, current, reading, sessions, since, billed, running):
+def settle_reading(book, current, reading, sessions, known, since, billed, running):
     """Cruza la baja del saldo con lo gastado entre las dos lecturas. Devuelve hasta qué instante (µs) la explica.
 
     Sólo se exige a las sesiones del inventario anterior que ahora están vivas: Boat sigue listando una VM que se
@@ -143,7 +143,7 @@ def settle_reading(book, current, reading, sessions, since, billed, running):
     mismos. Lo tapado nunca pasa de lo que gastaron las no exigidas, tampoco sumando cortes, y queda en `tapado`.
     """
     old, end = book['cycle'], reading['desde_ms'] * 1000
-    last = old['lectura']['hasta_ms'] * 1000
+    last = old['lectura']['cuenta_us']
     due = {key: (begin, end) for key, begin in since.items() if key in running}
     owed, fall = spent(sessions, due), old['saldo'] - current['saldo']
     cross(old, current, math.floor(owed), min((begin for begin, _ in due.values()), default=last) / 10**6, end / 10**6)
@@ -154,14 +154,15 @@ def settle_reading(book, current, reading, sessions, since, billed, running):
     if due:
         until = min(until, end + math.ceil((fall - owed) * 10**6 / sum(pace(sessions[key]) for key in due)))
     asked = min(fall, spent(sessions, {key: (begin, until) for key, (begin, _) in due.items()}))
-    # Lo que el libro cuenta en este tramo a las que no se exigen.
-    off = {key: (max(sessions[key].start * 10**6, since.get(key, since.get(following, last))), min(through, end))
+    # Las no exigidas cuentan hasta ese mismo instante, pero no antes de la lectura: la fracción es de las exigidas.
+    mark = reading['cuenta_us'] = max(until, end)
+    off = {key: (max(sessions[key].start * 10**6, since.get(key, since.get(following, last))), min(through, mark))
            for key, (through, following) in billed.items() if key not in due and following not in due}
     extra = spent(sessions, off)
     missing = math.floor(asked + extra) - fall
     if missing > 0:
         reading['tapado'] = dict(faltan=missing, tope=math.floor(extra), vms=[
-            dict(id=sessions[key].vm, nombre=book['inventory'][key]['nombre'])
+            dict(id=sessions[key].vm, nombre=book['inventory'][key]['nombre'], nueva=key not in known)
             for key, (begin, through) in sorted(off.items()) if through > begin])
     return until
 
@@ -245,12 +246,12 @@ def reconcile(book, cut, budget_args, live, seen, now):
             f'faltan {counted - current["usados"]} s')
     # Una en tránsito no entra: Boat puede listarla sin descontarla.
     running = {key for key, session in live.items() if session.vm in seen}
-    until = reading['hasta_ms'] * 1000
+    until = reading['cuenta_us'] = reading['hasta_ms'] * 1000
     if old and old['desde'] == current['desde']:
         require(old['hasta'] == current['hasta'],
                 f'cruce de saldo incompatible: el ciclo terminaba en {old["hasta"]} y ahora en {current["hasta"]}')
         if 'vivas_us' in before:
-            until = settle_reading(book, current, reading, sessions, since, billed, running)
+            until = settle_reading(book, current, reading, sessions, known, since, billed, running)
         else:
             # Libro de una versión que no anotaba las vivas: sólo se pueden comparar los cortes.
             begin = max((row['through'] for row in book['settled'].values()), default=current['desde'])
@@ -259,7 +260,9 @@ def reconcile(book, cut, budget_args, live, seen, now):
         require(old['hasta'] <= current['desde'], 'ciclos solapados')
     # Dentro de `cycle`, que cada corte reemplaza entero: una versión anterior no deja instantes viejos en el libro.
     # La que no venía en el inventario anterior sólo consta desde que la autoridad la vio.
-    reading['vivas_us'] = {key: max(since[key], until) if key in since else math.ceil(now * 10**6) for key in live}
+    mark = reading['cuenta_us']
+    reading['vivas_us'] = {key: max(since[key], until if key in running else mark) if key in since
+                           else math.ceil(now * 10**6) for key in live}
     current['lectura'] = reading
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}

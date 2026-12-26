@@ -263,9 +263,11 @@ se arrastra: el corte siguiente exige entero lo de A. Cada corte asentado así
 deja un evento `baja_tapada` en `eventos.jsonl` del directorio de estado, con
 las VM recién encendidas, en tránsito o apagadas que gastaron en el tramo
 (`vms`), los segundos ponderados que faltaron (`faltan`) y lo que gastaron ellas
-(`tope`). También lo producen un encendido o un apagado normal si Boat no los
-descuenta enteros, o si la lectura del saldo tarda. Si el evento no se puede
-escribir, el corte sigue publicado y se avisa.
+(`tope`). Cada VM lleva `nueva`: `true` si su sesión no estaba en el corte
+anterior, para distinguir un encendido de un apagado. También lo producen un
+encendido o un apagado normal si Boat no los descuenta enteros, o si la lectura
+del saldo tarda. Si el evento no se puede escribir, el corte sigue publicado y
+se avisa.
 
 Lo que se cobra sigue contando hasta el corte o la parada. Lo que cada sesión
 del libro gastó entre la lectura y el corte, que el saldo leído aún no refleja,
@@ -275,9 +277,10 @@ apareció y desapareció sin salir en ningún inventario no se puede contar: su
 gasto llega con el saldo siguiente. El libro guarda `lectura` dentro de `cycle`
 y le añade `vivas_us`: desde qué instante, en microsegundos, exigir gasto a cada
 sesión del inventario, viva o en tránsito, si en el corte siguiente está viva.
-Lo calcula la autoridad, no el comprobante. El primer corte sobre un libro que
-no trae `vivas_us` compara los dos cortes, como hacían las versiones anteriores,
-y si se rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto
+También `cuenta_us`: hasta qué instante contó el gasto de las no exigidas. Los
+calcula la autoridad, no el comprobante. El primer corte sobre un libro que no
+trae `vivas_us` compara los dos cortes, como hacían las versiones anteriores, y
+si se rechaza lo repite la pasada siguiente. El motivo del rechazo dice cuánto
 bajó el saldo, cuánto se exigía, en qué tramo y cuánto faltó.
 
 Una orden de parada queda pendiente en el libro antes del envío. Tras un

@@ -410,7 +410,47 @@ class Cuenta(unittest.TestCase):
         self.exact(3 * 100, NOW + 200, NOW + 205, now=NOW + 700)
         self.balance -= 210
         self.cut(NOW + 300, NOW + 311, took=10, transit=('vm-c',))
-        self.assertEqual(self.covered(), (94, 100, ['vm-c']))
+        self.assertEqual(self.covered(), (96, 102, ['vm-c']))
+
+    def test_lo_tapado_se_cuenta_una_sola_vez(self):
+        """vm-b gasta de NOW+100 a NOW+402: dos cortes en tránsito y uno que para dentro de la lectura."""
+        self.session('vm-a', 2, NOW)
+        session = self.session('vm-b', 3, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        total = 0
+        for read, took, fall, cap, how in ((200, 2, 202, 303, dict(transit=('vm-b',))),
+                                           (300, 2, 200, 300, dict(transit=('vm-b',))),
+                                           (400, 2, 200, 300, dict(stops={session.key: NOW + 402})),
+                                           (500, 0, 198, 3, {})):
+            self.balance -= fall
+            self.cut(NOW + read, NOW + read + 5, took=took, **how)
+            # El saldo sólo baja por vm-a: falta todo lo de vm-b.
+            self.assertEqual(self.covered(), (cap, cap, ['vm-b']))
+            total += cap
+        self.assertEqual(total, 3 * (402 - 100))
+        self.exact(2 * 100, NOW + 600, NOW + 605)
+        self.assertIsNone(self.covered())
+
+    def test_la_fraccion_de_una_no_se_le_exige_a_otra(self):
+        """A vm-a le falta medio segundo desde NOW+200. vm-b, en tránsito, ya se contó hasta la lectura, en NOW+201."""
+        self.session('vm-a', 0.5, NOW)
+        self.session('vm-b', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.balance -= 50
+        self.cut(NOW + 201, NOW + 206, transit=('vm-b',))
+        self.assertEqual(self.covered(), (202, 202, ['vm-b']))
+        self.exact(50 + 2 * 100, NOW + 301, NOW + 306)
+
+    def test_lo_tapado_distingue_la_nueva(self):
+        """vm-b para y vuelve a encenderse, con otra sesión, entre dos cortes."""
+        self.session('vm-a', 2, NOW)
+        old = self.session('vm-b', 3, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        self.session('vm-b', 3, NOW + 160, 'g2')
+        self.balance -= 200
+        self.cut(NOW + 200, NOW + 205, stops={old.key: NOW + 150})
+        self.assertEqual(self.covered(), (270, 270, ['vm-b', 'vm-b']))
+        self.assertEqual(sorted(vm['nueva'] for vm in self.book['cycle']['lectura']['tapado']['vms']), [False, True])
 
     def test_lo_que_tapa_una_recien_encendida(self):
         """vm-b no estaba en el corte anterior. Cuenta desde que nació o, si es posterior, desde la otra lectura."""
@@ -610,7 +650,7 @@ class Demoras(esc.Escenario):
         key, = self.book()['sessions']
         self.assertEqual(self.book()['cycle']['lectura'], dict(
             desde_ms=(NOW + 180) * 1000, hasta_ms=(NOW + 180) * 1000,
-            vivas_us={key: (NOW + 180) * 10**6}))
+            cuenta_us=(NOW + 180) * 10**6, vivas_us={key: (NOW + 180) * 10**6}))
         self.publish(360, 8.5)
 
     def test_demora_menor_y_dos_cortes_seguidos(self):
@@ -793,7 +833,7 @@ class Demoras(esc.Escenario):
                 self.publish(360, 0)
                 event, = self.journal()
                 self.assertEqual((event['faltan'], event['tope'], event['vms']),
-                                 (360, 360, [dict(id=CI, nombre='ci-job-1')]))
+                                 (360, 360, [dict(id=CI, nombre='ci-job-1', nueva=True)]))
                 self.h.api.sandbox(CI, state='ready')
                 self.fallen(2 * 180 - 1)
                 code, status, _ = self.run_at(540, 0)
@@ -873,9 +913,28 @@ class Demoras(esc.Escenario):
         self.publish(360, 0)
         event, = self.journal()
         self.assertEqual(event, dict(evento='baja_tapada', en=pool.stamp(NOW + 360), corte=NOW + 360, faltan=40, tope=240,
-                                     vms=[dict(id=CI, nombre='ci-job-1')]))
+                                     vms=[dict(id=CI, nombre='ci-job-1', nueva=False)]))
         self.publish(540, 0)
         self.assertEqual(len(self.journal()), 1)
+
+    def test_una_que_para_dentro_de_la_lectura_sale_en_el_evento(self):
+        """Lectura de NOW+360 a NOW+362. A la viva se le atribuyen 364 s, hasta el final."""
+        for stop, missing in ((360, 0), (361, 2), (362, 4)):
+            with self.subTest(para=stop):
+                self.setUp()
+                self.with_ci()
+                self.h.api.sandbox(CI, state='archived', stoppedAt=pool.stamp(NOW + stop))
+                self.took = 2
+                self.fallen(724)
+                self.publish(360, 1)
+                self.assertEqual([(row['faltan'], row['tope']) for row in self.journal()],
+                                 [(missing, 2 * (stop - 180))] if missing else [])
+                # Desde NOW+362 sólo gasta la viva.
+                self.took = 0
+                for last, code in ((355, 75), (356, 0)):
+                    self.fallen(724 - 360 + last)
+                    self.assertEqual(self.run_at(540, 0)[0], code)
+                self.assertEqual(len(self.journal()), int(missing > 0))
 
     def test_sin_faltante_no_hay_evento(self):
         self.stopping(2 * 180 + 2 * 120)
