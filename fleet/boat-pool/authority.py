@@ -30,6 +30,9 @@ RETENTION = 6 * 3600
 # FACTOR_MAX × (RECOUNT + TTL_MAX + COLA_MAX) segundos ponderados.
 COLA_MAX = 600
 FACTOR_MAX = 4
+# Lo que puede ocupar el divisor de un instante exacto del cruce. Con factores 0.5, 1 y 2 un mes de altas y bajas no
+# llega a 200 bits. Python no pasa a texto un entero de más de 4,300 dígitos, unos 14,000 bits.
+EXACT_BITS = 12_000
 # Lo que Boat puede tardar en aplicar una petición ya enviada. Una reserva
 # pendiente de un emisor muerto sigue contada este margen más su TTL y su cola.
 APPLY_MARGIN = 600
@@ -132,24 +135,26 @@ def cross(old, current, demanded, begin, end):
 
 
 def covered(sessions, begins, fall, limit):
-    """Hasta qué instante (µs) paga una baja de `fall` s lo que gasta cada sesión desde su origen, y los nuevos orígenes.
+    """Hasta qué instante (µs) paga una baja de `fall` s lo que gasta cada sesión desde su origen, como mucho `limit`.
 
-    Lo que la baja no pagó se conserva exacto, y sólo se le carga a quien ya gastaba entonces. Los orígenes quedan en
-    microsegundos enteros menos el de la más antigua, que lleva el resto del redondeo: así la fracción no crece.
+    Es exacto y uno para todas: repartirlo entre las sesiones, o redondearlo en alguna, perdona lo que falta cuando
+    esa sesión deja de exigirse.
     """
-    left, rate, until, order = Fraction(fall * 10**6), Fraction(0), None, sorted(begins, key=lambda k: (begins[k], k))
-    for key in order:
+    left, rate, until = Fraction(fall * 10**6), Fraction(0), None
+    for key in sorted(begins, key=begins.get):
         ahead = (begins[key] - until) * rate if rate else 0
         if rate and ahead >= left:
             break
         left, rate, until = left - ahead, rate + pace(sessions[key]), begins[key]
-    until += left / rate
-    if until >= limit:
-        return limit, {key: max(begin, limit) for key, begin in begins.items()}
-    mark = math.ceil(until)
-    origins = {key: begin if begin > until else mark for key, begin in begins.items()}
-    origins[order[0]] = mark - (mark - until) * rate / pace(sessions[order[0]])
-    return mark, origins
+    return min(limit, until + left / rate)
+
+
+def written(instant, what):
+    """Un instante exacto para el libro: entero, o «numerador/denominador» si no cae en un microsegundo."""
+    size = instant.denominator.bit_length()
+    require(size <= EXACT_BITS, f'cruce de saldo sin publicar: el instante exacto de {what} ocupa {size} bits y el '
+                                f'máximo es {EXACT_BITS}; no se redondea')
+    return int(instant) if instant.denominator == 1 else str(instant)
 
 
 def settle_reading(book, current, reading, sessions, known, since, billed, running):
@@ -161,10 +166,11 @@ def settle_reading(book, current, reading, sessions, known, since, billed, runni
     Límite: el saldo es uno para todas, así que lo que gastó una VM no exigida (recién encendida, en tránsito o
     apagada) puede tapar lo que Boat no descontó de una viva. Si A sigue viva y gastó 200, B se apaga tras gastar 300
     y el saldo baja 300, pueden faltar 200 de A, o Boat pudo dejar de contar a B antes de su parada: los datos son los
-    mismos. Lo tapado nunca pasa de lo que gastaron las no exigidas, tampoco sumando cortes, y queda en `tapado`.
+    mismos. Lo tapado nunca pasa de lo que gastaron las no exigidas, tampoco sumando cortes, y queda en `tapado`,
+    en segundos enteros: lo que no llega a uno en ese corte no se dice.
     """
     old, end = book['cycle'], reading['desde_ms'] * 1000
-    last = old['lectura']['cuenta_us']
+    last = Fraction(old['lectura']['cuenta_us'])
     due = {key: (begin, end) for key, begin in since.items() if key in running}
     owed, fall = spent(sessions, due), old['saldo'] - current['saldo']
     first = float(min((begin for begin, _ in due.values()), default=last))
@@ -173,9 +179,7 @@ def settle_reading(book, current, reading, sessions, known, since, billed, runni
     # Exigirles siempre desde el final perdonaría ese rato en cada corte. Si a la baja le faltó una fracción de
     # segundo, el instante queda antes de la lectura y el corte siguiente la exige.
     limit = reading['hasta_ms'] * 1000
-    until, origins = limit, {}
-    if due:
-        until, origins = covered(sessions, {key: begin for key, (begin, _) in due.items()}, fall, limit)
+    until = covered(sessions, {key: begin for key, (begin, _) in due.items()}, fall, limit) if due else limit
     asked = min(fall, spent(sessions, {key: (begin, limit) for key, (begin, _) in due.items()}))
     # Las no exigidas cuentan hasta ese mismo instante, pero no antes de la lectura: la fracción es de las exigidas.
     mark = reading['cuenta_us'] = max(until, end)
@@ -187,7 +191,7 @@ def settle_reading(book, current, reading, sessions, known, since, billed, runni
         reading['tapado'] = dict(faltan=missing, tope=math.floor(extra), vms=[
             dict(id=sessions[key].vm, nombre=book['inventory'][key]['nombre'], nueva=key not in known)
             for key, (begin, through) in sorted(off.items()) if through > begin])
-    return origins
+    return {key: max(begin, until) for key, (begin, _) in due.items()}
 
 
 def reconcile(book, cut, budget_args, live, seen, now):
@@ -287,8 +291,8 @@ def reconcile(book, cut, budget_args, live, seen, now):
     mark = reading['cuenta_us']
     begins = {key: origins[key] if key in origins else max(since[key], mark) if key in since
               else math.ceil(now * 10**6) for key in live}
-    # Exacto: el que no cae en un microsegundo se escribe como «numerador/denominador».
-    reading['vivas_us'] = {key: int(begin) if begin == int(begin) else str(begin) for key, begin in begins.items()}
+    reading['cuenta_us'] = written(Fraction(mark), 'lo contado')
+    reading['vivas_us'] = {key: written(Fraction(begin), sessions[key].vm) for key, begin in begins.items()}
     current['lectura'] = reading
     book['cycle'] = current
     book['settled'] = {k: asdict(v) for k, v in settlements.items()}

@@ -1,5 +1,6 @@
 """El cruce de saldo compara el tramo entre las dos lecturas de Boat, no entre los dos cortes."""
 import copy
+import itertools
 import json
 import math
 import random
@@ -201,6 +202,50 @@ class Cuenta(unittest.TestCase):
         self.begin(NOW + 100, NOW + 105)
         for n in range(1, 400):
             self.paid(100, NOW + 100 + 6 * n, NOW + 101 + 6 * n, took=0.25)
+
+    def test_el_resto_no_se_va_con_la_que_se_apaga(self):
+        """602 a 6 por segundo acaban entre dos microsegundos. Pare un grupo o el otro, los que siguen deben 299."""
+        for factors, stopped in itertools.product(((2, 0.5, 0.5), (3,)), (0, 1)):
+            for fall, covered in ((298, 'rechazado'), (299, (14, 14)), (300, (13, 14)), (313, None)):
+                with self.subTest(factors=factors, stopped=stopped, fall=fall):
+                    self.setUp()
+                    groups = [[self.session(f'vm-{n}{i}', factor, NOW) for i, factor in enumerate(factors)]
+                              for n in (0, 1)]
+                    self.begin(NOW + 100, NOW + 105)
+                    self.balance -= 602
+                    self.cut(NOW + 200, NOW + 201, took=0.5)
+                    stops = {session.key: NOW + 205 for session in groups[stopped]}
+                    self.balance -= fall
+                    if covered == 'rechazado':
+                        with self.assertRaisesRegex(rules.Denied, 'faltan 1 s'):
+                            self.cut(NOW + 300, NOW + 301, stops=stops)
+                        continue
+                    self.cut(NOW + 300, NOW + 301, stops=stops)
+                    told = self.covered()
+                    self.assertEqual(told and (*told[:2], sorted(told[2])),
+                                     covered and (*covered, [s.vm for s in groups[stopped]]))
+
+    def test_un_instante_demasiado_largo_cierra_con_su_motivo(self):
+        """El libro no redondea ni crece sin fin: rechaza el corte, y pasa el que cubre toda la lectura."""
+        session = self.session('vm-a', 2, NOW)
+        self.begin(NOW + 100, NOW + 105)
+        for bits, passes in ((authority.EXACT_BITS, True), (authority.EXACT_BITS + 1, False)):
+            with self.subTest(bits=bits):
+                at = (NOW + 100) * 10**6 + Fraction(1, 2**(bits - 1))
+                self.book['cycle']['lectura']['vivas_us'][session.key] = str(at)
+                before, balance = copy.deepcopy(self.book), self.balance
+                self.balance = balance - 199
+                if passes:
+                    self.cut(NOW + 200, NOW + 205)
+                    self.assertEqual(self.origins()['vm-a'] - at, 199 * 10**6 // 2)
+                    self.book, self.balance = before, balance
+                    continue
+                with self.assertRaisesRegex(rules.Denied, f'exacto de vm-a ocupa {bits} bits y el máximo es 12000'):
+                    self.cut(NOW + 200, NOW + 205)
+                self.assertEqual(self.book, before)
+                self.balance = balance - 200
+                self.cut(NOW + 200, NOW + 205)
+                self.assertEqual(self.origins(), {'vm-a': (NOW + 200) * 10**6})
 
     def test_una_vm_nueva_no_recorta_lo_que_debia_otra(self):
         """La lectura empieza justo cuando se vio a vm-b y a vm-a le faltaba medio segundo: los 402 se exigen."""
