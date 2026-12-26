@@ -83,7 +83,7 @@ jobs:
           mkdir -p "$HOME"
           bin/pao check
           tests/pstack-refs-test.sh
-          tests/pao-test.sh
+          PAO_TEST_JOBS=3 tests/pao-test.sh
           tests/felix-mode-scripts-test.sh
           tests/duplicate-session-guard-test.sh
   guardia:
@@ -115,7 +115,7 @@ jobs:
       - name: Test tren
         run: |
           git version
-          python3 -I fleet/tren/probar_ci.py --parte ${{ matrix.parte }} --partes 2 --procesos 1
+          python3 -I fleet/tren/probar_ci.py --parte ${{ matrix.parte }} --partes 2 --procesos 3
   tren-macos:
     if: github.event_name == 'push'
     strategy:

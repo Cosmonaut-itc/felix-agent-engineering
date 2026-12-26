@@ -906,6 +906,30 @@ update_tren_al_dia() {
 
 pao_ligero() { python3 -I "$REPO/tests/test_pao_ligero.py"; }
 
+# Each case has its own clone, HOME and log. Only the read-only template and
+# guards are shared. Wait by pid (also works on macOS Bash 3) and count every failure.
+jobs=${PAO_TEST_JOBS:-1}
+case $jobs in 1|2|3) ;; *) echo 'PAO_TEST_JOBS must be 1, 2 or 3' >&2; exit 2 ;; esac
+pids=() names=() next=0
+record_case() {
+    if [ "$2" = 0 ]; then
+        printf 'PASS %s\n' "$1"
+    else
+        printf 'FAIL %s\n' "$1"
+        cat "$TEST_TMP/$1.log"
+        FAILURES=$((FAILURES + 1))
+    fi
+}
+# Refill one slot at a time, without waiting for all three cases to finish.
+wait_next() {
+    wait "${pids[$next]}"
+    record_case "${names[$next]}" "$?"
+    next=$((next + 1))
+}
+wait_cases() {
+    while (( next < ${#pids[@]} )); do wait_next; done
+}
+
 if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
 FAILURES=0 CASE=0
 for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_convive update_tren_exclusiva update_tren_sin_clasificar update_tren_clase_ilegible update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup pao_ligero; do
@@ -915,10 +939,18 @@ for test_case in pstack_refs_status clean_install file_if_present idempotent_ins
         update_tren_ausente) ;;
         update_tren_*|pao_ligero) if ! python3 -c 'import fcntl' 2>/dev/null; then printf 'SKIP %s (sin fcntl)\n' "$test_case"; continue; fi ;;
     esac
-    (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
-    result=$?
-    if [ "$result" = 0 ]; then printf 'PASS %s\n' "$test_case";
-    else printf 'FAIL %s\n' "$test_case"; cat "$TEST_TMP/$test_case.log"; FAILURES=$((FAILURES + 1)); fi
+    # pao_ligero checks timing and ordering of competing processes. Run it alone.
+    if [ "$jobs" = 1 ] || [ "$test_case" = pao_ligero ]; then
+        wait_cases
+        (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1
+        record_case "$test_case" "$?"
+    else
+        if (( ${#pids[@]} - next >= jobs )); then wait_next; fi
+        (set -e; "$test_case") > "$TEST_TMP/$test_case.log" 2>&1 &
+        pids+=("$!")
+        names+=("$test_case")
+    fi
 done
+wait_cases
 printf '%s cases, %s failures\n' "$CASE" "$FAILURES"
 exit "$FAILURES"
