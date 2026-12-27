@@ -334,34 +334,117 @@ class ArchivablesTests(Aislado):
         self.assertEqual({Path(s["ruta"]).name: s["motivo"] for s in saltados}, casos)
         self.assertTrue(all((preparado.parent / nombre).is_dir() for nombre in casos))
 
-    def test_la_cuarentena_con_trabajo_se_conserva_y_la_cortada_se_termina(self):
+    def test_el_trabajo_dentro_de_un_submodulo_conserva_la_copia(self):
+        self.git.preparar()
+        arbol = self.git.texto("mktree", "--missing", input=f"160000 commit {BASE}\tmod\n")
+        copias = []
+        for nombre in ("vacio", "suelto", "poblado"):
+            commit = self.git.texto("commit-tree", arbol, "-m", nombre, env_extra=self.firma)
+            self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+            copias.append(self.git.worktree(commit))
+        vacio, suelto, poblado = copias
+        self.escribir(suelto / "mod/nota.txt")
+        self.en(poblado / "mod", "init")
+        self.escribir(poblado / "mod/dato.txt")
+        self.en(poblado / "mod", "add", ".")
+        self.en(poblado / "mod", "commit", "-m", "sólo aquí")
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
-        for nombre in ("con trabajo", "a medio borrar"):
-            self.con_archivo(nombre)
-        with patch("archivables.shutil", Mock(rmtree=Mock(side_effect=OSError))):
-            self.pasada()
-        # Al fallar el primer borrado, las dos ya estaban en cuarentena.
-        una, otra = (p for p in (self.estado / "worktrees/.podando").iterdir() if p.is_dir())
-        (una / "nota.txt").write_text("escrita tarde")
-        (otra / "dato.txt").unlink()
-        (otra / ".git").unlink()
-        for seco in (True, False, False):
-            informe = self.pasada(seco=seco)
-            self.assertEqual(informe["checkouts_saltados"], [
-                {"motivo": "con-cambios", "ruta": "worktrees/.podando/" + una.name}])
-        self.assertEqual((una / "nota.txt").read_text(), "escrita tarde")
-        self.assertFalse(otra.exists())
+        self.assertEqual({(s["motivo"], Path(s["ruta"]).name) for s in
+                          self.pasada()["checkouts_saltados"]},
+                         {("con-cambios", suelto.name), ("con-cambios", poblado.name)})
+        self.assertEqual([p.exists() for p in copias], [False, True, True])
 
-    def test_un_cambio_justo_antes_del_rename_se_conserva(self):
+    def test_un_cambio_justo_antes_del_rename_devuelve_la_copia(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+
+        def suelto(wt):
+            (wt / "nota.txt").write_text("escrita tarde")
+
+        def preparado(wt):
+            (wt / "dato.txt").write_text("preparado")
+            self.en(wt, "add", "dato.txt")
+            (wt / "dato.txt").write_text("original")
+
+        def abandonado(wt):
+            self.en(wt, "commit", "--allow-empty", "-m", "suelto")
+            self.en(wt, "checkout", "--detach", wt.name)
+
+        rename = os.rename
+        for cambio, motivo in ((suelto, "con-cambios"), (preparado, "con-cambios"),
+                               (abandonado, "commit-sin-copia")):
+            wt = self.con_archivo(cambio.__name__)
+
+            def tarde(origen, destino):
+                if Path(origen) == wt.resolve():
+                    cambio(wt)
+                rename(origen, destino)
+
+            with patch("archivables.os.rename", tarde):
+                saltados = self.pasada()["checkouts_saltados"]
+            self.assertTrue(wt.is_dir())
+            # La pasada siguiente la encuentra en su sitio, con su índice y su reflog.
+            for lista in (saltados, self.pasada()["checkouts_saltados"]):
+                self.assertIn({"motivo": motivo, "ruta": str(wt.relative_to(self.estado))}, lista)
+
+    def test_sin_el_registro_de_la_copia_no_la_borra(self):
         wt = self.con_archivo()
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
-        rename = os.rename
+        with patch("git_ops.GitTren.registro_de", return_value=None):
+            informe = self.pasada()
+        self.assertEqual(informe["checkouts_saltados"][0]["motivo"], "no-verificable")
+        self.assertTrue(wt.is_dir())
 
-        def tarde(origen, destino):
-            if Path(origen).name == wt.name:
-                (wt / "nota.txt").write_text("escrita tarde")
-            rename(origen, destino)
+    def test_una_copia_ocupada_justo_despues_del_rename_vuelve_a_su_sitio(self):
+        from archivables import pasada
+        wt = self.con_archivo()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        informe = pasada(ahora=self.ahora, inspeccionar=lambda ruta: ".podando" in ruta.parts)
+        self.assertEqual(informe["checkouts"]["ocupado"]["cantidad"], 1)
+        self.assertTrue(wt.is_dir())
 
-        with patch("archivables.os.rename", tarde):
-            (saltada,) = self.pasada()["checkouts_saltados"]
-        self.assertEqual((self.estado / saltada["ruta"] / "nota.txt").read_text(), "escrita tarde")
+    def test_retoma_la_cuarentena_de_una_pasada_cortada(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        podando = self.estado / "worktrees/.podando"
+        sin_soltar = self.con_archivo("sin soltar")
+        with patch("archivables.motivo_para_conservar", Mock(side_effect=(None, OSError))):
+            self.pasada()
+        self.assertFalse(sin_soltar.exists())
+        (cortada,) = (p for p in podando.iterdir() if p.is_dir())
+        self.en(cortada, "commit", "--allow-empty", "-m", "sólo en su reflog")
+        self.en(cortada, "checkout", "--detach", sin_soltar.name)
+        (saltada,) = self.pasada(seco=True)["checkouts_saltados"]
+        self.assertEqual(saltada["motivo"], "commit-sin-copia")
+        self.assertTrue(cortada.is_dir())
+        (saltada,) = self.pasada()["checkouts_saltados"]
+        self.assertEqual(self.estado / saltada["ruta"], sin_soltar)
+
+        a_medias = self.con_archivo("a medio borrar")
+        with patch("archivables.shutil", Mock(rmtree=Mock(side_effect=OSError))):
+            self.pasada()
+        (cortada,) = (p for p in podando.iterdir() if p.is_dir())
+        (cortada / "dato.txt").unlink()
+        (cortada / "nota.txt").write_text("escrita tarde")
+        saltados = self.pasada()["checkouts_saltados"]
+        self.assertIn({"motivo": "con-cambios", "ruta": "worktrees/.podando/" + cortada.name}, saltados)
+        (cortada / "nota.txt").unlink()
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        self.assertFalse(cortada.exists() or a_medias.exists())
+
+    def test_ve_lo_que_git_no_enumera(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        anidado, borrado = self.con_archivo("anidado"), self.con_archivo("borrado")
+        self.escribir(anidado / "sub/.git/nota")
+        (borrado / "dato.txt").unlink()
+        blob = self.git.texto("hash-object", "-w", "--stdin", input="original")
+        raras = []
+        for nombre in ("a\nb", "a\rb"):
+            arbol = self.git.texto("mktree", "-z", input=f"100644 blob {blob}\t{nombre}\0")
+            commit = self.git.texto("commit-tree", arbol, "-m", "raro", env_extra=self.firma)
+            self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+            raras.append(self.git.worktree(commit))
+        salto, limpia = raras
+        (salto / "a\nb").rename(salto / "a\rb")
+        self.assertEqual({(s["motivo"], Path(s["ruta"]).name) for s in
+                          self.pasada()["checkouts_saltados"]},
+                         {("con-cambios", p.name) for p in (anidado, borrado, salto)})
+        self.assertFalse(limpia.exists())
