@@ -1,16 +1,17 @@
 """Comprime la evidencia ya entregada y sólo quita un original cuya copia releyó igual."""
 import contextlib
 import ctypes
-import fcntl
 import hashlib
 import mmap
 import os
-from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
 import time
+import uuid
+
+from disco import abrir, asentar, crear_carpeta, directorio, existe, firma, mover
 
 
 PAQUETE = re.compile(r"evidencia-[A-Za-z0-9._-]+\.tar")
@@ -60,256 +61,214 @@ def huella(flujo):
     return suma.hexdigest(), largo
 
 
-def huella_archivo(archivo):
-    archivo.seek(0)
-    return huella(archivo)
-
-
 def huella_descomprimida(zstd, archivo):
     archivo.seek(0)
     with subprocess.Popen(["nice", "-n", "15", zstd, "-q", "-dc"], stdin=archivo,
-                          stdout=subprocess.PIPE) as proceso:
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proceso:
         resultado = huella(proceso.stdout)
     return resultado if proceso.returncode == 0 else None
 
 
-def asentar(descriptor):
-    # fsync en macOS deja los datos en la caché del disco.
-    if hasattr(fcntl, "F_FULLFSYNC"):
-        fcntl.fcntl(descriptor, fcntl.F_FULLFSYNC)
-    else:
-        os.fsync(descriptor)
+@contextlib.contextmanager
+def parcial(taller):
+    # Tras un corte un zstd huérfano puede seguir escribiendo en el descriptor anterior.
+    ruta = taller / (uuid.uuid4().hex + ".parcial")
+    with open(ruta, "x+b", buffering=0, opener=lambda r, f: os.open(r, f, 0o600)) as archivo:
+        yield ruta, archivo
+        asentar(archivo.fileno())
 
 
-class Carpeta:
-    """Carpeta abierta sin seguir enlaces: mover o enlazar su ruta no cambia dónde se escribe.
-
-    Sus archivos van sin búfer, porque zstd comparte la posición del descriptor.
-    """
-
-    def __init__(self, raiz, partes=()):
-        self.ruta = Path(raiz, *partes)
-        self.fd = os.open(raiz, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            for parte in partes:
-                siguiente = os.open(parte, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self.fd)
-                os.close(self.fd)
-                self.fd = siguiente
-        except OSError:
-            os.close(self.fd)
-            raise
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        os.close(self.fd)
-
-    def info(self, nombre):
-        """None si no existe."""
-        try:
-            return os.stat(nombre, dir_fd=self.fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return None
-
-    def abrir(self, nombre, razon):
-        info = self.info(nombre)
-        if info is None or not stat.S_ISREG(info.st_mode):
-            raise Desacuerdo(razon)
-        archivo = os.fdopen(os.open(nombre, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.fd), "rb", 0)
-        info = os.fstat(archivo.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            archivo.close()
-            raise Desacuerdo(razon)
-        return archivo
-
-    def crear(self, nombre):
-        if self.info(nombre) is not None:
-            self.quitar(nombre)
-        return os.fdopen(os.open(nombre, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self.fd),
-                         "w+b", 0)
-
-    def quitar(self, nombre):
-        os.unlink(nombre, dir_fd=self.fd)
-
-    def mover(self, nombre, otra, nuevo):
-        os.rename(nombre, nuevo, src_dir_fd=self.fd, dst_dir_fd=otra.fd)
-
-    def entregar(self, nombre, otra, nuevo):
-        """Mueve sin pisar. Un corte entre los dos pasos deja el mismo archivo con dos nombres."""
-        try:
-            os.link(nombre, nuevo, src_dir_fd=self.fd, dst_dir_fd=otra.fd, follow_symlinks=False)
-        except FileExistsError:
-            if not os.path.samestat(self.info(nombre), otra.info(nuevo)):
-                raise Desacuerdo("destino-repetido") from None
-        self.quitar(nombre)
-
-    def asentar(self):
-        os.fsync(self.fd)
-
-
-class Taller(Carpeta):
-    """Carpeta propia, fuera de lo entregado, donde se escribe cada copia y se retira cada original.
-
-    Trabaja un paquete a la vez. `ORIGEN` dice a dónde vuelve el original si la pasada se corta.
-    """
-    COPIA, FILAS, ORIGINAL, ORIGEN = "copia.zst", "filas.tsv", "original.tar", "origen"
-
-    def __init__(self, ruta):
-        ruta.mkdir(mode=0o700, exist_ok=True)
-        super().__init__(ruta)
-        os.fchmod(self.fd, 0o700)
-
-    def retomar(self, entrega):
-        """Ordena lo que dejó una pasada cortada."""
-        for nombre in (self.COPIA, self.FILAS):
-            if self.info(nombre) is not None:
-                self.quitar(nombre)
-        if self.info(self.ORIGINAL) is not None:
-            with self.abrir(self.ORIGEN, "original-sin-destino") as archivo:
-                ruta = Path(os.fsdecode(archivo.read()))
-            with Carpeta(entrega, ruta.parts[:-1]) as padre:
-                self.entregar(self.ORIGINAL, padre, ruta.name)
-
-
-def registrar(entregada, taller, nombre, original, copia):
-    """Deja una sola fila por paquete, también al repetir una pasada cortada."""
+def registrar(propia, taller, tar, original, copia):
+    nombre = os.fsencode(tar.relative_to(propia))
+    registro = propia / REGISTRO
     filas = []
-    if entregada.info(REGISTRO) is not None:
-        with entregada.abrir(REGISTRO, "registro-no-regular") as archivo:
-            # Lo que sigue al último salto es una fila cortada.
-            filas = archivo.read().split(b"\n")[:-1]
-    nombre = os.fsencode(nombre)
-    filas = [fila for fila in filas if fila.split(b"\t")[4:] != [nombre]]
+    with directorio(propia) as padre:
+        if existe(registro):
+            with abrir(REGISTRO, padre) as archivo:
+                # Sólo una línea terminada es una fila. Un retorno de carro puede ser del nombre.
+                filas = [f for f in archivo.read().split(b"\n")[:-1] if f.split(b"\t")[4:] != [nombre]]
     filas.append("\t".join((original[0], str(original[1]), copia[0], str(copia[1]), "")).encode() + nombre)
     datos = b"\n".join(filas) + b"\n"
-    with taller.crear(taller.FILAS) as archivo:
-        if archivo.write(datos) != len(datos):
-            raise OSError("registro a medias")
-        asentar(archivo.fileno())
-    taller.mover(taller.FILAS, entregada, REGISTRO)
-    entregada.asentar()
+    with parcial(taller) as (ruta, salida):
+        if salida.write(datos) != len(datos):
+            raise OSError("registro incompleto")
+    mover(ruta, registro, reemplazar=True)
 
 
-def retirar(entrega, ruta, padre, taller, original, comprimida, inspeccionar):
-    """Quita el original si nadie lo tiene abierto y todavía es lo que se comprimió."""
-    with taller.crear(taller.ORIGEN) as archivo:
-        archivo.write(os.fsencode(ruta.relative_to(entrega)))
-        asentar(archivo.fileno())
-    taller.asentar()
-    # En el taller nadie más lo encuentra: lo que se comprueba es lo que se quita.
-    padre.mover(ruta.name, taller, taller.ORIGINAL)
-    try:
-        if inspeccionar(taller.ruta / taller.ORIGINAL):
-            raise Desacuerdo("original-en-uso")
-        with taller.abrir(taller.ORIGINAL, "original-en-uso") as archivo:
-            if huella(archivo) != original:
-                raise Desacuerdo("original-en-uso")
-        # Lo último, porque leer el original tarda.
-        with padre.abrir(ruta.name + ".zst", "copia-no-regular") as publicada:
-            if huella(publicada) != comprimida:
-                raise Desacuerdo("copia-distinta")
-    except (Desacuerdo, OSError):
-        taller.entregar(taller.ORIGINAL, padre, ruta.name)
-        raise
-    taller.quitar(taller.ORIGINAL)
-
-
-def comprimir(entrega, ruta, taller, zstd, inspeccionar):
-    """Sustituye `ruta` por su .zst. Devuelve los bytes del .zst."""
-    partes = ruta.relative_to(entrega).parts
-    nombre, final = ruta.name, ruta.name + ".zst"
-    with Carpeta(entrega, partes[:2]) as entregada, Carpeta(entrega, partes[:-1]) as padre:
-        # Un final junto a su original es una pasada cortada antes de quitarlo: se vuelve a comprobar.
-        previo = padre.info(final) is not None
-        with (padre.abrir(final, "copia-no-regular") if previo else taller.crear(taller.COPIA)) as copia:
-            with padre.abrir(nombre, "original-en-uso") as archivo:
-                original = huella(archivo)
-                if not previo:
-                    archivo.seek(0)
-                    subprocess.run(["nice", "-n", "15", zstd, "-q", "-9", "-T2", "-c"], stdin=archivo,
-                                   stdout=copia, stderr=subprocess.DEVNULL, check=True)
-                    info = os.fstat(archivo.fileno())
-                    os.fchmod(copia.fileno(), stat.S_IMODE(info.st_mode))
-                    os.utime(copia.fileno(), ns=(info.st_mtime_ns, info.st_mtime_ns))
-            asentar(copia.fileno())
-            sacar_de_memoria(copia)
-            # Antes de descomprimir: si la copia cambia después, `retirar` ve otra suma.
-            comprimida = huella_archivo(copia)
-            if huella_descomprimida(zstd, copia) != original:
-                raise Desacuerdo("copia-distinta")
+def comprimir(propia, taller, tar, zstd):
+    """Verifica también el .zst que quedó junto al original tras un corte."""
+    final = tar.with_name(tar.name + ".zst")
+    with directorio(tar.parent) as padre, abrir(tar.name, padre) as archivo:
+        info = os.fstat(archivo.fileno())
+        original = huella(archivo)
+        previo = existe(final)
+        ruta = final
         if not previo:
-            taller.entregar(taller.COPIA, padre, final)
-        try:
-            # El nombre nuevo queda en disco antes de quitar el original.
-            padre.asentar()
-            registrar(entregada, taller, str(Path(*partes[2:])), original, comprimida)
-            retirar(entrega, ruta, padre, taller, original, comprimida, inspeccionar)
-        except Desacuerdo:
-            if not previo:
-                # La próxima pasada la rehace con lo que tenga entonces el original.
-                padre.mover(final, taller, taller.COPIA)
-            raise
+            archivo.seek(0)
+            with parcial(taller) as (ruta, salida):
+                subprocess.run(["nice", "-n", "15", zstd, "-q", "-9", "-T2", "-c"], stdin=archivo,
+                               stdout=salida, stderr=subprocess.DEVNULL, check=True)
+                os.fchmod(salida.fileno(), stat.S_IMODE(info.st_mode))
+                os.utime(salida.fileno(), ns=(info.st_mtime_ns, info.st_mtime_ns))
+        with directorio(ruta.parent) as base, abrir(ruta.name, base) as copia:
+            if previo:
+                asentar(copia.fileno())
+            vista = firma(os.fstat(copia.fileno()))
+            sacar_de_memoria(copia)
+            comprimida = huella(copia)
+            if huella_descomprimida(zstd, copia) != original or firma(ruta.lstat()) != vista:
+                raise Desacuerdo("copia-distinta")
+        if previo:
+            asentar(padre)
+        else:
+            mover(ruta, final)
+        publicada = firma(final.lstat())
+        registrar(propia, taller, tar, original, comprimida)
+        if firma(final.lstat()) != publicada or firma(tar.lstat()) != firma(info):
+            raise Desacuerdo("archivo-en-uso")
+        os.unlink(tar.name, dir_fd=padre)
+        asentar(padre)
     return comprimida[1]
 
 
-def paquetes(entrega):
-    """(paquete, bytes) sin seguir enlaces a ningún nivel."""
-    if entrega.is_symlink():
-        return
-    for grupo in sorted(entrega.glob("*")):
-        for carpeta in sorted(grupo.glob("*")) if not grupo.is_symlink() else ():
-            if carpeta.is_symlink():
+def carpetas(raiz):
+    with directorio(raiz) as fd:
+        for nombre in sorted(os.listdir(fd)):
+            try:
+                info = os.stat(nombre, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
                 continue
-            for padre, _, nombres in os.walk(carpeta):
-                # Una ruta así no cabe en una fila del registro.
-                if re.search(r"[\t\n]", padre):
-                    continue
-                for nombre in sorted(filter(PAQUETE.fullmatch, nombres)):
-                    ruta = Path(padre, nombre)
-                    try:
-                        info = ruta.lstat()
-                    except FileNotFoundError:
-                        # El archivador externo puede llevarse una carpeta a mitad de la pasada.
-                        continue
-                    if stat.S_ISREG(info.st_mode) and info.st_size and info.st_nlink == 1:
-                        yield ruta, info.st_size
+            if stat.S_ISDIR(info.st_mode):
+                yield raiz / nombre, info
+
+
+def paquetes(carpeta):
+    def visitar(ruta, fd):
+        for nombre in sorted(os.listdir(fd)):
+            if "\t" in nombre or "\n" in nombre:
+                continue
+            try:
+                info = os.stat(nombre, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    with directorio(nombre, fd) as hijo:
+                        yield from visitar(ruta / nombre, hijo)
+                elif (PAQUETE.fullmatch(nombre) and stat.S_ISREG(info.st_mode)
+                      and info.st_nlink == 1 and info.st_size):
+                    yield ruta / nombre, info.st_size
+            except FileNotFoundError:
+                continue
+
+    with directorio(carpeta) as fd:
+        return list(visitar(carpeta, fd))
+
+
+def devolver(propia, entrega):
+    """No reemplaza nada: con el nombre ocupado busca otro que también quepa en 255 bytes."""
+    grupo = entrega / propia.parent.name
+    crear_carpeta(entrega)
+    crear_carpeta(grupo)
+    destino = grupo / propia.name
+    n = 0
+    while True:
+        try:
+            mover(propia, destino)
+            return
+        except FileExistsError:
+            n += 1
+            sufijo = f"-devuelta-{n}"
+            corto = os.fsencode(propia.name)[:255 - len(sufijo)].decode("utf-8", "ignore")
+            destino = grupo / (corto + sufijo)
+
+
+def recuperar(entrega, taller):
+    """Devuelve lo tomado. Da las entregas que siguen en el taller, sin frenar a las demás."""
+    pendientes = []
+    for grupo, _ in carpetas(taller):
+        for propia in sorted(grupo.iterdir()):
+            try:
+                devolver(propia, entrega)
+            except OSError as error:
+                pendientes.append({"razon": type(error).__name__,
+                                   "ruta": str(propia.relative_to(entrega.parent))})
+        if not os.listdir(grupo):
+            grupo.rmdir()
+    for ruta in taller.iterdir():
+        if re.fullmatch(r"[a-f0-9]{32}\.parcial", ruta.name) and stat.S_ISREG(ruta.lstat().st_mode):
+            ruta.unlink()
+    return pendientes
+
+
+def entregas(entrega):
+    if not os.path.lexists(entrega) or entrega.is_symlink():
+        return
+    for grupo, _ in carpetas(entrega):
+        try:
+            yield from carpetas(grupo)
+        except FileNotFoundError:
+            continue
 
 
 def comprimir_entregados(entrega, taller, *, seco, inspeccionar, tren_en_marcha, limite=LIMITE_S):
     informe = {clave: {"cantidad": 0, "bytes": 0} for clave in ("comprimir", "ocupado")}
-    informe["bytes_despues"] = 0
-    zstd = buscar_zstd()
-    if zstd is None:
-        return {**informe, "omitida": "sin-zstd"}
+    informe.update(bytes_despues=0, entregas_pendientes=[])
     inicio = time.monotonic()
 
-    def conservado(error, ruta):
-        razon = str(error) if isinstance(error, Desacuerdo) else type(error).__name__
-        return {**informe, "omitida": "original-conservado", "razon": razon, "ruta": str(ruta)}
+    def pausa():
+        if tren_en_marcha():
+            return "tren-en-marcha"
+        if time.monotonic() - inicio >= limite:
+            return "limite-de-tiempo"
+        return None
 
-    with contextlib.ExitStack() as abiertas:
-        if not seco:
+    def contar(motivo, lote):
+        informe[motivo]["cantidad"] += len(lote)
+        informe[motivo]["bytes"] += sum(peso for _, peso in lote)
+
+    ruta = taller
+    try:
+        if not seco and os.path.lexists(taller):
+            informe["entregas_pendientes"][:] = recuperar(entrega, taller)
+            for pendiente in informe["entregas_pendientes"]:
+                ruta = entrega.parent / pendiente["ruta"]
+                if any(existe(tar.with_name(tar.name + ".zst")) for tar, _ in paquetes(ruta)):
+                    # Las sumas de este par pueden no coincidir.
+                    raise Desacuerdo("copia-sin-comprobar")
+        zstd = buscar_zstd()
+        if zstd is None:
+            return {**informe, "omitida": "sin-zstd"}
+        for ruta, identidad in entregas(entrega):
             try:
-                propio = abiertas.enter_context(Taller(taller))
-                propio.retomar(entrega)
-            except (Desacuerdo, OSError) as error:
-                return conservado(error, Path(taller.name, Taller.ORIGINAL))
-        try:
-            for ruta, peso in paquetes(entrega):
-                motivo = "ocupado" if inspeccionar(ruta) else "comprimir"
-                # Después de inspeccionar, que tarda: un tick puede abrir un lote mientras tanto.
-                if tren_en_marcha():
-                    return {**informe, "omitida": "tren-en-marcha"}
-                if time.monotonic() - inicio >= limite:
-                    return {**informe, "omitida": "limite-de-tiempo"}
-                if motivo == "comprimir" and not seco:
-                    try:
-                        informe["bytes_despues"] += comprimir(entrega, ruta, propio, zstd, inspeccionar)
-                    except (Desacuerdo, OSError, subprocess.SubprocessError) as error:
-                        return conservado(error, ruta.relative_to(entrega))
-                informe[motivo]["cantidad"] += 1
-                informe[motivo]["bytes"] += peso
-        except OSError as error:
-            return {**informe, "omitida": "entrega-no-verificable", "razon": type(error).__name__}
+                lote = paquetes(ruta)
+                if not lote:
+                    continue
+                ocupada = inspeccionar(ruta)
+                if motivo := pausa():
+                    return {**informe, "omitida": motivo}
+                if ocupada or seco:
+                    contar("ocupado" if ocupada else "comprimir", lote)
+                    continue
+                propia = taller / ruta.parent.name / ruta.name
+                crear_carpeta(taller)
+                crear_carpeta(propia.parent)
+                mover(ruta, propia)
+            except FileNotFoundError:
+                continue
+            try:
+                if not os.path.samestat(identidad, propia.lstat()):
+                    raise Desacuerdo("entrega-sustituida")
+                if inspeccionar(propia):
+                    contar("ocupado", lote)
+                    continue
+                for tar, peso in paquetes(propia):
+                    if motivo := pausa():
+                        return {**informe, "omitida": motivo}
+                    ruta = entrega / propia.parent.name / propia.name / tar.relative_to(propia)
+                    informe["bytes_despues"] += comprimir(propia, taller, tar, zstd)
+                    contar("comprimir", [(tar, peso)])
+            finally:
+                informe["entregas_pendientes"][:] = recuperar(entrega, taller)
+    except (Desacuerdo, OSError, ValueError, RecursionError, subprocess.SubprocessError) as error:
+        razon = str(error) if isinstance(error, Desacuerdo) else type(error).__name__
+        motivo = "original-conservado" if ruta.suffix == ".tar" and os.path.lexists(ruta) else "entrega-no-verificable"
+        return {**informe, "omitida": motivo, "razon": razon, "ruta": str(ruta.relative_to(entrega.parent))}
     return informe

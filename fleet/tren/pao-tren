@@ -15,7 +15,7 @@ import time
 import uuid
 
 ARRANQUE = time.monotonic()
-if sys.argv[1:2] == ["noche"]:
+if sys.argv[1:2] in (["noche"], ["archivables"]):
     sys.dont_write_bytecode = True
 
 # Script location is trusted, independent of cwd, including python -I invocations.
@@ -247,7 +247,8 @@ def ejecutar(args, observador=None, ahora=None, git=None, adaptador=None, fronte
         return 0, resumir(args.dia, args.repo, time.time() if ahora is None else ahora, args.escribir)
     if args.comando == "archivables":
         from archivables import pasada
-        return 0, pasada(seco=args.seco, ahora=ahora)
+        informe = pasada(seco=args.seco, ahora=ahora)
+        return (65 if informe.get("apartados_retenidos") else 0), informe
     if args.comando == "fases":
         from fases import medir_fases
         from ledger import filas_fases

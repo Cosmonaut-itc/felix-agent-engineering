@@ -4,11 +4,13 @@ import hashlib
 import json
 import mmap
 import os
+import shutil
 import subprocess
 import sys
 from unittest import skipUnless
 from unittest.mock import Mock, patch
 
+from cortes import banco, vigilar
 from test_tren import Aislado, BASE, REPO
 import archivables
 import compresion
@@ -86,25 +88,6 @@ class CompresionTests(Aislado):
         self.assertTrue(primero.is_file() and segundo.is_file())
         self.assertFalse(self.comprimido(segundo).exists())
 
-    def test_original_cambiado_a_media_compresion_se_conserva(self):
-        paquete = self.paquete()
-
-        def cambiar(ruta):
-            with paquete.open("a") as salida:
-                salida.write("!")
-
-        with patch.object(compresion, "sacar_de_memoria", cambiar):
-            self.assertEqual(self.pasada()["razon"], "original-en-uso")
-        self.assertTrue(paquete.read_text().endswith("!"))
-        self.assertFalse(self.comprimido(paquete).exists())
-
-    def test_original_abierto_a_media_compresion_se_conserva(self):
-        paquete = self.paquete()
-        abiertas = iter((False, True))
-        informe = archivables.pasada(inspeccionar=lambda ruta: next(abiertas))["compresion"]
-        self.assertEqual(informe["razon"], "original-en-uso")
-        self.assertTrue(paquete.is_file())
-
     def test_el_registro_conserva_lo_ajeno_y_no_repite_ni_mezcla_filas(self):
         paquete = self.paquete()
         registro = paquete.parents[1] / ".pao-tren-comprimidos.tsv"
@@ -128,182 +111,12 @@ class CompresionTests(Aislado):
         self.assertEqual(informe["omitida"], "tren-en-marcha")
         self.assertTrue(paquete.is_file())
 
-    def test_un_paquete_que_desaparece_no_frena_a_los_demas(self):
-        ido, libre = self.paquete("a"), self.paquete("b")
-        lstat = type(ido).lstat
-
-        def llevarse(ruta):
-            if ruta == ido:
-                raise FileNotFoundError(str(ruta))
-            return lstat(ruta)
-
-        with patch("compresion.Path.lstat", llevarse):
-            self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-        self.assertFalse(libre.exists())
-        with patch.object(compresion, "paquetes", side_effect=PermissionError):
-            informe = self.pasada()
-        self.assertEqual((informe["omitida"], informe["razon"]),
-                         ("entrega-no-verificable", "PermissionError"))
-
     def previa(self, paquete, ruta=None):
         """Un .zst bueno, como el que deja una pasada cortada antes de quitar el original."""
         ruta = ruta or self.comprimido(paquete)
         ruta.write_bytes(subprocess.run([buscar_zstd(), "-c", str(paquete)],
                                         capture_output=True, check=True).stdout)
         return ruta
-
-    def test_un_original_cambiado_tarde_se_conserva_y_se_rehace(self):
-        def crecer(paquete):
-            paquete.write_text("nuevo")
-
-        def mismo_largo_y_fecha(paquete):
-            info = paquete.stat()
-            paquete.write_bytes(b"!" * info.st_size)
-            os.utime(paquete, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-        def sustituir(paquete):
-            paquete.with_name("otro").write_text("nuevo")
-            paquete.with_name("otro").replace(paquete)
-
-        registrar = compresion.registrar
-        for cambio in (crecer, mismo_largo_y_fecha, sustituir):
-            paquete = self.paquete(cambio.__name__)
-
-            def tarde(*argumentos):
-                registrar(*argumentos)
-                cambio(paquete)
-
-            with patch.object(compresion, "registrar", tarde):
-                self.assertEqual(self.pasada()["razon"], "original-en-uso")
-            nuevo = paquete.read_bytes()
-            self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-            self.assertEqual(self.contenido(self.comprimido(paquete)), nuevo)
-
-    def test_un_original_nuevo_no_se_pisa_al_devolver_el_retirado(self):
-        paquete = self.paquete()
-        viejo, retirado = paquete.read_bytes(), self.taller / "original.tar"
-        aviso = iter((False, True))
-
-        def aparece(ruta):
-            ocupado = next(aviso)
-            if ocupado:
-                paquete.write_text("nuevo")
-            return ocupado
-
-        informe = archivables.pasada(inspeccionar=aparece)["compresion"]
-        self.assertEqual(informe["razon"], "destino-repetido")
-        self.assertEqual((paquete.read_text(), retirado.read_bytes()), ("nuevo", viejo))
-        informe = self.pasada()
-        self.assertEqual((informe["razon"], informe["ruta"]),
-                         ("destino-repetido", "comprimiendo/original.tar"))
-        self.assertEqual((paquete.read_text(), retirado.read_bytes()), ("nuevo", viejo))
-
-    def test_un_archivo_nuevo_con_el_nombre_del_original_sobrevive(self):
-        paquete = self.paquete()
-        avisos = iter((False, True))
-
-        def aparece(ruta):
-            if next(avisos):
-                paquete.write_text("nuevo")
-            return False
-
-        self.assertEqual(archivables.pasada(inspeccionar=aparece)["compresion"]["comprimir"]["cantidad"], 1)
-        self.assertEqual(self.contenido(self.comprimido(paquete)), b"viejo" * 5000)
-        self.assertEqual(self.pasada()["razon"], "copia-distinta")
-        self.assertEqual(paquete.read_text(), "nuevo")
-
-    def test_retoma_un_original_retirado(self):
-        retirado = self.taller / "original.tar"
-        for enlazado in (False, True):
-            paquete = self.paquete(str(enlazado))
-            original = paquete.read_bytes()
-            self.previa(paquete)
-            self.taller.mkdir(exist_ok=True)
-            (self.taller / "origen").write_text(str(paquete.relative_to(self.entrega)))
-            paquete.rename(retirado)
-            if enlazado:
-                os.link(retirado, paquete)
-            self.pasada(seco=True)
-            self.assertTrue(retirado.is_file())
-            self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-            self.assertFalse(paquete.exists() or retirado.exists())
-            self.assertEqual(self.contenido(self.comprimido(paquete)), original)
-
-    def test_un_original_retirado_sin_su_carpeta_se_conserva(self):
-        otro = self.paquete()
-        self.taller.mkdir()
-        (self.taller / "origen").write_text("example__project/ida/evidencia-desk.tar")
-        (self.taller / "original.tar").write_text("retirado")
-        self.assertEqual(self.pasada()["omitida"], "original-conservado")
-        self.assertEqual((self.taller / "original.tar").read_text(), "retirado")
-        self.assertTrue(otro.is_file())
-
-    def test_una_copia_cambiada_despues_de_verificarla_conserva_el_original(self):
-        paquete, copia = self.paquete(), None
-        registrar = compresion.registrar
-
-        def estropear(*argumentos):
-            registrar(*argumentos)
-            info = copia.stat()
-            copia.write_bytes(b"!" * info.st_size)
-            os.utime(copia, ns=(info.st_atime_ns, info.st_mtime_ns))
-
-        copia = self.comprimido(paquete)
-        with patch.object(compresion, "registrar", estropear):
-            self.assertEqual(self.pasada()["razon"], "copia-distinta")
-        self.assertTrue(paquete.is_file())
-        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-
-    def test_una_copia_cambiada_mientras_se_comprueba_conserva_el_original(self):
-        paquete = self.paquete()
-        descomprimida = compresion.huella_descomprimida
-
-        def antes_de_publicar(zstd, copia):
-            resultado = descomprimida(zstd, copia)
-            os.pwrite(copia.fileno(), b"roto", 0)
-            return resultado
-
-        with patch.object(compresion, "huella_descomprimida", antes_de_publicar):
-            self.assertEqual(self.pasada()["razon"], "copia-distinta")
-        self.assertTrue(paquete.is_file())
-        self.assertFalse(self.comprimido(paquete).exists())
-
-        def al_inspeccionar(ruta):
-            if ruta.parent == self.taller:
-                self.comprimido(paquete).write_bytes(b"roto")
-            return False
-
-        self.assertEqual(archivables.pasada(inspeccionar=al_inspeccionar)["compresion"]["razon"],
-                         "copia-distinta")
-        self.assertTrue(paquete.is_file())
-        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-
-    def test_no_escribe_a_traves_de_un_enlace(self):
-        ajeno = self.db.directorio.resolve() / "hasito/evidencia-ajena"
-        ajeno.parent.mkdir(parents=True)
-        ajeno.write_text("en uso")
-        antes = ajeno.stat().st_mtime_ns
-        paquete = self.paquete()
-        self.taller.mkdir()
-        for nombre in ("copia.zst", "filas.tsv", "origen"):
-            (self.taller / nombre).symlink_to(ajeno)
-        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-        self.assertEqual((ajeno.read_text(), ajeno.stat().st_mtime_ns), ("en uso", antes))
-        self.assertEqual(self.taller.stat().st_mode & 0o777, 0o700)
-
-        paquete, real = self.paquete(), compresion.Carpeta.info
-
-        def cambiar_despues_de_mirar(carpeta, nombre):
-            info = real(carpeta, nombre)
-            if nombre == paquete.name and not paquete.is_symlink():
-                paquete.unlink()
-                paquete.symlink_to(ajeno)
-            return info
-
-        self.comprimido(paquete).unlink()
-        with patch.object(compresion.Carpeta, "info", cambiar_despues_de_mirar):
-            self.assertEqual(self.pasada()["razon"], "OSError")
-        self.assertFalse(self.comprimido(paquete).exists())
 
     @skipUnless(sys.platform == "darwin", "en Linux es sólo un ruego")
     def test_la_relectura_no_sale_de_la_memoria(self):
@@ -332,20 +145,21 @@ class CompresionTests(Aislado):
         (hasito / paquete.name).write_text("en uso")
 
         def mover(ruta):
+            if self.taller in ruta.parents:
+                return False
             paquete.parent.rename(paquete.parent.with_name("movida"))
             paquete.parent.symlink_to(hasito)
             return False
 
-        self.assertEqual(archivables.pasada(inspeccionar=mover)["compresion"]["omitida"],
-                         "original-conservado")
+        self.assertEqual(archivables.pasada(inspeccionar=mover)["compresion"]["comprimir"]["cantidad"], 1)
         self.assertEqual([p.name for p in hasito.iterdir()], [paquete.name])
-        self.assertTrue((paquete.parents[1] / "movida" / paquete.name).is_file())
+        self.assertTrue((paquete.parents[1] / "movida" / self.comprimido(paquete).name).is_file())
 
     def test_un_final_ajeno_conserva_el_original(self):
         for enlazar in (os.symlink, os.link):
             paquete = self.paquete(enlazar.__name__)
             enlazar(self.previa(paquete, paquete.with_name("real")), self.comprimido(paquete))
-            self.assertEqual(self.pasada()["razon"], "copia-no-regular")
+            self.assertEqual(self.pasada()["omitida"], "original-conservado")
             self.assertTrue(paquete.is_file())
             paquete.unlink()
 
@@ -355,7 +169,7 @@ class CompresionTests(Aislado):
             ajeno = paquete.with_name("ajeno")
             ajeno.write_text("en uso")
             enlazar(ajeno, paquete.parents[1] / ".pao-tren-comprimidos.tsv")
-            self.assertEqual(self.pasada()["razon"], "registro-no-regular")
+            self.assertEqual(self.pasada()["omitida"], "original-conservado")
             self.assertTrue(paquete.is_file())
             self.assertEqual(ajeno.read_text(), "en uso")
             paquete.unlink()
@@ -373,28 +187,6 @@ class CompresionTests(Aislado):
         self.assertEqual([fila.split(b"\t")[4:] for fila in filas],
                          [[b"con\rretorno/evidencia-desk.tar"], [b"evidencia/evidencia-desk.tar"], []])
         self.assertTrue((raro.parents[1] / "con\nsalto/evidencia-desk.tar").is_file())
-
-    def test_la_copia_queda_en_disco_antes_de_quitar_el_original(self):
-        for previa in (False, True):
-            paquete = self.paquete(str(previa))
-            if previa:
-                self.previa(paquete)
-            asentados, carpetas = {}, {}
-
-            def anotar(real, donde):
-                def paso(descriptor):
-                    real(descriptor)
-                    donde[os.fstat(descriptor).st_ino] = paquete.exists()
-                return paso
-
-            with patch.object(compresion, "asentar", anotar(compresion.asentar, asentados)), \
-                    patch("compresion.os.fsync", anotar(os.fsync, carpetas)):
-                self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-            registro = paquete.parents[1] / ".pao-tren-comprimidos.tsv"
-            self.assertEqual([asentados.get(p.stat().st_ino) for p in
-                              (self.comprimido(paquete), registro)], [True] * 2)
-            self.assertEqual([carpetas.get(p.stat().st_ino) for p in
-                              (paquete.parent, registro.parent)], [True] * 2)
 
     def test_ledger_ilegible_cuenta_como_tren_en_marcha(self):
         paquete = self.paquete()
@@ -422,30 +214,10 @@ class CompresionTests(Aislado):
 
     def test_original_abierto_se_salta_y_los_demas_siguen(self):
         abierto, libre = self.paquete("a"), self.paquete("b")
-        informe = self.pasada(ocupadas=(abierto,))
+        informe = self.pasada(ocupadas=(abierto.parents[1],))
         self.assertEqual([informe[k]["cantidad"] for k in ("ocupado", "comprimir")], [1, 1])
         self.assertTrue(abierto.is_file())
         self.assertFalse(libre.exists())
-
-    def test_retoma_una_pasada_cortada(self):
-        antes_de_renombrar, antes_de_quitar = self.paquete("a"), self.paquete("b")
-        original = antes_de_renombrar.read_bytes()
-        with compresion.Taller(self.taller) as taller, patch.object(compresion, "retirar", side_effect=OSError):
-            with self.assertRaises(OSError):
-                compresion.comprimir(self.entrega, antes_de_quitar, taller, buscar_zstd(), lambda ruta: False)
-        (self.taller / "copia.zst").write_text("a medias")
-        self.assertTrue(antes_de_quitar.is_file() and self.comprimido(antes_de_quitar).is_file())
-        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 2)
-        self.assertEqual(self.contenido(self.comprimido(antes_de_renombrar)), original)
-        self.assertEqual([p.name for p in self.entrega.rglob("evidencia-*")],
-                         ["evidencia-desk.tar.zst"] * 2)
-
-    def test_un_corte_al_publicar_no_bloquea_la_siguiente(self):
-        paquete = self.paquete()
-        self.taller.mkdir()
-        os.link(self.previa(paquete), self.taller / "copia.zst")
-        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
-        self.assertEqual(self.contenido(self.comprimido(paquete)), b"viejo" * 5000)
 
     def test_espera_a_que_no_haya_trenes_y_respeta_el_limite(self):
         paquetes = [self.paquete("a"), self.paquete("b")]
@@ -454,7 +226,7 @@ class CompresionTests(Aislado):
         self.assertTrue(all(p.is_file() for p in paquetes))
         self.db.guardar_paso(Estado(REPO, trenes=(Tren("vivo", (), Terminal("ABORTADO")),)), (), 2)
         # El límite se mira antes de cada paquete: el que ya empezó termina.
-        with patch("compresion.time", Mock(monotonic=Mock(side_effect=(0, 119, 120)))):
+        with patch("compresion.time", Mock(monotonic=Mock(side_effect=(0, 118, 119, 120)))):
             informe = self.pasada()
         self.assertEqual((informe["omitida"], informe["comprimir"]["cantidad"]), ("limite-de-tiempo", 1))
         self.assertEqual([p.exists() for p in paquetes], [False, True])
@@ -482,3 +254,291 @@ class CompresionTests(Aislado):
         with patch.object(compresion, "sacar_de_memoria", tomar):
             self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
         self.assertEqual(tomados, [True])
+
+    def test_una_entrega_desaparece_y_las_demas_siguen(self):
+        ido, libre = self.paquete("a"), self.paquete("b")
+
+        def llevar(ruta):
+            if ruta == ido.parents[1]:
+                ruta.rename(self.raiz / "fuera")
+            return False
+
+        informe = archivables.pasada(inspeccionar=llevar)["compresion"]
+        self.assertEqual(informe["comprimir"]["cantidad"], 1)
+        self.assertFalse(libre.exists())
+        self.assertTrue((self.raiz / "fuera/evidencia" / ido.name).is_file())
+
+    def test_toma_solo_la_carpeta_que_inspecciono(self):
+        paquete = self.paquete()
+
+        def sustituir(ruta):
+            if ruta == paquete.parents[1]:
+                ruta.rename(self.raiz / "otra")
+                self.paquete()
+            return False
+
+        informe = archivables.pasada(inspeccionar=sustituir)["compresion"]
+        self.assertEqual(informe["razon"], "entrega-sustituida")
+        self.assertTrue(paquete.is_file())
+
+    def test_recupera_incluso_sin_zstd_o_con_tren_y_no_pisa(self):
+        for causa in ("sin-zstd", "tren-en-marcha"):
+            paquete = self.paquete(causa)
+            carpeta = paquete.parents[1]
+            destino = self.taller / carpeta.relative_to(self.entrega)
+            destino.parent.mkdir(parents=True, exist_ok=True)
+            carpeta.rename(destino)
+
+            def ocupar(evento, args):
+                if evento == "mover" and args[1] == causa:
+                    carpeta.mkdir(exist_ok=True)
+
+            if causa == "tren-en-marcha":
+                self.db.guardar_paso(Estado("example/other", trenes=(Tren("vivo", (), Congelado(BASE)),)), (), 1)
+            zstd = None if causa == "sin-zstd" else buscar_zstd()
+            with vigilar(ocupar), patch("compresion.buscar_zstd", return_value=zstd):
+                self.assertEqual(self.pasada()["omitida"], causa)
+            self.assertEqual(list(carpeta.iterdir()), [])
+            self.assertTrue((carpeta.with_name(causa + "-devuelta-1") / "evidencia" / paquete.name).is_file())
+
+    def test_sin_movimiento_exclusivo_no_se_toma_nada(self):
+        paquete = self.paquete()
+        with patch("disco.ctypes.CDLL", return_value=object()):
+            informe = self.pasada()
+        self.assertIn("omitida", informe)
+        self.assertTrue(paquete.is_file())
+        self.assertFalse(list(self.taller.rglob("evidencia-*")))
+
+    def test_una_entrega_que_no_vuelve_se_informa_y_vuelve_despues(self):
+        paquete = self.paquete()
+        real = compresion.devolver
+        with patch.object(compresion, "devolver", side_effect=OSError):
+            informe = self.pasada()
+        self.assertEqual(informe["comprimir"]["cantidad"], 1)
+        self.assertEqual(informe["entregas_pendientes"],
+                         [{"razon": "OSError", "ruta": "comprimiendo/example__project/viejo"}])
+        self.assertTrue((self.taller / self.comprimido(paquete).relative_to(self.entrega)).exists())
+        self.assertIs(compresion.devolver, real)
+        self.assertEqual(self.pasada()["entregas_pendientes"], [])
+        self.assertTrue(self.comprimido(paquete).exists())
+
+    def test_una_entrega_atascada_no_frena_a_las_demas(self):
+        paquete = self.paquete()
+        for grupo in ("a", "z"):
+            for lote in ("uno", "dos"):
+                nota = self.taller / grupo / lote / "nota"
+                nota.parent.mkdir(parents=True)
+                nota.write_text(lote)
+        (self.entrega / "a").write_text("ajeno")
+        for _ in range(2):
+            informe = self.pasada()
+            self.assertNotIn("omitida", informe)
+            self.assertEqual([p["ruta"] for p in informe["entregas_pendientes"]],
+                             ["comprimiendo/a/dos", "comprimiendo/a/uno"])
+        self.assertFalse(paquete.exists())
+        self.assertEqual({p.parent.name for p in (self.entrega / "z").rglob("nota")}, {"uno", "dos"})
+        (self.entrega / "a").unlink()
+        self.assertEqual(self.pasada()["entregas_pendientes"], [])
+        self.assertTrue((self.entrega / "a/uno/nota").is_file())
+
+    def test_un_par_sin_comprobar_en_el_taller_para_la_compresion(self):
+        paquete, atascado = self.paquete(), self.paquete("atascado")
+        self.comprimido(atascado).write_bytes(b"otra cosa")
+        (self.taller / "a").mkdir(parents=True)
+        atascado.parents[1].rename(self.taller / "a/lote")
+        (self.entrega / "a").write_text("ajeno")
+        self.assertEqual(self.pasada()["razon"], "copia-sin-comprobar")
+        self.assertTrue(paquete.is_file())
+        (self.entrega / "a").unlink()
+        self.assertEqual(self.pasada()["razon"], "copia-distinta")
+
+    def test_el_nombre_alternativo_cabe_aunque_el_original_sea_largo(self):
+        for nombre in ("y" * 252, "y" + "ñ" * 126):
+            paquete = self.paquete(nombre)
+
+            def ocupar(ruta):
+                if self.taller in ruta.parents:
+                    paquete.parents[1].mkdir(exist_ok=True)
+                return False
+
+            informe = archivables.pasada(inspeccionar=ocupar)["compresion"]
+            self.assertNotIn("omitida", informe)
+            self.assertEqual(informe["entregas_pendientes"], [])
+            (vuelta,) = paquete.parents[2].glob(nombre[:100] + "*-devuelta-1")
+            self.assertLessEqual(len(os.fsencode(vuelta.name)), 255)
+            self.assertTrue((vuelta / "evidencia" / self.comprimido(paquete).name).is_file())
+
+    def test_el_hijo_anterior_no_escribe_en_el_nuevo_parcial(self):
+        paquete = self.paquete()
+        self.taller.mkdir()
+        with (self.taller / ("a" * 32 + ".parcial")).open("wb") as previo:
+            self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
+            previo.write(b"tarde")
+        self.assertEqual(self.contenido(self.comprimido(paquete)), b"viejo" * 5000)
+
+    def test_disco_y_sumas_antes_de_quitar_el_original(self):
+        for previa in (False, True):
+            paquete = self.paquete(str(previa))
+            if previa:
+                self.previa(paquete)
+            tar = self.taller / paquete.relative_to(self.entrega)
+            copia = self.comprimido(tar)
+            registro = tar.parents[1] / compresion.REGISTRO
+            asentados, leidas, quitados = set(), [], []
+            real = compresion.sacar_de_memoria
+
+            def vigia(evento, args):
+                if evento in ("fsync", "fcntl.fcntl"):
+                    asentados.add(os.fstat(args[0]).st_ino)
+                if evento == "os.remove" and args[0] == tar.name:
+                    self.assertTrue(tar.exists())
+                    for ruta in (copia, registro, copia.parent, registro.parent):
+                        self.assertIn(ruta.stat().st_ino, asentados)
+                    self.assertEqual(leidas, [copia.stat().st_ino])
+                    quitados.append(tar)
+
+            def expulsar(archivo):
+                leidas.append(os.fstat(archivo.fileno()).st_ino)
+                self.assertIn(leidas[-1], asentados)
+                real(archivo)
+
+            with vigilar(vigia), patch.object(compresion, "sacar_de_memoria", expulsar):
+                self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
+            self.assertEqual(quitados, [tar])
+
+    def test_error_al_asentar_conserva_el_original_y_para(self):
+        primero, segundo = self.paquete("a"), self.paquete("b")
+        with patch("compresion.asentar", side_effect=OSError):
+            self.assertEqual(self.pasada()["omitida"], "original-conservado")
+        self.assertTrue(primero.exists() and segundo.exists())
+        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 2)
+
+    def test_prioridad_baja_y_busqueda(self):
+        ruta = buscar_zstd()
+        with patch("shutil.which", side_effect=[None, ruta]) as buscar:
+            self.assertEqual(buscar_zstd(), ruta)
+            self.assertEqual([c.args[0] for c in buscar.call_args_list], ["zstd", "/opt/homebrew/bin/zstd"])
+        self.paquete()
+        with patch("subprocess.Popen", wraps=subprocess.Popen) as procesos:
+            self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
+        self.assertEqual([c.args[0][:4] for c in procesos.call_args_list], [["nice", "-n", "15", ruta]] * 2)
+
+    @skipUnless(shutil.which("lsof"), "requiere lsof")
+    def test_descriptor_abierto_entre_inspeccion_y_traslado(self):
+        paquete = self.paquete()
+        abiertos = []
+
+        def inspeccionar(ruta):
+            if ruta == paquete.parents[1]:
+                archivo = paquete.open()
+                self.addCleanup(archivo.close)
+                abiertos.append(archivo)
+                return False
+            return archivables.ocupado(ruta)
+
+        informe = archivables.pasada(inspeccionar=inspeccionar)["compresion"]
+        self.assertEqual(informe["ocupado"]["cantidad"], 1)
+        self.assertTrue(paquete.is_file())
+
+    # Simulamos muerte del proceso en cada barrera. El orden y el vaciado real se prueban aparte.
+    @patch("disco.fcntl", object())
+    @patch("os.fsync", lambda fd: None)
+    def test_cortes_y_terceros(self):
+        def preparar():
+            for ruta in (self.entrega, self.taller):
+                if ruta.exists():
+                    shutil.rmtree(ruta)
+            self.paquete()
+
+        def comprimir():
+            return compresion.comprimir_entregados(self.entrega, self.taller, seco=False,
+                                                   inspeccionar=lambda ruta: False, tren_en_marcha=lambda: False)
+
+        paquete = self.paquete()
+        original = paquete.read_bytes()
+        copia = self.comprimido(paquete)
+        carpeta = paquete.parents[1]
+        total = banco(comprimir)
+        self.assertTrue(copia.is_file())
+        for paso in range(1, total + 1):
+            with self.subTest(corte=paso):
+                preparar()
+                banco(comprimir, paso)
+                tar = paquete if carpeta.exists() else self.taller / paquete.relative_to(self.entrega)
+                self.assertEqual(tar.read_bytes() if tar.exists() else self.contenido(self.comprimido(tar)), original)
+                comprimir()
+                comprimir()
+                self.assertEqual(self.contenido(copia), original)
+                self.assertFalse(paquete.exists())
+                self.assertEqual(len((carpeta / compresion.REGISTRO).read_bytes().splitlines()), 1)
+                self.assertFalse(list(self.taller.iterdir()))
+
+        def sustituir(*_):
+            if paquete.exists():
+                nuevo = paquete.parent / "otra"
+                nuevo.write_bytes(b"ajena")
+                nuevo.rename(copia)
+
+        def recrear(*_):
+            if not carpeta.exists():
+                carpeta.mkdir()
+                (carpeta / "nota").write_bytes(b"ajena")
+
+        for tercero in (sustituir, recrear):
+            for paso in range(1, total + 1):
+                with self.subTest(tercero=tercero, paso=paso):
+                    preparar()
+                    banco(comprimir, paso, tercero)
+                    if copia.exists() and copia.read_bytes() == b"ajena":
+                        comprimir()
+                        self.assertEqual(copia.read_bytes(), b"ajena")
+                        self.assertEqual(paquete.read_bytes(), original)
+                    else:
+                        (final,) = self.entrega.rglob(copia.name)
+                        self.assertEqual(self.contenido(final), original)
+                        if carpeta != final.parents[1]:
+                            self.assertEqual((carpeta / "nota").read_bytes(), b"ajena")
+
+    def test_cada_intento_usa_un_nombre_nuevo_y_exclusivo(self):
+        self.paquete()
+        temporales = []
+
+        def vigia(evento, args):
+            if evento == "open" and str(args[0]).endswith(".parcial"):
+                self.assertTrue(args[2] & os.O_EXCL)
+                temporales.append(args[0])
+
+        with vigilar(vigia), patch("compresion.asentar", side_effect=OSError):
+            self.pasada()
+            self.pasada()
+        self.assertEqual(len(set(temporales)), 2)
+
+    def test_entre_paquetes_de_la_misma_carpeta_vuelve_a_mirar_el_tren(self):
+        primero, segundo = self.paquete(), self.paquete(nombre="evidencia-otro.tar")
+
+        def arrancar(evento, args):
+            if evento == "os.remove" and args[0] == primero.name:
+                self.db.guardar_paso(Estado("example/other", trenes=(Tren("vivo", (), Congelado(BASE)),)), (), 1)
+
+        with vigilar(arrancar):
+            informe = self.pasada()
+        self.assertEqual(informe["omitida"], "tren-en-marcha")
+        self.assertFalse(primero.exists())
+        self.assertTrue(segundo.exists())
+
+    def test_un_grupo_sustituido_por_enlace_no_desvia_la_pasada(self):
+        paquete = self.paquete()
+        fuera = self.entrega.parent / "hasito"
+        fuera.mkdir()
+        ajeno = fuera / paquete.parents[1].name / paquete.name
+        ajeno.parent.mkdir()
+        ajeno.write_bytes(b"en uso")
+
+        def cambiar(ruta):
+            ruta.parent.rename(self.raiz / "otro")
+            ruta.parent.symlink_to(fuera)
+            return False
+
+        self.assertIn("omitida", archivables.pasada(inspeccionar=cambiar)["compresion"])
+        self.assertEqual(ajeno.read_bytes(), b"en uso")
+        self.assertEqual(list(ajeno.parent.iterdir()), [ajeno])
