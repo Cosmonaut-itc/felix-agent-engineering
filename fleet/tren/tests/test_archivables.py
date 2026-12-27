@@ -6,9 +6,10 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import subprocess
 import time
 from unittest import skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_tren import Aislado, BASE, REPO, cli
 from dominio import Congelado, Efecto, Estado, Terminal, Tren, clave
@@ -42,12 +43,13 @@ class ArchivablesTests(Aislado):
     def evidencia(self, tren):
         return self.escribir(self.hasito / clave("suite", tren) / "evidencia/recibo.json")
 
+    firma = {f"GIT_{q}_{d}": v for q in ("AUTHOR", "COMMITTER")
+             for d, v in (("NAME", "T"), ("EMAIL", "t@example.invalid"))}
+
     def checkout(self, mensaje="candidato", anclado=True):
         self.git.preparar()
         arbol = self.git.texto("mktree", input="")
-        commit = self.git.texto("commit-tree", arbol, "-m", mensaje, env_extra={
-            "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-            "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        commit = self.git.texto("commit-tree", arbol, "-m", mensaje, env_extra=self.firma)
         # Como en el tren, donde cada candidato queda anclado en el almacén.
         if anclado:
             self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
@@ -253,7 +255,7 @@ class ArchivablesTests(Aislado):
         self.recuperar()
         wt = self.checkout()
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
-        with patch("archivables.shutil.rmtree", side_effect=OSError):
+        with patch("archivables.shutil", Mock(rmtree=Mock(side_effect=OSError))):
             self.pasada()
         pendientes = self.estado / "worktrees/.podando"
         antes = set(pendientes.iterdir())
@@ -291,15 +293,75 @@ class ArchivablesTests(Aislado):
         self.assertEqual((suelta / "nota.txt").read_text(), "evidencia")
 
     def test_un_archivo_versionado_y_cambiado_conserva_la_copia(self):
-        self.git.preparar()
-        blob = self.git.texto("hash-object", "-w", "--stdin", input="original")
-        arbol = self.git.texto("mktree", input=f"100644 blob {blob}\tdato.txt\n")
-        firma = {f"GIT_{q}_{d}": v for q in ("AUTHOR", "COMMITTER")
-                 for d, v in (("NAME", "T"), ("EMAIL", "t@example.invalid"))}
-        commit = self.git.texto("commit-tree", arbol, "-m", "c", env_extra=firma)
-        self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
-        wt = self.git.worktree(commit)
+        wt = self.con_archivo()
         (wt / "dato.txt").write_text("corregido a mano")
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
         self.assertEqual([s["motivo"] for s in self.pasada()["checkouts_saltados"]], ["con-cambios"])
         self.assertEqual((wt / "dato.txt").read_text(), "corregido a mano")
+
+    def con_archivo(self, mensaje="c"):
+        self.git.preparar()
+        blob = self.git.texto("hash-object", "-w", "--stdin", input="original")
+        arbol = self.git.texto("mktree", input=f"100644 blob {blob}\tdato.txt\n"
+                                               f"100644 blob {blob}\totro.txt\n")
+        commit = self.git.texto("commit-tree", arbol, "-m", mensaje, env_extra=self.firma)
+        self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+        return self.git.worktree(commit)
+
+    def en(self, wt, *args):
+        subprocess.run(["git", "-C", str(wt), *args], check=True, capture_output=True,
+                       env={**os.environ, **self.firma})
+
+    def test_ve_el_trabajo_que_git_status_no_ensena(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        casos = {}
+        for marca in ("--skip-worktree", "--assume-unchanged"):
+            wt = self.con_archivo(marca)
+            self.en(wt, "update-index", marca, "dato.txt")
+            (wt / "dato.txt").write_text("corregido a mano")
+            casos[wt.name] = "con-cambios"
+        preparado = self.con_archivo("preparado")
+        (preparado / "dato.txt").write_text("preparado")
+        self.en(preparado, "add", "dato.txt")
+        (preparado / "dato.txt").write_text("original")
+        casos[preparado.name] = "con-cambios"
+        abandonado = self.con_archivo("abandonado")
+        (abandonado / "dato.txt").write_text("en un commit")
+        self.en(abandonado, "commit", "-am", "suelto")
+        self.en(abandonado, "checkout", "--detach", abandonado.name)
+        casos[abandonado.name] = "commit-sin-copia"
+        saltados = self.pasada()["checkouts_saltados"]
+        self.assertEqual({Path(s["ruta"]).name: s["motivo"] for s in saltados}, casos)
+        self.assertTrue(all((preparado.parent / nombre).is_dir() for nombre in casos))
+
+    def test_la_cuarentena_con_trabajo_se_conserva_y_la_cortada_se_termina(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        for nombre in ("con trabajo", "a medio borrar"):
+            self.con_archivo(nombre)
+        with patch("archivables.shutil", Mock(rmtree=Mock(side_effect=OSError))):
+            self.pasada()
+        # Al fallar el primer borrado, las dos ya estaban en cuarentena.
+        una, otra = (p for p in (self.estado / "worktrees/.podando").iterdir() if p.is_dir())
+        (una / "nota.txt").write_text("escrita tarde")
+        (otra / "dato.txt").unlink()
+        (otra / ".git").unlink()
+        for seco in (True, False, False):
+            informe = self.pasada(seco=seco)
+            self.assertEqual(informe["checkouts_saltados"], [
+                {"motivo": "con-cambios", "ruta": "worktrees/.podando/" + una.name}])
+        self.assertEqual((una / "nota.txt").read_text(), "escrita tarde")
+        self.assertFalse(otra.exists())
+
+    def test_un_cambio_justo_antes_del_rename_se_conserva(self):
+        wt = self.con_archivo()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        rename = os.rename
+
+        def tarde(origen, destino):
+            if Path(origen).name == wt.name:
+                (wt / "nota.txt").write_text("escrita tarde")
+            rename(origen, destino)
+
+        with patch("archivables.os.rename", tarde):
+            (saltada,) = self.pasada()["checkouts_saltados"]
+        self.assertEqual((self.estado / saltada["ruta"] / "nota.txt").read_text(), "escrita tarde")

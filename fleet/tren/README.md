@@ -719,14 +719,19 @@ carga también esta unidad.
   retomar una poda interrumpida. Si no puede verificarla, omite ese repo.
   El próximo tick que los necesite los vuelve a crear.
 - Antes de podar un checkout comprueba que borrarlo no pierde nada. Lo
-  conserva si tiene cambios, archivos sueltos o ignorados (`con-cambios`),
-  si ninguna referencia del almacén alcanza su commit (`commit-sin-copia`)
-  o si Git no puede contestar (`no-verificable`). Los demás siguen, y
-  `checkouts_saltados` dice cuáles se quedaron y por qué.
+  conserva si tiene contenido que su commit no tiene, también ignorado
+  (`con-cambios`), si ninguna referencia del almacén alcanza un commit por
+  el que pasó (`commit-sin-copia`) o si Git no puede contestar
+  (`no-verificable`). Repite la revisión en `worktrees/.podando`, donde lo
+  borra; lo que conserva ahí se queda en esa carpeta. Los demás siguen, y
+  `checkouts_saltados` dice cuáles se quedaron por uno de esos tres
+  motivos. Los que están en uso, tienen referencias o son recientes sólo
+  se cuentan en `checkouts`.
 - Al final, con los candados de los repos ya libres, comprime con `zstd` los
   `evidencia-*.tar` que estén dentro de `archivables/`, de uno en uno y con
   prioridad baja. Quita cada original sólo si la copia, releída del disco,
-  devuelve la misma suma. Las sumas quedan en `.pao-tren-comprimidos.tsv`,
+  devuelve la misma suma. En Linux, donde no se instala esta pasada, el
+  sistema puede servir esa relectura desde la memoria. Las sumas quedan en `.pao-tren-comprimidos.tsv`,
   en la carpeta entregada. Para leer uno: `zstd -dc <paquete>.zst | tar -xf -`.
 - No comprime mientras algún repo tenga un tren sin terminar, ni empieza
   otro paquete pasados 120 s; el que ya empezó termina, así que la pasada

@@ -214,13 +214,17 @@ def ocupado(ruta):
     return salida.returncode != 1 or bool(salida.stdout or salida.stderr)
 
 
-def motivo_para_conservar(git, ruta):
-    """None si borrar el checkout no pierde nada: está limpio y su commit sigue en el almacén."""
+def motivo_para_conservar(git, ruta, commit, *, registrado):
+    """None si borrar el checkout no pierde nada que el almacén no tenga."""
     try:
+        # Un commit hecho aquí y abandonado sólo consta en el reflog del checkout.
+        pasados = (git.en_checkout(ruta, "log", "-g", "--format=%H", "HEAD").split()
+                   if registrado else ())
         # Sólo referencias: el HEAD del propio checkout desaparece con él.
-        if not git.texto("for-each-ref", "--count=1", "--contains", ruta.name, "refs/"):
+        if git.texto("rev-list", "--max-count=1", commit, *pasados, "--not", "--glob=refs/"):
             return "commit-sin-copia"
-        if git.pendiente_en(ruta):
+        if (git.pendiente_en(ruta, commit) or registrado
+                and git.en_checkout(ruta, "diff-index", "--cached", "--name-only", commit)):
             return "con-cambios"
     except FalloGit:
         return "no-verificable"
@@ -236,31 +240,6 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, salta
     # Sólo validar la copia existente, incluso para recuperar una poda.
     if git.procedencia:
         git.validar_almacen()
-    for ruta in directorios(pendientes):
-        marca = pendientes / (ruta.name + ".json")
-        if not EN_PODA.fullmatch(ruta.name) or not marca.is_file():
-            continue
-        if json.loads(marca.read_text(encoding="utf-8")) != almacen:
-            continue
-        if referenciada(ruta, referencias) or inspeccionar(ruta):
-            informar(conteo, "ocupado", ruta, medir=seco)
-            continue
-        peso = bytes_logicos(ruta, pendientes.stat().st_dev)
-        if not seco:
-            git.texto("worktree", "prune", "--expire=now")
-            shutil.rmtree(ruta)
-            marca.unlink()
-        conteo["borrar"]["cantidad"] += 1
-        conteo["borrar"]["bytes"] += peso
-
-    if not seco and pendientes.is_dir():
-        for marca in pendientes.glob("*.json"):
-            destino = marca.with_suffix("")
-            if (EN_PODA.fullmatch(destino.name) and not os.path.lexists(destino)
-                    and json.loads(marca.read_text(encoding="utf-8")) == almacen):
-                # Interrupción antes del rename o después del borrado.
-                marca.unlink()
-
     for ruta in directorios(worktrees / almacen):
         metadatos = ruta.stat()
         if not sha(ruta.name) or not git.checkout_registrado(ruta, para_poda=True):
@@ -272,7 +251,7 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, salta
         elif inspeccionar(ruta):
             motivo = "ocupado"
         else:
-            motivo = motivo_para_conservar(git, ruta)
+            motivo = motivo_para_conservar(git, ruta, ruta.name, registrado=True)
             if motivo:
                 saltadas.append({"motivo": motivo, "ruta": str(ruta.relative_to(raiz))})
             else:
@@ -292,15 +271,37 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, salta
         destino_seguro(raiz, destino)
         atomico(marca, json.dumps(almacen).encode("utf-8"))
         os.rename(ruta, destino)
-        git.texto("worktree", "prune", "--expire=now")
-        if inspeccionar(destino):
-            informar(conteo, "ocupado", destino, medir=False)
+
+    for ruta in directorios(pendientes):
+        marca = pendientes / (ruta.name + ".json")
+        if not EN_PODA.fullmatch(ruta.name) or not marca.is_file():
             continue
-        peso = bytes_logicos(destino, pendientes.stat().st_dev)
-        shutil.rmtree(destino)
-        marca.unlink()
+        if json.loads(marca.read_text(encoding="utf-8")) != almacen:
+            continue
+        if referenciada(ruta, referencias) or inspeccionar(ruta):
+            informar(conteo, "ocupado", ruta, medir=seco)
+            continue
+        # Lo que se cambió antes del rename, o lo que dejó una pasada cortada, sigue contando.
+        motivo = motivo_para_conservar(git, ruta, ruta.name.partition("-")[0], registrado=False)
+        if motivo:
+            saltadas.append({"motivo": motivo, "ruta": str(ruta.relative_to(raiz))})
+            informar(conteo, motivo, ruta, medir=seco)
+            continue
+        peso = bytes_logicos(ruta, pendientes.stat().st_dev)
+        if not seco:
+            git.texto("worktree", "prune", "--expire=now")
+            shutil.rmtree(ruta)
+            marca.unlink()
         conteo["borrar"]["cantidad"] += 1
         conteo["borrar"]["bytes"] += peso
+
+    if not seco and pendientes.is_dir():
+        for marca in pendientes.glob("*.json"):
+            destino = marca.with_suffix("")
+            if (EN_PODA.fullmatch(destino.name) and not os.path.lexists(destino)
+                    and json.loads(marca.read_text(encoding="utf-8")) == almacen):
+                # Interrupción antes del rename o después del borrado.
+                marca.unlink()
 
 
 def rotar_logs(raiz, ahora, seco, conteo, umbral, inspeccionar):

@@ -11,6 +11,8 @@ import stat
 import subprocess
 import time
 
+from instalar import atomico
+
 
 PAQUETE = re.compile(r"evidencia-[A-Za-z0-9._-]+\.tar")
 REGISTRO = ".pao-tren-comprimidos.tsv"
@@ -28,7 +30,7 @@ def buscar_zstd():
 
 
 def sacar_de_memoria(ruta):
-    """Obliga a que la siguiente lectura venga del disco y no de la caché."""
+    """Hace que la siguiente lectura venga del disco y no de la caché. En Linux es sólo un ruego."""
     with ruta.open("rb") as archivo:
         if hasattr(os, "posix_fadvise"):
             os.posix_fadvise(archivo.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
@@ -85,6 +87,31 @@ def identidad(ruta):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def asentar_carpeta(ruta):
+    descriptor = os.open(ruta, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def registrar(carpeta, nombre, original, copia):
+    """Deja una sola fila por paquete, también al repetir una pasada cortada."""
+    registro = carpeta / REGISTRO
+    filas = []
+    if os.path.lexists(registro):
+        info = registro.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Desacuerdo("registro-no-regular")
+        filas = [fila for fila in registro.read_bytes().splitlines(keepends=True)
+                 if fila.endswith(b"\n") and fila.rstrip(b"\n").split(b"\t")[4:] != [os.fsencode(nombre)]]
+    nueva = "\t".join((original[0], str(original[1]), copia[0], str(copia[1]), nombre)) + "\n"
+    atomico(registro, b"".join(filas) + os.fsencode(nueva))
+    with registro.open("rb") as archivo:
+        asentar(archivo.fileno())
+    asentar_carpeta(carpeta)
+
+
 def comprimir(ruta, carpeta, zstd, inspeccionar):
     """Sustituye `ruta` por su .zst. Devuelve los bytes del .zst."""
     antes = identidad(ruta)
@@ -93,37 +120,40 @@ def comprimir(ruta, carpeta, zstd, inspeccionar):
     # Un final junto a su original es una pasada cortada antes de quitarlo: se vuelve a comprobar.
     copia = final if os.path.lexists(final) else ruta.with_name(final.name + ".parcial")
     if copia != final:
-        with copia.open("wb") as salida:
+        if os.path.lexists(copia):
+            copia.unlink()
+        # "x" no sigue un enlace que ocupe el nombre.
+        with copia.open("xb") as salida:
             os.fchmod(salida.fileno(), stat.S_IMODE(ruta.stat().st_mode))
             subprocess.run(["nice", "-n", "15", zstd, "-q", "-9", "-T2", "-c", "--", str(ruta)],
                            stdout=salida, stderr=subprocess.DEVNULL, check=True)
-            asentar(salida.fileno())
+        os.utime(copia, ns=(antes[3], antes[3]))
+    if not stat.S_ISREG(copia.lstat().st_mode):
+        raise Desacuerdo("copia-no-regular")
+    with copia.open("rb") as salida:
+        asentar(salida.fileno())
+    verificada = identidad(copia)
     sacar_de_memoria(copia)
     if huella_descomprimida(zstd, copia) != original:
         raise Desacuerdo("copia-distinta")
+    comprimida = huella_archivo(copia)
     if identidad(ruta) != antes or inspeccionar(ruta):
         raise Desacuerdo("original-en-uso")
     if copia != final:
-        os.utime(copia, ns=(antes[3], antes[3]))
         os.rename(copia, final)
-    peso = final.stat().st_size
-    with (carpeta / REGISTRO).open("a", encoding="utf-8") as registro:
-        registro.write("\t".join((original[0], str(original[1]), huella_archivo(final)[0], str(peso),
-                                  str(ruta.relative_to(carpeta)))) + "\n")
-        registro.flush()
-        asentar(registro.fileno())
-    descriptor = os.open(ruta.parent, os.O_RDONLY)
-    try:
-        # El nombre nuevo queda en disco antes de quitar el original.
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    # El nombre nuevo queda en disco antes de quitar el original.
+    asentar_carpeta(ruta.parent)
+    registrar(carpeta, str(ruta.relative_to(carpeta)), original, comprimida)
+    if identidad(final) != verificada:
+        raise Desacuerdo("copia-distinta")
+    if identidad(ruta) != antes:
+        raise Desacuerdo("original-en-uso")
     ruta.unlink()
-    return peso
+    return comprimida[1]
 
 
 def paquetes(entrega):
-    """(carpeta entregada, paquete) sin seguir enlaces a ningún nivel."""
+    """(carpeta entregada, paquete, bytes) sin seguir enlaces a ningún nivel."""
     if entrega.is_symlink():
         return
     for grupo in sorted(entrega.glob("*")):
@@ -133,9 +163,13 @@ def paquetes(entrega):
             for padre, _, nombres in os.walk(carpeta):
                 for nombre in sorted(filter(PAQUETE.fullmatch, nombres)):
                     ruta = Path(padre, nombre)
-                    info = ruta.lstat()
+                    try:
+                        info = ruta.lstat()
+                    except FileNotFoundError:
+                        # El archivador externo puede llevarse una carpeta a mitad de la pasada.
+                        continue
                     if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size:
-                        yield carpeta, ruta
+                        yield carpeta, ruta, info.st_size
 
 
 def comprimir_entregados(entrega, *, seco, inspeccionar, tren_en_marcha, limite=LIMITE_S):
@@ -145,21 +179,23 @@ def comprimir_entregados(entrega, *, seco, inspeccionar, tren_en_marcha, limite=
     if zstd is None:
         return {**informe, "omitida": "sin-zstd"}
     inicio = time.monotonic()
-    for carpeta, ruta in paquetes(entrega):
-        # Antes de cada paquete: un tick puede abrir un lote a mitad de la pasada.
-        if tren_en_marcha():
-            return {**informe, "omitida": "tren-en-marcha"}
-        if time.monotonic() - inicio >= limite:
-            return {**informe, "omitida": "limite-de-tiempo"}
-        peso = ruta.stat().st_size
-        motivo = "ocupado" if inspeccionar(ruta) else "comprimir"
-        if motivo == "comprimir" and not seco:
-            try:
-                informe["bytes_despues"] += comprimir(ruta, carpeta, zstd, inspeccionar)
-            except (Desacuerdo, OSError, subprocess.SubprocessError) as error:
-                razon = str(error) if isinstance(error, Desacuerdo) else type(error).__name__
-                return {**informe, "omitida": "original-conservado", "razon": razon,
-                        "ruta": str(ruta.relative_to(entrega))}
-        informe[motivo]["cantidad"] += 1
-        informe[motivo]["bytes"] += peso
+    try:
+        for carpeta, ruta, peso in paquetes(entrega):
+            motivo = "ocupado" if inspeccionar(ruta) else "comprimir"
+            # Después de inspeccionar, que tarda: un tick puede abrir un lote mientras tanto.
+            if tren_en_marcha():
+                return {**informe, "omitida": "tren-en-marcha"}
+            if time.monotonic() - inicio >= limite:
+                return {**informe, "omitida": "limite-de-tiempo"}
+            if motivo == "comprimir" and not seco:
+                try:
+                    informe["bytes_despues"] += comprimir(ruta, carpeta, zstd, inspeccionar)
+                except (Desacuerdo, OSError, subprocess.SubprocessError) as error:
+                    razon = str(error) if isinstance(error, Desacuerdo) else type(error).__name__
+                    return {**informe, "omitida": "original-conservado", "razon": razon,
+                            "ruta": str(ruta.relative_to(entrega))}
+            informe[motivo]["cantidad"] += 1
+            informe[motivo]["bytes"] += peso
+    except OSError as error:
+        return {**informe, "omitida": "entrega-no-verificable", "razon": type(error).__name__}
     return informe

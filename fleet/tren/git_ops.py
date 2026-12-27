@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -589,19 +590,33 @@ class GitTren:
         except (OSError, ValueError, RuntimeError):
             return False
 
-    def pendiente_en(self, ruta):
-        """Lo que el checkout tiene y el almacén no: cambios, archivos sueltos o ignorados."""
+    def en_checkout(self, ruta, *args, **extra):
         try:
             resultado = self.ejecutar(["git", "--no-replace-objects", "--no-optional-locks",
-                "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", str(ruta),
-                "status", "--porcelain", "--untracked-files=normal", "--ignored",
-                "--ignore-submodules=none"], capture_output=True, text=True, timeout=30,
-                check=False, env=entorno(True))
+                "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", *args],
+                cwd=str(ruta), capture_output=True, text=True, timeout=120, check=False,
+                env={**entorno(True), **extra})
         except (OSError, subprocess.SubprocessError):
             raise FalloGit("worktree-no-disponible") from None
         if resultado.returncode:
             raise FalloGit("worktree-no-valido")
         return resultado.stdout
+
+    def pendiente_en(self, ruta, commit):
+        """Contenido del checkout que el commit no tiene, también lo ignorado.
+
+        El índice nuevo no hereda marcas como skip-worktree, y sirve aunque el
+        checkout ya no esté registrado. Lo que falta no cuenta: está en el commit.
+        """
+        with tempfile.TemporaryDirectory() as temporal:
+            indice = {"GIT_INDEX_FILE": os.path.join(temporal, "index")}
+            almacen = "--git-dir=" + str(self.ruta.resolve())
+            self.en_checkout(ruta, almacen, "read-tree", commit, **indice)
+            salida = self.en_checkout(ruta, almacen, "--work-tree=.", "ls-files", "-z", "-t",
+                                      "--modified", "--deleted", "--others", **indice)
+        # Un archivo borrado sale como R y también como C.
+        entradas = {(e[0], e[2:]) for e in salida.split("\0") if e}
+        return sorted(r for marca, r in entradas if marca != "R" and ("R", r) not in entradas)
 
     def worktree(self, commit):
         """Checkout desacoplado por almacén/SHA, recreable tras la poda."""
