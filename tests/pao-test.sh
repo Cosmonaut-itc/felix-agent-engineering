@@ -930,9 +930,41 @@ wait_cases() {
     while (( next < ${#pids[@]} )); do wait_next; done
 }
 
-if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
+# Keep the local order. The smaller Windows job also runs the Felix suite.
+install_cases=(
+    pstack_refs_status clean_install file_if_present idempotent_install
+    backup_real_files backup_real_directory held_file retire_both
+)
+other_cases=(
+    prune_removed update_clean update_conflict bad_manifest install_branch_guard
+    lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest
+    update_divergence update_fetch_failure update_fetch_failure_recent
+    install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored
+    vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file
+    update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo
+    update_tren_coordinador update_tren_convive update_tren_exclusiva
+    update_tren_sin_clasificar update_tren_clase_ilegible update_tren_ausente
+    update_tren_candado_roto update_tren_al_dia prune_retry minimal_path
+    held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure
+    windows_job_backup
+)
+parallel_cases=("${install_cases[@]}" "${other_cases[@]}")
+serial_cases=(pao_ligero)
+case ${PAO_TEST_GROUP:-all} in
+    all)           cases=("${parallel_cases[@]}" "${serial_cases[@]}") ;;
+    windows-main)  cases=("${other_cases[@]}" "${serial_cases[@]}") ;;
+    windows-felix) cases=("${install_cases[@]}") ;;
+    macos-main)    cases=("${parallel_cases[@]}") ;;
+    macos-serial)  cases=("${serial_cases[@]}") ;;
+    *) echo "Unknown PAO_TEST_GROUP: $PAO_TEST_GROUP" >&2; exit 2 ;;
+esac
+
+# The standalone timing test doesn't use a clone.
+if [ "${PAO_TEST_GROUP:-all}" != macos-serial ]; then
+    if ! prepare_template > "$TEST_TMP/setup.log" 2>&1; then cat "$TEST_TMP/setup.log"; exit 1; fi
+fi
 FAILURES=0 CASE=0
-for test_case in pstack_refs_status clean_install file_if_present idempotent_install backup_real_files backup_real_directory held_file retire_both prune_removed update_clean update_conflict bad_manifest install_branch_guard lock_behavior update_feature_branch uninstall_safe sync_invalid_manifest update_divergence update_fetch_failure update_fetch_failure_recent install_locked uninstall_locked vendor_sync_dirty vendor_sync_ignored vendor_sync_upstreams vendor_links vendor_links_installed update_ignored_file update_tren_libre update_tren_tick_abierto update_tren_envio_en_vuelo update_tren_coordinador update_tren_convive update_tren_exclusiva update_tren_sin_clasificar update_tren_clase_ilegible update_tren_ausente update_tren_candado_roto update_tren_al_dia prune_retry minimal_path held_directory_and_foreign_link status_and_duplicate_warning uninstall_rm_failure windows_job_backup pao_ligero; do
+for test_case in "${cases[@]}"; do
     CASE=$((CASE + 1))
     # These locks need fcntl, which Windows Python lacks; pao-tren and pao-ligero never run there.
     case $test_case in
