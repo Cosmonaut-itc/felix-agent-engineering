@@ -35,7 +35,7 @@ pao() {
 
 macos_parallel() {
     local root group i
-    local groups=(fleet temporales pao) pids=()
+    local groups=(fleet pao) pids=()
     root=$(mktemp -d "$RUNNER_TEMP/check.XXXXXX")
     for group in "${groups[@]}"; do
         printf 'Starting %s\n' "$group"
@@ -47,7 +47,6 @@ macos_parallel() {
             mkdir -p "$HOME" "$TMPDIR"
             case "$group" in
                 fleet) fleet ;;
-                temporales) temporales ;;
                 pao) pao 2 macos-main ;;
                 *) exit 2 ;;
             esac
@@ -86,6 +85,11 @@ case "$RUNNER_OS:${1:-}" in
     macOS:)
         macos_parallel
         # Timing-sensitive suites must not overlap the background jobs or each other.
+        # The real lsof scan in temporales can time out under load.
+        printf '::group::temporales\n'
+        SECONDS=0
+        temporales
+        printf 'temporales took %ss\n::endgroup::\n' "$SECONDS"
         run /usr/bin/python3 -I -m unittest discover -s fleet/git-memoria/tests -v
         desk_cleanup
         check_home
