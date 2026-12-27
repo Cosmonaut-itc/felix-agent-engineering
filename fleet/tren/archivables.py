@@ -405,8 +405,9 @@ def apartados_sin_mirar(raiz, mirados):
                 propias = any(sha(p.name) for p in directorios(almacen))
             except (OSError, ValueError):
                 contenido, propias = [almacen], False
-            # Una poda completa deja el almacén vacío: ahí no queda nada retenido.
-            rutas.extend(contenido if propias or not contenido else [almacen])
+            # Una poda completa deja vacío su almacén, que se llama como una clave.
+            podado = not contenido and re.fullmatch(r"[0-9a-f]{64}", almacen.name)
+            rutas.extend(contenido if propias or podado else [almacen])
     return rutas
 
 

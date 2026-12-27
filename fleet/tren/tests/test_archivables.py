@@ -834,6 +834,15 @@ class ArchivablesTests(Aislado):
         (self.estado / "config.json").write_text("{")
         self.assertEqual(self.retenidos(), (0, [], "inventario-no-verificable"))
 
+    def test_una_cuarentena_anterior_vacia_se_informa(self):
+        anterior = self.estado / "worktrees/.podando" / (BASE + "-20260101T000000.000000Z")
+        anterior.mkdir(parents=True)
+        ruta = str(anterior.relative_to(self.estado))
+        self.assertEqual(self.retenidos(), (65, [ruta], None))
+        (self.estado / "config.json").write_text("{")
+        self.assertEqual(self.retenidos(), (65, [ruta], "inventario-no-verificable"))
+        self.assertTrue(anterior.is_dir())
+
     def test_un_almacen_ilegible_o_con_algo_desconocido_se_informa(self):
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
         (self.estado / "config.json").write_text("{")

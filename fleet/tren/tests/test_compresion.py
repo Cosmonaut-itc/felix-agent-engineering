@@ -14,6 +14,7 @@ from cortes import Corte, banco, vigilar
 from test_tren import Aislado, BASE, REPO
 import archivables
 import compresion
+import disco
 from compresion import buscar_zstd
 from dominio import Congelado, Estado, Terminal, Tren
 
@@ -194,6 +195,42 @@ class CompresionTests(Aislado):
                     self.assertEqual(self.contenido(self.comprimido(paquete)), original)
                     self.assertEqual(len(list(paquete.parents[1].iterdir())), 2)
                     shutil.rmtree(paquete.parents[1])
+
+    def test_lo_que_otro_escribe_en_el_registro_publicado_no_pierde_las_sumas(self):
+        previo = self.fila("otra.tar")
+        # Con la fila ya anotada, lo publicado y lo anterior tienen los mismos bytes.
+        for caso, antes in (("ausente", None), ("presente", previo), ("repetido", previo)):
+            for escribir in (lambda r, nota: r.write_bytes(nota), self.sustituir):
+                for nota in (b"nota unica", self.fila("ajena.tar")):
+                    with self.subTest(caso, nota=nota):
+                        shutil.rmtree(self.entrega, ignore_errors=True)
+                        paquete = self.paquete(caso)
+                        original = paquete.read_bytes()
+                        registro = self.con_registro(paquete, antes)
+                        entregado = paquete.parents[1] / registro.name
+                        if caso == "repetido":
+                            self.pasada()
+                            self.paquete(caso)
+                        sumas = entregado.read_bytes() if antes else None
+                        inode = entregado.stat().st_ino if antes else None
+                        escrito = []
+
+                        def asentar(fd, real=disco.asentar):
+                            if not escrito and registro.exists() and registro.stat().st_ino != inode:
+                                escrito.append(True)
+                                escribir(registro, nota)
+                            real(fd)
+
+                        with patch("disco.asentar", asentar):
+                            informe = self.pasada()
+                        self.assertEqual(escrito, [True])
+                        self.assertEqual((informe.get("omitida"), informe.get("razon")),
+                                         ("original-conservado", "archivo-en-uso"))
+                        self.assertEqual(entregado.read_bytes(), nota)
+                        self.assertEqual([r.read_bytes() for r in entregado.parent.glob(registro.name + "-*")],
+                                         [sumas] if antes else [])
+                        self.assertEqual(paquete.read_bytes(), original)
+                        self.assertEqual(self.contenido(self.comprimido(paquete)), original)
 
     def test_un_registro_quitado_al_publicar_no_se_repone(self):
         paquete = self.paquete()

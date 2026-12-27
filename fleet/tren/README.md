@@ -788,7 +788,9 @@ carga también esta unidad.
   un `.pao-tren-comprimidos.tsv` con algo que no sea una fila completa de ese
   formato, es de otro: no se toca ni se comprime ese paquete. Si otro escribe
   en él mientras se publica, lo suyo se conserva y la razón es
-  `archivo-en-uso`. Tras un corte en ese momento, o si llegan dos escrituras
+  `archivo-en-uso`. Una escritura ajena entre la última comprobación del
+  registro y el borrado no se detecta. Si otro escribe en el registro ya
+  publicado, tras un corte en ese momento o si llegan dos escrituras
   seguidas, puede quedar en la entrega un `.pao-tren-comprimidos.tsv-<hex>`:
   la pasada no lo borra ni lo informa. Compáralo con el registro antes de
   quitarlo. Al primer

@@ -99,23 +99,28 @@ def contiene(ruta, filas):
 
 
 def publicar(ruta, final, previas, filas):
-    """Lo desplazado sólo se borra si es lo que se leyó. Si no, vuelve a su sitio."""
+    """Lo desplazado sólo se borra si es lo que se leyó y lo publicado sigue entero."""
+    nueva = ruta.lstat()
     try:
         if previas is None:
             mover(ruta, final)
-            return
+            if contiene(final, filas):
+                return
+            raise Desacuerdo("archivo-en-uso")
         # recuperar borra los .parcial del taller. Aquí, tras un corte, vuelve con la entrega.
         apartada = final.with_name(f"{REGISTRO}-{ruta.stem}")
         mover(ruta, apartada)
         try:
             intercambiar(apartada, final)
-            if contiene(apartada, previas):
+            if not contiene(apartada, previas):
+                intercambiar(apartada, final)
+            elif contiene(final, filas):
                 apartada.unlink()
                 return
-            intercambiar(apartada, final)
         finally:
-            # Lo que llegó entre los dos intercambios también es de otro.
-            if contiene(apartada, filas):
+            # Lo que llegó entre los dos intercambios también es de otro, y las sumas
+            # anteriores pueden tener las mismas filas que las nuevas.
+            if contiene(apartada, filas) and os.path.samestat(apartada.lstat(), nueva):
                 apartada.unlink()
     except (FileExistsError, FileNotFoundError):
         pass
