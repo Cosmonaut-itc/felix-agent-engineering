@@ -140,7 +140,7 @@ class ArchivablesTests(Aislado):
             self.pasada()
         self.assertFalse(wt.exists())
         podando = self.estado / "worktrees" / ".podando"
-        self.assertEqual(len(list(podando.iterdir())), 2)
+        self.assertEqual([p.suffix for p in podando.iterdir()], [".json"])
         self.assertEqual(self.git.worktree(wt.name), wt)
         self.lotes(Tren("vivo", (), Congelado(wt.name)))
         self.pasada()
@@ -448,3 +448,168 @@ class ArchivablesTests(Aislado):
                           self.pasada()["checkouts_saltados"]},
                          {("con-cambios", p.name) for p in (anidado, borrado, salto)})
         self.assertFalse(limpia.exists())
+
+    def cortar_tras_el_rename(self):
+        """Pasada cortada con la copia ya movida y sin revisar otra vez. Devuelve la copia."""
+        with patch("archivables.motivo_para_conservar", Mock(side_effect=(None, RuntimeError))):
+            with self.assertRaises(RuntimeError):
+                self.pasada()
+        (cortada,) = (p for p in (self.estado / "worktrees/.podando").iterdir() if p.is_dir())
+        return cortada
+
+    def sitio(self, cortada):
+        almacen = json.loads(cortada.with_name(cortada.name + ".json").read_text())["almacen"]
+        return self.estado / "worktrees" / almacen / cortada.name.partition("-")[0]
+
+    def test_un_tick_entre_dos_pasadas_no_suelta_el_registro_de_la_cuarentena(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        for mismo in (False, True):
+            self.con_archivo(f"preparado {mismo}")
+            cortada = self.cortar_tras_el_rename()
+            wt = self.sitio(cortada)
+            (cortada / "dato.txt").write_text("sólo en el índice")
+            self.en(cortada, "add", "dato.txt")
+            (cortada / "dato.txt").write_text("original")
+            # Crear cualquier checkout corre `git worktree prune`.
+            self.git.worktree(wt.name) if mismo else self.con_archivo("otro")
+            saltados = self.pasada()["checkouts_saltados"]
+            guardada = cortada if mismo else wt
+            self.assertIn({"motivo": "con-cambios", "ruta": str(guardada.relative_to(self.estado))}, saltados)
+            self.assertIn("sólo en el índice", subprocess.run(
+                ["git", "-C", str(guardada), "diff", "--cached"], capture_output=True, text=True).stdout)
+            if not mismo:
+                self.en(wt, "reset", "--hard")
+        # Sin la segunda revisión, un archivo que falta es un cambio y no un resto.
+        self.en(cortada, "reset", "--hard")
+        (cortada / "dato.txt").unlink()
+        self.git.worktree(wt.name)
+        self.assertIn({"motivo": "con-cambios", "ruta": str(cortada.relative_to(self.estado))},
+                      self.pasada()["checkouts_saltados"])
+
+    def test_no_toca_la_cuarentena_de_otro_almacen(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        self.con_archivo()
+        cortada = self.cortar_tras_el_rename()
+        marca = cortada.with_name(cortada.name + ".json")
+        marca.write_text(json.dumps({**json.loads(marca.read_text()), "almacen": "otro"}))
+        self.assertEqual(self.pasada()["checkouts_saltados"], [])
+        self.assertTrue(cortada.is_dir() and marca.is_file())
+
+    def test_una_cuarentena_ilegible_no_se_toma_por_restos(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt = self.con_archivo()
+        cortada = self.cortar_tras_el_rename()
+        (cortada / ".git").write_text("ilegible")
+        self.assertEqual(self.pasada()["checkouts"]["dueno-desconocido"]["cantidad"], 1)
+        self.assertTrue(wt.is_dir())
+
+    def test_cada_corte_al_mover_deja_la_copia_en_su_sitio(self):
+        import archivables
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt = self.con_archivo()
+        (wt / "nota.txt").write_text("trabajo")
+        registro = self.git.registro_de(wt)
+        real = archivables.atomico
+        for vuelta in (False, True):
+            for corte in ("locked", "gitdir"):
+                cuenta = {"locked": 0, "gitdir": 0}
+
+                def cortar(ruta, contenido):
+                    real(ruta, contenido) if ruta.name == "locked" else None
+                    if ruta.name in cuenta:
+                        cuenta[ruta.name] += 1
+                        if ruta.name == corte and cuenta[corte] == 1 + vuelta:
+                            raise RuntimeError
+                    real(ruta, contenido)
+
+                with patch("archivables.atomico", cortar), self.assertRaises(RuntimeError), \
+                        patch("archivables.motivo_para_conservar", Mock(side_effect=(None, "con-cambios"))):
+                    self.pasada()
+                self.assertEqual([s["motivo"] for s in self.pasada()["checkouts_saltados"]], ["con-cambios"])
+                self.assertTrue(wt.is_dir())
+                self.assertTrue(self.git.checkout_registrado(wt, para_poda=True))
+                self.assertEqual(self.git.registro_de(wt), registro)
+        self.assertFalse(list((self.estado / "worktrees/.podando").iterdir()))
+
+    def test_termina_un_borrado_a_medias_aunque_ya_no_tenga_su_git(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt = self.con_archivo()
+        registro = self.git.registro_de(wt)
+        with patch("archivables.shutil", Mock(rmtree=Mock(side_effect=OSError))):
+            self.pasada()
+        (cortada,) = (p for p in (self.estado / "worktrees/.podando").iterdir() if p.is_dir())
+        (cortada / ".git").unlink()
+        (cortada / "dato.txt").unlink()
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        self.assertFalse(cortada.exists() or registro.exists())
+        self.assertFalse(list(cortada.parent.iterdir()))
+
+    def test_una_marca_anterior_sin_registro_se_conserva_y_se_dice(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt = self.con_archivo()
+        cortada = self.cortar_tras_el_rename()
+        marca = cortada.with_name(cortada.name + ".json")
+        almacen = json.loads(marca.read_text())["almacen"]
+        marca.write_text(json.dumps(almacen))
+        git_file = (cortada / ".git").read_text()
+        ajeno = self.escribir(self.raiz / "ajeno/gitdir")
+        for apunta in ("ilegible", f"gitdir: {ajeno.parent}"):
+            (cortada / ".git").write_text(apunta)
+            (saltada,) = self.pasada()["checkouts_saltados"]
+            self.assertEqual((saltada["motivo"], self.estado / saltada["ruta"]), ("no-verificable", cortada))
+        self.assertEqual([p.name for p in ajeno.parent.iterdir()], ["gitdir"])
+        (cortada / ".git").write_text(git_file)
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        self.assertFalse(cortada.exists() or wt.exists())
+
+    def test_compara_bytes_modo_y_enlaces_y_no_lo_que_git_normaliza(self):
+        self.git.preparar()
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        def blob(texto):
+            return self.git.texto("hash-object", "-w", "--stdin", input=texto)
+        arbol = self.git.texto("mktree", input=(
+            f"100644 blob {blob('*.txt ident')}\t.gitattributes\n100644 blob {blob('$Id$')}\tdato.txt\n"
+            f"120000 blob {blob('dato.txt')}\tenlace\n100755 blob {blob('orden')}\torden\n"
+            f"100644 blob {blob('')}\tvacio\n"))
+        sin_ident = self.git.texto("mktree", input=(
+            f"120000 blob {blob('dato.txt')}\tenlace\n100755 blob {blob('orden')}\torden\n"))
+
+        def ident(wt):
+            (wt / "dato.txt").write_text("$Id: notas-locales $")
+
+        def enlace(wt):
+            (wt / "enlace").unlink()
+            (wt / "enlace").symlink_to("otro")
+
+        def archivo_por_enlace(wt):
+            (wt / "enlace").unlink()
+            (wt / "enlace").write_text("dato.txt")
+
+        def modo(wt):
+            (wt / "orden").chmod(0o644)
+
+        def cola(wt):
+            os.mkfifo(wt / "cola")
+
+        copias = {}
+        for cambio in (ident, enlace, archivo_por_enlace, modo, cola, None):
+            commit = self.git.texto("commit-tree", arbol if cambio is ident else sin_ident,
+                                    "-m", str(cambio), env_extra=self.firma)
+            self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+            copias[cambio] = self.git.worktree(commit)
+            if cambio:
+                cambio(copias[cambio])
+        limpia = copias.pop(None)
+        self.assertEqual({(s["motivo"], Path(s["ruta"]).name) for s in self.pasada()["checkouts_saltados"]},
+                         {("con-cambios", p.name) for p in copias.values()})
+        self.assertFalse(limpia.exists())
+
+    def test_lo_que_solo_guarda_el_registro_conserva_la_copia(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        desmontado, referencia = self.con_archivo("desmontado"), self.con_archivo("referencia")
+        self.escribir(self.git.registro_de(desmontado) / "modules/mod/HEAD")
+        suelto = self.git.texto("commit-tree", self.git.texto("rev-parse", referencia.name + "^{tree}"),
+                                "-m", "suelto", env_extra=self.firma)
+        self.en(referencia, "update-ref", "refs/worktree/mio", suelto)
+        self.assertEqual({(s["motivo"], Path(s["ruta"]).name) for s in self.pasada()["checkouts_saltados"]},
+                         {("commit-sin-copia", p.name) for p in (desmontado, referencia)})

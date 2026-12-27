@@ -5,11 +5,12 @@ conserva esa configuración para credenciales, pero desactiva hooks y tags.
 No se guardan argv ni stderr de transporte: pueden contener datos privados.
 """
 from dataclasses import dataclass, field
+import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
-import tempfile
 import time
 from urllib.parse import urlsplit
 
@@ -146,6 +147,21 @@ def verificar_publicado(git, B, C, arbol, heads, main, recuperacion=None):
             raise FalloGit("publicacion-no-coincide")
         descargar(C)
     git.verificar(B, C, arbol, heads)
+
+
+def modo_y_blob(entrada):
+    """Modo e identificador que Git daría a este archivo sin convertir su contenido."""
+    info = entrada.stat(follow_symlinks=False)
+    suma = hashlib.sha1(b"blob %d\0" % info.st_size)
+    if stat.S_ISLNK(info.st_mode):
+        suma.update(os.fsencode(os.readlink(entrada.path)))
+        return "120000", suma.hexdigest()
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    with open(entrada.path, "rb") as archivo:
+        for bloque in iter(lambda: archivo.read(1 << 20), b""):
+            suma.update(bloque)
+    return "100755" if info.st_mode & stat.S_IXUSR else "100644", suma.hexdigest()
 
 
 class GitTren:
@@ -594,18 +610,18 @@ class GitTren:
         """Carpeta del almacén que guarda el índice y el reflog del checkout, o None."""
         try:
             registro = Path((ruta / ".git").read_text(encoding="utf-8").strip().partition("gitdir: ")[2])
-            return registro if (registro / "gitdir").is_file() else None
+            propio = registro.parent == self.ruta.resolve() / "worktrees"
+            return registro if propio and (registro / "gitdir").is_file() else None
         except (OSError, ValueError):
             return None
 
-    def en_checkout(self, ruta, almacen, *args, **extra):
+    def en_checkout(self, ruta, almacen, *args):
         # Con --git-dir explícito Git no reescribe el vínculo de un checkout en cuarentena.
         try:
             resultado = self.ejecutar(["git", "--no-replace-objects", "--no-optional-locks",
                 "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false",
                 "--git-dir=" + str(almacen), "--work-tree=.", *args],
-                cwd=str(ruta), capture_output=True, timeout=120, check=False,
-                env={**entorno(True), **extra})
+                cwd=str(ruta), capture_output=True, timeout=120, check=False, env=entorno(True))
         except (OSError, subprocess.SubprocessError):
             raise FalloGit("worktree-no-disponible") from None
         if resultado.returncode:
@@ -614,34 +630,30 @@ class GitTren:
         return os.fsdecode(resultado.stdout)
 
     def pendiente_en(self, ruta, commit, *, faltantes):
-        """Archivos del checkout que no están igual en el commit, también los ignorados.
+        """Archivos del checkout que no son, byte por byte, los del commit.
 
-        El índice nuevo no hereda marcas como skip-worktree, y el recorrido ve lo que
-        Git no enumera: submódulos y carpetas .git anidadas.
+        No pregunta a Git qué cambió: calla lo que normaliza al comparar, lo marcado
+        skip-worktree, lo que hay en un submódulo y las carpetas .git anidadas.
         """
-        almacen = self.ruta.resolve()
-        with tempfile.TemporaryDirectory() as temporal:
-            indice = {"GIT_INDEX_FILE": os.path.join(temporal, "index")}
-            self.en_checkout(ruta, almacen, "read-tree", commit, **indice)
-            cambiados = self.en_checkout(ruta, almacen, "ls-files", "-z", "--modified", **indice)
-            entradas = self.en_checkout(ruta, almacen, "ls-files", "-z", "-s", **indice)
-        versionados = {e.partition("\t")[2] for e in entradas.split("\0")
-                       if e and not e.startswith("160000 ")}
-        presentes, carpetas = set(), [""]
-        try:
-            while carpetas:
-                carpeta = carpetas.pop()
-                with os.scandir(os.path.join(ruta, carpeta)) as contenido:
-                    for entrada in contenido:
-                        nombre = carpeta + entrada.name
-                        if entrada.is_dir(follow_symlinks=False):
-                            carpetas.append(nombre + "/")
-                        elif nombre != ".git":
-                            presentes.add(nombre)
-        except OSError:
-            raise FalloGit("worktree-no-disponible") from None
-        return sorted(presentes - versionados | presentes & set(cambiados.split("\0"))
-                      | (versionados - presentes if faltantes else set()))
+        commiteados = {}
+        for entrada in self.en_checkout(ruta, self.ruta.resolve(), "ls-tree", "-rz", commit).split("\0"):
+            datos, _, nombre = entrada.partition("\t")
+            if datos and not datos.startswith("160000 "):
+                modo, _, blob = datos.split(" ")
+                commiteados[nombre] = modo, blob
+        presentes, distintos, carpetas = set(), set(), [""]
+        while carpetas:
+            carpeta = carpetas.pop()
+            with os.scandir(os.path.join(ruta, carpeta)) as contenido:
+                for entrada in contenido:
+                    nombre = carpeta + entrada.name
+                    if entrada.is_dir(follow_symlinks=False):
+                        carpetas.append(nombre + "/")
+                    elif nombre != ".git":
+                        presentes.add(nombre)
+                        if nombre not in commiteados or modo_y_blob(entrada) != commiteados[nombre]:
+                            distintos.add(nombre)
+        return sorted(distintos | (commiteados.keys() - presentes if faltantes else set()))
 
     def worktree(self, commit):
         """Checkout desacoplado por almacén/SHA, recreable tras la poda."""

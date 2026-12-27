@@ -719,23 +719,29 @@ carga también esta unidad.
   retomar una poda interrumpida. Si no puede verificarla, omite ese repo.
   El próximo tick que los necesite los vuelve a crear.
 - Antes de podar un checkout comprueba que borrarlo no pierde nada. Lo
-  conserva si algún archivo no está igual en su commit, también si falta,
-  está ignorado o vive dentro de un submódulo (`con-cambios`), si ninguna
-  referencia del almacén alcanza un commit por el que pasó
-  (`commit-sin-copia`) o si Git no puede contestar (`no-verificable`).
-  Después lo mueve a `worktrees/.podando` y repite la revisión. Si allí
-  aparece algo, lo devuelve a su sitio. Los restos de una poda cortada a
-  medio borrar terminan de borrarse ahí si todo lo que queda está en el
-  commit; si no, se quedan. Los demás siguen, y `checkouts_saltados` dice
-  cuáles se quedaron por uno de esos tres motivos. Los que están en uso,
-  tienen referencias o son recientes sólo se cuentan en `checkouts`.
+  conserva si algún archivo no es byte por byte el de su commit, también si
+  falta, está ignorado o vive dentro de un submódulo (`con-cambios`). También
+  si ninguna referencia del almacén alcanza un commit por el que pasó, o si
+  su registro guarda un submódulo desmontado (`commit-sin-copia`), y si Git
+  no puede contestar (`no-verificable`). Un repositorio con filtros o
+  finales de línea convertidos al extraer sale siempre como `con-cambios`.
+- Después lo mueve a `worktrees/.podando` y repite la revisión. Si allí
+  aparece algo, lo devuelve a su sitio. La marca `.json` de al lado dice si
+  ya la pasó: sólo entonces lo que falta cuenta como ya borrado. El registro
+  de Git lleva un candado durante el traslado y se suelta cuando la copia ya
+  no existe. Los demás siguen, y `checkouts_saltados` dice cuáles se
+  quedaron por uno de esos tres motivos. Los que están en uso, tienen
+  referencias o son recientes sólo se cuentan en `checkouts`.
 - Al final, con los candados de los repos ya libres, comprime con `zstd` los
   `evidencia-*.tar` que estén dentro de `archivables/`, de uno en uno y con
-  prioridad baja. Quita cada original sólo si la copia, releída del disco,
-  devuelve la misma suma. En Linux, donde no se instala esta pasada, el
-  sistema puede servir esa relectura desde la memoria. Las sumas quedan en
-  `.pao-tren-comprimidos.tsv`, en la carpeta entregada. Para leer uno:
-  `zstd -dc <paquete>.zst | tar -xf -`.
+  prioridad baja. Escribe cada copia en `comprimiendo/`, una carpeta privada
+  de la pasada. Quita el original sólo si la copia, releída del disco,
+  devuelve la misma suma: lo retira primero a esa carpeta y ahí vuelve a
+  comparar su contenido. Si algo no coincide, lo devuelve. Si la pasada se
+  corta, la siguiente lo devuelve antes de empezar. En Linux, donde no se
+  instala esta pasada, el sistema puede servir la relectura desde la
+  memoria. Las sumas quedan en `.pao-tren-comprimidos.tsv`, en la carpeta
+  entregada. Para leer uno: `zstd -dc <paquete>.zst | tar -xf -`.
 - No comprime mientras algún repo tenga un tren sin terminar, ni empieza
   otro paquete pasados 120 s; el que ya empezó termina, así que la pasada
   puede exceder ese límite por un archivo. Lo que falte va en la siguiente.
