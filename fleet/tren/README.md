@@ -786,7 +786,12 @@ carga también esta unidad.
   asienta el nombre y `.pao-tren-comprimidos.tsv` con suma y tamaño de ambos
   y ruta relativa. Omite rutas con tabulador o salto de línea. Si ya hay
   un `.pao-tren-comprimidos.tsv` con algo que no sea una fila completa de ese
-  formato, es de otro: no se toca ni se comprime ese paquete. Al primer
+  formato, es de otro: no se toca ni se comprime ese paquete. Si otro escribe
+  en él mientras se publica, lo suyo se conserva y la razón es
+  `archivo-en-uso`. Tras un corte en ese momento, o si llegan dos escrituras
+  seguidas, puede quedar en la entrega un `.pao-tren-comprimidos.tsv-<hex>`:
+  la pasada no lo borra ni lo informa. Compáralo con el registro antes de
+  quitarlo. Al primer
   desacuerdo conserva los archivos, para y lo informa en `compresion`.
   Para extraer un paquete usa `zstd -dc <paquete>.zst | tar -xf -`.
 - Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una

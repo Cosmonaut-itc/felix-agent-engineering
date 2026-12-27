@@ -825,6 +825,34 @@ class ArchivablesTests(Aislado):
         (self.estado / "worktrees/.podando").symlink_to(fuera)
         self.assertEqual(self.pasada()["apartados_retenidos"], ["worktrees/.podando"])
 
+    def test_un_almacen_vacio_tras_podar_no_cuenta_como_retenido(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt = self.con_archivo()
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        almacen = self.apartado(wt).parent
+        self.assertEqual(list(almacen.iterdir()), [])
+        (self.estado / "config.json").write_text("{")
+        self.assertEqual(self.retenidos(), (0, [], "inventario-no-verificable"))
+
+    def test_un_almacen_ilegible_o_con_algo_desconocido_se_informa(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        (self.estado / "config.json").write_text("{")
+        almacen = self.estado / "worktrees/.podando/almacen"
+        almacen.mkdir(parents=True)
+        entero = 65, ["worktrees/.podando/almacen"], "inventario-no-verificable"
+        almacen.chmod(0)
+        try:
+            self.assertEqual(self.retenidos(), entero)
+        finally:
+            almacen.chmod(0o700)
+        nota = self.escribir(almacen / "nota")
+        self.assertEqual(self.retenidos(), entero)
+        # Junto a un apartado, lo desconocido sale con su propia ruta.
+        apartado = almacen / ("a" * 40)
+        apartado.mkdir()
+        self.assertEqual(self.retenidos(), (65, [str(p.relative_to(self.estado)) for p in (apartado, nota)],
+                                            entero[2]))
+
     def test_un_repo_con_el_candado_ocupado_no_se_mira_aunque_falle_el_resto(self):
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
         self.escribir(self.cortar_apartada(self.con_archivo()) / "copia/nota")

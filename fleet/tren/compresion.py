@@ -11,7 +11,7 @@ import subprocess
 import time
 import uuid
 
-from disco import abrir, asentar, crear_carpeta, directorio, existe, firma, mover
+from disco import abrir, asentar, crear_carpeta, directorio, existe, firma, intercambiar, mover
 
 
 PAQUETE = re.compile(r"evidencia-[A-Za-z0-9._-]+\.tar")
@@ -79,11 +79,11 @@ def parcial(taller):
         asentar(archivo.fileno())
 
 
-def leer_registro(propia):
+def leer_registro(propia, nombre=REGISTRO):
     """El registro se escribe entero o no se escribe: lo que no tenga su formato es de otro."""
-    if not existe(propia / REGISTRO):
-        return []
-    with directorio(propia) as padre, abrir(REGISTRO, padre) as archivo:
+    if not existe(propia / nombre):
+        return None
+    with directorio(propia) as padre, abrir(nombre, padre) as archivo:
         # Un retorno de carro puede ser del nombre.
         *filas, cola = archivo.read().split(b"\n")
     if cola or not all(map(FILA.fullmatch, filas)):
@@ -91,18 +91,47 @@ def leer_registro(propia):
     return filas
 
 
+def contiene(ruta, filas):
+    try:
+        return leer_registro(ruta.parent, ruta.name) == filas
+    except (Desacuerdo, OSError):
+        return False
+
+
+def publicar(ruta, final, previas, filas):
+    """Lo desplazado sólo se borra si es lo que se leyó. Si no, vuelve a su sitio."""
+    try:
+        if previas is None:
+            mover(ruta, final)
+            return
+        # recuperar borra los .parcial del taller. Aquí, tras un corte, vuelve con la entrega.
+        apartada = final.with_name(f"{REGISTRO}-{ruta.stem}")
+        mover(ruta, apartada)
+        try:
+            intercambiar(apartada, final)
+            if contiene(apartada, previas):
+                apartada.unlink()
+                return
+            intercambiar(apartada, final)
+        finally:
+            # Lo que llegó entre los dos intercambios también es de otro.
+            if contiene(apartada, filas):
+                apartada.unlink()
+    except (FileExistsError, FileNotFoundError):
+        pass
+    raise Desacuerdo("archivo-en-uso")
+
+
 def registrar(propia, taller, tar, original, copia):
     nombre = os.fsencode(tar.relative_to(propia))
     previas = leer_registro(propia)
-    filas = [f for f in previas if f.split(b"\t")[4] != nombre]
+    filas = [f for f in previas or () if f.split(b"\t")[4] != nombre]
     filas.append("\t".join((original[0], str(original[1]), copia[0], str(copia[1]), "")).encode() + nombre)
     datos = b"\n".join(filas) + b"\n"
     with parcial(taller) as (ruta, salida):
         if salida.write(datos) != len(datos):
             raise OSError("registro incompleto")
-    if leer_registro(propia) != previas:
-        raise Desacuerdo("archivo-en-uso")
-    mover(ruta, propia / REGISTRO, reemplazar=True)
+    publicar(ruta, propia / REGISTRO, previas, filas)
 
 
 def comprimir(propia, taller, tar, zstd):

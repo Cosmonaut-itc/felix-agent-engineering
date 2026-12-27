@@ -10,7 +10,7 @@ import sys
 from unittest import skipUnless
 from unittest.mock import Mock, patch
 
-from cortes import banco, vigilar
+from cortes import Corte, banco, vigilar
 from test_tren import Aislado, BASE, REPO
 import archivables
 import compresion
@@ -145,6 +145,125 @@ class CompresionTests(Aislado):
                 self.assertEqual((paquete.parents[1] / compresion.REGISTRO).read_text(), nota)
                 self.assertTrue(paquete.is_file())
                 shutil.rmtree(paquete.parents[1])
+
+    def fila(self, nombre):
+        return f"{'a' * 64}\t1\t{'a' * 64}\t2\t{nombre}\n".encode()
+
+    def con_registro(self, paquete, previo):
+        """Deja el registro previo en la entrega y da la ruta que tendrá en el taller."""
+        registro = paquete.parents[1] / compresion.REGISTRO
+        if previo is not None:
+            registro.write_bytes(previo)
+        return self.taller / registro.relative_to(self.entrega)
+
+    def al_publicar(self, registro, escribir, luego=lambda evento: None):
+        """Escribe tras la última lectura y llama a luego en cada operación posterior."""
+        escrito = []
+
+        def vigia(evento, args):
+            if escrito == [True]:
+                luego(evento)
+            elif not escrito and evento in ("mover", "os.rename") and str(args[1]).startswith(registro.name):
+                escrito.append(False)
+                escribir(registro)
+                escrito[0] = True
+
+        return vigilar(vigia)
+
+    def sustituir(self, ruta, datos):
+        nuevo = self.raiz / "otra"
+        nuevo.write_bytes(datos)
+        nuevo.rename(ruta)
+
+    def test_lo_que_otro_escribe_al_publicar_el_registro_no_se_pierde(self):
+        previo = self.fila("otra.tar")
+        for caso, antes, escribir in (
+                ("ausente", None, lambda r, nota: r.write_bytes(nota)),
+                ("sustituido", previo, self.sustituir),
+                ("reescrito", previo, lambda r, nota: r.write_bytes(nota))):
+            for nota in (b"nota unica", self.fila("ajena.tar")):
+                with self.subTest(caso, nota=nota):
+                    paquete = self.paquete(caso)
+                    original = paquete.read_bytes()
+                    registro = self.con_registro(paquete, antes)
+                    with self.al_publicar(registro, lambda r: escribir(r, nota)):
+                        informe = self.pasada()
+                    self.assertEqual((paquete.parents[1] / registro.name).read_bytes(), nota)
+                    self.assertEqual((informe["omitida"], informe["razon"]), ("original-conservado", "archivo-en-uso"))
+                    self.assertEqual(paquete.read_bytes(), original)
+                    self.assertEqual(self.contenido(self.comprimido(paquete)), original)
+                    self.assertEqual(len(list(paquete.parents[1].iterdir())), 2)
+                    shutil.rmtree(paquete.parents[1])
+
+    def test_un_registro_quitado_al_publicar_no_se_repone(self):
+        paquete = self.paquete()
+        registro = self.con_registro(paquete, self.fila("otra.tar"))
+        with self.al_publicar(registro, os.unlink):
+            self.assertEqual(self.pasada().get("razon"), "archivo-en-uso")
+        self.assertTrue(paquete.is_file() and self.comprimido(paquete).is_file())
+        self.assertEqual([p.name for p in paquete.parents[1].iterdir()], ["evidencia"])
+
+    def test_lo_que_llega_mientras_se_devuelve_lo_ajeno_tampoco_se_pierde(self):
+        for segunda in (b"segunda", None):
+            with self.subTest(segunda):
+                paquete = self.paquete()
+                registro = self.con_registro(paquete, self.fila("otra.tar"))
+                llegadas = []
+
+                def llegar(_):
+                    if not llegadas and registro.read_bytes() != b"primera":
+                        llegadas.append(True)
+                        if segunda:
+                            self.sustituir(registro, segunda)
+                        else:
+                            registro.unlink()
+
+                with self.al_publicar(registro, lambda r: r.write_bytes(b"primera"), llegar):
+                    informe = self.pasada()
+                self.assertEqual((informe.get("razon"), llegadas), ("archivo-en-uso", [True]))
+                self.assertTrue(paquete.is_file() and self.comprimido(paquete).is_file())
+                quedan = {p.read_bytes() for p in paquete.parents[1].iterdir() if p.is_file()}
+                self.assertEqual(quedan, {b"primera", segunda} - {None})
+                shutil.rmtree(paquete.parents[1])
+
+    def test_un_corte_al_publicar_no_deja_borrar_lo_ajeno(self):
+        nota = self.fila("ajena.tar")
+        for corte in range(1, 100):
+            paquete = self.paquete()
+            carpeta = paquete.parents[1]
+            original = paquete.read_bytes()
+            registro = self.con_registro(paquete, self.fila("otra.tar"))
+            pasos = []
+
+            def cortar(_):
+                pasos.append(True)
+                if len(pasos) >= corte:
+                    raise Corte
+
+            with self.subTest(corte=corte):
+                try:
+                    with self.al_publicar(registro, lambda r: self.sustituir(r, nota), cortar):
+                        self.pasada()
+                except Corte:
+                    pass
+                for _ in range(2):
+                    self.pasada()
+                archivos = [p.read_bytes() for p in carpeta.iterdir() if p.is_file()]
+                self.assertTrue(any(nota in datos for datos in archivos))
+                self.assertEqual(self.contenido(self.comprimido(paquete)), original)
+                self.assertEqual(list(self.taller.iterdir()), [])
+            shutil.rmtree(carpeta)
+            if len(pasos) < corte:
+                break
+        self.assertGreater(corte, 3)
+        self.assertLess(corte, 99)
+
+    def test_un_registro_vacio_se_completa(self):
+        paquete = self.paquete()
+        registro = self.con_registro(paquete, b"")
+        self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
+        self.assertEqual(len((paquete.parents[1] / registro.name).read_bytes().splitlines()), 1)
+        self.assertEqual(len(list(paquete.parents[1].iterdir())), 2)
 
     def test_otro_escritor_junto_a_cada_comprobacion_deja_una_copia_buena(self):
         def reemplazar(ruta):

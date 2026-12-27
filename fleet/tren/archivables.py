@@ -401,10 +401,12 @@ def apartados_sin_mirar(raiz, mirados):
     for almacen in almacenes:
         if almacen not in mirados:
             try:
-                propias = [p for p in directorios(almacen) if sha(p.name)]
+                contenido = sorted(set(almacen.iterdir()) - mirados)
+                propias = any(sha(p.name) for p in directorios(almacen))
             except (OSError, ValueError):
-                propias = []
-            rutas.extend(p for p in propias or [almacen] if p not in mirados)
+                contenido, propias = [almacen], False
+            # Una poda completa deja el almacén vacío: ahí no queda nada retenido.
+            rutas.extend(contenido if propias or not contenido else [almacen])
     return rutas
 
 

@@ -70,17 +70,26 @@ def abrir(nombre, padre):
         yield archivo
 
 
-def sin_reemplazar(origen, nombre, destino, nuevo):
+def renombrar(origen, nombre, destino, nuevo, bandera):
     libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        mover, bandera = getattr(libc, "renameatx_np", None), 4  # RENAME_EXCL
-    else:
-        mover, bandera = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
+    mover = getattr(libc, "renameatx_np" if sys.platform == "darwin" else "renameat2", None)
     if mover is None:
-        raise OSError(errno.ENOSYS, "movimiento exclusivo no disponible")
+        raise OSError(errno.ENOSYS, "movimiento atómico no disponible")
     if mover(origen, os.fsencode(nombre), destino, os.fsencode(nuevo), bandera):
         codigo = ctypes.get_errno()
         raise OSError(codigo, os.strerror(codigo))
+
+
+def sin_reemplazar(origen, nombre, destino, nuevo):
+    # RENAME_EXCL en macOS y RENAME_NOREPLACE en Linux.
+    renombrar(origen, nombre, destino, nuevo, 4 if sys.platform == "darwin" else 1)
+
+
+def intercambiar(ruta, otra):
+    """Cambia entre sí dos nombres de una misma carpeta."""
+    with directorio(ruta.parent) as padre:
+        renombrar(padre, ruta.name, padre, otra.name, 2)  # RENAME_SWAP y RENAME_EXCHANGE
+        asentar(padre)
 
 
 def mover(origen, destino, *, reemplazar=False):
