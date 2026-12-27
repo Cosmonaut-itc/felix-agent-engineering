@@ -589,6 +589,20 @@ class GitTren:
         except (OSError, ValueError, RuntimeError):
             return False
 
+    def pendiente_en(self, ruta):
+        """Lo que el checkout tiene y el almacén no: cambios, archivos sueltos o ignorados."""
+        try:
+            resultado = self.ejecutar(["git", "--no-replace-objects", "--no-optional-locks",
+                "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-C", str(ruta),
+                "status", "--porcelain", "--untracked-files=normal", "--ignored",
+                "--ignore-submodules=none"], capture_output=True, text=True, timeout=30,
+                check=False, env=entorno(True))
+        except (OSError, subprocess.SubprocessError):
+            raise FalloGit("worktree-no-disponible") from None
+        if resultado.returncode:
+            raise FalloGit("worktree-no-valido")
+        return resultado.stdout
+
     def worktree(self, commit):
         """Checkout desacoplado por almacén/SHA, recreable tras la poda."""
         if not sha(commit):

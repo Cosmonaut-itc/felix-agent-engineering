@@ -42,12 +42,15 @@ class ArchivablesTests(Aislado):
     def evidencia(self, tren):
         return self.escribir(self.hasito / clave("suite", tren) / "evidencia/recibo.json")
 
-    def checkout(self):
+    def checkout(self, mensaje="candidato", anclado=True):
         self.git.preparar()
         arbol = self.git.texto("mktree", input="")
-        commit = self.git.texto("commit-tree", arbol, "-m", "candidato", env_extra={
+        commit = self.git.texto("commit-tree", arbol, "-m", mensaje, env_extra={
             "GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.invalid",
             "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
+        # Como en el tren, donde cada candidato queda anclado en el almacén.
+        if anclado:
+            self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
         return self.git.worktree(commit)
 
     def test_mueve_suite_repeticion_y_adelanto_con_manifiesto_y_conserva_los_demas(self):
@@ -264,3 +267,39 @@ class ArchivablesTests(Aislado):
         self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
         self.assertFalse(wt.exists())
         self.assertFalse(list(pendientes.iterdir()))
+
+    def test_conserva_solo_las_copias_con_algo_que_el_almacen_no_tiene(self):
+        limpia, suelta, ignorada, huerfana, rota = (
+            self.checkout(n, anclado=n != "huerfana")
+            for n in ("limpia", "suelta", "ignorada", "huerfana", "rota"))
+        self.escribir(suelta / "nota.txt")
+        self.escribir(self.git.ruta / "info/exclude", "*.local\n")
+        self.escribir(ignorada / "ajustes.local")
+        registro = Path((rota / ".git").read_text().strip().removeprefix("gitdir: "))
+        (registro / "index").write_text("roto")
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        esperado = {("con-cambios", suelta.name), ("con-cambios", ignorada.name),
+                    ("commit-sin-copia", huerfana.name), ("no-verificable", rota.name)}
+        for seco in (True, False):
+            informe = self.pasada(seco=seco)
+            self.assertEqual({(s["motivo"], Path(s["ruta"]).name)
+                              for s in informe["checkouts_saltados"]}, esperado)
+            self.assertEqual(informe["checkouts"]["borrar"]["cantidad"], 1)
+            self.assertEqual(informe["repos_omitidos"], {})
+            self.assertEqual(limpia.exists(), seco)
+        self.assertTrue(all(p.is_dir() for p in (suelta, ignorada, huerfana, rota)))
+        self.assertEqual((suelta / "nota.txt").read_text(), "evidencia")
+
+    def test_un_archivo_versionado_y_cambiado_conserva_la_copia(self):
+        self.git.preparar()
+        blob = self.git.texto("hash-object", "-w", "--stdin", input="original")
+        arbol = self.git.texto("mktree", input=f"100644 blob {blob}\tdato.txt\n")
+        firma = {f"GIT_{q}_{d}": v for q in ("AUTHOR", "COMMITTER")
+                 for d, v in (("NAME", "T"), ("EMAIL", "t@example.invalid"))}
+        commit = self.git.texto("commit-tree", arbol, "-m", "c", env_extra=firma)
+        self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+        wt = self.git.worktree(commit)
+        (wt / "dato.txt").write_text("corregido a mano")
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        self.assertEqual([s["motivo"] for s in self.pasada()["checkouts_saltados"]], ["con-cambios"])
+        self.assertEqual((wt / "dato.txt").read_text(), "corregido a mano")

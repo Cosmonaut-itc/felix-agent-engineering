@@ -718,6 +718,21 @@ carga también esta unidad.
   Verifica la propiedad del almacén antes de moverlos a cuarentena y al
   retomar una poda interrumpida. Si no puede verificarla, omite ese repo.
   El próximo tick que los necesite los vuelve a crear.
+- Antes de podar un checkout comprueba que borrarlo no pierde nada. Lo
+  conserva si tiene cambios, archivos sueltos o ignorados (`con-cambios`),
+  si ninguna referencia del almacén alcanza su commit (`commit-sin-copia`)
+  o si Git no puede contestar (`no-verificable`). Los demás siguen, y
+  `checkouts_saltados` dice cuáles se quedaron y por qué.
+- Al final, con los candados de los repos ya libres, comprime con `zstd` los
+  `evidencia-*.tar` que estén dentro de `archivables/`, de uno en uno y con
+  prioridad baja. Quita cada original sólo si la copia, releída del disco,
+  devuelve la misma suma. Las sumas quedan en `.pao-tren-comprimidos.tsv`,
+  en la carpeta entregada. Para leer uno: `zstd -dc <paquete>.zst | tar -xf -`.
+- No comprime mientras algún repo tenga un tren sin terminar, ni empieza
+  otro paquete pasados 120 s; el que ya empezó termina, así que la pasada
+  puede exceder ese límite por un archivo. Lo que falte va en la siguiente.
+  Si una copia no coincide, conserva el original, para y lo dice en
+  `compresion`. Sin `zstd`, omite sólo este paso.
 - Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una
   pasada posterior se entregan cuando llevan más de una hora sin cambios
   y ningún proceso los tiene abiertos.

@@ -11,6 +11,7 @@ import stat
 import subprocess
 import time
 
+from compresion import comprimir_entregados
 from dominio import RESULTADOS_CUSTODIA, clave
 from git_ops import FalloGit, GitTren, sha
 from instalar import atomico
@@ -213,7 +214,20 @@ def ocupado(ruta):
     return salida.returncode != 1 or bool(salida.stdout or salida.stderr)
 
 
-def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
+def motivo_para_conservar(git, ruta):
+    """None si borrar el checkout no pierde nada: está limpio y su commit sigue en el almacén."""
+    try:
+        # Sólo referencias: el HEAD del propio checkout desaparece con él.
+        if not git.texto("for-each-ref", "--count=1", "--contains", ruta.name, "refs/"):
+            return "commit-sin-copia"
+        if git.pendiente_en(ruta):
+            return "con-cambios"
+    except FalloGit:
+        return "no-verificable"
+    return None
+
+
+def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, saltadas):
     worktrees = raiz / "worktrees"
     if worktrees.is_symlink():
         raise ValueError("worktrees enlazado")
@@ -258,7 +272,11 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
         elif inspeccionar(ruta):
             motivo = "ocupado"
         else:
-            motivo = "borrar"
+            motivo = motivo_para_conservar(git, ruta)
+            if motivo:
+                saltadas.append({"motivo": motivo, "ruta": str(ruta.relative_to(raiz))})
+            else:
+                motivo = "borrar"
         if motivo != "borrar":
             informar(conteo, motivo, ruta, medir=seco)
             continue
@@ -319,11 +337,13 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
     raiz = directorio_estado().resolve()
     ahora = time.time() if ahora is None else ahora
     estado = clase(("mover",))
-    checkouts = clase(("borrar",))
+    checkouts = clase(("borrar", "con-cambios", "commit-sin-copia", "no-verificable"))
     logs = clase(("rotar", "mover", "menos-de-1h"))
     omitidos = {}
+    saltadas = []
     informe = {"seco": seco, "estado": estado, "checkouts": checkouts,
-               "logs": logs, "repos_omitidos": omitidos}
+               "logs": logs, "repos_omitidos": omitidos,
+               "checkouts_saltados": saltadas}
     if not raiz.is_dir():
         return informe
     with candado_programa(exclusivo=False, solo_lectura=seco) as libre:
@@ -333,16 +353,33 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
             # Serializa también las pasadas manuales con el LaunchAgent.
             with candado_repo(raiz, "archivables", PLAZO_CANDADO, solo_lectura=seco):
                 try:
-                    archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
+                    archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
+                                   saltadas)
                 except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
                     informe["estado_omitido"] = "inventario-no-verificable"
                 rotar_logs(raiz, ahora, seco, logs, umbral, inspeccionar)
+                # Los candados de los repos ya están libres: los ticks no esperan a zstd.
+                informe["compresion"] = comprimir_entregados(
+                    raiz / ENTREGA, seco=seco, inspeccionar=inspeccionar,
+                    tren_en_marcha=lambda: tren_en_marcha(raiz))
         except CandadoOcupado:
             return {**informe, "omitido": "pasada-en-curso"}
     return informe
 
 
-def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos):
+def tren_en_marcha(raiz):
+    """Un ledger que no se puede leer cuenta como tren en marcha."""
+    if not (raiz / "ledger.sqlite3").is_file():
+        return False
+    try:
+        with lectura_medicion(raiz) as db:
+            return any(json.loads(fila["payload"])["fase"]["_tipo"] != "Terminal"
+                       for fila in db.execute("SELECT payload FROM trains"))
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return True
+
+
+def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos, saltadas):
     hasito = raiz / "hasito"
     carpetas = set(directorios(hasito)) - {hasito / "adelantos"}
     for repo in directorios(hasito / "adelantos"):
@@ -397,7 +434,8 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                             informar(estado, motivo, ruta, medir=seco)
                     git = almacenes.get(repo)
                     if git is not None and not git.ruta.is_symlink() and git.ruta.is_dir():
-                        podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar)
+                        podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar,
+                              saltadas)
             except CandadoOcupado:
                 omitidos[repo] = "candado-ocupado"
             except (OSError, sqlite3.Error, FalloGit, ValueError, IndexError, KeyError, TypeError):
