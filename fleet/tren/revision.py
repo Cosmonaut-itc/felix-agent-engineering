@@ -112,6 +112,21 @@ def validar_indice(datos, archivos, cache):
     exigir(cuerpo[pos:] in (b"", b"TREE" + len(cache).to_bytes(4, "big") + cache))
 
 
+def exigir_sin_transformar(git, copia, registro, archivos):
+    """Git escribe los blobs tal cual si ningún atributo pide otros finales, codificación o $Id$.
+
+    Contesta con lo que vería «worktree add»: el índice, sus macros y también los atributos
+    del usuario y del sistema, que el entorno aislado no apaga.
+    """
+    pedidos = ("eol", "ident", "working-tree-encoding")
+    salida = git.git("check-attr", "--cached", "-z", "--stdin", *pedidos, aislado=True, text=False,
+                     input=b"".join(ruta + b"\0" for ruta in archivos),
+                     env_extra={"GIT_WORK_TREE": str(copia), "GIT_INDEX_FILE": str(registro / "index")})
+    valores = salida.stdout.split(b"\0")[2::3]
+    exigir(not salida.returncode and len(valores) == len(archivos) * len(pedidos), "no-verificable")
+    exigir(set(valores) <= {b"unspecified", b"unset", b"lf"}, "no-verificable")
+
+
 def leer_archivo(ruta):
     with directorio(ruta.parent) as padre, abrir(ruta.name, padre) as archivo:
         return archivo.read()
@@ -183,5 +198,7 @@ def revisar(git, copia, registro, commit, enlace, *, faltantes=False):
 
         with directorio(copia) as fd:
             visitar(fd, b"")
-        exigir(faltantes or len(firmas) == len(archivos) + len(carpetas) + 1)
+        if not faltantes:
+            exigir(len(firmas) == len(archivos) + len(carpetas) + 1)
+            exigir_sin_transformar(git, copia, registro, archivos)
     return firmas, inventario

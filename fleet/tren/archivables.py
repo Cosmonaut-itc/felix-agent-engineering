@@ -234,7 +234,7 @@ def con_enlaces(ruta):
                    for e in entradas)
 
 
-def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, saltadas):
+def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, saltadas, mirados):
     worktrees = raiz / "worktrees"
     pendientes = worktrees / APARTADOS
     almacen = clave(str(git.ruta.resolve()))
@@ -301,6 +301,9 @@ def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, salta
                 nombres = sorted(os.listdir(fd))
             for nombre in nombres:
                 intentar(raiz_copias / nombre, pendiente)
+                mirados.add(raiz_copias / nombre)
+        # Aunque no existiera: los apartados que cree esta pasada ya salen por su cuenta.
+        mirados.add(raiz_copias)
 
 
 def rotar_logs(raiz, ahora, seco, conteo, umbral, inspeccionar):
@@ -341,6 +344,7 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
     logs = clase(("rotar", "mover", "menos-de-1h"))
     omitidos = {}
     saltadas = []
+    mirados = set()
     informe = {"seco": seco, "estado": estado, "checkouts": checkouts,
                "logs": logs, "repos_omitidos": omitidos,
                "checkouts_saltados": saltadas, "apartados_retenidos": []}
@@ -354,9 +358,11 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
             with candado_repo(raiz, "archivables", PLAZO_CANDADO, solo_lectura=seco):
                 try:
                     archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
-                                   saltadas)
-                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                                   saltadas, mirados)
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
                     informe["estado_omitido"] = "inventario-no-verificable"
+                for ruta in apartados_sin_mirar(raiz / "worktrees" / APARTADOS, mirados):
+                    conservar(raiz, checkouts, saltadas, "no-verificable", ruta, seco)
                 informe["apartados_retenidos"] = [
                     s["ruta"] for s in saltadas if APARTADOS in Path(s["ruta"]).parts
                     and s["motivo"] not in ("ocupado", "referencia-viva")]
@@ -382,7 +388,27 @@ def tren_en_marcha(raiz):
         return True
 
 
-def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos, saltadas):
+def apartados_sin_mirar(raiz, mirados):
+    """Restos de otra versión y apartados de un almacén que esta pasada no pudo abrir.
+
+    No depende del inventario. Una carpeta que no se deja leer cuenta como un apartado.
+    """
+    try:
+        almacenes = directorios(raiz)
+    except (OSError, ValueError):
+        return [raiz]
+    rutas = []
+    for almacen in almacenes:
+        if almacen not in mirados:
+            try:
+                propias = [p for p in directorios(almacen) if sha(p.name)]
+            except (OSError, ValueError):
+                propias = []
+            rutas.extend(p for p in propias or [almacen] if p not in mirados)
+    return rutas
+
+
+def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos, saltadas, mirados):
     hasito = raiz / "hasito"
     carpetas = set(directorios(hasito)) - {hasito / "adelantos"}
     for repo in directorios(hasito / "adelantos"):
@@ -395,7 +421,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
     almacenes = {r: GitTren(c["remoto"], config=c)
                  for r, c in repos.items() if c.get("remoto") and remotos[c["remoto"]] == 1}
     nombres = {repo: clave(str(git.ruta.resolve())) for repo, git in almacenes.items()}
-    conocidos, mirados = set(), set()
+    conocidos = set()
     if (raiz / "ledger.sqlite3").is_file():
         with lectura_medicion(raiz) as db:
             repos = {**dict.fromkeys(fila[0] for fila in db.execute("SELECT DISTINCT repo FROM trains")),
@@ -439,11 +465,11 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
                     git = almacenes.get(repo)
                     if git is not None and not git.ruta.is_symlink() and git.ruta.is_dir():
                         podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar,
-                              saltadas)
-                        mirados.add(nombres[repo])
+                              saltadas, mirados)
             except CandadoOcupado:
                 omitidos[repo] = "candado-ocupado"
-                mirados.add(nombres.get(repo))
+                if repo in nombres:
+                    mirados.add(raiz / "worktrees" / APARTADOS / nombres[repo])
             except (OSError, sqlite3.Error, FalloGit, ValueError, IndexError, KeyError, TypeError):
                 omitidos[repo] = "estado-o-git-no-verificable"
     if not omitidos:
@@ -453,8 +479,3 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
         if almacen.name != APARTADOS and almacen.name not in nombres.values():
             for ruta in directorios(almacen):
                 conservar(raiz, checkouts, saltadas, "dueno-desconocido", ruta, seco)
-    # Restos de otra versión y apartados de un almacén que esta pasada no pudo abrir.
-    for almacen in directorios(raiz / "worktrees" / APARTADOS):
-        if almacen.name not in mirados:
-            for ruta in [p for p in directorios(almacen) if sha(p.name)] or [almacen]:
-                conservar(raiz, checkouts, saltadas, "no-verificable", ruta, seco)

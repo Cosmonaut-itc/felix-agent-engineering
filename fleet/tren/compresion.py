@@ -16,6 +16,7 @@ from disco import abrir, asentar, crear_carpeta, directorio, existe, firma, move
 
 PAQUETE = re.compile(r"evidencia-[A-Za-z0-9._-]+\.tar")
 REGISTRO = ".pao-tren-comprimidos.tsv"
+FILA = re.compile(rb"[0-9a-f]{64}\t[0-9]+\t[0-9a-f]{64}\t[0-9]+\t[^\t\n]+")
 LIMITE_S = 120
 MS_INVALIDATE = 2
 
@@ -78,26 +79,36 @@ def parcial(taller):
         asentar(archivo.fileno())
 
 
+def leer_registro(propia):
+    """El registro se escribe entero o no se escribe: lo que no tenga su formato es de otro."""
+    if not existe(propia / REGISTRO):
+        return []
+    with directorio(propia) as padre, abrir(REGISTRO, padre) as archivo:
+        # Un retorno de carro puede ser del nombre.
+        *filas, cola = archivo.read().split(b"\n")
+    if cola or not all(map(FILA.fullmatch, filas)):
+        raise Desacuerdo("registro-ajeno")
+    return filas
+
+
 def registrar(propia, taller, tar, original, copia):
     nombre = os.fsencode(tar.relative_to(propia))
-    registro = propia / REGISTRO
-    filas = []
-    with directorio(propia) as padre:
-        if existe(registro):
-            with abrir(REGISTRO, padre) as archivo:
-                # Sólo una línea terminada es una fila. Un retorno de carro puede ser del nombre.
-                filas = [f for f in archivo.read().split(b"\n")[:-1] if f.split(b"\t")[4:] != [nombre]]
+    previas = leer_registro(propia)
+    filas = [f for f in previas if f.split(b"\t")[4] != nombre]
     filas.append("\t".join((original[0], str(original[1]), copia[0], str(copia[1]), "")).encode() + nombre)
     datos = b"\n".join(filas) + b"\n"
     with parcial(taller) as (ruta, salida):
         if salida.write(datos) != len(datos):
             raise OSError("registro incompleto")
-    mover(ruta, registro, reemplazar=True)
+    if leer_registro(propia) != previas:
+        raise Desacuerdo("archivo-en-uso")
+    mover(ruta, propia / REGISTRO, reemplazar=True)
 
 
 def comprimir(propia, taller, tar, zstd):
     """Verifica también el .zst que quedó junto al original tras un corte."""
     final = tar.with_name(tar.name + ".zst")
+    leer_registro(propia)
     with directorio(tar.parent) as padre, abrir(tar.name, padre) as archivo:
         info = os.fstat(archivo.fileno())
         original = huella(archivo)

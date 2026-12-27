@@ -723,7 +723,11 @@ carga también esta unidad.
   Git, sin reemplazos, y recalcula sus identificadores. Compara nombres,
   bytes, ejecución y enlaces con el disco. Conserva ante archivos sueltos o
   ignorados, ausencias, carpetas extra, enlaces duros, archivos especiales y
-  submódulos. Los filtros que cambian los bytes también impiden la poda.
+  submódulos. También pregunta a Git, con el entorno con que se crean las
+  copias, qué atributos rigen: con `eol=crlf`, `ident` o
+  `working-tree-encoding` una copia nueva tendría otros bytes que el blob, y
+  la que hay se conserva como no verificable. Cuentan los `.gitattributes`
+  anidados, las macros y los atributos del usuario y del sistema.
 - El registro de Git debe ser el de una copia nueva desacoplada, con
   `HEAD`, `ORIG_HEAD`, `commondir`, `gitdir`, `index` y `refs/` vacía. Sólo se
   admite un índice v2 SHA-1 íntegro, sin marcas ni conflictos, igual al árbol
@@ -756,7 +760,9 @@ carga también esta unidad.
 - `pao-tren archivables` sale con 65 mientras quede algo apartado que no pudo
   terminar por tener trabajo o no poder verificarse. Antes hace todo lo demás
   e imprime el informe, con esas rutas en `apartados_retenidos`. Un apartado
-  ocupado o con una referencia viva no cuenta. Un repo omitido por candado
+  ocupado o con una referencia viva no cuenta. Si el ledger o `config.json` no
+  se pueden leer (`estado_omitido`), todos los apartados que no llegó a mirar
+  cuentan como retenidos y se quedan como están. Un repo omitido por candado
   ocupado no se mira en esa pasada. launchd repite la pasada igual a la hora
   siguiente.
 - `--seco` revisa los apartados pendientes sin moverlos, sólo para informar de
@@ -778,7 +784,9 @@ carga también esta unidad.
   En Linux, donde esta pasada no se instala, `POSIX_FADV_DONTNEED` es una
   petición y la relectura puede salir de memoria. Antes de quitar el original
   asienta el nombre y `.pao-tren-comprimidos.tsv` con suma y tamaño de ambos
-  y ruta relativa. Omite rutas con tabulador o salto de línea. Al primer
+  y ruta relativa. Omite rutas con tabulador o salto de línea. Si ya hay
+  un `.pao-tren-comprimidos.tsv` con algo que no sea una fila completa de ese
+  formato, es de otro: no se toca ni se comprime ese paquete. Al primer
   desacuerdo conserva los archivos, para y lo informa en `compresion`.
   Para extraer un paquete usa `zstd -dc <paquete>.zst | tar -xf -`.
 - Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una

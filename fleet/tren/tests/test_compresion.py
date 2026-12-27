@@ -91,14 +91,92 @@ class CompresionTests(Aislado):
     def test_el_registro_conserva_lo_ajeno_y_no_repite_ni_mezcla_filas(self):
         paquete = self.paquete()
         registro = paquete.parents[1] / ".pao-tren-comprimidos.tsv"
-        ajena = "a\t1\tb\t2\tevidencia/evidencia-otra.tar\n"
-        repetida = "a\t1\tb\t2\tevidencia/evidencia-desk.tar\n"
-        registro.write_text(ajena + repetida + "cortada\t12")
+        suma = "a" * 64
+        ajena = f"{suma}\t1\t{suma}\t2\tevidencia/evidencia-otra.tar\n"
+        repetida = f"{suma}\t1\t{suma}\t2\tevidencia/evidencia-desk.tar\n"
+        registro.write_text(ajena + repetida)
         self.assertEqual(self.pasada()["comprimir"]["cantidad"], 1)
         filas = registro.read_text().splitlines(keepends=True)
         self.assertEqual((filas[0], len(filas)), (ajena, 2))
         self.assertEqual(filas[1].split("\t")[2],
                          hashlib.sha256(self.comprimido(paquete).read_bytes()).hexdigest())
+
+    def test_un_registro_que_no_es_nuestro_no_se_toca_ni_se_comprime_el_paquete(self):
+        paquete = self.paquete()
+        original = paquete.read_bytes()
+        registro = paquete.parents[1] / compresion.REGISTRO
+        suma = b"a" * 64
+        buena = b"\t".join((suma, b"1", suma, b"2", b"evidencia/evidencia-otra.tar")) + b"\n"
+        for ajeno in (b"nota sin salto final", b"nota\n", buena[:-1], buena + b"cortada\t12", buena + b"\n",
+                      buena.replace(b"a" * 64, b"g" * 64, 1), buena.replace(b"a" * 64, b"a" * 63, 1),
+                      buena.replace(b"\t2\t", b"\tdos\t"), buena.replace(b"\tevidencia/", b"\tmi\tnota/"),
+                      buena[:buena.rindex(b"\t") + 1] + b"\n"):
+            with self.subTest(ajeno):
+                registro.write_bytes(ajeno)
+                informe = self.pasada()
+                self.assertEqual((informe["omitida"], informe["razon"], informe["comprimir"]["cantidad"]),
+                                 ("original-conservado", "registro-ajeno", 0))
+                self.assertEqual((registro.read_bytes(), paquete.read_bytes()), (ajeno, original))
+                self.assertFalse(self.comprimido(paquete).exists())
+
+    def test_un_registro_que_cambia_mientras_se_comprime_no_se_reemplaza(self):
+        real = compresion.registrar, compresion.asentar
+        suma = "a" * 64
+        for cuando, nota, razon in (("al leer", "nota", "registro-ajeno"),
+                                    ("al escribir", f"{suma}\t1\t{suma}\t2\totra.tar\n", "archivo-en-uso")):
+            with self.subTest(cuando):
+                paquete = self.paquete(cuando)
+                registro = self.taller / paquete.parents[1].relative_to(self.entrega) / compresion.REGISTRO
+                registrando = []
+
+                def registrar(*args):
+                    registrando.append(True)
+                    if cuando == "al leer":
+                        registro.write_text(nota)
+                    real[0](*args)
+
+                def asentar(fd):
+                    if registrando and cuando == "al escribir":
+                        registro.write_text(nota)
+                    real[1](fd)
+
+                with patch.object(compresion, "registrar", registrar), patch.object(compresion, "asentar", asentar):
+                    self.assertEqual(self.pasada()["razon"], razon)
+                self.assertEqual((paquete.parents[1] / compresion.REGISTRO).read_text(), nota)
+                self.assertTrue(paquete.is_file())
+                shutil.rmtree(paquete.parents[1])
+
+    def test_otro_escritor_junto_a_cada_comprobacion_deja_una_copia_buena(self):
+        def reemplazar(ruta):
+            nuevo = self.raiz / "otra"
+            nuevo.write_bytes(b"ajena")
+            nuevo.rename(ruta)
+
+        def en_el_taller(patron):
+            (ruta,) = self.taller.rglob(patron)
+            return ruta
+
+        for funcion, patron, razon in (("sacar_de_memoria", "*.parcial", "copia-distinta"),
+                                       ("registrar", "*.zst", "archivo-en-uso"),
+                                       ("registrar", "*.tar", "archivo-en-uso")):
+            with self.subTest(patron):
+                paquete = self.paquete()
+                original = paquete.read_bytes()
+                real = getattr(compresion, funcion)
+
+                def con_otro(*args):
+                    real(*args)
+                    reemplazar(en_el_taller(patron))
+
+                with patch.object(compresion, funcion, con_otro):
+                    informe = self.pasada()
+                self.assertEqual((informe.get("omitida"), informe.get("razon")), ("original-conservado", razon))
+                if patron == "*.tar":
+                    self.assertEqual(paquete.read_bytes(), b"ajena")
+                    self.assertEqual(self.contenido(self.comprimido(paquete)), original)
+                else:
+                    self.assertEqual(paquete.read_bytes(), original)
+                shutil.rmtree(paquete.parents[1])
 
     def test_un_lote_abierto_durante_la_inspeccion_para_la_pasada(self):
         paquete = self.paquete()

@@ -1,5 +1,6 @@
 """SEN-8939: prueba la pasada sobre un ledger y checkouts de Git reales."""
 from contextlib import redirect_stdout
+from functools import partial
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ from test_tren import Aislado, BASE, REPO, cli
 from dominio import Congelado, Efecto, Estado, Terminal, Tren, clave
 from git_ops import GitTren
 from instalar import main as instalar
+from ledger import lectura_medicion
 
 
 class ArchivablesTests(Aislado):
@@ -258,10 +260,73 @@ class ArchivablesTests(Aislado):
 
     def test_un_archivo_versionado_y_cambiado_conserva_la_copia(self):
         wt = self.con_archivo()
-        (wt / "dato.txt").write_text("distinto")
         self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
-        self.assertEqual([s["motivo"] for s in self.pasada()["checkouts_saltados"]], ["con-cambios"])
-        self.assertEqual((wt / "dato.txt").read_text(), "distinto")
+        for texto in ("distinto", "original y más"):
+            with self.subTest(texto):
+                (wt / "dato.txt").write_text(texto)
+                self.assertEqual([s["motivo"] for s in self.pasada()["checkouts_saltados"]], ["con-cambios"])
+                self.assertEqual((wt / "dato.txt").read_text(), texto)
+
+    def con_atributos(self, atributos, *, carpeta=False):
+        """La copia queda con los bytes del blob, aunque Git haya escrito otros al crearla."""
+        self.git.preparar()
+        texto = "café $Id$\n"
+        arbol = self.git.texto("mktree", input=f"100644 blob {self.blob(atributos)}\t.gitattributes\n"
+                                               f"100644 blob {self.blob(texto)}\tdato.txt\n")
+        if carpeta:
+            arbol = self.git.texto("mktree", input=f"040000 tree {arbol}\tsub\n")
+        commit = self.git.texto("commit-tree", arbol, "-m", atributos, env_extra=self.firma)
+        self.git.texto("update-ref", "refs/tren/candidatos/" + commit, commit)
+        wt = self.git.worktree(commit)
+        dato = wt / ("sub/dato.txt" if carpeta else "dato.txt")
+        transformado = dato.read_bytes() != texto.encode()
+        dato.write_bytes(texto.encode())
+        return wt, transformado
+
+    def test_un_atributo_que_transforma_conserva_la_copia_igual_al_blob(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        for atributos, carpeta in (("*.txt working-tree-encoding=ISO-8859-1\n", False),
+                                   ("*.txt text eol=crlf\n", False), ("*.txt ident\n", False),
+                                   ("[attr]raro eol=crlf\n*.txt raro\n", False),
+                                   ("*.txt text eol=crlf\n", True)):
+            with self.subTest(atributos=atributos, carpeta=carpeta):
+                wt, transformado = self.con_atributos(atributos, carpeta=carpeta)
+                self.assertTrue(transformado)
+                for seco in (True, False):
+                    self.assertIn({"motivo": "no-verificable", "ruta": str(wt.relative_to(self.estado))},
+                                  self.pasada(seco=seco)["checkouts_saltados"])
+                self.assertTrue(wt.is_dir())
+
+    def test_un_atributo_del_usuario_tambien_conserva_la_copia(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        with patch.dict(os.environ, XDG_CONFIG_HOME=str(self.home / ".config")):
+            self.escribir(self.home / ".config/git/attributes", "*.txt eol=crlf\n")
+            wt, transformado = self.con_atributos("*.md linguist-documentation\n")
+            self.assertTrue(transformado)
+            self.assertEqual(self.pasada()["checkouts"]["no-verificable"]["cantidad"], 1)
+        self.assertTrue(wt.is_dir())
+
+    def test_los_atributos_inocuos_no_impiden_la_poda(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        wt, transformado = self.con_atributos(
+            "* text=auto eol=lf\n*.txt linguist-documentation -ident diff=texto\n*.png binary\n")
+        self.assertFalse(transformado)
+        self.assertEqual(self.pasada()["checkouts"]["borrar"]["cantidad"], 1)
+        self.assertFalse(wt.exists())
+
+    def test_sin_respuesta_de_git_sobre_los_atributos_se_conserva(self):
+        wt = self.con_archivo()
+        real = GitTren.git
+        for codigo, recorte in ((1, None), (0, -40)):
+            def fallar(git, *args, **opciones):
+                salida = real(git, *args, **opciones)
+                if args[0] == "check-attr":
+                    salida.returncode, salida.stdout = codigo, salida.stdout[:recorte]
+                return salida
+
+            with self.subTest(codigo=codigo), patch.object(GitTren, "git", fallar):
+                self.assertEqual(self.pasada()["checkouts"]["no-verificable"]["cantidad"], 1)
+                self.assertTrue(wt.is_dir())
 
     def con_archivo(self, mensaje="c"):
         self.git.preparar()
@@ -562,7 +627,7 @@ class ArchivablesTests(Aislado):
         def podar():
             conteo = archivables.clase(("borrar", "con-cambios", "no-verificable"))
             archivables.podar(self.estado.resolve(), self.git, set(), set(), self.ahora,
-                              False, conteo, lambda ruta: False, [])
+                              False, conteo, lambda ruta: False, [], set())
 
         total = banco(podar)
         self.assertFalse(wt.exists() or self.apartado(wt).exists())
@@ -675,6 +740,101 @@ class ArchivablesTests(Aislado):
             archivables.pasada(ahora=self.ahora, inspeccionar=cortar)
         self.assertFalse(wt.exists())
         return self.apartado(wt)
+
+    def retenidos(self):
+        """Lo que informan --seco y la pasada normal, que deben coincidir."""
+        informes = []
+        for opciones in (("--seco",), ()):
+            salida = self.cli("archivables", *opciones)
+            informe = json.loads(salida.stdout)
+            informes.append((salida.returncode, informe["apartados_retenidos"], informe.get("estado_omitido")))
+        self.assertEqual(*informes)
+        return informes[0]
+
+    def test_un_inventario_ilegible_no_calla_los_apartados(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        self.assertEqual(self.retenidos(), (0, [], None))
+        apartado = self.cortar_apartada(self.con_archivo())
+        nota = self.escribir(apartado / "copia/nota")
+        esperado = 65, [str(apartado.relative_to(self.estado))], "inventario-no-verificable"
+        config = self.estado / "config.json"
+        bueno = config.read_text()
+        for malo in ("{", "[]", '{"repos": []}'):
+            with self.subTest(malo):
+                config.write_text(malo)
+                self.assertEqual(self.retenidos(), esperado)
+        config.write_text(bueno)
+        self.db.db.execute("BEGIN EXCLUSIVE")
+        try:
+            # El bloqueo es real; sólo se acorta lo que SQLite espera.
+            with patch("archivables.lectura_medicion", partial(lectura_medicion, timeout=.05)):
+                for seco in (True, False):
+                    informe = self.pasada(seco=seco)
+                    self.assertEqual((informe["apartados_retenidos"], informe["estado_omitido"]), esperado[1:])
+        finally:
+            self.db.db.execute("ROLLBACK")
+        self.assertEqual(nota.read_text(), "evidencia")
+
+    def sin_permiso(self, nombre):
+        import archivables
+        real = archivables.directorios
+
+        def directorios(ruta):
+            if ruta.name == nombre:
+                raise PermissionError
+            return real(ruta)
+
+        return patch.object(archivables, "directorios", directorios)
+
+    def test_un_fallo_a_mitad_no_repite_ni_calla_un_apartado(self):
+        import archivables
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        primero, segundo = sorted(self.apartado(self.con_archivo(m)) for m in "ab")
+        archivables.pasada(ahora=self.ahora, inspeccionar=lambda ruta: ".podando" in ruta.parts)
+        for apartado in (primero, segundo):
+            self.escribir(apartado / "copia/nota")
+        esperado = [str(a.relative_to(self.estado)) for a in (primero, segundo)]
+        ajena = self.estado / "worktrees/ajeno"
+        ajena.mkdir()
+
+        def romper(ruta):
+            if segundo.name in ruta.parts:
+                raise KeyError
+            return False
+
+        for seco in (True, False):
+            with self.subTest("tras mirar los apartados", seco=seco), self.sin_permiso("ajeno"):
+                informe = self.pasada(seco=seco)
+                self.assertEqual(informe["estado_omitido"], "inventario-no-verificable")
+                self.assertEqual(informe["apartados_retenidos"], esperado)
+            with self.subTest("entre dos apartados", seco=seco):
+                informe = archivables.pasada(ahora=self.ahora, inspeccionar=romper, seco=seco)
+                self.assertEqual(informe["repos_omitidos"], {REPO: "estado-o-git-no-verificable"})
+                self.assertEqual(informe["apartados_retenidos"], esperado)
+        ajena.rmdir()
+        # Un almacén que no se deja leer se informa entero y no calla a los demás.
+        (self.estado / "config.json").write_text("{")
+        cerrado = self.estado / "worktrees/.podando/cerrado"
+        cerrado.mkdir()
+        with self.sin_permiso("cerrado"):
+            self.assertEqual(set(self.pasada()["apartados_retenidos"]),
+                             {*esperado, "worktrees/.podando/cerrado"})
+        cerrado.rmdir()
+        fuera = self.estado / "fuera"
+        (self.estado / "worktrees/.podando").rename(fuera)
+        (self.estado / "worktrees/.podando").symlink_to(fuera)
+        self.assertEqual(self.pasada()["apartados_retenidos"], ["worktrees/.podando"])
+
+    def test_un_repo_con_el_candado_ocupado_no_se_mira_aunque_falle_el_resto(self):
+        self.lotes(Tren("viejo", (), Terminal("ABORTADO")))
+        self.escribir(self.cortar_apartada(self.con_archivo()) / "copia/nota")
+        (self.estado / "worktrees/ajeno").mkdir()
+        with self.db.candado(REPO), self.sin_permiso("ajeno"):
+            for seco in (True, False):
+                informe = self.pasada(seco=seco)
+                self.assertEqual(informe["estado_omitido"], "inventario-no-verificable")
+                self.assertEqual(informe["repos_omitidos"], {REPO: "candado-ocupado"})
+                self.assertEqual(informe["apartados_retenidos"], [])
 
     def test_una_copia_apartada_no_vuelve_sigue_siendo_de_git_y_se_termina_despues(self):
         from archivables import pasada
@@ -923,7 +1083,7 @@ class ArchivablesTests(Aislado):
         def podar():
             archivables.podar(self.estado.resolve(), self.git, set(), set(), self.ahora, False,
                               archivables.clase(("borrar", "con-cambios", "commit-sin-copia", "no-verificable")),
-                              lambda ruta: False, [])
+                              lambda ruta: False, [], set())
 
         def suelto(evento, args):
             for copia in (wt, apartado / "copia", apartado / "borrando"):
