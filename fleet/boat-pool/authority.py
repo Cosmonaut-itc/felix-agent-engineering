@@ -627,7 +627,7 @@ class Authority:
         try:
             data = read(self.proof)
             limits = self.pool.boat.limits()
-            observed, _ = self.pool.boat.org_inventory(max_pages=10)
+            observed = self.pool.boat.org_machines(max_pages=10)
             return data, limits, list(observed)
         except INVALID as exc:
             raise Denied('faltan límites o comprobante') from exc
