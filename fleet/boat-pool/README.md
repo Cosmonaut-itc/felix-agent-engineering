@@ -26,7 +26,8 @@ renovación es una **expansión acotada**:
 - Antes de enviar, el libro reserva el peor caso
   `factor × (TTL + cola_s)` segundos ponderados contra el crédito incluido
   libre de la proyección, y su equivalente en microUSD contra el margen del
-  tope mensual. Un arranque reserva además un arranque diario y
+  tope mensual. Si el corte cubre dos meses, se usa el menor de los dos
+  márgenes. Un arranque reserva además un arranque diario y
   `RECOUNT` = 480 s más de VM, por lo que puede crecer su plazo.
 - La petición lleva un plazo local de 60 s que se comprueba justo antes de
   enviar. Vencido, no se envía y la reserva se suelta.
@@ -183,9 +184,10 @@ movimientos y del proveedor. Las huellas son SHA-256 de JSON canónico según
   nunca cuenta como disponible y sólo puede bajar entre cortes.
   Boat no informa el inicio del ciclo: sale del plan pagado declarado cuyo
   `hasta` es el fin de ciclo de Boat.
-  Una sesión nueva debe caber en un mes y un ciclo acreditados. Si atraviesa
-  un límite espera al corte siguiente. El modelo de simulación también
-  permite ensayar otras fuentes y particiones sin habilitarlas.
+  Una sesión debe caber en el ciclo vigente. Puede cruzar al mes UTC
+  siguiente si el corte cubre ambos meses. Cada tramo se imputa a su mes.
+  El modelo de simulación también permite ensayar otras fuentes y
+  particiones sin habilitarlas.
 - `saldo_inicial` y `movimientos` usan el contrato de presupuesto. Agrega
   `futuros` pendientes, incluso `renovacion` por ID si vence el ciclo dentro
   del mes. La fecha fija el mes de imputación. Si es incierta cubre todos
@@ -393,8 +395,8 @@ La declaración del operador contiene:
   vence después.
 - `completa` y `drenado` en `true`, y las cuatro referencias de `fuentes`.
 - `saldo_inicial`, `movimientos`, `futuros`, `renovacion` si el ciclo vence
-  dentro del mes y `autorizado`, según el contrato v2. Son los únicos datos
-  que cambian cada ciclo. Si Boat informa un ciclo cuyo plan pagado no está
+  dentro del mes y `autorizado`, según el contrato v2. Si Boat informa un
+  ciclo cuyo plan pagado no está
   declarado, el generador rechaza con un motivo que dice qué movimiento
   añadir; la pasada siguiente a la edición publica.
 - `externos` con los seis productores. En `incluye` basta listar el ID de VM
@@ -588,11 +590,23 @@ Boat queda cerrado para los trenes.
 3. Inaugura una sola vez con `boat-pool cobertura --inicio`. Comprueba
    `resultado: publicado` en la salida y en `cobertura-estado.json`, y que
    `pedir` concede.
-4. A partir de ahí el LaunchAgent renueva el comprobante. En `operador.json`
-   sólo cambian cada ciclo la facturación (`saldo_inicial`, `movimientos`,
-   `futuros`, `renovacion`), las cotas del mes siguiente y `vigente_hasta`.
+4. A partir de ahí el LaunchAgent renueva el comprobante. Actualiza la
+   facturación, las cotas y `vigente_hasta` en `operador.json`.
    Sesiones nuevas, VMs del CI y otros productores con política no piden
    ediciones.
+
+Antes del último día UTC, si el ciclo entra en el mes siguiente, declara
+en `futuros` los cargos pendientes de ese mes. Si el ciclo vence antes de
+terminar ese mes, incluye el cargo de tipo `plan` con la fecha exacta de
+vencimiento y el importe del plan vigente, y pon su ID en `renovacion`.
+Extiende el `hasta` de cada cota de `externos` hasta el más tardío de los dos
+límites, el fin del ciclo o el inicio del mes posterior al que declaras.
+La `factura` de cada cota cuenta entera en ambos meses. Comprueba el corte
+con `boat-pool cobertura --seco`.
+
+Al cambiar de mes, ajusta `saldo_inicial` y retira de `movimientos` los
+del mes anterior, conservando el plan pagado del ciclo vigente. El
+comprobante sigue venciendo a medianoche UTC y hace falta un nuevo corte.
 
 El contrato v2 no lee comprobantes, declaraciones ni libros v1. El corte
 conjunto drena escritores y vigías, instala, reemplaza `operador.json` por

@@ -678,7 +678,8 @@ def check_cut(data, org, limits, thresholds, now, previous, reserved=0):
     for row in data['futuros']:
         require(row['estado'] == 'pendiente' and budget.instant(row['fecha']) > utc(cutoff))
         require(budget.money(row['monedero']) == 0)
-    if end < next_month(cutoff):
+    following = next_month(cutoff)
+    if end < following:
         renewal = charges[data['renovacion']]
         require(renewal['kind'] == 'plan' and renewal['date'] == end
                 and renewal['micro'] == usd(cycle['plan_usd']))
@@ -689,20 +690,31 @@ def check_cut(data, org, limits, thresholds, now, previous, reserved=0):
     for bound in external.values():
         budget.identifier(bound['prueba'])
         require(isinstance(bound.get('incluye', []), list))
-        require(amount(bound['desde']) <= cutoff and amount(bound['hasta']) >= max(end, next_month(cutoff)))
+        require(amount(bound['desde']) <= cutoff and amount(bound['hasta']) >= max(end, following))
         # Un débito autorizado también debe caber en la factura externa.
         require(amount(bound['debito']) <= amount(bound['factura']), 'débito sin factura')
         total += amount(bound['factura'])
         seconds += amount(bound['incluidos'])
         debits += amount(bound['debito'])
         starts += amount(bound['arranques'])
+    bills = {month(cutoff): total}
+    if end > following:
+        until = next_month(following)
+        key = data.get('renovacion')
+        renewal = charges.get(key) if isinstance(key, str) else None
+        renewed = (renewal and renewal['kind'] == 'plan' and renewal['date'] == end
+                   and renewal['micro'] == usd(cycle['plan_usd']))
+        if (end >= until or renewed) and all(b['hasta'] >= max(end, until) for b in external.values()):
+            # La factura externa completa limita lo que puede costar cada mes.
+            total = sum(r['micro'] for r in charges.values() if following <= r['date'] < until)
+            bills[month(following)] = total + sum(b['factura'] for b in external.values())
     floor = budget.money(thresholds['horas_plan']) * 3600
     require(int(floor) == floor and int(floor) % 3600 == 0)
     rights = [dict(desde=begin, hasta=end, saldo=cycle['restantes_s'], usados=cycle['usados_s'],
                    piso=int(floor), externo=seconds)]
     # Validar cantidades brutas aquí. Sólo la proyección del inventario
     # conciliado puede distinguir un déficit de un corte incompatible.
-    return charges, dict(cycles=rights, bills={month(cutoff): total},
+    return charges, dict(cycles=rights, bills=bills,
                          wallet=usd(cycle['monedero_usd']), floor=usd(thresholds['monedero_usd']),
                          authorized=amount(data['autorizado']), external_debits=debits,
                          starts=amount(limits['starts']['day']['remaining']),
