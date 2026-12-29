@@ -713,11 +713,89 @@ carga también esta unidad.
   snapshots del operador.
 - Jale se conserva en su ubicación actual, incluidos su caché y los
   recibos a los que apuntan sus punteros.
-- La pasada poda los checkouts del tren con al menos 24 h de edad cuando
-  su ruta y SHA están libres de referencias y ningún proceso los usa.
-  Verifica la propiedad del almacén antes de moverlos a cuarentena y al
-  retomar una poda interrumpida. Si no puede verificarla, omite ese repo.
-  El próximo tick que los necesite los vuelve a crear.
+- La pasada sólo poda checkouts del tren con al menos 24 h, sin referencias
+  vivas a la ruta o al SHA y sin uso. Omite el repo entero si su almacén
+  tiene una configuración que el tick rechazaría, objetos prestados
+  (`alternates` o enlaces simbólicos dentro de `objects/`) o, cuando exige
+  procedencia, no tiene una marca `pao-tren` válida.
+- Antes de mover cada copia, y otra vez ya apartada, exige que una referencia
+  del almacén alcance su commit. Lee el commit, los árboles y los blobs con
+  Git, sin reemplazos, y recalcula sus identificadores. Compara nombres,
+  bytes, ejecución y enlaces con el disco. Conserva ante archivos sueltos o
+  ignorados, ausencias, carpetas extra, enlaces duros, archivos especiales y
+  submódulos. También pregunta a Git, con el entorno con que se crean las
+  copias, qué atributos rigen: con `eol=crlf`, `ident` o
+  `working-tree-encoding` una copia nueva tendría otros bytes que el blob, y
+  la que hay se conserva como no verificable. Cuentan los `.gitattributes`
+  anidados, las macros y los atributos del usuario y del sistema.
+- El registro de Git debe ser el de una copia nueva desacoplada, con
+  `HEAD`, `ORIG_HEAD`, `commondir`, `gitdir`, `index` y `refs/` vacía. Sólo se
+  admite un índice v2 SHA-1 íntegro, sin marcas ni conflictos, igual al árbol
+  y con la caché `TREE` como única extensión opcional. Un reflog, un rebase
+  detenido o cualquier dato desconocido conserva la copia.
+- Una copia ocupada o con trabajo se queda en su sitio. La que pasa la
+  revisión se mueve a `worktrees/.podando/<almacén>/<commit>/copia/`, y su
+  ruta queda libre para otro tick. Un centinela `.git` junto a `copia/`
+  evita que Git suelte su registro. Allí se repiten `lsof` y la revisión. Si
+  todo coincide, `copia/` pasa a `borrando/` y se quita por nombre lo
+  comprobado. Al final el registro se renombra a `podando-<nombre>` dentro
+  del almacén, se comprueba otra vez junto con la referencia al commit, y
+  sólo entonces sale y se borra. Tras un corte, la pasada siguiente
+  comprueba lo que queda y termina.
+- Una copia apartada no vuelve a su ruta. Si la segunda revisión encuentra
+  algo, se queda en `copia/`, donde Git sigue funcionando: puedes ver los
+  cambios y confirmarlos o copiarlos a otro sitio. Cada pasada la vuelve a
+  mirar y la borra si ya cumple. Si no va a cumplir, por ejemplo porque
+  hiciste un commit en ella, guarda lo que quieras (un commit necesita una
+  rama u otra referencia) y borra la carpeta `<commit>/` entera. Si lo que
+  cambió fue el registro ya reservado, en `borrando/` no queda copia que
+  rescatar: el índice y el `HEAD` están en
+  `<almacén>/worktrees/podando-<nombre>/`.
+- `checkouts_saltados` da el motivo y la ruta de las copias con cambios, sin
+  otra referencia o no verificables, de las que siguen apartadas y de las que
+  están en almacenes sin configurar. Las retenidas en su sitio por edad, uso
+  o referencias vivas sólo se cuentan por motivo en `checkouts`. Las
+  cuarentenas de versiones anteriores y los apartados que la pasada no
+  reconoce se informan y no se tocan.
+- `pao-tren archivables` sale con 65 mientras quede algo apartado que no pudo
+  terminar por tener trabajo o no poder verificarse. Antes hace todo lo demás
+  e imprime el informe, con esas rutas en `apartados_retenidos`. Un apartado
+  ocupado o con una referencia viva no cuenta. Si el ledger o `config.json` no
+  se pueden leer (`estado_omitido`), todos los apartados que no llegó a mirar
+  cuentan como retenidos y se quedan como están. Un repo omitido por candado
+  ocupado no se mira en esa pasada. launchd repite la pasada igual a la hora
+  siguiente.
+- `--seco` revisa los apartados pendientes sin moverlos, sólo para informar de
+  los retenidos y dar el mismo código. No estima cuántos se borrarían ni los
+  suma en `borrar`.
+- El tick sigue pudiendo podar, al pedir otro checkout, un registro cuyo
+  `.git` ya faltaba antes de la pasada.
+- Al final, con los candados de los repos libres, se buscan sólo paquetes
+  `evidencia-*.tar` regulares, no vacíos, con un solo enlace dentro de
+  `archivables/`. La compresión nunca recorre `hasito/` ni sigue enlaces.
+  Se busca `zstd` en PATH y en `/opt/homebrew/bin`. Si falta se omite este
+  paso. Los paquetes se procesan de uno en uno con prioridad baja (`nice`).
+  Antes de cada paquete se comprueba que ningún repo tenga un tren sin
+  terminar y que no hayan pasado 120 s. El que ya empezó termina.
+- La pasada toma la carpeta entera por movimiento atómico al taller privado
+  `comprimiendo/` y comprueba el uso antes y después. Asienta el `.zst`,
+  nuevo o previo, lo relee y exige que al descomprimir coincidan SHA-256
+  y tamaño. En macOS usa `F_FULLFSYNC` e invalida la caché antes de releer.
+  En Linux, donde esta pasada no se instala, `POSIX_FADV_DONTNEED` es una
+  petición y la relectura puede salir de memoria. Antes de quitar el original
+  asienta el nombre y `.pao-tren-comprimidos.tsv` con suma y tamaño de ambos
+  y ruta relativa. Omite rutas con tabulador o salto de línea. Si ya hay
+  un `.pao-tren-comprimidos.tsv` con algo que no sea una fila completa de ese
+  formato, es de otro: no se toca ni se comprime ese paquete. Si otro escribe
+  en él mientras se publica, lo suyo se conserva y la razón es
+  `archivo-en-uso`. Una escritura ajena entre la última comprobación del
+  registro y el borrado no se detecta. Si otro escribe en el registro ya
+  publicado, tras un corte en ese momento o si llegan dos escrituras
+  seguidas, puede quedar en la entrega un `.pao-tren-comprimidos.tsv-<hex>`:
+  la pasada no lo borra ni lo informa. Compáralo con el registro antes de
+  quitarlo. Al primer
+  desacuerdo conserva los archivos, para y lo informa en `compresion`.
+  Para extraer un paquete usa `zstd -dc <paquete>.zst | tar -xf -`.
 - Los logs de launchd de más de 64 MiB se renombran en su carpeta. En una
   pasada posterior se entregan cuando llevan más de una hora sin cambios
   y ningún proceso los tiene abiertos.
@@ -725,7 +803,23 @@ carga también esta unidad.
 `archivables/` es el punto de entrega para un archivador externo. Cada
 entrega es una carpeta en `archivables/<grupo>/<carpeta>/`, siempre dos
 niveles: el grupo es `owner__nombre` para la evidencia de un repo y
-`launchd` para los logs rotados.
+`launchd` para los logs rotados. El archivador debe tomarla con un movimiento
+atómico o comparar íntegramente lo copiado con el origen antes de borrarlo.
+Si falta, debe reintentar. Puede pasar un rato en el taller, hasta la próxima
+pasada tras un corte. Esta devuelve primero las entregas pendientes, incluso
+sin `zstd` o con un tren activo. Si el nombre está ocupado añade el sufijo
+`-devuelta-N` y acorta el nombre si no cabe. Una entrega que no puede volver
+se queda en el taller, sale en `entregas_pendientes` con su ruta y no frena a
+las demás. Sólo si contiene un `.tar` junto a su `.zst` se deja de comprimir
+hasta que vuelva y se compruebe ese par.
+
+Los movimientos de copias, registros y entregas nunca reemplazan un destino.
+Si el sistema no ofrece el movimiento exclusivo, no se toca nada y se informa.
+
+La garantía supone que sólo la pasada escribe en sus carpetas privadas, que
+el disco respeta la sincronización y que `lsof` ve los descriptores abiertos.
+Si falla la inspección se conserva la unidad. En los checkouts quedan fuera
+los atributos extendidos, las fechas y los permisos que Git no guarda.
 
 #### Compactar el ledger
 

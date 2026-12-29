@@ -5,18 +5,21 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import stat
 import subprocess
 import time
 
+from compresion import comprimir_entregados
+from disco import directorio, existe
 from dominio import RESULTADOS_CUSTODIA, clave
 from git_ops import FalloGit, GitTren, sha
 from instalar import atomico
 from ledger import (CandadoOcupado, EventosHistoria, candado_programa, candado_repo,
                     directorio_estado, lectura_medicion)
 from operador import lanzamiento_activo
+from poda import Apartado, ERRORES
+from revision import Conservar, registro_de, revisar
 
 
 ENTREGA = "archivables"
@@ -26,7 +29,7 @@ UMBRAL_LOG = 64 * 1024 * 1024
 PLAZO_CANDADO = .2
 SELLO = r"[0-9]{8}T[0-9]{6}\.[0-9]{6}Z(?:-[0-9]+)?"
 ROTADO = re.compile(r"(stdout|stderr)-(" + SELLO + r")\.log")
-EN_PODA = re.compile(r"([0-9a-f]{40})-" + SELLO)
+APARTADOS = ".podando"
 ADAPTADORES_WORKTREE = ("hasito", "caja", "mitote")
 
 
@@ -41,12 +44,11 @@ def directorios(raiz):
         return []
 
 
-def con_sufijo(ruta, ahora, *, extension="", reservado=""):
+def con_sufijo(ruta, ahora, *, extension=""):
     sello = datetime.fromtimestamp(ahora, timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     destino = ruta.with_name(ruta.name + "-" + sello + extension)
     indice = 0
-    while os.path.lexists(destino) or (reservado and
-                                      os.path.lexists(destino.with_name(destino.name + reservado))):
+    while os.path.lexists(destino):
         indice += 1
         destino = ruta.with_name(ruta.name + "-" + sello + f"-{indice}" + extension)
     return destino
@@ -213,76 +215,95 @@ def ocupado(ruta):
     return salida.returncode != 1 or bool(salida.stdout or salida.stderr)
 
 
-def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar):
+def conservar(raiz, conteo, saltadas, motivo, ruta, seco):
+    """Por edad, uso o referencia sólo se cuenta, salvo lo que sigue apartado."""
+    relativa = ruta.relative_to(raiz)
+    if APARTADOS in relativa.parts or motivo not in ("menos-de-24h", "referencia-viva", "ocupado"):
+        saltadas.append({"motivo": motivo, "ruta": str(relativa)})
+    conteo[motivo]["cantidad"] += 1
+    if seco:
+        try:
+            conteo[motivo]["bytes"] += bytes_logicos(ruta)
+        except (OSError, RecursionError):
+            pass
+
+
+def con_enlaces(ruta):
+    with os.scandir(ruta) as entradas:
+        return any(e.is_symlink() or e.is_dir(follow_symlinks=False) and con_enlaces(e.path)
+                   for e in entradas)
+
+
+def podar(raiz, git, referencias, shas, ahora, seco, conteo, inspeccionar, saltadas, mirados):
     worktrees = raiz / "worktrees"
-    if worktrees.is_symlink():
-        raise ValueError("worktrees enlazado")
-    pendientes = worktrees / ".podando"
+    pendientes = worktrees / APARTADOS
     almacen = clave(str(git.ruta.resolve()))
+    copias, apartados = worktrees / almacen, pendientes / almacen
+    if any(p.is_symlink() for p in (worktrees, pendientes, copias, apartados)):
+        raise ValueError("worktrees enlazado")
     # Sólo validar la copia existente, incluso para recuperar una poda.
+    git.comprobar_ruta()
     if git.procedencia:
+        if not (git.ruta / "pao-tren").is_file():
+            raise FalloGit("almacen-sin-marca")
         git.validar_almacen()
-    for ruta in directorios(pendientes):
-        marca = pendientes / (ruta.name + ".json")
-        if not EN_PODA.fullmatch(ruta.name) or not marca.is_file():
-            continue
-        if json.loads(marca.read_text(encoding="utf-8")) != almacen:
-            continue
-        if referenciada(ruta, referencias) or inspeccionar(ruta):
-            informar(conteo, "ocupado", ruta, medir=seco)
-            continue
-        peso = bytes_logicos(ruta, pendientes.stat().st_dev)
-        if not seco:
-            git.texto("worktree", "prune", "--expire=now")
-            shutil.rmtree(ruta)
-            marca.unlink()
-        conteo["borrar"]["cantidad"] += 1
-        conteo["borrar"]["bytes"] += peso
+    else:
+        git.validar_config()
+    # Igual que con alternates, un objeto prestado puede faltar mañana.
+    if con_enlaces(git.ruta / "objects"):
+        raise FalloGit("objetos-enlazados")
 
-    if not seco and pendientes.is_dir():
-        for marca in pendientes.glob("*.json"):
-            destino = marca.with_suffix("")
-            if (EN_PODA.fullmatch(destino.name) and not os.path.lexists(destino)
-                    and json.loads(marca.read_text(encoding="utf-8")) == almacen):
-                # Interrupción antes del rename o después del borrado.
-                marca.unlink()
+    def intentar(ruta, pendiente):
+        origen, carpeta = copias / ruta.name, apartados / ruta.name
+        apartado = Apartado(git, carpeta, origen)
 
-    for ruta in directorios(worktrees / almacen):
-        metadatos = ruta.stat()
-        if not sha(ruta.name) or not git.checkout_registrado(ruta, para_poda=True):
-            motivo = "dueno-desconocido"
-        elif ruta.name in shas or referenciada(ruta, referencias):
-            motivo = "referencia-viva"
-        elif ahora - getattr(metadatos, "st_birthtime", metadatos.st_ctime) < EDAD_MINIMA:
-            motivo = "menos-de-24h"
-        elif inspeccionar(ruta):
-            motivo = "ocupado"
-        else:
-            motivo = "borrar"
-        if motivo != "borrar":
-            informar(conteo, motivo, ruta, medir=seco)
-            continue
-        peso = bytes_logicos(ruta, worktrees.stat().st_dev)
-        if seco:
-            conteo["borrar"]["cantidad"] += 1
-            conteo["borrar"]["bytes"] += peso
-            continue
-        destino = con_sufijo(pendientes / ruta.name, ahora, reservado=".json")
-        marca = pendientes / (destino.name + ".json")
-        if git.procedencia:
-            git.comprobar_copia()
-        destino_seguro(raiz, destino)
-        atomico(marca, json.dumps(almacen).encode("utf-8"))
-        os.rename(ruta, destino)
-        git.texto("worktree", "prune", "--expire=now")
-        if inspeccionar(destino):
-            informar(conteo, "ocupado", destino, medir=False)
-            continue
-        peso = bytes_logicos(destino, pendientes.stat().st_dev)
-        shutil.rmtree(destino)
-        marca.unlink()
-        conteo["borrar"]["cantidad"] += 1
-        conteo["borrar"]["bytes"] += peso
+        def retener():
+            return origen.name in shas or referenciada(origen, referencias)
+
+        try:
+            if not sha(ruta.name):
+                raise Conservar("dueno-desconocido")
+            if git.procedencia:
+                git.comprobar_copia()
+            if pendiente:
+                peso = bytes_logicos(ruta, worktrees.stat().st_dev)
+            else:
+                metadatos = ruta.lstat()
+                if existe(carpeta) or not stat.S_ISDIR(metadatos.st_mode):
+                    raise Conservar("no-verificable")
+                if retener():
+                    raise Conservar("referencia-viva")
+                if ahora - getattr(metadatos, "st_birthtime", metadatos.st_ctime) < EDAD_MINIMA:
+                    raise Conservar("menos-de-24h")
+                registro = registro_de(git, ruta / ".git", ruta.name)
+                if inspeccionar(ruta) or inspeccionar(registro):
+                    raise Conservar("ocupado")
+                revisar(git, ruta, registro, ruta.name, ruta / ".git")
+                peso = bytes_logicos(ruta, worktrees.stat().st_dev)
+                if not seco:
+                    apartado.apartar(registro, metadatos)
+                    pendiente = True
+            if (seco and not pendiente) or apartado.terminar(retener, inspeccionar, seco):
+                conteo["borrar"]["cantidad"] += 1
+                conteo["borrar"]["bytes"] += peso
+            return
+        except Conservar as error:
+            motivo = str(error)
+        except ERRORES:
+            motivo = "no-verificable"
+        if pendiente or not existe(origen):
+            ruta = carpeta if existe(carpeta) else origen
+        conservar(raiz, conteo, saltadas, motivo, ruta, seco)
+
+    for raiz_copias, pendiente in ((apartados, True), (copias, False)):
+        if existe(raiz_copias):
+            with directorio(raiz_copias) as fd:
+                nombres = sorted(os.listdir(fd))
+            for nombre in nombres:
+                intentar(raiz_copias / nombre, pendiente)
+                mirados.add(raiz_copias / nombre)
+        # Aunque no existiera: los apartados que cree esta pasada ya salen por su cuenta.
+        mirados.add(raiz_copias)
 
 
 def rotar_logs(raiz, ahora, seco, conteo, umbral, inspeccionar):
@@ -319,11 +340,14 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
     raiz = directorio_estado().resolve()
     ahora = time.time() if ahora is None else ahora
     estado = clase(("mover",))
-    checkouts = clase(("borrar",))
+    checkouts = clase(("borrar", "con-cambios", "commit-sin-copia", "no-verificable"))
     logs = clase(("rotar", "mover", "menos-de-1h"))
     omitidos = {}
+    saltadas = []
+    mirados = set()
     informe = {"seco": seco, "estado": estado, "checkouts": checkouts,
-               "logs": logs, "repos_omitidos": omitidos}
+               "logs": logs, "repos_omitidos": omitidos,
+               "checkouts_saltados": saltadas, "apartados_retenidos": []}
     if not raiz.is_dir():
         return informe
     with candado_programa(exclusivo=False, solo_lectura=seco) as libre:
@@ -333,16 +357,61 @@ def pasada(*, seco=False, ahora=None, umbral=UMBRAL_LOG, inspeccionar=ocupado):
             # Serializa también las pasadas manuales con el LaunchAgent.
             with candado_repo(raiz, "archivables", PLAZO_CANDADO, solo_lectura=seco):
                 try:
-                    archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
-                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+                    archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos,
+                                   saltadas, mirados)
+                except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
                     informe["estado_omitido"] = "inventario-no-verificable"
+                for ruta in apartados_sin_mirar(raiz / "worktrees" / APARTADOS, mirados):
+                    conservar(raiz, checkouts, saltadas, "no-verificable", ruta, seco)
+                informe["apartados_retenidos"] = [
+                    s["ruta"] for s in saltadas if APARTADOS in Path(s["ruta"]).parts
+                    and s["motivo"] not in ("ocupado", "referencia-viva")]
                 rotar_logs(raiz, ahora, seco, logs, umbral, inspeccionar)
+                # Los candados de los repos ya están libres: los ticks no esperan a zstd.
+                informe["compresion"] = comprimir_entregados(
+                    raiz / ENTREGA, raiz / "comprimiendo", seco=seco, inspeccionar=inspeccionar,
+                    tren_en_marcha=lambda: tren_en_marcha(raiz))
         except CandadoOcupado:
             return {**informe, "omitido": "pasada-en-curso"}
     return informe
 
 
-def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos):
+def tren_en_marcha(raiz):
+    """Un ledger que no se puede leer cuenta como tren en marcha."""
+    if not (raiz / "ledger.sqlite3").is_file():
+        return False
+    try:
+        with lectura_medicion(raiz) as db:
+            return any(json.loads(fila["payload"])["fase"]["_tipo"] != "Terminal"
+                       for fila in db.execute("SELECT payload FROM trains"))
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        return True
+
+
+def apartados_sin_mirar(raiz, mirados):
+    """Restos de otra versión y apartados de un almacén que esta pasada no pudo abrir.
+
+    No depende del inventario. Una carpeta que no se deja leer cuenta como un apartado.
+    """
+    try:
+        almacenes = directorios(raiz)
+    except (OSError, ValueError):
+        return [raiz]
+    rutas = []
+    for almacen in almacenes:
+        if almacen not in mirados:
+            try:
+                contenido = sorted(set(almacen.iterdir()) - mirados)
+                propias = any(sha(p.name) for p in directorios(almacen))
+            except (OSError, ValueError):
+                contenido, propias = [almacen], False
+            # Una poda completa deja vacío su almacén, que se llama como una clave.
+            podado = not contenido and re.fullmatch(r"[0-9a-f]{64}", almacen.name)
+            rutas.extend(contenido if propias or podado else [almacen])
+    return rutas
+
+
+def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos, saltadas, mirados):
     hasito = raiz / "hasito"
     carpetas = set(directorios(hasito)) - {hasito / "adelantos"}
     for repo in directorios(hasito / "adelantos"):
@@ -354,6 +423,7 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
     remotos = Counter(c.get("remoto") for c in repos.values())
     almacenes = {r: GitTren(c["remoto"], config=c)
                  for r, c in repos.items() if c.get("remoto") and remotos[c["remoto"]] == 1}
+    nombres = {repo: clave(str(git.ruta.resolve())) for repo, git in almacenes.items()}
     conocidos = set()
     if (raiz / "ledger.sqlite3").is_file():
         with lectura_medicion(raiz) as db:
@@ -397,16 +467,18 @@ def archivar_repos(raiz, ahora, seco, inspeccionar, estado, checkouts, omitidos)
                             informar(estado, motivo, ruta, medir=seco)
                     git = almacenes.get(repo)
                     if git is not None and not git.ruta.is_symlink() and git.ruta.is_dir():
-                        podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar)
+                        podar(raiz, git, referencias, shas, ahora, seco, checkouts, inspeccionar,
+                              saltadas, mirados)
             except CandadoOcupado:
                 omitidos[repo] = "candado-ocupado"
+                if repo in nombres:
+                    mirados.add(raiz / "worktrees" / APARTADOS / nombres[repo])
             except (OSError, sqlite3.Error, FalloGit, ValueError, IndexError, KeyError, TypeError):
                 omitidos[repo] = "estado-o-git-no-verificable"
     if not omitidos:
         for resto in carpetas - conocidos:
             informar(estado, "dueno-desconocido", resto, medir=seco)
-    almacenes_conocidos = {clave(str(git.ruta.resolve())) for git in almacenes.values()}
     for almacen in directorios(raiz / "worktrees"):
-        if almacen.name != ".podando" and almacen.name not in almacenes_conocidos:
+        if almacen.name != APARTADOS and almacen.name not in nombres.values():
             for ruta in directorios(almacen):
-                informar(checkouts, "dueno-desconocido", ruta, medir=seco)
+                conservar(raiz, checkouts, saltadas, "dueno-desconocido", ruta, seco)
