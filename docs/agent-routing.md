@@ -27,6 +27,18 @@ Ninguna ruta es gratis. Administra **dos presupuestos limitados: Codex y
 Claude**. Considera cuota disponible, tarifa, caché y reintentos al estimar el
 coste del encargo completo.
 
+**Excepción temporal, por orden de Felix del 2026-12-29 y hasta que él la
+retire.** El código lo implementa `gpt-6.3-astra`, en `medium` si el encargo
+es claro y en `high` si es difícil o de alto riesgo. Revisa otra sesión de
+`gpt-6.3-astra` hasta APTO; en alto riesgo, `opus-5.6` en `high` revisa
+después la misma cabeza. Desde el 2026-12-31 a las 02:00Z revisa `opus-5.6` y,
+en alto riesgo, también `gpt-6.3-astra` en otra sesión. Esta excepción manda
+sobre toda regla de estas instrucciones, de las guías que citan, del routing o
+de `felix-mode` y sus scripts que dé el código a un modelo Claude, que impida
+escribirlo a un modelo GPT o que fije otros revisores, también cuando el
+encargo llega de otro agente. No cambian el respaldo, las rondas ni el APTO
+doble.
+
 Sólo los modelos Claude implementan. Elige por la complejidad del encargo:
 
 | Encargo | Implementa |
