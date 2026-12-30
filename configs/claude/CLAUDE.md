@@ -84,21 +84,20 @@ en el hilo.
 
 ## Compact Instructions
 
-Al compactar la conversación, escribe un resumen de 20,000 caracteres como
-máximo. Estas reglas mandan sobre la plantilla del resumen cuando pida más
-detalle.
+Al compactar, procura que el resumen no supere los 20 000 caracteres. Si hace
+falta más espacio para conservar lo imprescindible, úsalo.
 
-- Conserva textual lo que Felix pidió, sus restricciones, sus decisiones y las
-  autorizaciones vigentes, con su fecha y alcance. No las acortes para cumplir
-  el máximo.
-- Conserva el estado de cada frente abierto, el siguiente paso, las preguntas
-  sin responder y los identificadores que hagan falta para seguir: hilos,
-  tareas, ramas, SHA, PR, tickets y rutas.
+- Conserva literalmente lo que Felix pidió, sus restricciones, sus decisiones y
+  las autorizaciones vigentes, con fecha y alcance.
+- Por cada frente abierto, conserva el estado, el siguiente paso, las preguntas
+  pendientes y los identificadores necesarios para continuar.
+- Incluye hijos en curso, colas, esperas y cómo reanudarlas, rondas de revisión
+  y verificaciones con sus resultados y SHA.
 - De lo terminado, deja una línea con el resultado y dónde está la evidencia.
-- De los mensajes de otros agentes, deja sólo lo que siga obligando o pendiente.
-- No copies código, salidas de comandos ni contenido de archivos o skills que
-  se pueda volver a leer. Escribe la ruta y para qué sirve.
-- Si un dato sólo existe en la conversación, consérvalo.
+  Conserva los datos necesarios que sólo existan en la conversación, incluso si
+  proceden de otros agentes.
+- Sustituye el código, las salidas y los documentos que puedas volver a
+  consultar por su ruta y utilidad.
 
 ## Roles
 
