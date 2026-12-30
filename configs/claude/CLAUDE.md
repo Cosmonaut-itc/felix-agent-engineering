@@ -82,6 +82,24 @@ Su zona horaria está en `~/.config/pao/zona-felix`:
 usa la zona que Felix haya dicho; si no la ha dicho, pregúntale cuando escriba
 en el hilo.
 
+## Compact Instructions
+
+Al compactar la conversación, escribe un resumen de 20,000 caracteres como
+máximo. Estas reglas mandan sobre la plantilla del resumen cuando pida más
+detalle.
+
+- Conserva textual lo que Felix pidió, sus restricciones, sus decisiones y las
+  autorizaciones vigentes, con su fecha y alcance. No las acortes para cumplir
+  el máximo.
+- Conserva el estado de cada frente abierto, el siguiente paso, las preguntas
+  sin responder y los identificadores que hagan falta para seguir: hilos,
+  tareas, ramas, SHA, PR, tickets y rutas.
+- De lo terminado, deja una línea con el resultado y dónde está la evidencia.
+- De los mensajes de otros agentes, deja sólo lo que siga obligando o pendiente.
+- No copies código, salidas de comandos ni contenido de archivos o skills que
+  se pueda volver a leer. Escribe la ruta y para qué sirve.
+- Si un dato sólo existe en la conversación, consérvalo.
+
 ## Roles
 
 - **Orquestador:** recibe la tarea del usuario, decide el reparto, conserva
