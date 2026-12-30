@@ -66,10 +66,15 @@ desk:
 - **Pool de Boat (Jale).** La `contract` o la `e2e` completa de Jale es la
   excepción, salvo las que su `docs/agents/test-hosts.md` deja en otro host
   (la del tren y la base e2e de main de una e2e del desk). Va al pool con
-  `run-remote.sh boat`, lanzado desde la MacBook. Si el pool no da lugar, el
-  mismo lanzador la manda al desk. Un 75 de `boat` sin `RESULT` canónico se
-  reintenta con la misma invocación, sin cambiar de host; con él, es una
-  corrida roja.
+  `run-remote.sh boat`, lanzado en una sesión abierta en la Mini, donde está
+  el pool, y no por SSH. Lanzado desde la MacBook no llega a Boat: la corrida
+  va al desk y el log trae `HOST=desktop fallback=pool-no-instalado`. Un
+  fragmento de `e2e` no baja al desk y queda pendiente con 75.
+
+  En la Mini, si el pool no tiene una VM apta, el lanzador manda la corrida al
+  desk. Si las VMs están ocupadas, espera lugar y, si no lo consigue, sale con
+  75 sin ir al desk. Un 75 de `boat` sin `RESULT` canónico se reintenta con la
+  misma invocación, sin cambiar de host; con él, es una corrida roja.
 - **Sin grupo propio (los demás).** Todo va con
   `REMOTE_RUN_HOST=auto remote-run start`, y `REMOTE_RUN_HOST=mini` fija la
   Mini. La prueba dirigida de menos de 10 min lleva `--carril rapido`; el
