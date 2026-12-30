@@ -82,6 +82,23 @@ Su zona horaria está en `~/.config/pao/zona-felix`:
 usa la zona que Felix haya dicho; si no la ha dicho, pregúntale cuando escriba
 en el hilo.
 
+## Compact Instructions
+
+Al compactar, procura que el resumen no supere los 20 000 caracteres. Si hace
+falta más espacio para conservar lo imprescindible, úsalo.
+
+- Conserva literalmente lo que Felix pidió, sus restricciones, sus decisiones y
+  las autorizaciones vigentes, con fecha y alcance.
+- Por cada frente abierto, conserva el estado, el siguiente paso, las preguntas
+  pendientes y los identificadores necesarios para continuar.
+- Incluye hijos en curso, colas, esperas y cómo reanudarlas, rondas de revisión
+  y verificaciones con sus resultados y SHA.
+- De lo terminado, deja una línea con el resultado y dónde está la evidencia.
+  Conserva los datos necesarios que sólo existan en la conversación, incluso si
+  proceden de otros agentes.
+- Sustituye el código, las salidas y los documentos que puedas volver a
+  consultar por su ruta y utilidad.
+
 ## Roles
 
 - **Orquestador:** recibe la tarea del usuario, decide el reparto, conserva
